@@ -1,15 +1,14 @@
 // Checks tab: measurement checks and circuit warnings.
 
-import { analysisText, app, currentOf, dialog, editBench, fmt, h, icon, netLabel, numberBox, on, openTab, parseNumber, powerOf, readChecks, report, runJob, select, stopJob, voltageOf } from './core.js';
+import { analysisText, app, currentOf, dialog, dropEntry, editBench, fmt, h, icon, netLabel, numberBox, on, openTab, panel, parseNumber, powerOf, readChecks, report, runStudy, select, voltageOf } from './core.js';
 
-let rootEl = null;
-let runJobId = null;
-let runError = '';
+const running = { row: null, error: '' };
+let draw = () => {};
 
 const STATUS_BADGE = {
   pass: ['pass', 'good'],
   fail: ['fail', 'bad'],
-  unverified: ['unverified', 'warn'],
+  unverified: ['in range', ''],
   error: ['error', 'bad'],
   new: ['new', ''],
 };
@@ -116,30 +115,29 @@ async function openCheckDialog({ index = -1, initialExpr = '' } = {}) {
   }).then(() => readChecks()).catch(report);
 }
 
-async function runAll() {
-  runError = '';
-  runJobId = 'pending';
-  draw();
-  try {
-    await runJob('/api/checks', {}, {
-      progress: (j) => {
-        runJobId = j.id;
-        draw();
-      },
-    });
-    await readChecks();
-  } catch (err) {
-    if (!err.stopped) runError = err.message || String(err);
-  } finally {
-    runJobId = null;
-    draw();
-  }
+const runAll = async () => (await runStudy(running, draw, '/api/checks', {})) && readChecks().catch(report);
+
+const partLink = (ref) => h('button', {
+  class: 'ref',
+  type: 'button',
+  onclick: () => {
+    select({ kind: 'part', ref }, 'link');
+    openTab('parts', { ref });
+  },
+}, ref);
+
+/** What a check depends on: "Depends on typical numbers of D1, U1." The parts are links to their models. */
+function trustText(assumes) {
+  const byWhy = new Map();
+  for (const { ref, why } of assumes) byWhy.set(why, [...(byWhy.get(why) || []), ref]);
+  return h('p', { class: 'check-text', title: 'A check is "pass" when no part is a guess. Give the part a model of its maker, or compare the numbers with the data sheet and confirm them in Parts.' },
+    [...byWhy].map(([why, refs]) => [`Not proved, ${why}: `, refs.map((ref, i) => [i > 0 && ', ', partLink(ref)]), '. ']));
 }
 
 function renderChecksGroup() {
   const rows = app.checks || [];
   const addBtn = h('button', { class: 'btn small', type: 'button', onclick: () => openCheckDialog() }, icon('plus'), 'Add a check');
-  const runBtn = h('button', { class: 'btn primary small', type: 'button', disabled: !rows.length || Boolean(runJobId), onclick: runAll }, 'Run all');
+  const runBtn = h('button', { class: 'btn primary small', type: 'button', disabled: !rows.length || Boolean(running.row), onclick: runAll }, 'Run all');
 
   const items = rows.map((c, index) => {
     const [statusLabel, statusClass] = STATUS_BADGE[c.status] || [c.status || 'new', ''];
@@ -151,40 +149,28 @@ function renderChecksGroup() {
 
     return h('div', { class: 'check-row' },
       h('div', { class: 'check-head' },
-        h('span', { class: ['badge', statusClass], title: c.status === 'unverified' ? c.text : '' }, statusLabel),
+        h('span', { class: ['badge', statusClass] }, statusLabel),
         c.stale && h('span', { class: 'badge warn' }, 'old'),
         h('span', { class: 'check-name', title: c.name }, c.name),
         h('span', { class: 'check-actions' },
           h('button', { class: 'btn quiet small icon-only', type: 'button', title: `Edit ${c.name}`, onclick: () => openCheckDialog({ index }) }, icon('edit')),
-          h('button', { class: 'btn quiet small icon-only', type: 'button', title: `Remove ${c.name}`, onclick: () => editBench((b) => { b.checks.splice(index, 1); }).then(() => readChecks()).catch(report) }, icon('trash')))),
+          h('button', { class: 'btn quiet small icon-only', type: 'button', title: `Remove ${c.name}`, onclick: () => editBench((b) => dropEntry(b.checks, def)).then(() => readChecks()).catch(report) }, icon('trash')))),
       h('div', { class: 'check-meta' },
         h('span', { class: 'code' }, c.expr),
         h('span', { class: 'check-val' }, valText),
         h('span', { class: 'hint' }, formatLimits(min, max, unit))),
-      c.status !== 'pass' && c.text && h('p', { class: 'check-text' }, c.text));
+      c.status === 'unverified' && c.assumes?.length ? trustText(c.assumes) : c.status !== 'pass' && c.text && h('p', { class: 'check-text' }, c.text));
   });
 
   return h('div', { class: 'group' },
     h('header', null, h('h3', null, 'Checks'), addBtn, runBtn),
-    runJobId && h('div', { class: 'progress-row' },
-      h('span', null, 'Running checks...'),
-      h('button', { class: 'btn small', type: 'button', onclick: () => stopJob(runJobId) }, 'Stop')),
-    runError && h('p', { class: 'error-inline' }, runError),
+    running.row,
+    running.error && h('p', { class: 'error-inline' }, running.error),
     rows.length ? items : h('p', { class: 'hint' }, 'A check is a limit for a measurement, for example V(+5V) between 4.8 and 5.2. The command kispice check runs them all, also in CI.'));
 }
 
 function refLinks(refs, nets) {
-  const nodes = [];
-  for (const ref of refs || []) {
-    nodes.push(h('button', {
-      class: 'ref',
-      type: 'button',
-      onclick: () => {
-        select({ kind: 'part', ref }, 'link');
-        openTab('parts', { ref });
-      },
-    }, ref));
-  }
+  const nodes = (refs || []).map(partLink);
   for (const net of nets || []) {
     nodes.push(h('button', {
       class: 'ref',
@@ -216,15 +202,8 @@ function renderWarningsGroup() {
       : h('p', { class: 'panel-empty' }, 'No warnings.'));
 }
 
-function draw() {
-  if (!rootEl || !app.state) return;
-  const scrollTop = rootEl.scrollTop;
-  rootEl.replaceChildren(renderChecksGroup(), renderWarningsGroup());
-  rootEl.scrollTop = scrollTop;
-}
-
 export async function init(root) {
-  rootEl = root;
+  draw = panel(root, () => [renderChecksGroup(), renderWarningsGroup()]).draw;
   draw();
   on('state', () => {
     if ((app.state.bench.checks || []).length !== (app.checks || []).length) readChecks().catch(() => {});

@@ -80,7 +80,7 @@ export async function api(method, path, body) {
 }
 
 /** Make a function that does one call at a time. A call that comes during the work gives one more round, not a queue. */
-function single(work) {
+export function single(work) {
   let busy = null;
   let again = false;
   return () => {
@@ -106,6 +106,7 @@ let parts = new Map();
 let nets = new Map();
 
 function setState(state) {
+  if (app.state && state.rev < app.state.rev) return; // an older answer that came late
   app.state = state;
   parts = new Map(state.parts.map((p) => [p.ref, p]));
   nets = new Map();
@@ -283,9 +284,10 @@ function onJob(job) {
   else watcher.finish();
 }
 
-/** Start work and wait for its end. Resolves to the finished job, its answer is in job.result. Rejects with ApiError. */
+/** Start work and wait for its end. Resolves to the finished job, its answer is in job.result. Rejects with ApiError. progress gets the job, also at the start. */
 export async function runJob(path, body = {}, { progress = () => {} } = {}) {
-  const { id } = await api('POST', path, body);
+  const first = await api('POST', path, body);
+  const { id } = first;
   return new Promise((resolve, reject) => {
     let ended = false;
     const finish = async () => {
@@ -304,6 +306,7 @@ export async function runJob(path, body = {}, { progress = () => {} } = {}) {
       }
     };
     watchers.set(id, { progress, finish });
+    progress(first);
     finish(); // the job can be ready before this line
   });
 }
@@ -380,6 +383,8 @@ export function start() {
         app.info = app.info || (await api('GET', '/api/info'));
         await readState();
         circuit = app.state.circuit;
+        app.jobs = new Map(app.state.jobs.map((job) => [job.id, job])); // after a new load of the page, or after a lost connection
+        for (const watcher of [...watchers.values()]) watcher.finish();
         await Promise.all([readOp(), readRuns(), readChecks()]);
         setOnline(true);
         resolve();
@@ -389,7 +394,7 @@ export function start() {
     });
     hear('state', (data) => {
       if (held) missed = true;
-      else readState();
+      else readState().catch(report);
       if (data.circuit === circuit) return;
       circuit = data.circuit;
       emit('circuit', circuit);
@@ -398,17 +403,17 @@ export function start() {
     hear('design', () => {
       sheets.clear();
       designCount++;
-      readState().then(() => emit('sheets'));
+      readState().then(() => emit('sheets')).catch(report);
     });
     hear('board', () => {
-      if (app.board !== undefined) loadBoard();
+      if (app.board !== undefined) loadBoard().catch(report);
     });
-    hear('op', () => readOp());
-    hear('checks', () => readChecks());
+    hear('op', () => readOp().catch(report));
+    hear('checks', () => readChecks().catch(report));
     hear('job', onJob);
     hear('run', (data) => {
       if (data.id !== null) app.run = data.id;
-      readRuns();
+      readRuns().catch(report);
     });
     hear('note', (data) => toast(data.level, data.text));
     hear('link', setLink);
@@ -439,19 +444,32 @@ export const pinsOfNet = (net) => nets.get(net) || [];
 export const allNets = () => [...nets.keys()].sort(byName);
 export const netOfPin = (ref, num) => partOf(ref)?.pins.find((p) => p.num === String(num))?.net || '';
 export const byName = new Intl.Collator('en', { numeric: true }).compare;
-/** "/OUT" is "OUT" for the reader. */
-export const netLabel = (net) => net.replace(/^\//, '');
+/** The name of a net for the reader: "/OUT" is "OUT". A name that KiCad made, such as "Net-(U2A--)", is "U2A (−)": the net at this pin. */
+export function netLabel(net) {
+  const made = /^(?:Net|unconnected)-\(([^-]+)-(.+)\)$/.exec(net);
+  if (!made) return net.replace(/^\//, '');
+  const pin = made[2].replace(/(.)-Pad[^-]+$/, '$1').replace(/^Pad(?=.)/, '').replace(/~\{(.+)\}/, '~$1');
+  return `${made[1]} (${pin === '-' ? '−' : pin})`;
+}
+
+/** The value of a part in the simulation, "75k", when the bench does not use the value of the schematic. Otherwise ''. */
+export function ownValue(part) {
+  const main = part?.params[0];
+  return main?.set && ['R', 'C', 'L'].includes(part.kind) ? editText(main.value) : '';
+}
 
 function splitPin(id) {
   const dot = id.lastIndexOf('.');
   return [id.slice(0, dot), id.slice(dot + 1)];
 }
 
-/** The voltage of a net at the operating point. null: floating, undefined: no data. */
+/** The voltage of a net at the operating point. null: no defined voltage, see lostWord(). undefined: no data. */
 export const voltageOf = (net) => (app.op && app.op.ok ? app.op.voltages[net] : undefined);
 /** The current into a pin such as "R1.1". undefined: no data. */
 export const currentOf = (pin) => (app.op && app.op.ok ? app.op.currents[pin] : undefined);
 export const powerOf = (ref) => (app.op && app.op.ok ? app.op.powers[ref] : undefined);
+/** Why a net has no voltage: nothing drives it ("floating"), or it depends on such a net ("undefined"). */
+export const lostWord = (net) => (app.op?.floating?.includes(net) ? 'floating' : 'undefined');
 
 /** What the meter shows for an item in a mode: {expr, value, unit}, or null when the mode has no value for it. */
 export function reading(item, mode = app.mode) {
@@ -462,7 +480,7 @@ export function reading(item, mode = app.mode) {
     const minus = mode === 'dV' ? app.minus : '';
     const [a, b] = [voltageOf(net), minus ? voltageOf(minus) : 0];
     const value = a === undefined || b === undefined ? undefined : a === null || b === null ? null : a - b;
-    return { expr: minus ? `V(${net},${minus})` : `V(${net})`, value, unit: 'V' };
+    return { expr: minus ? `V(${net},${minus})` : `V(${net})`, value, unit: 'V', lost: lostWord(a === null ? net : minus) };
   }
   const part = partOf(item.ref);
   if (!part) return null;
@@ -634,8 +652,8 @@ export function fmt(value, unit = '', digits = 4, fixed = false) {
   return `${text.replace('-', '−')}${name === '' || name === '°' ? '' : '\u00a0'}${prefix}${name}`;
 }
 
-/** Text of a voltage. A floating net has no voltage: never show 0 V for it. */
-export const fmtVolts = (volts, digits = 4, fixed = false) => (volts === null ? 'floating' : fmt(volts, 'V', digits, fixed));
+/** Text of a voltage of the operating point. null is a net without a defined voltage: never show 0 V for it. Less than 1 µV is the error of the simulator. */
+export const fmtVolts = (volts, digits = 4, fixed = false, lost = 'undefined') => (volts === null ? lost : fmt(Math.abs(volts) < 1e-6 ? 0 : volts, 'V', digits, fixed));
 
 /** Short text to edit a value: 4.7k, 100n. A text such as {2*K} stays as it is. */
 export function editText(value, unit = '') {
@@ -694,6 +712,9 @@ export function voltRange() {
   const all = Object.values(app.op?.voltages || {}).filter((v) => v !== null);
   return all.length ? [Math.min(...all), Math.max(...all)] : [0, 0];
 }
+
+/** Colour of a net. Floating is magenta. A net that depends on a floating net is grey. */
+export const netColor = (net, volts) => (volts === null && lostWord(net) === 'undefined' ? cssVar('--v-none') : voltColor(volts));
 
 /** Colour of a voltage: violet below 0, grey at 0, then blue, teal, orange, red. null (floating) is magenta, undefined is grey. */
 export function voltColor(volts) {
@@ -846,15 +867,19 @@ export function menu(x, y, items) {
   buttons[0]?.focus({ preventScroll: true });
 }
 
-/** The menu of a net: attach things, ground, check, copy, KiCad. */
+/** The menu of a net: attach things, ground, check, copy, KiCad. A signal net has the generator first. */
 export function netMenu(net, x, y) {
   const volts = voltsInName(net) ?? 5;
   const add = (group, type, more) => () => addEntry(group, type, net, more).catch(report);
-  menu(x, y, [
-    { title: netLabel(net) },
+  const power = voltsInName(net) !== null || /^(V(CC|DD|SS|EE|IN|BUS|BAT|SYS|MOT)|[+-])/i.test(netLabel(net)) || pinsOfNet(net).some((p) => p.type.startsWith('power'));
+  const supplies = [
     { label: `Attach a ${fmt(Math.abs(volts), 'V')} supply`, icon: 'supply', action: add('sources', 'psu', volts < 0 ? { volts: -volts, plus: app.state.ground, minus: net } : { volts }) },
     { label: 'Attach a battery', icon: 'battery', action: add('sources', 'battery') },
-    { label: 'Attach a signal generator', icon: 'generator', action: add('sources', 'generator') },
+  ];
+  const generator = { label: 'Attach a signal generator', icon: 'generator', action: add('sources', 'generator') };
+  menu(x, y, [
+    { title: netLabel(net) },
+    ...(power ? [...supplies, generator] : [generator, ...supplies]),
     { label: 'Attach a load', icon: 'load', action: add('loads', 'r') },
     { label: 'Attach a scope probe', icon: 'meter', action: add('instruments', 'scope10') },
     '-',
@@ -878,6 +903,105 @@ export async function act(button, work) {
     button.disabled = false;
     button.classList.remove('busy');
   }
+}
+
+// ---- panels ----------------------------------------------------------------------------------------------------------------------------
+
+const TEXT_FIELD = 'textarea, input:not([type=checkbox], [type=radio], [type=range], [type=file], [type=button])';
+let edited = null; // the text field with a text that is not in use yet, or the select that the user opened
+let restoring = false;
+
+addEventListener('input', (e) => { if (e.target.matches?.(TEXT_FIELD)) edited = e.target; }, true);
+addEventListener('pointerdown', (e) => { edited = e.target.closest?.('select') || edited; }, true);
+for (const end of ['change', 'focusout']) addEventListener(end, (e) => { if (e.target === edited) edited = null; }, true);
+addEventListener('keydown', (e) => {
+  const el = e.target;
+  if (el.tagName === 'SELECT' && e.key !== 'Tab') edited = el;
+  else if (el.tagName === 'INPUT' && e.key === 'Enter') setTimeout(() => { if (edited === el && !el.classList.contains('wrong')) edited = null; });
+}, true);
+
+/** True while the user types in root or has a list open there: a redraw would take the text away. */
+export function isEditing(root) {
+  const el = document.activeElement;
+  return Boolean(el && root.contains(el) && (el === edited || el.getAttribute('aria-expanded') === 'true'));
+}
+
+const nameOf = (el) => el.dataset.key || el.getAttribute('aria-label') || el.title || el.textContent;
+
+/** Do work that makes the content of root new. The place stays, and the control with the focus is found again by its name. */
+export function keepPlace(root, work) {
+  const el = root.contains(document.activeElement) ? document.activeElement : null;
+  const twins = () => [...root.querySelectorAll(el.tagName)].filter((o) => nameOf(o) === name);
+  const name = el && nameOf(el);
+  const at = el ? twins().indexOf(el) : -1;
+  const marks = el?.matches(TEXT_FIELD) ? [el.selectionStart, el.selectionEnd] : null;
+  const top = root.scrollTop;
+  work();
+  root.scrollTop = top;
+  const next = at < 0 || root.contains(document.activeElement) ? null : twins()[at];
+  if (!next) return;
+  restoring = true;
+  next.focus({ preventScroll: true });
+  restoring = false;
+  if (marks) next.setSelectionRange(...marks);
+}
+
+/**
+ * The drawing of a panel. render() returns its content.
+ * draw() draws now. later() waits while the user types in the panel. A button that changes its name needs data-key.
+ */
+export function panel(root, render) {
+  let wanted = false;
+  const draw = () => {
+    wanted = false;
+    keepPlace(root, () => root.replaceChildren(...[render()].flat(Infinity).filter(Boolean)));
+  };
+  const later = () => {
+    if (isEditing(root)) wanted = true;
+    else draw();
+  };
+  const check = () => setTimeout(() => wanted && later());
+  root.addEventListener('focusout', check);
+  root.addEventListener('change', check);
+  root.addEventListener('keydown', (e) => e.key === 'Enter' && check());
+  return { draw, later };
+}
+
+/** The line of a study that runs: its progress and the button Stop. show(job) changes it. */
+function jobRow() {
+  let job = null;
+  const text = h('span', null, 'Starting...');
+  const stop = h('button', { class: 'btn small', type: 'button', disabled: true, onclick: () => stopJob(job.id) }, 'Stop');
+  const row = h('div', { class: 'progress-row' }, text, stop);
+  row.show = (next) => {
+    job = next;
+    stop.disabled = false;
+    text.textContent = job.total ? `${Math.round(job.done)} of ${Math.round(job.total)}` : job.text || 'Running...';
+  };
+  return row;
+}
+
+/** Run a study of a panel. state.row is its line while it runs, state.error the text of a failure. Resolves to the job, or to null. */
+export async function runStudy(state, draw, path, body) {
+  state.error = '';
+  state.row = jobRow();
+  draw();
+  try {
+    return await runJob(path, body, { progress: state.row.show });
+  } catch (error) {
+    if (!error.stopped) state.error = error.message || String(error);
+    return null;
+  } finally {
+    state.row = null;
+    draw();
+  }
+}
+
+/** Take an entry out of a list of the bench. It is found by its content: its place can be another one now. */
+export function dropEntry(list, entry) {
+  const at = list.findIndex((e) => JSON.stringify(e) === JSON.stringify(entry));
+  if (at >= 0) list.splice(at, 1);
+  return at >= 0;
 }
 
 /**
@@ -998,11 +1122,14 @@ export function slider(item, { onReset = null } = {}) {
     onReset && h('button', { class: 'btn quiet icon-only', title: 'Back to the value of the schematic', onclick: onReset }, icon('reset')), range);
 }
 
+let pickers = 0;
+
 /**
  * A field with a list to choose from and a filter. options(): [{value, label, hint}]. free: other texts are good too.
  * onChange gets the value.
  */
 export function picker({ value = '', options, onChange, title = '', placeholder = '', free = false }) {
+  const id = `list-${++pickers}`;
   let present = value;
   let list = null;
   let shown = [];
@@ -1013,6 +1140,7 @@ export function picker({ value = '', options, onChange, title = '', placeholder 
     list?.remove();
     list = null;
     input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
   };
   const choose = (option) => {
     close();
@@ -1024,16 +1152,18 @@ export function picker({ value = '', options, onChange, title = '', placeholder 
     at = index;
     [...list.children].forEach((c, i) => c.classList.toggle('at', i === index));
     list.children[index]?.scrollIntoView({ block: 'nearest' });
+    if (shown[index]) input.setAttribute('aria-activedescendant', `${id}-${index}`);
   };
   const draw = (filter) => {
     const words = filter.toLowerCase().split(/\s+/).filter(Boolean);
     shown = options().filter((o) => words.every((w) => `${o.label} ${o.value} ${o.hint || ''}`.toLowerCase().includes(w))).slice(0, 200);
     if (!list) {
-      list = h('div', { class: 'picker-list', role: 'listbox' });
+      list = h('div', { class: 'picker-list', role: 'listbox', id });
       (input.closest('dialog') || document.body).append(list);
       input.setAttribute('aria-expanded', 'true');
+      input.setAttribute('aria-controls', id);
     }
-    list.replaceChildren(...shown.map((o) => h('div', { role: 'option', class: o.value === present && 'on', onpointerdown: (e) => { e.preventDefault(); choose(o); } }, h('span', null, o.label), o.hint && h('small', null, o.hint))));
+    list.replaceChildren(...shown.map((o, i) => h('div', { role: 'option', id: `${id}-${i}`, 'aria-selected': String(o.value === present), class: o.value === present && 'on', onpointerdown: (e) => { e.preventDefault(); choose(o); } }, h('span', null, o.label), o.hint && h('small', null, o.hint))));
     if (!shown.length) list.append(h('p', { class: 'hint' }, free ? 'No entry. Press Enter to use the text.' : 'No entry with this text.'));
     const box = input.getBoundingClientRect();
     const below = innerHeight - box.bottom;
@@ -1046,7 +1176,7 @@ export function picker({ value = '', options, onChange, title = '', placeholder 
   };
   input.addEventListener('focus', () => {
     input.select();
-    draw('');
+    if (!restoring) draw('');
   });
   input.addEventListener('input', () => draw(input.value));
   input.addEventListener('click', () => list || draw(''));

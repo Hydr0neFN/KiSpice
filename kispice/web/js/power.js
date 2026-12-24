@@ -1,24 +1,25 @@
 // Power tab: supplies, signal generators, loads, instruments, unpowered nets and ground.
 
-import { act, addEntry, allNets, api, app, dialog, editBench, fmt, fmtVolts, h, icon, menu, netLabel, netOptions, netOfPin, numberBox, on, picker, readOp, readState, report, select, toast, voltageOf } from './core.js';
+import { act, addEntry, allNets, api, app, dialog, editBench, fmt, fmtVolts, h, icon, menu, netLabel, netOptions, netOfPin, numberBox, on, panel, parseNumber, picker, readOp, readState, report, select, toast, voltageOf } from './core.js';
 
 let waveFn = null;
-let rootEl = null;
-let pending = false;
+let view = null;
 let markId = '';
 let markTimer = null;
 const openMore = new Set();
 const liveNodes = new Map();
 
 const SHAPE_LABELS = { dc: 'DC', sine: 'Sine', square: 'Square', triangle: 'Triangle', pwl: 'Points', csv: 'CSV file' };
-const SHAPE_EXTRA = {
+const SHAPE_FIELDS = {
   dc: ['offset'],
-  sine: ['phase', 'delay'],
-  square: ['offset', 'amplitude', 'frequency', 'duty', 'edge', 'delay'],
-  triangle: ['offset', 'amplitude', 'frequency', 'duty', 'delay'],
+  sine: ['offset', 'amplitude', 'frequency'],
+  square: ['offset', 'amplitude', 'frequency', 'duty'],
+  triangle: ['offset', 'amplitude', 'frequency'],
   pwl: ['points'],
   csv: ['file'],
 };
+const SHAPE_EXTRA = { sine: ['phase', 'delay'], square: ['edge', 'delay'], triangle: ['duty', 'delay'] };
+const FIELD_LIMITS = { frequency: { min: 0 }, edge: { min: 0 }, delay: { min: 0 }, duty: { min: 0, max: 1 }, rout: { min: 0 } };
 const FIELD_META = {
   volts: ['Volts', 'V'],
   limit: ['Limit', 'A'],
@@ -41,19 +42,6 @@ const FIELD_META = {
 
 const SOURCE_ICONS = { psu: 'supply', battery: 'battery', generator: 'generator' };
 const LOAD_LABELS = { r: 'Resistive load', cc: 'Constant current', step: 'Pulsed load' };
-
-function isEditing() {
-  const el = document.activeElement;
-  return Boolean(rootEl && el && rootEl.contains(el) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
-}
-
-function scheduleDraw() {
-  if (isEditing()) {
-    pending = true;
-    return;
-  }
-  draw();
-}
 
 function patchEntry(group, id, patch) {
   editBench((bench) => {
@@ -141,12 +129,13 @@ function entryHead(group, item, iconName) {
   });
   const canToggle = group !== 'instruments';
   const toggleBtn = canToggle && h('button', {
-    class: 'btn quiet small icon-only',
+    class: 'btn small entry-switch',
     type: 'button',
+    data: { key: `${item.id} switch` },
     'aria-pressed': String(Boolean(item.on)),
-    title: item.on ? 'Switch off' : 'Switch on',
+    title: `Switch ${item.id} ${item.on ? 'off' : 'on'}`,
     onclick: () => patchEntry(group, item.id, { on: !item.on }),
-  }, icon(item.on ? 'ok' : 'minus'));
+  }, item.on ? 'On' : 'Off');
   const trashBtn = h('button', {
     class: 'btn quiet small icon-only',
     type: 'button',
@@ -182,34 +171,18 @@ function parsePwl(text) {
 
 function sinePreview(item) {
   if (!waveFn || item.type !== 'generator' || item.shape !== 'sine') return null;
-  const off = typeof item.offset === 'number' ? item.offset : 0;
-  const amp = typeof item.amplitude === 'number' ? item.amplitude : 0;
-  const freq = typeof item.frequency === 'number' ? item.frequency : 0;
-  const phase = typeof item.phase === 'number' ? (item.phase * Math.PI) / 180 : 0;
-  const delay = typeof item.delay === 'number' ? item.delay : 0;
-  if (!(freq > 0) || !Number.isFinite(amp)) return null;
+  const [off, amp, freq, degrees, delay] = ['offset', 'amplitude', 'frequency', 'phase', 'delay'].map((key) => parseNumber(item[key] ?? 0));
+  const phase = (degrees * Math.PI) / 180;
+  if (!(freq > 0) || ![off, amp, phase, delay].every(Number.isFinite)) return null; // a formula such as {2*K} has no preview
   const period = 1 / freq;
   const fn = (t) => (t < delay ? off : off + amp * Math.sin(2 * Math.PI * freq * (t - delay) + phase));
   return h('div', { class: 'entry-preview' }, waveFn(fn, { from: delay, to: delay + 2 * period, width: 120, height: 32 }));
 }
 
-function sourceReading(item) {
+/** The live numbers of an entry. kind: source, load or instrument. */
+function liveReading(kind, item) {
   const box = h('div', { class: 'entry-read' });
-  liveNodes.set(item.id, { kind: 'source', item, el: box });
-  paintLive(item.id);
-  return box;
-}
-
-function loadReading(item) {
-  const box = h('div', { class: 'entry-read' });
-  liveNodes.set(item.id, { kind: 'load', item, el: box });
-  paintLive(item.id);
-  return box;
-}
-
-function instrumentReading(item) {
-  const box = h('div', { class: 'entry-read' });
-  liveNodes.set(item.id, { kind: 'instrument', item, el: box });
+  liveNodes.set(item.id, { kind, item, el: box });
   paintLive(item.id);
   return box;
 }
@@ -256,11 +229,12 @@ function moreButton(id) {
   return h('button', {
     class: 'btn quiet small',
     type: 'button',
+    data: { key: `${id} more` },
     'aria-expanded': String(open),
     onclick: () => {
       if (openMore.has(id)) openMore.delete(id);
       else openMore.add(id);
-      draw();
+      view.draw();
     },
   }, open ? 'Less' : 'More');
 }
@@ -284,13 +258,8 @@ function renderSource(item) {
       onchange: (e) => patchEntry('sources', item.id, { shape: e.target.value }),
     }, shapes.map((s) => h('option', { value: s, selected: s === (item.shape || 'sine') }, SHAPE_LABELS[s] || s)));
     vals.push(h('div', { class: 'field' }, h('label', null, 'Shape'), shapeSel));
-    if (item.shape === 'sine' || !item.shape) {
-      vals.push(fieldBox('sources', item, 'offset'));
-      vals.push(fieldBox('sources', item, 'amplitude'));
-      vals.push(fieldBox('sources', item, 'frequency', { min: 0 }));
-    }
-    const keys = SHAPE_EXTRA[item.shape || 'sine'] || [];
-    for (const key of keys) {
+    const shape = item.shape || 'sine';
+    for (const [list, keys] of [[vals, SHAPE_FIELDS[shape] || []], [extras, [...(SHAPE_EXTRA[shape] || []), 'rout']]]) for (const key of keys) {
       if (key === 'points') {
         const area = h('textarea', {
           rows: 3,
@@ -299,7 +268,7 @@ function renderSource(item) {
           value: pwlText(item.points),
           onchange: (e) => patchEntry('sources', item.id, { points: parsePwl(e.target.value) }),
         });
-        extras.push(h('div', { class: 'field', style: { flex: '1 1 100%', 'flex-direction': 'column', 'align-items': 'stretch' } }, h('label', null, 'Points (time value per line)'), area));
+        list.push(h('div', { class: 'field', style: { flex: '1 1 100%', 'flex-direction': 'column', 'align-items': 'stretch' } }, h('label', null, 'Points: one time and one voltage in each line'), area));
       } else if (key === 'file') {
         const fileIn = h('input', {
           type: 'text',
@@ -308,13 +277,9 @@ function renderSource(item) {
           value: item.file || '',
           onchange: (e) => patchEntry('sources', item.id, { file: e.target.value.trim() }),
         });
-        extras.push(h('div', { class: 'field', style: { flex: '1 1 100%' } }, h('label', null, 'File'), fileIn));
-      } else {
-        const extra = key === 'frequency' || key === 'edge' || key === 'delay' ? { min: 0 } : key === 'duty' ? { min: 0, max: 1 } : {};
-        extras.push(fieldBox('sources', item, key, extra));
-      }
+        list.push(h('div', { class: 'field', style: { flex: '1 1 100%' } }, h('label', null, 'File'), fileIn));
+      } else list.push(fieldBox('sources', item, key, FIELD_LIMITS[key]));
     }
-    extras.push(fieldBox('sources', item, 'rout', { min: 0 }));
   }
 
   if (extras.length) vals.push(moreButton(item.id));
@@ -324,7 +289,7 @@ function renderSource(item) {
     h('div', { class: 'entry-vals' }, vals),
     sinePreview(item),
     open && extras.length > 0 && h('div', { class: 'entry-more' }, extras),
-    sourceReading(item));
+    liveReading('source', item));
   return el;
 }
 
@@ -341,7 +306,7 @@ function renderLoad(item) {
     entryHead('loads', item, 'load'),
     h('div', { class: 'entry-sub' }, LOAD_LABELS[item.type] || item.type),
     h('div', { class: 'entry-vals' }, vals),
-    loadReading(item));
+    liveReading('load', item));
 }
 
 function renderInstrument(item) {
@@ -349,7 +314,7 @@ function renderInstrument(item) {
   return h('div', { class: ['entry', markId === item.id && 'marked'], data: { id: item.id } },
     entryHead('instruments', item, item.type === 'dmm' ? 'meter' : 'probe'),
     h('div', { class: 'entry-sub' }, desc),
-    instrumentReading(item));
+    liveReading('instrument', item));
 }
 
 function renderUnpowered() {
@@ -400,10 +365,7 @@ function renderGround() {
     h('p', { class: 'hint', style: { 'margin-top': '5px' } }, 'Every voltage is measured from this net.'));
 }
 
-function draw() {
-  if (!rootEl || !app.state) return;
-  const scrollTop = rootEl.scrollTop;
-  pending = false;
+function render() {
   liveNodes.clear();
 
   const { sources, loads, instruments } = app.state.bench;
@@ -431,16 +393,14 @@ function draw() {
   const unpowered = renderUnpowered();
   if (unpowered) parts.push(unpowered);
   parts.push(renderGround());
-
-  rootEl.replaceChildren(...parts);
-  rootEl.scrollTop = scrollTop;
+  return parts;
 }
 
-function focusEntry(id) {
+function focusEntry(root, id) {
   markId = id;
   clearTimeout(markTimer);
-  draw();
-  const entry = rootEl.querySelector(`[data-id="${CSS.escape(id)}"]`);
+  view.draw();
+  const entry = root.querySelector(`[data-id="${CSS.escape(id)}"]`);
   if (entry) {
     entry.scrollIntoView({ block: 'nearest' });
     entry.querySelector('input.number')?.focus();
@@ -448,27 +408,22 @@ function focusEntry(id) {
   markTimer = setTimeout(() => {
     if (markId !== id) return;
     markId = '';
-    rootEl.querySelectorAll('.entry.marked').forEach((n) => n.classList.remove('marked'));
+    root.querySelectorAll('.entry.marked').forEach((n) => n.classList.remove('marked'));
   }, 1500);
 }
 
 export async function init(root) {
-  rootEl = root;
   try {
     const charts = await import('./charts.js');
     if (typeof charts.wave === 'function') waveFn = charts.wave;
   } catch { /* charts.js is optional */ }
-  root.addEventListener('focusout', () => {
-    setTimeout(() => {
-      if (pending && !isEditing()) draw();
-    }, 0);
-  });
-  draw();
-  on('state', scheduleDraw);
+  view = panel(root, render);
+  view.draw();
+  on('state', view.later);
   on('op', () => {
     for (const id of liveNodes.keys()) paintLive(id);
   });
   on('tab', ({ name, detail }) => {
-    if (name === 'power' && detail?.id) focusEntry(detail.id);
+    if (name === 'power' && detail?.id) focusEntry(root, detail.id);
   });
 }

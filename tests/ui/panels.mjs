@@ -42,9 +42,22 @@ const scenario = (theme) => async ({ page, shot, until, api, click, server, forg
 
   await shot(`panels-power-${theme}`);
 
-  await click('#tab-power .entry[data-id="SIG1"] button[title="Switch off"]');
+  // A new state does not take the text that the user types, and the focus stays on a control that the redraw makes new.
+  const amplitude = '#tab-power .entry[data-id="SIG1"] input[title="SIG1 amplitude"]';
+  await click(amplitude);
+  await page.type(amplitude, '0.07');
+  await core((c) => c.editBench((b) => { b.sources[0].volts = 11; }));
+  assert((await page.$eval(amplitude, (e) => `${e.value} ${document.activeElement === e}`)).endsWith('0.07 true'), 'the typed text is gone');
+  assert(await page.$eval('#tab-power input[title="PSU1 volts"]', (e) => e.value.startsWith('12')), 'the panel was drawn while the user typed');
+  await page.keyboard.press('Escape');
+  await page.evaluate(() => document.activeElement.blur());
+  await until(() => document.querySelector('#tab-power input[title="PSU1 volts"]').value.startsWith('11'));
+  await core((c) => c.editBench((b) => { b.sources[0].volts = 12; }));
+
+  await click('#tab-power .entry[data-id="SIG1"] button[title="Switch SIG1 off"]');
   await until(() => import('/js/core.js').then((c) => c.app.state.bench.sources.find((s) => s.id === 'SIG1')?.on === false));
-  await click('#tab-power .entry[data-id="SIG1"] button[title="Switch on"]');
+  await until(() => document.activeElement?.title === 'Switch SIG1 on');
+  await click('#tab-power .entry[data-id="SIG1"] button[title="Switch SIG1 on"]');
   await until(() => import('/js/core.js').then((c) => c.app.state.bench.sources.find((s) => s.id === 'SIG1')?.on === true));
 
   await click('#tab-power .entry[data-id="SIG1"] button[title="Remove SIG1"]');
@@ -203,7 +216,7 @@ const scenario = (theme) => async ({ page, shot, until, api, click, server, forg
   await page.evaluate(() => [...document.querySelectorAll('dialog footer button')].find((b) => b.textContent === 'Add').click());
   await until(() => document.querySelectorAll('#tab-checks .check-row').length === 1);
   await page.evaluate(() => [...document.querySelectorAll('#tab-checks button')].find((b) => b.textContent === 'Run all').click());
-  await until(() => /pass|unverified/.test(document.querySelector('#tab-checks .check-row .badge')?.textContent || ''));
+  await until(() => /pass|in range/.test(document.querySelector('#tab-checks .check-row .badge')?.textContent || ''));
   await page.evaluate(() => document.querySelectorAll('#toasts .toast').forEach((t) => t.remove()));
   await shot(`panels-checks-${theme}`);
 

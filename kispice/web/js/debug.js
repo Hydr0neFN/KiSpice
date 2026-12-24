@@ -1,29 +1,14 @@
 // Debug tab: first power-on bringup table and fault finder.
 
-import { api, app, dialog, editBench, fmt, h, icon, netLabel, netOfPin, numberBox, on, openTab, report, runJob, select, showInKiCad, stopJob } from './core.js';
+import { api, app, dialog, editBench, fmt, h, icon, netLabel, netOfPin, numberBox, on, openTab, panel, report, runStudy, select, showInKiCad, single } from './core.js';
 
-let rootEl = null;
-let pending = false;
+let view = null;
 let bringupRows = [];
 let bringupError = '';
 let lastFetch = 0;
 let fetchTimer = null;
-let fetching = false;
 
-const findState = { job: null, progress: '', error: '', result: null };
-
-function isEditing() {
-  const el = document.activeElement;
-  return Boolean(rootEl && el && rootEl.contains(el) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
-}
-
-function scheduleDraw() {
-  if (isEditing()) {
-    pending = true;
-    return;
-  }
-  draw();
-}
+const findState = { row: null, error: '', result: null };
 
 function splitPad(pad) {
   const dot = String(pad || '').lastIndexOf('.');
@@ -57,33 +42,31 @@ function scheduleBringup() {
   }, wait);
 }
 
-async function fetchBringup() {
-  if (fetching) return;
-  fetching = true;
+const fetchBringup = single(async () => {
   lastFetch = Date.now();
   try {
     const nextRows = await api('GET', '/api/debug/bringup');
     const changed = JSON.stringify(nextRows) !== JSON.stringify(bringupRows) || bringupError !== '';
     bringupRows = nextRows;
     bringupError = '';
-    if (changed) scheduleDraw();
+    if (changed) view.later();
   } catch (err) {
     bringupError = err.message || String(err);
-    scheduleDraw();
-  } finally {
-    fetching = false;
+    view.later();
   }
-}
+});
 
 function formatUnsure(list) {
   if (!Array.isArray(list) || !list.length) return '';
   return `depends on ${list.map((u) => (typeof u === 'string' ? u : `${u.ref} (${u.why || 'typical model'})`)).join(', ')}`;
 }
 
-function markIcon(expected, reading, tol) {
-  if (reading === null || reading === undefined || typeof expected !== 'number') return null;
-  const ok = Math.abs(reading - expected) <= tol;
-  return h('span', { class: ok ? 'good' : 'bad', title: ok ? 'Within tolerance' : 'Outside tolerance' }, icon(ok ? 'ok' : 'warn'));
+/** A tick for a good reading, or the difference to the simulation. */
+function markIcon(expected, reading, tol, unit) {
+  if (typeof reading !== 'number' || typeof expected !== 'number') return null;
+  const off = reading - expected;
+  if (Math.abs(off) <= tol) return h('span', { class: 'good', title: 'Within the tolerance' }, icon('ok'));
+  return h('span', { class: 'bad', title: 'Difference to the simulation' }, `${off > 0 ? '+' : ''}${fmt(off, unit, 2)}`);
 }
 
 function renderBringup() {
@@ -113,7 +96,7 @@ function renderBringup() {
         h('td', null, row.pad ? h('button', { class: 'bringup-pad', type: 'button', title: `Select pad ${row.pad}`, onclick: () => selectPad(row.pad) }, row.pad) : ''),
         h('td', { class: 'exp' }, expText),
         h('td', null, box),
-        h('td', { class: 'mark' }, markIcon(row.floating ? null : row.volts, val, row.tolerance ?? 0.1))));
+        h('td', { class: 'mark' }, markIcon(row.floating ? null : row.volts, val, row.tolerance ?? 0.1, 'V'))));
       if (row.unsure?.length) {
         tbody.append(h('tr', { class: 'unsure-row' }, h('td', { colspan: 5 }, formatUnsure(row.unsure))));
       }
@@ -144,7 +127,7 @@ function renderBringup() {
       h('td', null, ''),
       h('td', { class: 'exp' }, typeof expAmps === 'number' ? fmt(expAmps, 'A', 3) : 'no data'),
       h('td', null, box),
-      h('td', { class: 'mark' }, markIcon(expAmps, val, tol))));
+      h('td', { class: 'mark' }, markIcon(expAmps, val, tol, 'A'))));
   }
   if (supplyRows.length) {
     sections.push(h('div', { class: 'bringup-group' },
@@ -154,7 +137,7 @@ function renderBringup() {
 
   const hasReadings = Object.keys(readings).length > 0;
   const clearBtn = hasReadings && h('button', {
-    class: 'btn quiet small',
+    class: 'btn small',
     type: 'button',
     onclick: async () => {
       const ok = await dialog({
@@ -242,26 +225,10 @@ function renderFindResult() {
 }
 
 async function runFind() {
-  findState.error = '';
-  findState.progress = 'Searching faults...';
-  findState.job = 'pending';
-  draw();
-  try {
-    const job = await runJob('/api/debug/find', { seconds: 60 }, {
-      progress: (j) => {
-        findState.job = j.id;
-        findState.progress = j.total ? `${Math.round(j.done)} of ${Math.round(j.total)} faults` : j.text || 'Searching faults...';
-        draw();
-      },
-    });
-    findState.result = job.result;
-  } catch (err) {
-    if (!err.stopped) findState.error = err.message || String(err);
-  } finally {
-    findState.job = null;
-    findState.progress = '';
-    draw();
-  }
+  const job = await runStudy(findState, view.draw, '/api/debug/find', { seconds: 60 });
+  if (!job) return;
+  findState.result = job.result;
+  view.draw();
 }
 
 function renderFindFault() {
@@ -269,41 +236,23 @@ function renderFindFault() {
   const findBtn = h('button', {
     class: 'btn primary small',
     type: 'button',
-    disabled: !hasReadings || Boolean(findState.job),
+    disabled: !hasReadings || Boolean(findState.row),
     onclick: runFind,
   }, 'Find the fault');
 
   return h('div', { class: 'group' },
     h('header', null, h('h3', null, 'Find the fault'), findBtn),
     !hasReadings && h('p', { class: 'hint' }, 'Type at least one reading above to look for faults.'),
-    findState.job && h('div', { class: 'progress-row' },
-      h('span', null, findState.progress || 'Searching faults...'),
-      h('button', { class: 'btn small', type: 'button', onclick: () => stopJob(findState.job) }, 'Stop')),
+    findState.row,
     findState.error && h('p', { class: 'error-inline' }, findState.error),
     renderFindResult());
 }
 
-function draw() {
-  if (!rootEl || !app.state) return;
-  const scrollTop = rootEl.scrollTop;
-  pending = false;
-  rootEl.replaceChildren(
-    h('p', { class: 'panel-intro' }, 'Compare the real board with the simulation.'),
-    renderBringup(),
-    renderFindFault());
-  rootEl.scrollTop = scrollTop;
-}
-
 export async function init(root) {
-  rootEl = root;
-  root.addEventListener('focusout', () => {
-    setTimeout(() => {
-      if (pending && !isEditing()) draw();
-    }, 0);
-  });
-  draw();
+  view = panel(root, () => [h('p', { class: 'panel-intro' }, 'Compare the real board with the simulation.'), renderBringup(), renderFindFault()]);
+  view.draw();
   if (app.tab === 'debug') fetchBringup();
-  on('state', scheduleDraw);
+  on('state', view.later);
   on('op', scheduleBringup);
   on('tab', ({ name }) => {
     if (name === 'debug') scheduleBringup();
