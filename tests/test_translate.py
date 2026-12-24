@@ -197,6 +197,31 @@ class RuleTest(unittest.TestCase):
         self.assertAlmostEqual(got["out"], 1.25, delta=1e-5)
         self.assertIn(".subckt ref-1_x2e25 a", out.lines)
 
+    def test_one_model_name_for_two_types_of_device(self):
+        # LT1227 has a transistor and a MOSFET with the model N, and AD8041 a diode and a switch with one name. LTspice has a list of names for each type.
+        text = """.model N NPN(is=1e-15 bf=100)
+.subckt both b c s d
+.model N VDMOS(vto=1 kp=2)
+.model N SW(ron=1k roff=1e9 vt=0.5)
+.model N D(ron=2k roff=1e9)
+Q1 c b 0 0 N
+M1 d b 0 0 N
+S1 s 0 b 0 N
+D1 s 0 N
+.ends
+"""
+        got, out = self.library(text, "X1 b c s d both", ["V1 b 0 0.7", "I2 0 s 1m", "V3 c 0 5", "R4 v5 d 1k", "V5 v5 0 5"])
+        self.assertEqual(out.unsupported, [])
+        self.assertAlmostEqual(got["s"], 1000 * 2000 / 3000 * 1e-3, delta=1e-3)
+        self.assertAlmostEqual(got["d"], 5, delta=1e-3)  # 0.7 V is less than vto
+        self.assertAlmostEqual(-got["v3#branch"], 1e-15 * math.exp(0.7 / 0.025865), delta=2e-5)
+
+    def test_the_text_does_not_change_from_run_to_run(self):
+        text = ".subckt res a\n.param r1=1 r2=1 r3=1 r4=1 r5=1 r6=1\nR1 a 0 {r1+r2+r3+r4+r5+r6}\n.ends\n"
+        lib = parse_text(text)
+        out = translate(list(lib.defs.values()), lib.globals, ["X1 out res r6=1 r5=1 r4=1 r3=1 r2=1 r1=1"])
+        self.assertIn(".subckt res a params: r1=1 r2=1 r3=1 r4=1 r5=1 r6=1", out.lines)
+
     def test_nested_definition_and_global(self):
         text = ".param g=5\n.subckt top a\n.subckt in b\nR1 b 0 {g*1k}\n.ends in\nX1 a in\n.ends top\n"
         got, _ = self.library(text, "X1 out top", ["I1 0 out 1m"])

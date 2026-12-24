@@ -543,10 +543,15 @@ class Scope:
         self.const: Dict[str, Node] = dict(parent.const) if parent else {}
         self.funcs: Dict[str, Tuple[List[str], str]] = dict(parent.funcs) if parent else {}
         self.models: Dict[str, "Model"] = dict(parent.models) if parent else {}
+        self.names: Dict[Tuple[str, str], str] = dict(parent.names) if parent else {}
         self.default: Dict[str, Node] = dict(parent.default) if parent else {}
         self.texts: Dict[str, str] = dict(parent.texts) if parent else {}
         self.formal: Dict[str, Set[str]] = parent.formal if parent else {}
         self.local: Set[str] = set()
+
+    def model_name(self, letter: str, name: str) -> str:
+        """Return the name in models. LTspice has a list of names for each type of device, so a transistor and a MOSFET can both use a model N."""
+        return self.names.get((letter, name.lower()), name)
 
     def resolve(self, node: Node, bound: Optional[Dict[str, Node]] = None, depth: int = 0) -> Node:
         """Insert .func bodies and LTspice constants."""
@@ -685,8 +690,10 @@ option osdi pre_osdi print quit rusage run save set setcs shell snload snsave so
 wrs2p write xgraph""".split())
 _SQUARE = set("""vto kp lambda rd rs rg rds cgs cgdmin cgdmax a cjo vj m is n bv ibv nbv rb tt eg xti fc tnom
 mtriode subthres ksubthres nchan pchan""".split())
-_MODEL_TYPES = {"D", "NPN", "PNP", "LPNP", "NMOS", "PMOS", "NJF", "PJF", "NMF", "PMF", "VDMOS", "SW", "CSW", "RES", "R", "CAP",
-                "C", "IND", "L", "LTRA", "URC", "VSWITCH", "ISWITCH"}
+# Each model type with the first letter of its devices.
+_MODEL_TYPES = {"D": "d", "NPN": "q", "PNP": "q", "LPNP": "q", "NMOS": "m", "PMOS": "m", "VDMOS": "m", "NJF": "j", "PJF": "j", "NMF": "z", "PMF": "z",
+                "SW": "s", "VSWITCH": "s", "CSW": "w", "ISWITCH": "w", "RES": "r", "R": "r", "CAP": "c", "C": "c", "IND": "l", "L": "l", "LTRA": "o",
+                "URC": "u"}
 _WAVES = {"pulse": "PULSE", "sine": "SIN", "sin": "SIN", "exp": "EXP", "sffm": "SFFM", "pwl": "PWL", "am": "AM"}
 _ANALYSES = {".tran", ".ac", ".dc", ".op", ".noise", ".tf", ".four", ".step", ".temp", ".meas", ".measure", ".save", ".probe",
              ".print", ".plot", ".backanno", ".end", ".options", ".option", ".wave", ".net", ".sens", ".pz", ".disto", ".title",
@@ -1395,8 +1402,9 @@ class Translator:
         """Split a device line at its model name."""
         words, keys = self.split(text)
         for index in range(first, min(limit, len(words))):
-            if words[index].lower() in self.scope.models:
-                return words[1:index], words[index], words[index + 1:], keys
+            name = self.scope.model_name(words[0][0].lower(), words[index])
+            if name.lower() in self.scope.models:
+                return words[1:index], name, words[index + 1:], keys
         self.refuse("missing model", text, "no .model %s" % words[min(first, len(words) - 1)])
         return words[1:first], words[first], words[first + 1:], keys
 
@@ -2063,21 +2071,24 @@ def _read_params(lines: Iterable[str], scope: Scope) -> Dict[str, str]:
     return found
 
 
-def _read_models(lines: Iterable[str], scope: Scope) -> List[Model]:
-    """Collect .model lines. An AKO model gets the parameters of its base."""
-    out: List[Model] = []
+def _read_models(lines: Iterable[str], scope: Scope) -> List[Tuple[str, Model]]:
+    """Collect .model lines, each with its name in LTspice. An AKO model gets the parameters of its base."""
+    out: List[Tuple[str, Model]] = []
     for line in lines:
         if line.split(None, 1)[0].lower() != ".model":
             continue
         name, mtype, params, flags, base = parse_model(line)
         if not name:
             continue
-        parent = scope.models.get(base.lower())
+        parent = scope.models.get(scope.model_name(_MODEL_TYPES.get(mtype, ""), base).lower())
         if parent is not None:
             params, mtype, flags = {**parent.params, **params}, mtype or parent.mtype, flags + parent.flags
-        model = Model(name, mtype, params, flags)
-        scope.models[name.lower()] = model
-        out.append(model)
+        letter, own = _MODEL_TYPES.get(mtype, "x"), name
+        while own.lower() in scope.models and _MODEL_TYPES.get(scope.models[own.lower()].mtype, "x") != letter:
+            own += "_" + letter  # ngspice has one list of names
+        scope.names[letter, name.lower()] = own
+        scope.models[own.lower()] = model = Model(own, mtype, params, flags)
+        out.append((name, model))
     return out
 
 
@@ -2145,7 +2156,7 @@ def _translate_level(result: Translation, scope: Scope, where: str, lines: Seque
     texts = _read_params(body, scope)
     name, pins, defaults = parse_subckt(head) if head else ("", [], {})
     formal = {k.lower(): v for k, v in defaults.items()}
-    for key in calls.get(name.lower(), ()) if head else ():
+    for key in sorted(calls.get(name.lower(), ())) if head else ():
         if key not in formal:
             formal[key] = texts.get(key, key if key in scope.params else "0")
     for key in formal:
@@ -2202,8 +2213,8 @@ def _translate_level(result: Translation, scope: Scope, where: str, lines: Seque
         if line[0] != ".":
             worker.line(line)
     used = _used_words(line for block in [body] + blocks for line in block)
-    for model in _read_models(body, Scope(scope)):
-        if model.name.lower() in used or head is None:
+    for given, model in _read_models(body, Scope(scope)):
+        if given.lower() in used or head is None:
             _write_model(worker, model)
     text = first + worker.lines
     if head is None:
