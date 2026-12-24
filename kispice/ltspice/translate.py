@@ -2017,10 +2017,10 @@ class Translator:
         self.leave(name, name + "_q", keys)
         self.drive(nodes, keys, ("v", name, "0"), True)
 
-    def sample(self, name: str, analog: List[str], digital: str) -> None:
+    def sample(self, name: str, analog: List[str], digital: str, level: float = 0.5) -> None:
         """Take 0 to 1 voltages into the digital part of ngspice."""
         self.emit("A%s_a [%s] [%s] %s_a" % (name, " ".join(analog), digital, name),
-                  ".model %s_a adc_bridge(in_low=0.5 in_high=0.5 rise_delay=1e-12 fall_delay=1e-12)" % name)
+                  ".model %s_a adc_bridge(in_low=%s in_high=%s rise_delay=1e-12 fall_delay=1e-12)" % (name, fmt(level), fmt(level)))
 
     def leave(self, name: str, bit: str, keys: Dict[str, str]) -> None:
         """Bring a digital node to the 0 to 1 voltage of the node with this name, with Td and with a rise and a fall time below 1 µs.
@@ -2050,7 +2050,9 @@ class Translator:
         slow = self.slow(rise, fall)
         if not timed and self.opt(keys, "td") is not None:
             source, name = self.hoist(state), self.fresh("d")
-            self.sample(name, [source], name + "_i")
+            # In the operating point the gates of a ring are exactly between 0 and 1. The level depends on the number of the part,
+            # so that the ring starts with one edge, and rounding does not decide.
+            self.sample(name, [source], name + "_i", 0.6 if int(re.search(r"\d*$", self.elem).group() or 0) % 2 else 0.4)
             self.leave(name, name + "_i", keys)
             # gates in a ring have no digital operating point
             state = iif(op2("<=", ("id", "time"), ZERO), ("v", source, "0"), ("v", name, "0"))
