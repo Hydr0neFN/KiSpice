@@ -171,7 +171,8 @@ def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Option
     elif not letter:
         found.problem = "KiSpice cannot use a model of the type %s." % main.mtype
     elif done.unsupported:
-        found.problem = "KiSpice cannot translate %d lines: %s" % (len(done.unsupported), "; ".join(sorted({"%s (%s)" % (c.rule, c.before[:40]) for c in done.unsupported})[:3]))
+        reasons = sorted({"%s: %s" % (c.before[:40].strip(), c.after or c.rule) for c in done.unsupported})
+        found.problem = "KiSpice cannot translate %d line%s. %s" % (len(done.unsupported), "s"[:len(done.unsupported) > 1], "; ".join(reasons[:3]))
     elif first_fault(lines):
         found.problem = "KiSpice does not use this model: %s." % first_fault(lines)
     _files[key] = (mark, found)

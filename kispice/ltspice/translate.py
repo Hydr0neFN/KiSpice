@@ -1414,6 +1414,9 @@ class Translator:
             self.ideal_diode(a, k, model, keys)
             return
         serial = self.const(self.expr(keys["n"])) if keys.get("n") else 1
+        if model and serial is not None and serial != int(serial) and 0 < serial <= 200:
+            name, serial = self.stretched_diode(model, serial), 1
+            self.note("diodes in series", text, "one diode with the parameters of %s in series" % keys["n"])
         if serial is None or serial != int(serial) or not 1 <= serial <= 200:
             raise Unsupported("diodes in series with n=")
         tail = " " + brace(self.expr(area)) if area else ""
@@ -1423,6 +1426,20 @@ class Translator:
         chain = [a] + ["%s_%d" % (self.elem, i) for i in range(1, int(serial))] + [k]
         for i, (top, low) in enumerate(zip(chain, chain[1:])):
             self.emit("%s %s %s %s%s" % (self.elem + ("_%d" % i if i else ""), top, low, safe_name(name), tail))
+
+    def stretched_diode(self, model: Model, serial: float) -> str:
+        """Write one diode model that has the voltage of a number of diodes in series, also when the number is not an integer."""
+        params = {"n": "1", "eg": "1.11", "xti": "3", "vj": "1", **model.params}
+        if params.get("bv"):
+            params.setdefault("nbv", "1")
+        for key in ("n", "eg", "xti", "vj", "rs", "bv", "nbv"):
+            if params.get(key):
+                params[key] = "(%s)*%.12g" % (params[key], serial)
+        if params.get("cjo"):
+            params["cjo"] = "(%s)/%.12g" % (params["cjo"], serial)
+        name = "%s_%s" % (safe_name(model.name), self.fresh("n"))
+        self.model(Model(name, "D", params, model.flags))
+        return name
 
     def model_value(self, model: Model, key: str, default: Optional[Node]) -> Optional[Node]:
         return self.expr(model.params[key]) if model.params.get(key) else default

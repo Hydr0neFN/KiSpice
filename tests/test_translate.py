@@ -38,6 +38,8 @@ CASES = [
     ("slow output that is low", ["V1 in 0 1", "Vh h 0 1", "A1 in 0 0 0 0 out 0 0 BUF Trise=395u Tfall=100u", "R1 h out 1k"], None, {"out": 0.0739}, 1e-4),
     ("slow output with Rout", ["V1 in 0 1", "A1 in 0 0 0 0 0 out 0 BUF Trise=1m Rout=5", "R1 out 0 1k"], None, {"out": 0.00049751}, 1e-6),
     ("slow edge", ["V1 in 0 PULSE(0 1 100u 1n 1n 1)", "A1 in 0 0 0 0 0 out 0 BUF Trise=100u Cout=1n", "R1 out 0 1k"], 2e-4, {"out": 0.6321}, 3e-3),
+    ("diodes in series", ["I1 0 a 1m", "D1 a 0 MX", "I2 0 b 1m", "D2 b 0 MX n=2", "I3 0 c 1m", "D3 c 0 MX n=2.5", "B1 out 0 V=V(b)/V(a)", "B2 o2 0 V=V(c)/V(a)",
+     ".model MX D(Is=1e-14 Rs=20 N=1.1)"], None, {"out": 2, "o2": 2.5}, 1e-3),
     ("sample and hold follows", ["V1 in 0 0.8", "V2 s 0 1", "A1 in 0 0 s 0 0 out 0 SAMPLEHOLD", "R1 out 0 1k"], None, {"out": 0.4}, 1e-3),
     ("sample and hold ic", ["V1 in 0 0.8", "A1 in 0 0 0 0 0 out 0 SAMPLEHOLD ic=0.3", "R1 out 0 1k"], 1e-3, {"out": 0.15}, 1e-3),
     ("sample and hold keeps", ["V1 in 0 PWL(0 0 10u 1)", "V2 s 0 PULSE(1 0 5u 1n 1n 1)", "A1 in 0 0 s 0 0 out 0 SAMPLEHOLD Rout=1", "R1 out 0 1G"],
