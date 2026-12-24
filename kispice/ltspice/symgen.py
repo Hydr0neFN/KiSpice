@@ -57,13 +57,14 @@ def add_part(folder: Path, ltspice: LtspiceLibrary, name: str = "", file: str = 
     drawing = symbol or (entry.symbol if entry else None)
     shape, fields, legs = describe(found, library.read_asy(drawing) if drawing else None)
     safe = re.sub(r"[^\w.+-]+", "_", found.name).strip("_") or "part"
+    inside = safe.replace(".", "_")  # ngspice cuts the name of a subcircuit at a dot
     models = folder / MODELS
     models.mkdir(exist_ok=True)
     model = models / (safe + ".lib")
     source = Path(found.path).name
     head = ["* %s for ngspice, translated by KiSpice from %s." % (found.name, source), "* The license of the original model applies to this file."]
-    write_file(model, "\n".join(head + ["* " + n for n in found.notes] + list(found.block.lines)) + "\n")
-    fields = dict({"Sim.Library": "${KIPRJMOD}/%s/%s" % (MODELS, model.name), "Sim.Name": found.block.name}, **fields)
+    write_file(model, "\n".join(head + ["* " + n for n in found.notes] + found.block.renamed(inside)) + "\n")
+    fields = dict({"Sim.Library": "${KIPRJMOD}/%s/%s" % (MODELS, model.name), "Sim.Name": inside}, **fields)
     text = draw(safe, shape, legs, fields, entry.description if entry else "Model from %s" % source)
     _put_symbol(folder / SYMBOLS, safe, text)
     nickname, changed = _put_table(folder / "sym-lib-table")
@@ -87,11 +88,11 @@ def describe(found: Found, asy: Optional[library.Symbol] = None) -> Tuple[str, D
             shown = {"+": "+", "-": "-", "O": "~"}  # the triangle has no space for longer names
             return "opamp", _with_pins(fields, nodes), [Leg(str(i + 1), shown.get(roles[i], n), nodes[i], roles[i], i, kinds[roles[i]]) for i, n in enumerate(names)]
         legs = [Leg(str(i + 1), n, nodes[i], *_side(n, i, len(names)), "passive") for i, n in enumerate(names)]
-        drawn = {p.spice_order: p for p in asy.pins} if asy else {}
-        if len(drawn) == len(names) and all(i + 1 in drawn for i in range(len(names))):
-            legs = [g._replace(side=drawn[i + 1].side, place=drawn[i + 1].y if drawn[i + 1].side in ("left", "right") else drawn[i + 1].x) for i, g in enumerate(legs)]
+        drawn = asy.pins if asy else []  # in SPICE order
+        if len(drawn) == len(names):
+            legs = [g._replace(side=p.side, place=p.y if p.side in ("left", "right") else p.x) for g, p in zip(legs, drawn)]
         return "box", _with_pins(fields, nodes), legs
-    mtype = library.parse_model(next(ln for ln in found.block.lines if ln.lower().startswith(".model %s" % found.name.lower())))[1].lower() if found.block.lines else ""
+    mtype = library.parse_model(next(ln for ln in found.block.lines if ln.lower().startswith(".model %s" % found.block.name.lower())))[1].lower() if found.block.lines else ""
     text = " ".join(found.block.lines).lower()
     if found.letter == "D":
         return "D", {"Sim.Device": "D", "Sim.Pins": "1=K 2=A"}, [Leg("1", "K", "K", "left", 0, "passive"), Leg("2", "A", "A", "right", 0, "passive")]

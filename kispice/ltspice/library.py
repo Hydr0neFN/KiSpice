@@ -22,7 +22,7 @@ _OPEN = {"(": ")", "{": "}", "[": "]"}
 _KEY = re.compile(r"([A-Za-z_][\w.\[\]]*)\s*=(?!=)")
 _EXPR_KEYS = {"v", "i", "r", "q", "flux", "value", "table", "tbl", "laplace", "freq", "g", "p"}
 _MODEL_PREFIX = "dqmjzsownau"
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 
 
 class Definition:
@@ -61,7 +61,10 @@ class LibFile:
 
 
 class Entry(NamedTuple):
-    """One part in the index."""
+    """One part in the index: a symbol of LTspice, or a model without a symbol.
+
+    model is the definition that the part uses, and params are the values that its symbol gives to the model.
+    """
 
     name: str
     kind: str
@@ -71,6 +74,8 @@ class Entry(NamedTuple):
     symbol: Optional[str]
     pins: List[str]
     description: str
+    model: str
+    params: str
 
 
 class Pin(NamedTuple):
@@ -445,6 +450,20 @@ def read_asy(path) -> Symbol:
     return symbol
 
 
+def symbol_call(symbol: Symbol) -> Tuple[str, str, str]:
+    """Return the model, the parameters and the model file that LTspice writes into its netlist for a symbol of a subcircuit."""
+    get = lambda key: symbol.attrs.get(key, "").strip()
+    file, second = get("SpiceModel"), get("Value2")
+    if re.search(r"(?i)\.(lib|sub)$", file):
+        text = second or get("Value")
+    else:
+        alone = second and not file and not re.match(r"\S+\s*=", second)
+        words = [second] if alone else [file, get("Value"), second]
+        text, file = " ".join(words + [get("SpiceLine"), get("SpiceLine2")]), get("ModelFile")
+    model, params = (text.split(None, 1) + ["", ""])[:2]
+    return model, params.strip(), file
+
+
 def _base(name: str) -> str:
     return re.split(r"[\\/]", name)[-1]
 
@@ -493,58 +512,56 @@ class LtIndex:
         os.replace(part, cache)
 
     def _build(self) -> None:
-        symbols: Dict[str, Tuple[str, List[str], str]] = {}
-        described: List[Tuple[str, Symbol]] = []
-        for folder, _, files in os.walk(self.libdir / "sym"):
-            for name in files:
-                if not name.lower().endswith(".asy"):
-                    continue
-                path = os.path.join(folder, name)
-                try:
-                    symbol = read_asy(path)
-                except OSError:
-                    continue
-                described.append((path, symbol))
-                info = (path, [p.name for p in symbol.pins], symbol.attrs.get("Description", ""))
-                keys = [name[:-4]]
-                for attr in ("SpiceModel", "Value", "Value2", "ModelFile"):
-                    value = _base(symbol.attrs.get(attr, "")).strip()
-                    if value:
-                        keys.append(value.split()[0])
-                        keys.append(os.path.splitext(value)[0])
-                for rank, key in enumerate(keys):
-                    if rank == 0 or key.lower() not in symbols:
-                        symbols[key.lower()] = info
-        seen: Set[str] = set()
-        paths: List[str] = []
-        for part in ("sub", "cmp"):
-            for folder, dirs, files in os.walk(self.libdir / part):
-                dirs.sort()
-                paths.extend(os.path.join(folder, f) for f in sorted(files)
-                             if part == "cmp" or f.lower().endswith((".lib", ".sub", ".mod", ".cir", ".inc")))
-        for path in paths:
-            stem = os.path.splitext(os.path.basename(path))[0]
-            lib = self._peek(path)
-            if lib.status == "text":
+        symbols: List[Tuple[str, Symbol]] = []
+        for path in self._files("sym", (".asy",)):
+            try:
+                symbols.append((path, read_asy(path)))
+            except (OSError, ValueError):
+                continue
+        libs: Dict[str, LibFile] = {}
+        place: Dict[str, str] = {}
+        first: Dict[str, Definition] = {}
+        for part, endings in (("sub", (".lib", ".sub", ".mod", ".cir", ".inc")), ("cmp", ("",))):
+            for path in self._files(part, endings):
+                libs[path] = lib = self._peek(path)
+                place[os.path.relpath(path, self.libdir / part).replace("\\", "/").lower()] = path
+                place.setdefault(os.path.basename(path).lower(), path)
                 for definition in lib.defs.values():
-                    link = symbols.get(definition.name.lower())
-                    self.entries.append(Entry(definition.name, definition.kind, definition.mtype, "text", path,
-                                              link[0] if link else None, definition.pins, link[2] if link else ""))
-                    seen.add(definition.name.lower())
-            else:
-                link = symbols.get(stem.lower()) or symbols.get(os.path.basename(path).lower())
-                self.entries.append(Entry(stem, "subckt", "", lib.status, path, link[0] if link else None,
-                                          link[1] if link else [], link[2] if link else ""))
-                seen.add(stem.lower())
-        for path, symbol in described:
-            stem = os.path.basename(path)[:-4]
-            names = {stem.lower()} | {_base(symbol.attrs.get(a, "")).lower() for a in ("Value", "SpiceModel", "Value2")}
-            names |= {os.path.splitext(n)[0] for n in names}
-            if not names & seen:
-                kind = {"D": "model", "Q": "model", "M": "model", "J": "model"}.get(
-                    symbol.attrs.get("Prefix", "")[:1].upper(), "symbol")
-                self.entries.append(Entry(stem, kind, "", "missing", "", path, [p.name for p in symbol.pins],
-                                          symbol.attrs.get("Description", "")))
+                    first.setdefault(definition.name.lower(), definition)
+        users: Dict[str, List[Tuple[str, Symbol]]] = {}
+        done: Set[str] = set()
+        for path, symbol in symbols:
+            model, params, target = symbol_call(symbol)
+            if symbol.attrs.get("Prefix", "")[:1].upper() != "X" or not model:
+                continue
+            source = place.get(target.replace("\\", "/").lower()) or place.get(_base(target).lower(), "")
+            lib = libs.get(source) or LibFile(source, "missing")
+            found = lib.defs.get(model.lower()) or first.get(model.lower())
+            status = "text" if found else "missing" if lib.status == "text" else lib.status
+            name = os.path.basename(path)[:-4]
+            self.entries.append(Entry(name, found.kind if found else "subckt", found.mtype if found else "", status, found.path if found else source, path,
+                                      [p.name for p in symbol.pins], symbol.attrs.get("Description", ""), found.name if found else model, params))
+            users.setdefault(model.lower(), []).append((path, symbol))
+            done.update((source, name.lower()) if found else (source,))
+        for path, lib in libs.items():
+            if lib.status != "text" and path not in done:
+                stem = os.path.splitext(os.path.basename(path))[0]
+                self.entries.append(Entry(stem, "subckt", "", lib.status, path, None, [], "", stem, ""))
+            for definition in lib.defs.values():
+                if definition.name.lower() in done:
+                    continue
+                using = users.get(definition.name.lower(), [])
+                drawn = next((p for p, s in using if [q.spice_order for q in s.pins] == list(range(1, len(definition.pins) + 1))), None)
+                names = [os.path.basename(p)[:-4] for p, _ in using]
+                text = "Model of %s%s" % (", ".join(names[:3]), " and %d more" % (len(names) - 3) if len(names) > 3 else "") if names else ""
+                self.entries.append(Entry(definition.name, definition.kind, definition.mtype, "text", path, drawn, definition.pins, text, definition.name, ""))
+
+    def _files(self, part: str, endings: Tuple[str, ...]) -> Iterable[str]:
+        for folder, dirs, files in os.walk(self.libdir / part):
+            dirs.sort()
+            for name in sorted(files):
+                if name.lower().endswith(endings):
+                    yield os.path.join(folder, name)
 
     @staticmethod
     def _peek(path: str) -> LibFile:
@@ -567,7 +584,7 @@ class LtIndex:
         ranked = []
         for index, entry in enumerate(self.entries):
             name = entry.name.lower()
-            text = name + " " + entry.description.lower()
+            text = " ".join((name, entry.model.lower(), entry.description.lower()))
             if words and not all(w in text for w in words):
                 continue
             first = words[0] if words else ""

@@ -42,7 +42,8 @@ What a bench can hold, with the default values.
 
 ```json
 {
-  "version": "0.1.0", "sources": {"psu": {"volts": 5.0, "limit": 1.0, "rout": 0.01, "ramp": 0.0}, "...": "2 more"},
+  "version": "0.1.0", "root": "/home/me/sensor-board/sensor-board.kicad_sch",
+  "sources": {"psu": {"volts": 5.0, "limit": 1.0, "rout": 0.01, "ramp": 0.0}, "...": "2 more"},
   "loads": {"r": {"ohms": 100.0}, "...": "2 more"}, "instruments": {"dmm": "Multimeter, 10 Mohm", "...": "2 more"},
   "shapes": ["dc", "sine", "square", "triangle", "pwl", "csv"],
   "analyses": {"tran": {"stop": 0.01, "step": null, "start": 0.0, "max_step": null, "uic": false}, "...": "3 more"},
@@ -167,7 +168,7 @@ The PCB in mm, or 404 when the project has no board. `nets` is a list of names. 
 {
   "file": "sensor-board.kicad_pcb", "bbox": [0.0, 0.0, 60.0, 40.0], "layers": ["F.Cu", "B.Cu"],
   "nets": ["+5V", "/VTH", "GND", "... 17 more"], "tracks": [["F.Cu", 0, 0.5, 40.0, 10.8, 41.0, 10.8], "... 119 more"],
-  "arcs": [], "vias": [[17, 15.2, 22.4, 0.6, 0.3], "... 25 more"],
+  "arcs": [], "vias": [[1, 20.0, 30.6, 0.6, 0.3], "... 25 more"],
   "pads": [
     {
       "ref": "RV1", "num": "1", "net": 0, "x": 15.5, "y": 33.0, "w": 1.44, "h": 1.44, "rot": 0.0, "shape": "circle", "side": "*",
@@ -193,7 +194,7 @@ The finished runs, newest last. A sweep and a Monte Carlo study have many `steps
     "id": 4, "kind": "run", "title": "Transient, 50 ms",
     "analysis": {"type": "tran", "stop": "50m", "step": null, "start": 0.0, "max_step": null, "uic": false}, "circuit": 1,
     "path": "", "log": false, "live": false, "pinned": false, "created": 1798100000.0, "stats": [], "attempt": "",
-    "warnings": [], "seconds": 0.437, "steps": [{"label": "", "changes": {}, "ok": true, "error": "", "values": []}]
+    "warnings": [], "seconds": 0.601, "steps": [{"label": "", "changes": {}, "ok": true, "error": "", "values": []}]
   }
 ]
 ```
@@ -344,8 +345,8 @@ Without `analysis` the run uses the analysis of the bench. A live run replaces t
 
 ```json
 {
-  "id": "run3", "kind": "run", "title": "Transient, 50 ms", "status": "done", "done": 64.5, "total": 100.0, "text": "",
-  "parts": [], "started": 1798100000.0, "seconds": 0.447, "result": {"run": 4, "error": ""}, "log": []
+  "id": "run3", "kind": "run", "title": "Transient, 50 ms", "status": "done", "done": 70.1, "total": 100.0, "text": "",
+  "parts": [], "started": 1798100000.0, "seconds": 0.622, "result": {"run": 4, "error": ""}, "log": []
 }
 ```
 
@@ -354,7 +355,7 @@ Without `analysis` the run uses the analysis of the bench. A live run replaces t
 ```json
 {
   "id": "study7", "kind": "study", "title": "Transient, 50 ms, R4 = 10k to 100k", "status": "done", "done": 3, "total": 3,
-  "text": "", "parts": [], "started": 1798100000.0, "seconds": 0.506, "result": {"run": 8, "failed": 0}, "log": []
+  "text": "", "parts": [], "started": 1798100000.0, "seconds": 0.662, "result": {"run": 8, "failed": 0}, "log": []
 }
 ```
 
@@ -365,7 +366,7 @@ The run in the result holds the value of each step: `steps[].values` in the orde
 ```json
 {
   "id": "study9", "kind": "study", "title": "Monte Carlo, 20 runs, Transient, 50 ms", "status": "done", "done": 20, "total": 20,
-  "text": "", "parts": [], "started": 1798100000.0, "seconds": 3.608,
+  "text": "", "parts": [], "started": 1798100000.0, "seconds": 4.735,
   "result": {
     "run": 10, "failed": 0, "varied": ["C1.C", "C2.C", "C5.C", "C6.C", "... 9 more"], "fixed": [], "seed": 1,
     "stats": [
@@ -386,7 +387,7 @@ The effect of each tolerance on a measurement, largest first.
 ```json
 {
   "id": "study11", "kind": "study", "title": "Sensitivity of max(V(/OUT))", "status": "done", "done": 14, "total": 14,
-  "text": "", "parts": [], "started": 1798100000.0, "seconds": 2.929,
+  "text": "", "parts": [], "started": 1798100000.0, "seconds": 4.294,
   "result": {
     "expr": "max(V(/OUT))", "nominal": 2.6739,
     "rows": [
@@ -408,7 +409,7 @@ on both sides of the jump.
 ```json
 {
   "id": "study12", "kind": "study", "title": "R4 for max(V(/OUT)) = 2", "status": "done", "done": 0.0, "total": 0.0, "text": "",
-  "parts": [], "started": 1798100000.0, "seconds": 1.272,
+  "parts": [], "started": 1798100000.0, "seconds": 1.935,
   "result": {
     "path": "R4", "expr": "max(V(/OUT))", "target": 2.0, "value": 72277.0, "result": 2.0, "found": true, "jump": null,
     "range": [0.26742, 4.9647],
@@ -469,7 +470,7 @@ Compares `bench.readings` with all single faults. `next` tells where to measure 
 ```json
 {
   "id": "find14", "kind": "find", "title": "Fault finder", "status": "done", "done": 88, "total": 88, "text": "", "parts": [],
-  "started": 1798100000.0, "seconds": 2.943,
+  "started": 1798100000.0, "seconds": 4.099,
   "result": {
     "readings": [
       {"expr": "V(+5V)", "value": 5.0, "expected": 4.9999, "tolerance": 0.15001, "loading": 0.10001, "status": "ok", "text": ""},
@@ -502,7 +503,8 @@ Compares `bench.readings` with all single faults. `next` tells where to measure 
 
 ## Model files
 
-- `GET /api/models/search?q=TEXT`: the LTspice library of the user. `status` is `text` (usable), `encrypted` or `binary` (only LTspice can run it).
+- `GET /api/models/search?q=TEXT`: the parts of the LTspice library of the user. `status` is `text` (usable), `encrypted` or `binary` (only LTspice can run
+  it), or `missing`. `model` and `params` tell what the symbol of the part uses: ADP7102-3.3 is the model ADP7102 with `Vref=3.3`.
 - `GET /api/models/files`: files that the user added: `[{"file", "path", "models": [{"name", "kind", "mtype", "pins"}]}]`.
 - `POST /api/upload {"name": "opa.lib", "data": BASE64}`: add a model file to the project. The answer is one entry of that list.
 - `POST /api/models/symbol {"name": "LT1001"}` or `{"file": PATH, "name": ""}`: make a KiCad symbol. Answer: `{"symbol": "KiSpice:LT1001", "pins", "files",
@@ -512,8 +514,9 @@ Compares `bench.readings` with all single faults. `next` tells where to measure 
 [
   {
     "name": "LT1001", "kind": "subckt", "mtype": "", "status": "text", "file": "LTC.lib", "symbol": true,
-    "pins": ["1", "2", "3", "4", "5"], "description": "Precision Operational Amplifier"
-  }
+    "pins": ["In+", "In-", "V+", "V-", "OUT"], "description": "Precision Operational Amplifier", "model": "LT1001", "params": ""
+  },
+  "... 5 more"
 ]
 ```
 

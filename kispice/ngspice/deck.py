@@ -125,8 +125,7 @@ class Builder:
         """Add model text once, under a name that no other model has. Return the name."""
         if block.key not in self.blocks:
             name = "k%d_%s" % (len(self.blocks) + 1, re.sub(r"[^a-z0-9]+", "_", block.name.lower()))
-            pattern = re.compile(r"(\.(?:subckt|model)\s+)%s(?=\s|\(|$)" % re.escape(block.name), re.I)
-            self.deck.lines += [pattern.sub(lambda m: m.group(1) + name, ln) if ln[:1] == "." else ln for ln in block.lines]
+            self.deck.lines += block.renamed(name)
             self.blocks[block.key] = name
         return self.blocks[block.key]
 

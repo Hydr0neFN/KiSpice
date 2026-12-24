@@ -6,12 +6,26 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from kispice.ltspice import library
+from kispice.ltspice.symgen import add_part
+from kispice.parts.attach import LtspiceLibrary, Part, read_model
+from tests import ngrun
 
 TEXT = """* amplifier\n.param gain=5\n.subckt amp in+ in- out params: k=2\nR1 in+ in-\n+ 10k ; load\nX1 out stage\nD1 out 0 dd\n.ends amp
 .subckt stage a\nR1 a 0 1k\n.ends\n.model dd D(Is=1e-14\n+ N=1.5)\n"""
 SYMBOL = """Version 4\nSymbolType CELL\nLINE Normal 0 0 32 32\nWINDOW 0 0 0 Left 2\nSYMATTR Value AMP\nSYMATTR Prefix X
 SYMATTR SpiceModel my\\amp.lib\nSYMATTR Description Test amplifier\nPIN 0 0 LEFT 8\nPINATTR PinName In+\nPINATTR SpiceOrder 1
 PIN 0 32 LEFT 8\nPINATTR PinName In-\nPINATTR SpiceOrder 2\nPIN 64 16 RIGHT 8\nPINATTR PinName Out\nPINATTR SpiceOrder 3\n"""
+
+REGULATOR = """* a model for many parts: pin 2 is not connected in the package, and no .subckt line names the parameter
+.subckt reg 1 2 3 4\n.param Vref=9\nE1 4 3 value={min(V(1,3),Vref)}\nR1 1 3 1Meg\nC1 2 3 1p\n.ends\n"""
+
+
+def asy(attributes, orders, names="ABCDEFGH"):
+    """Return the text of an LTspice symbol."""
+    lines = ["Version 4", "SymbolType CELL"] + ["SYMATTR %s %s" % pair for pair in attributes.items()]
+    for i, order in enumerate(orders):
+        lines += ["PIN 0 %d LEFT 8" % (16 * i), "PINATTR PinName %s" % names[i], "PINATTR SpiceOrder %d" % order]
+    return "\n".join(lines) + "\n"
 
 
 class LibraryTest(unittest.TestCase):
@@ -59,6 +73,72 @@ class LibraryTest(unittest.TestCase):
             self.assertEqual(index.get("amp").kind, "subckt")
             self.assertTrue(index.search("amplifier") or index.search("amp"))
         self.assertTrue(cache.exists())
+
+    def test_call_of_a_symbol(self):
+        """The rule comes from the netlists that LTspice 26 writes for its own symbols."""
+        for attributes, call in (
+            ({"Value": "LT1", "Value2": "LT2", "SpiceModel": "LTC.lib", "SpiceLine": "a=1"}, ("LT2", "", "LTC.lib")),
+            ({"Value": "LT1", "SpiceModel": "Sub\\LT1.SUB"}, ("LT1", "", "Sub\\LT1.SUB")),
+            ({"Value": "ADP1", "SpiceLine": "Vref=3.3  K =2", "ModelFile": "ADP.lib"}, ("ADP1", "Vref=3.3  K =2", "ADP.lib")),
+            ({"Value": "ADP1", "Value2": "Vref=3.3", "ModelFile": "ADP.lib"}, ("ADP1", "Vref=3.3", "ADP.lib")),
+            ({"Value": "ADP1", "Value2": "Vref = 3.3"}, ("ADP1", "Vref = 3.3", "")),
+            ({"Value": "Shown", "Value2": "Real a=1", "SpiceLine": "b=2", "SpiceLine2": "c=3"}, ("Real", "a=1 b=2 c=3", "")),
+            ({"Value": "temp = 25", "Value2": "n=1", "SpiceModel": "coil", "ModelFile": "w.lib"}, ("coil", "temp = 25 n=1", "w.lib")),
+            ({"Prefix": "X"}, ("", "", "")),
+        ):
+            symbol = library.Symbol("x.asy")
+            symbol.attrs.update(attributes)
+            self.assertEqual(library.symbol_call(symbol), call)
+
+    def parts(self):
+        """Return a library with one regulator model and the symbols of two parts that use it."""
+        (self.root / "sub" / "reg.lib").write_text(REGULATOR)
+        call = {"Prefix": "X", "Value": "REG", "ModelFile": "reg.lib", "Description": "Regulator"}
+        (self.root / "sym" / "REG-3.3.asy").write_text(asy(dict(call, SpiceLine="Vref=3.3"), [1, 3, 4], ["IN", "GND", "OUT"]))
+        (self.root / "sym" / "REG-1M.asy").write_text(asy(dict(call, SpiceLine="Vref=1M"), [1, 2, 3, 4], ["IN", "NC", "GND", "OUT"]))
+        (self.root / "sym" / "LOCKED.asy").write_text(asy({"Prefix": "X", "Value": "LOCKED", "ModelFile": "locked.sub"}, [1, 2]))
+        (self.root / "sub" / "locked.sub").write_bytes(b"* LTspice Encrypted File\n" + bytes(range(200)))
+        lib = LtspiceLibrary()
+        lib._folders, lib._index = [self.root], library.LtIndex(self.root)
+        return lib
+
+    def test_parts_with_the_name_of_their_symbol(self):
+        lib = self.parts()
+        entry = lib.index().get("reg-3.3")
+        self.assertEqual((entry.name, entry.model, entry.params, entry.status, entry.pins), ("REG-3.3", "reg", "Vref=3.3", "text", ["IN", "GND", "OUT"]))
+        self.assertEqual(lib.index().get("reg").description, "Model of REG-1M, REG-3.3")
+        self.assertEqual({e.name for e in lib.search("reg")}, {"REG-3.3", "REG-1M", "reg"})
+        found = lib.find("REG-3.3")
+        self.assertEqual((found.name, found.pins, found.params, found.order_is_guess, found.problem), ("REG-3.3", ["IN", "GND", "OUT"], {"Vref": "3.3"}, False, ""))
+        self.assertIn("LTspice uses the model reg with Vref=3.3 for this part.", found.notes)
+        self.assertEqual(lib.find("REG-1M").pins, ["IN", "NC", "GND", "OUT"])
+        self.assertEqual([e.status for e in lib.search("locked")], ["encrypted"])
+        with self.assertRaisesRegex(LookupError, "encrypted by its owner"):
+            lib.find("LOCKED")
+
+    @unittest.skipUnless(ngrun.available(), "ngspice is not installed")
+    def test_parts_have_the_parameters_of_their_symbol(self):
+        lib = self.parts()
+        for name, volts in (("REG-3.3", 3.3), ("REG-1M", 1e-3)):
+            block = lib.find(name).block
+            nodes = "in 0 out" if name == "REG-3.3" else "in nc 0 out"
+            deck = ["* t"] + block.renamed("part") + ["V1 in 0 12", "X1 %s part" % nodes, "R1 out 0 1k", "R2 nc 0 1k", ".op", ".end", ""]
+            got, log, ok = ngrun.run("\n".join(deck))
+            self.assertTrue(ok, log)
+            self.assertAlmostEqual(got["out"][-1], volts, places=6)
+
+    def test_symbol_for_kicad(self):
+        folder = self.root / "project"
+        folder.mkdir()
+        made = add_part(folder, self.parts(), "REG-3.3")
+        self.assertEqual((made["symbol"], [p["name"] for p in made["pins"]]), ("KiSpice:REG-3.3", ["IN", "GND", "OUT"]))
+        self.assertIn('(property "Sim.Name" "REG-3_3"', (folder / "kispice.kicad_sym").read_text(encoding="utf-8"))
+        self.assertIn(".subckt REG-3_3 1 3 4 params: vref=3.3", (folder / "kispice-models" / "REG-3.3.lib").read_text(encoding="utf-8"))
+
+    def test_symbol_with_the_name_of_its_model(self):
+        """The shell gets another name than the model, else it calls itself."""
+        found = read_model(self.lib, "amp", (), Part("AMP", [library.Pin("A", 1, 0, 0, "left"), library.Pin("B", 3, 0, 0, "left")], ""))
+        self.assertEqual((found.name, found.block.name, found.pins), ("AMP", "amp_part", ["A", "B"]))
 
     def test_extract(self):
         got = library.extract("AMP", [library.load(self.lib)], [])

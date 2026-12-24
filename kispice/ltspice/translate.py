@@ -1630,6 +1630,10 @@ class Translator:
             table_[kind] = lambda n, k: self.gate(kind, n, k)
         if kind not in table_:
             raise Unsupported("A-device %s" % words[9])
+        curve = next((w for w in words[10:] if w.lower().startswith("table(") and kind == "varistor"), "")
+        if curve:
+            words.remove(curve)
+            keys["table"] = curve[6:].rstrip(")")
         self.extras(text, words[10:], keys, _A_KEYS)
         self.note("A-device " + kind.upper(), text, "behavioural circuit")
         table_[kind](nodes, keys)
@@ -1774,6 +1778,8 @@ class Translator:
         a, com = nodes[6], nodes[7]
         volts: Node = ("v", a, com)
         limit = fn("abs", ("v", nodes[0], nodes[1]))
+        if keys.get("table"):
+            limit = table(limit, self.points(keys["table"]))
         g = div(ONE, self.option(keys, "rclamp", ONE))
         self.behave(a, com, "I", mul(g, sub(fmax(sub(volts, limit), ZERO), fmax(sub(neg(volts), limit), ZERO))))
 
@@ -1904,7 +1910,7 @@ class Translator:
 
 _A_KEYS = {"vhigh", "vlow", "ref", "vt", "vh", "trise", "tfall", "td", "tau", "cout", "rout", "rhigh", "rlow", "ic", "g", "iout",
            "isource", "isrc", "isink", "asym", "linear", "rclamp", "epsilon", "en", "enk", "in", "ink", "incm", "incmk", "mark", "space",
-           "tripdt", "tripdv", "temp", "noiseless"}
+           "tripdt", "tripdv", "temp", "noiseless", "table"}
 _MOS = """level vto vt0 kp gamma phi lambda rd rs cbd cbs is pb cgso cgdo cgbo rsh cj mj cjsw mjsw js tox ld u0 uo fc nsub tpg nss tnom
 kf af nlev gdsnoi xl wd xw delvto delvt0 vmax xj nfs xd alpha eta delta theta kappa ucrit uexp utra neff"""
 _BJT = """subs tnom tref is ibe ibc bf nf vaf va ikf ik ise c2 ne br nr var vb ikr isc c4 nc rb irb rbm re rc cje vje pe mje me tf xtf vtf

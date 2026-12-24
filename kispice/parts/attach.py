@@ -4,17 +4,16 @@ from __future__ import annotations
 
 import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 from ..kicad import cache_dir
 from ..kicad.design import Component
 from ..kicad.spicefile import KicadNetlist, KicadPart
 from ..ltspice import library
-from ..ltspice.translate import translate
+from ..ltspice.translate import number, param_name, safe_name, translate
 from ..safety import first_fault, full_paths, safe_lines
-from ..values import parse_number
 from . import ics
 from .model import Block, Model, Param, Writer, norm, num, open_model
 
@@ -54,6 +53,14 @@ class Found:
     order_is_guess: bool = False
 
 
+class Part(NamedTuple):
+    """What a symbol of LTspice adds to a model: a name, pins, and values for the parameters of the model."""
+
+    name: str
+    pins: List[library.Pin]
+    params: str
+
+
 class LtspiceLibrary:
     """The model library of the LTspice installation of the user."""
 
@@ -80,27 +87,29 @@ class LtspiceLibrary:
         return found.search(query, limit) if found else []
 
     def find(self, name: str) -> Found:
-        """Read and translate one model. Raise LookupError when that is not possible."""
+        """Read and translate the model of one part. Raise LookupError when that is not possible."""
         index = self.index()
         if index is None or self.folder is None:
             raise LookupError("LTspice was not found on this computer. Set KISPICE_LTSPICE to its lib folder.")
         entry = index.get(name)
         if entry is None:
             raise LookupError("The LTspice library has no model %r." % name)
+        if entry.status == "missing":
+            raise LookupError("The LTspice library has a symbol for %s, but not its model %s." % (entry.name, entry.model))
         if entry.status == "encrypted":
             raise LookupError("The model %s is encrypted by its owner. Only LTspice can run it. KiSpice does not decrypt it." % name)
         if entry.status == "binary":
             raise LookupError("The model %s is a compiled LTspice file. Only LTspice can run it." % name)
-        found = read_model(Path(entry.file), entry.name, [self.folder / "sub", self.folder / "cmp", self.folder])
-        if entry.symbol and found.letter == "X":
-            names = {p.spice_order: p.name for p in library.read_asy(entry.symbol).pins}
-            if all(i + 1 in names for i in range(len(found.pins))):
-                found.pins = [names[i + 1] for i in range(len(found.pins))]
-                found.order_is_guess = False
+        symbol = library.read_asy(entry.symbol) if entry.symbol else None
+        part = Part(entry.name, symbol.pins, entry.params) if symbol else None
+        found = read_model(Path(entry.file), entry.model, [self.folder / "sub", self.folder / "cmp", self.folder], part)
+        own = re.split(r"[\\/]", library.symbol_call(symbol)[2])[-1] if symbol else ""
+        if own and own.lower() != Path(entry.file).name.lower():
+            found = replace(found, notes=found.notes + ["LTspice uses the file %s for this part. KiSpice cannot read it and uses %s." % (own, Path(entry.file).name)])
         return found
 
 
-_files: Dict[Tuple[str, str], Tuple[Tuple[int, int], Found]] = {}
+_files: Dict[Tuple[str, ...], Tuple[Tuple[int, int], Found]] = {}
 
 
 def list_models(path: Path) -> List[Dict[str, Any]]:
@@ -109,9 +118,9 @@ def list_models(path: Path) -> List[Dict[str, Any]]:
     return [{"name": d.name, "kind": d.kind, "mtype": d.mtype, "pins": d.pins} for d in lib.defs.values()]
 
 
-def read_model(path: Path, name: str, folders: Sequence[Path] = ()) -> Found:
-    """Read one model with everything it needs, and translate it to ngspice."""
-    key = (str(path), name.lower())
+def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Optional[Part] = None) -> Found:
+    """Read one model with everything it needs, and translate it to ngspice. A part gives it the pins and the parameters of a symbol."""
+    key = (str(path), name.lower(), part.name.lower() if part else "")
     try:
         st = path.stat()
     except OSError as exc:
@@ -130,13 +139,24 @@ def read_model(path: Path, name: str, folders: Sequence[Path] = ()) -> Found:
     main = lib.defs.get(name.lower())
     if main is None:
         raise LookupError("The file %s has no model %r." % (path.name, name))
-    got = library.extract(name, [lib], [path.parent] + list(folders))
-    done = translate(got.defs, got.globals)
-    lines = [full_paths(ln, path.parent) for ln in done.lines]
     letter = "X" if main.kind == "subckt" else _LETTER.get(main.mtype.lower(), "")
     pins = list(main.pins) if letter == "X" else list(_MODEL_PINS.get(letter, []))
-    found = Found(main.name, letter, pins, Block("%s|%s" % key, main.name, _nest(lines, main.name)), dict(main.params), path=str(path))
-    if letter == "X" and all(p.isdigit() for p in pins):
+    notes = []
+    files = [lib]
+    if part and letter == "X":
+        drawn = {p.spice_order: p.name for p in part.pins if p.spice_order <= len(pins)}
+        if part.name.lower() != main.name.lower() or part.params or len(drawn) < len(pins):
+            notes.append("LTspice uses the model %s%s for this part." % (main.name, " with %s" % part.params if part.params else ""))
+            main = _shell(part, main, lib)
+            files.insert(0, library.LibFile(""))
+            files[0].defs[main.name.lower()] = main
+        pins = [drawn[i] for i in sorted(drawn)]
+    got = library.extract(main.name, files, [path.parent] + list(folders))
+    done = translate(got.defs, got.globals)
+    lines = [full_paths(ln, path.parent) for ln in done.lines]
+    known = safe_name(main.name)
+    found = Found(part.name if part else main.name, letter, pins, Block("|".join(key), known, _nest(lines, known)), dict(main.params), notes, path=str(path))
+    if letter == "X" and not part and all(p.isdigit() for p in pins):
         named = _pin_comment(path, main.line, len(pins))
         found.order_is_guess = named is None
         if named:
@@ -156,6 +176,21 @@ def read_model(path: Path, name: str, folders: Sequence[Path] = ()) -> Found:
         found.problem = "KiSpice does not use this model: %s." % first_fault(lines)
     _files[key] = (mark, found)
     return found
+
+
+def _shell(part: Part, model: library.Definition, lib: library.LibFile) -> library.Definition:
+    """Return a subcircuit that uses the model as LTspice does for the symbol: with its parameters, and with open nodes for the pins that it does not have."""
+    name = re.sub(r"[^\w.+-]", "_", part.name)
+    while name.lower() in lib.defs:
+        name += "_part"
+    values = {k.lower(): (k, v) for k, v in model.params.items() if number(v) is not None}
+    values.update((k.lower(), (k, v)) for k, v in library.parse_fields(part.params)[1])
+    orders = {p.spice_order for p in part.pins}
+    pins = [n for i, n in enumerate(model.pins, 1) if i in orders]
+    head = ".subckt %s %s" % (name, " ".join(pins)) + (" params: " + " ".join("%s=%s" % kv for kv in values.values()) if values else "")
+    call = "X1 %s %s" % (" ".join(model.pins), model.name) + "".join(" %s={%s}" % (k, k) for k, _ in values.values())
+    leaks = ["R%d %s 0 1T" % (i, n) for i, n in enumerate(model.pins, 1) if i not in orders]
+    return library.Definition(name, "subckt", "", "", 0, pins, dict(values.values()), [head, call] + leaks + [".ends " + name])
 
 
 def _pin_comment(path: Path, line: int, count: int) -> Optional[List[str]]:
@@ -289,9 +324,8 @@ def bind(comp: Component, spec: Dict[str, Any], folder: Path, ltspice: LtspiceLi
     elif found.order_is_guess and not spec.get("pins"):
         m.issue = "The model file has pin numbers without names. Check the pin table."
     for name, text in found.params.items():
-        try:
-            v = parse_number(text)
-        except ValueError:
+        v = number(text)
+        if v is None:
             continue
         m.params[name] = Param(v, "", v / 10 if v > 0 else None, v * 10 if v > 0 else None, v > 0, "Parameter of the model")
     if len(rows) == 1 and len(found.pins) == 2:
@@ -300,7 +334,7 @@ def bind(comp: Component, spec: Dict[str, Any], folder: Path, ltspice: LtspiceLi
 
     def write(w: Writer, mm: Model) -> None:
         name = w.use(found.block)
-        extra = "".join(" %s=%s" % (k, num(p.value)) for k, p in mm.params.items() if p.value != original[k])
+        extra = "".join(" %s=%s" % (param_name(k), num(p.value)) for k, p in mm.params.items() if p.value != original[k])
         for i, row in enumerate(rows):
             nodes = [w.node(p) if p else w.local("open%d_%d" % (i, j)) for j, p in enumerate(row)]
             if found.letter == "M" and not _is_vdmos(found.block):

@@ -260,9 +260,12 @@ function ltspiceItems(part) {
   if (ltspiceRows instanceof Error) return [h('p', { class: 'error-inline' }, ltspiceRows.message)];
   if (!ltspiceRows.length) return [h('p', { class: 'hint' }, 'No model has this name.')];
   return ltspiceRows.slice(0, 60).map((m) => {
-    const blocked = m.status === 'encrypted' || m.status === 'binary';
+    const blocked = m.status !== 'text';
     return h('button', { class: 'model-item', type: 'button', disabled: blocked, onclick: () => applyPartModel(part, { type: 'ltspice', name: m.name }) },
-      h('span', { class: 'grow' }, h('strong', null, m.name), m.description && h('small', null, m.description), blocked && h('small', { class: 'warn' }, 'only LTspice can run this file')),
+      h('span', { class: 'grow' }, h('strong', null, m.name), m.description && h('small', null, m.description),
+        (m.model !== m.name || m.params) && h('small', null, `Model ${m.model}${m.params ? ` with ${m.params}` : ''}`),
+        ['encrypted', 'binary'].includes(m.status) && h('small', { class: 'warn' }, 'only LTspice can run this file'),
+        m.status === 'missing' && h('small', { class: 'warn' }, 'LTspice has no model file for this symbol')),
       m.pins?.length > 0 && h('span', { class: 'badge' }, `${m.pins.length} pins`));
   });
 }

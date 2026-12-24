@@ -22,6 +22,11 @@ class Block:
     name: str
     lines: List[str]
 
+    def renamed(self, name: str) -> List[str]:
+        """Return the text with another name for the main definition."""
+        pattern = re.compile(r"(\.(?:subckt|model|ends)\s+)%s(?=\s|\(|$)" % re.escape(self.name), re.I)
+        return [pattern.sub(lambda m: m.group(1) + name, ln) if ln[:1] == "." else ln for ln in self.lines]
+
 
 @dataclass
 class Param:
