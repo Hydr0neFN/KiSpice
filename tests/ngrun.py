@@ -7,13 +7,18 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(os.environ.get("KISPICE_NGSPICE", "/Applications/KiCad/KiCad.app/Contents/PlugIns/sim"))
-NGLIB = str(next(iter(sorted(ROOT.glob("libngspice*"))), ROOT / "libngspice.0.dylib"))
-CMDIR = str(ROOT / "ngspice")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from kispice import kicad
+
+try:
+    KICAD = kicad.find()
+except kicad.KiCadError:
+    KICAD = kicad.KiCad()
+NGLIB, CMDIR = KICAD.ngspice, KICAD.codemodels
 
 
 def available():
-    return os.path.isfile(NGLIB) and os.path.isdir(CMDIR)
+    return bool(NGLIB and CMDIR)
 
 
 def run(deck, timeout=60):

@@ -226,6 +226,7 @@ class Attacks(unittest.TestCase):
         with self.assertRaises(EngineError):
             self.worker.run(["* t", "V1 a 0 1", ".end"], ["op", "shell %s" % self.program])
 
+    @unittest.skipIf(getattr(os, "geteuid", lambda: 1)() == 0, "Linux has no limit of processes for root")
     def test_the_worker_cannot_start_a_program(self):
         """The second wall: these requests go around the gate."""
         run = self.worker.run(["* t", "V1 a 0 1", ".end"], ["op"])

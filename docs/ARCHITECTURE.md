@@ -45,6 +45,9 @@ flowchart TD
 | | `checks.py` | problems before a run, limits after it, parts under stress |
 | | `faults.py` | the list for the first power-on, and the fault finder |
 
+The folder `plugin/` holds the button for KiCad: `open_kispice.py` asks KiCad for the open project and starts KiSpice. `python3 plugin/build.py` makes the package for
+the Plugin and Content Manager.
+
 ## Names and signs
 
 - Net names are KiCad names. A pin is `REF.NUMBER`, for example `U1.3`.
@@ -76,7 +79,7 @@ ngspice can give a number for a value that it does not know. KiSpice looks for t
 ## Safety
 
 A project of a stranger must not start a program. ngspice can do that from a circuit (`.control`, some models), so `safety.py` holds a list of the forms that
-KiSpice knows, and refuses all others. On macOS and Linux the worker process also cannot start another process.
+KiSpice knows, and refuses all others. On macOS and Linux the worker process also cannot start another process (except as root on Linux).
 The server listens on 127.0.0.1 only, needs a token, and refuses other host names and pages.
 
 ## Files that KiSpice writes
