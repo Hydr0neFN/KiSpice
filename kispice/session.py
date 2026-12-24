@@ -18,6 +18,7 @@ import time
 import traceback
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
+from html import unescape
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -978,11 +979,11 @@ def _view_box(svg: Path) -> List[float]:
     return [float(v) for v in found.groups()] if found else [0.0, 0.0, 297.0, 210.0]
 
 
-_TEXT = re.compile(r'(?:<g transform="rotate\(([-\d.]+) ([-\d.]+) ([-\d.]+)\)">\s*)?<text x="([-\d.]+)" y="([-\d.]+)"\s+textLength="([-\d.]+)" font-size="([-\d.]+)"[^>]*?text-anchor="(\w+)"')
+_TEXT = re.compile(r'(?:<g transform="rotate\(([-\d.]+) ([-\d.]+) ([-\d.]+)\)">\s*)?<text x="([-\d.]+)" y="([-\d.]+)"\s+textLength="([-\d.]+)" font-size="([-\d.]+)"[^>]*?text-anchor="(\w+)"[^>]*>([^<]*)')
 
 
-def _text_boxes(svg: Path) -> List[List[float]]:
-    """Return the boxes of all texts of a sheet in mm. KiCad writes each text as strokes and also as an invisible text element."""
+def _text_boxes(svg: Path) -> List[List[Any]]:
+    """Return [x1, y1, x2, y2, text] in mm for all texts of a sheet. KiCad writes each text as strokes and also as an invisible text element."""
     out = []
     for m in _TEXT.finditer(Path(svg).read_text(encoding="utf-8", errors="replace")):
         x, y, length, size = (float(v) for v in m.group(4, 5, 6, 7))
@@ -993,7 +994,7 @@ def _text_boxes(svg: Path) -> List[List[float]]:
             c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
             corners = [(cx + (a - cx) * c - (b - cy) * s, cy + (a - cx) * s + (b - cy) * c) for a, b in corners]
         (x1, y1), (x2, y2) = corners
-        out.append([round(v, 2) for v in (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))])
+        out.append([*(round(v, 2) for v in (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))), unescape(m.group(9))])
     return out
 
 

@@ -1,9 +1,9 @@
 // PCB canvas view with spatial hit index and offscreen static copper cache.
 
-import { app, cssVar, currentOf, fmt, fmtVolts, h, hover, icon, needBoard, netLabel, netMenu, on, openTab, partOf, pick, report, select, showInKiCad, voltColor } from './core.js';
+import { app, cssVar, currentOf, fmt, fmtVolts, h, hover, icon, needBoard, netColor, netMenu, on, openTab, partOf, pick, report, select, showInKiCad } from './core.js';
 import {
-  buildProblems, clamp, createTooltip, createVoltScale, displayVoltage, distToSegment, mixRgb,
-  parseTraces, partMenu, partPowers, reducedMotion, selectedNetOf, worstLevel,
+  SCALE_ROOM, buildProblems, clamp, createTooltip, createVoltScale, displayVoltage, distToSegment, mixRgb,
+  parseTraces, partMenu, partPowers, rectsOverlap, reducedMotion, selectedNetOf, worstLevel,
 } from './sheet.js';
 
 const MIN_SCALE = 0.5;
@@ -13,6 +13,8 @@ const CELL_MM = 2;
 const SETTLE_MS = 60;
 const PAN_MS = 150;
 const MIN_CURRENT = 1e-6;
+const CHIP_HIGH = 16;
+const CHIP_COST = 4; // a chip that covers more than this stays away: a reference costs more, a pad of another net too
 const STORE_LAYERS = 'kispice.board.layers';
 const STORE_FLIP = 'kispice.board.flip';
 
@@ -229,11 +231,17 @@ function buildSpatialIndex(board) {
     const [x1, y1, x2, y2] = board.footprints[i].box;
     put(fps, x1, y1, x2, y2, i);
   }
-  return { pads, vias, tracks, arcs, zones, fps };
+  return { pads, vias, tracks, arcs, zones, fps, netPads: groupByNet(board.pads, (p) => p.net), netTracks: groupByNet(board.tracks, (t) => t[1]) };
 }
 
-function rectsOverlap(a, b, margin = 0) {
-  return !(a.x2 + margin <= b.x1 || a.x1 - margin >= b.x2 || a.y2 + margin <= b.y1 || a.y1 - margin >= b.y2);
+function groupByNet(items, netOf) {
+  const map = new Map();
+  for (const item of items) {
+    const list = map.get(netOf(item));
+    if (list) list.push(item);
+    else map.set(netOf(item), [item]);
+  }
+  return map;
 }
 
 // ---- module state -----------------------------------------------------------------------------------------------------------------
@@ -243,6 +251,8 @@ let activeBoard = null;
 let bbox = [0, 0, 100, 100];
 let cam = { scale: 1, tx: 0, ty: 0 };
 let flip = readStored(STORE_FLIP, 'false') === 'true';
+let refBoxes = []; // the references on the picture: { ref, x1, y1, x2, y2 } in pixels of the view
+let chips = []; // the values on the picture: { text, color, width, at }, at is the centre in mm
 
 function mmToLocal(x, y) {
   const ox = bbox[0];
@@ -295,6 +305,14 @@ export function screenOf(item) {
   const [lx, ly] = mmToLocal(pt[0], pt[1]);
   return { x: rect.left + lx, y: rect.top + ly };
 }
+
+const chipBox = (chip) => {
+  const [x, y] = mmToLocal(...chip.at);
+  return { x1: x - chip.width / 2, y1: y - CHIP_HIGH / 2, x2: x + chip.width / 2, y2: y + CHIP_HIGH / 2 };
+};
+
+/** The values and the references on the picture, with their boxes in pixels of the view. */
+export const labels = () => ({ chips: chips.map((chip) => ({ text: chip.text, ...chipBox(chip) })), refs: refBoxes });
 
 export async function init(root) {
   activeRoot = root;
@@ -399,13 +417,14 @@ export async function init(root) {
     return cssVar('--copper-in');
   };
 
-  const netColor = (netIdx, fallbackLayer) => {
-    if (app.mode === 'I') return cssVar('--v-none');
-    if (app.mode === 'P') return cssVar('--v-none');
-    if (netIdx < 0) return baseCopperColor(fallbackLayer);
-    const v = displayVoltage(activeBoard.nets[netIdx]);
-    if (v === undefined) return baseCopperColor(fallbackLayer);
-    return voltColor(v);
+  /** Return a function that gives the colour of the copper of a net on a layer. */
+  const copperColors = () => {
+    if (app.mode === 'I' || app.mode === 'P') return () => cssVar('--v-none');
+    const colors = activeBoard.nets.map((net) => {
+      const volts = displayVoltage(net);
+      return volts === undefined ? '' : netColor(net, volts);
+    });
+    return (netIdx, layer) => colors[netIdx] || baseCopperColor(layer);
   };
 
   // ---- camera and transforms ------------------------------------------------------------------------------------------------------
@@ -430,10 +449,11 @@ export async function init(root) {
     const padMm = 3;
     const bw = Math.max(1, bbox[2] - bbox[0] + padMm * 2);
     const bh = Math.max(1, bbox[3] - bbox[1] + padMm * 2);
-    const scale = clamp(Math.min(root.clientWidth / bw, root.clientHeight / bh), MIN_SCALE, MAX_SCALE);
+    const high = Math.max(1, root.clientHeight - SCALE_ROOM);
+    const scale = clamp(Math.min(root.clientWidth / bw, high / bh), MIN_SCALE, MAX_SCALE);
     cam.scale = scale;
     cam.tx = (root.clientWidth - (bbox[2] - bbox[0]) * scale) / 2;
-    cam.ty = (root.clientHeight - (bbox[3] - bbox[1]) * scale) / 2;
+    cam.ty = (high - (bbox[3] - bbox[1]) * scale) / 2;
     cam.auto = true; // until the user moves the view, it follows the size of the window
     fitted = true;
     clearTimeout(settleTimer);
@@ -531,6 +551,7 @@ export async function init(root) {
     const marker = cssVar('--marker');
     const hole = cssVar('--hole');
     const order = layerOrder();
+    const colorOf = copperColors();
 
     // 1. Board area inside edges
     sctx.fillStyle = cssVar('--board');
@@ -553,7 +574,7 @@ export async function init(root) {
         if (z[0] !== layer) continue;
         const isSel = dimOther && z[1] === selNetIdx;
         sctx.globalAlpha = dimOther && !isSel ? 0.14 : isSel ? 0.5 : 0.35;
-        sctx.fillStyle = netColor(z[1], layer);
+        sctx.fillStyle = colorOf(z[1], layer);
         fillPoly(sctx, z[2]);
       }
     }
@@ -586,7 +607,7 @@ export async function init(root) {
       for (const t of activeBoard.tracks) {
         if (t[0] !== layer) continue;
         sctx.globalAlpha = dimOther && t[1] !== selNetIdx ? 0.35 : 1;
-        sctx.strokeStyle = netColor(t[1], layer);
+        sctx.strokeStyle = colorOf(t[1], layer);
         sctx.lineWidth = Math.max(t[2], 1 / cam.scale);
         sctx.beginPath();
         sctx.moveTo(t[3], t[4]);
@@ -596,7 +617,7 @@ export async function init(root) {
       for (const a of activeBoard.arcs) {
         if (a[0] !== layer) continue;
         sctx.globalAlpha = dimOther && a[1] !== selNetIdx ? 0.35 : 1;
-        sctx.strokeStyle = netColor(a[1], layer);
+        sctx.strokeStyle = colorOf(a[1], layer);
         sctx.lineWidth = Math.max(a[2], 1 / cam.scale);
         strokePoly(sctx, a[3]);
       }
@@ -631,7 +652,7 @@ export async function init(root) {
     for (const p of activeBoard.pads) {
       if (!padVisible(p.side)) continue;
       sctx.globalAlpha = dimOther && p.net !== selNetIdx ? 0.35 : 1;
-      sctx.fillStyle = netColor(p.net, padLayer(p.side));
+      sctx.fillStyle = colorOf(p.net, padLayer(p.side));
       sctx.save();
       sctx.translate(p.x, p.y);
       sctx.rotate((-p.rot * Math.PI) / 180);
@@ -655,7 +676,7 @@ export async function init(root) {
     // 6. Vias
     for (const v of activeBoard.vias) {
       sctx.globalAlpha = dimOther && v[0] !== selNetIdx ? 0.35 : 1;
-      sctx.fillStyle = netColor(v[0], 'In1.Cu');
+      sctx.fillStyle = colorOf(v[0], 'In1.Cu');
       sctx.beginPath();
       sctx.arc(v[1], v[2], v[3] / 2, 0, Math.PI * 2);
       sctx.fill();
@@ -688,26 +709,41 @@ export async function init(root) {
       sctx.stroke();
     }
 
-    // 9. Footprint references (screen-space so flipped board text stays readable)
+    // 9. Power of the parts
+    if (app.mode === 'P') {
+      const { map: powers, max } = partPowers();
+      sctx.globalAlpha = 0.58;
+      for (const fp of activeBoard.footprints) {
+        if (!powers.has(fp.ref)) continue;
+        const [x1, y1, x2, y2] = fp.box;
+        sctx.fillStyle = mixRgb(cssVar('--warn-weak'), cssVar('--bad-weak'), Math.sqrt(Math.abs(powers.get(fp.ref)) / max));
+        sctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+      }
+      sctx.globalAlpha = 1;
+    }
+
+    // 10. Footprint references (screen-space so flipped board text stays readable)
+    sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    refBoxes = [];
     const refPx = clamp(cam.scale * 1.1, 0, 12);
     if (refPx >= 7) {
-      sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       sctx.font = `500 ${refPx.toFixed(1)}px ${getComputedStyle(root).fontFamily}`;
       sctx.textAlign = 'center';
       sctx.textBaseline = 'middle';
       sctx.lineJoin = 'round';
-      const refBg = cssVar('--board');
-      const refInk = cssVar('--silk');
+      sctx.lineWidth = 3;
+      sctx.strokeStyle = cssVar('--board');
+      sctx.fillStyle = cssVar('--ink');
       for (const fp of activeBoard.footprints) {
-        if (!fp.ref || (layerMode === 'front' && fp.side === 'B') || (layerMode === 'back' && fp.side === 'F')) continue;
-        const [sx, sy] = mmToLocal(fp.x, fp.y);
-        sctx.strokeStyle = refBg;
-        sctx.lineWidth = 2.5;
+        if (!fp.ref || !padVisible(fp.side)) continue;
+        const [sx, sy] = middleOf(fp);
+        const half = sctx.measureText(fp.ref).width / 2;
+        refBoxes.push({ ref: fp.ref, x1: sx - half, y1: sy - refPx / 2, x2: sx + half, y2: sy + refPx / 2 });
         sctx.strokeText(fp.ref, sx, sy);
-        sctx.fillStyle = refInk;
         sctx.fillText(fp.ref, sx, sy);
       }
     }
+    chips = app.mode === 'I' ? [] : place(app.mode === 'P' ? powerChips() : voltageChips());
 
     cacheCam = { ...cam };
     cacheKey = currentCacheKey(w, ht, dpr);
@@ -717,6 +753,105 @@ export async function init(root) {
     activeBoard?.file || '', w, ht, dpr, layerMode, flip, app.mode, app.minus,
     app.op?.rev ?? -1, app.theme, selectedNetOf(app.sel),
   ].join('|');
+
+  // ---- values on the picture ------------------------------------------------------------------------------------------------------
+
+  const middleOf = (fp) => mmToLocal((fp.box[0] + fp.box[2]) / 2, (fp.box[1] + fp.box[3]) / 2);
+
+  /** The four places beside a box with the middle x, y and the half sizes hw, hh. */
+  const beside = (x, y, hw, hh, width) => [
+    [x, y + hh + CHIP_HIGH / 2 + 3], [x, y - hh - CHIP_HIGH / 2 - 3], [x + hw + width / 2 + 3, y], [x - hw - width / 2 - 3, y],
+  ];
+
+  const besidePad = (p, width) => {
+    const turned = Math.abs(Math.sin((p.rot * Math.PI) / 180)) > 0.7;
+    return beside(...mmToLocal(p.x, p.y), ((turned ? p.h : p.w) / 2) * cam.scale, ((turned ? p.w : p.h) / 2) * cam.scale, width);
+  };
+
+  /** What a chip would cover: references, pads and tracks. own(net, ref) is true for copper that belongs to the value. */
+  const costOf = (box, own) => {
+    let cost = refBoxes.some((r) => rectsOverlap(box, r)) ? CHIP_COST : 0;
+    for (let i = 0; i < 21 && cost < CHIP_COST; i++) {
+      const [x, y] = localToMm(box.x1 + ((box.x2 - box.x1) * (i % 7)) / 6, box.y1 + (CHIP_HIGH * Math.floor(i / 7)) / 2);
+      const cell = cellKey(Math.floor(x / CELL_MM), Math.floor(y / CELL_MM));
+      for (const n of index.pads.get(cell) || []) {
+        const p = activeBoard.pads[n];
+        if (padVisible(p.side) && padContains(p, x, y, 0)) cost += own(p.net, p.ref) ? 0.1 : 2;
+      }
+      for (const n of index.tracks.get(cell) || []) {
+        const [layer, net, width, x1, y1, x2, y2] = activeBoard.tracks[n];
+        if (!own(net) && layerVisible(layer) && distToSegment(x, y, x1, y1, x2, y2) < width / 2) cost += 1;
+      }
+    }
+    return cost;
+  };
+
+  /** Find the best place for each value. wanted: { text, color, own, spots }, spots(width) gives the places to try. */
+  const place = (wanted) => {
+    const view = root.getBoundingClientRect();
+    const taken = [voltScale.el, ...controls.children].filter((el) => el.offsetParent).map((el) => {
+      const r = el.getBoundingClientRect();
+      return { x1: r.left - view.left, y1: r.top - view.top, x2: r.right - view.left, y2: r.bottom - view.top };
+    });
+    ctx.font = `500 11px ${getComputedStyle(root).fontFamily}`;
+    const placed = [];
+    for (const { text, color, own, spots } of wanted) {
+      const width = ctx.measureText(text).width + (color ? 12 : 10);
+      let best = null;
+      let least = CHIP_COST;
+      for (const [x, y] of spots(width)) {
+        const box = { x1: x - width / 2, y1: y - CHIP_HIGH / 2, x2: x + width / 2, y2: y + CHIP_HIGH / 2 };
+        if (box.x1 < 2 || box.y1 < 2 || box.x2 > view.width - 2 || box.y2 > view.height - 2 || taken.some((r) => rectsOverlap(box, r, 2))) continue;
+        const cost = costOf(box, own);
+        if (cost >= least) continue;
+        least = cost;
+        best = { box, at: localToMm(x, y) };
+        if (!cost) break;
+      }
+      if (!best) continue;
+      taken.push(best.box);
+      placed.push({ text, color, width, at: best.at });
+    }
+    return placed;
+  };
+
+  /** One voltage for each net: on a track, else beside a pad. Nets with few places come first. */
+  const voltageChips = () => {
+    if (cam.scale < 4) return [];
+    const wanted = [];
+    for (const [n, net] of activeBoard.nets.entries()) {
+      const volts = net && net !== app.state?.ground ? displayVoltage(net) : null;
+      if (volts === undefined || volts === null) continue; // the colour says that a net is floating
+      const pads = (index.netPads.get(n) || []).filter((p) => padVisible(p.side));
+      const tracks = (index.netTracks.get(n) || []).filter((t) => layerVisible(t[0]));
+      const spots = (width) => {
+        const lines = tracks.map((t) => [...mmToLocal(t[3], t[4]), ...mmToLocal(t[5], t[6])])
+          .map(([x1, y1, x2, y2]) => ({ x1, y1, x2, y2, length: Math.hypot(x2 - x1, y2 - y1) })).filter((l) => l.length > 24).sort((a, b) => b.length - a.length);
+        return [
+          ...lines.flatMap(({ x1, y1, x2, y2 }) => [0.5, 0.3, 0.7].map((k) => [x1 + (x2 - x1) * k, y1 + (y2 - y1) * k])),
+          ...pads.flatMap((p) => besidePad(p, width)), ...pads.map((p) => mmToLocal(p.x, p.y)),
+        ];
+      };
+      wanted.push({ text: fmtVolts(volts, 3), color: netColor(net, volts), own: (other) => other === n, spots, room: pads.length + tracks.length });
+    }
+    return wanted.sort((a, b) => a.room - b.room);
+  };
+
+  const powerChips = () => {
+    const { map: powers } = partPowers();
+    if (cam.scale < 2) return [];
+    return activeBoard.footprints.filter((fp) => powers.has(fp.ref) && padVisible(fp.side)).map((fp) => ({
+      text: fmt(powers.get(fp.ref), 'W', 3), color: cssVar('--warn'), own: (net, ref) => !ref || ref === fp.ref, // the tracks say nothing here
+      spots: (width) => {
+        const ref = refBoxes.find((r) => r.ref === fp.ref);
+        return ref ? beside((ref.x1 + ref.x2) / 2, (ref.y1 + ref.y2) / 2, (ref.x2 - ref.x1) / 2, (ref.y2 - ref.y1) / 2, width) : [middleOf(fp)];
+      },
+    }));
+  };
+
+  const currentChips = (ref) => activeBoard.pads.filter((p) => p.ref === ref && padVisible(p.side)).map((p) => ({ pad: p, amps: currentOf(`${ref}.${p.num}`) }))
+    .filter(({ amps }) => Math.abs(amps) >= MIN_CURRENT)
+    .map(({ pad, amps }) => ({ text: `${fmt(Math.abs(amps), 'A', 3)} ${amps >= 0 ? 'in' : 'out'}`, color: '', own: (net, other) => net === pad.net || other === ref, spots: (width) => besidePad(pad, width) }));
 
   const drawOverlay = (w, ht, dpr) => {
     if (!activeBoard) return;
@@ -729,21 +864,6 @@ export async function init(root) {
     const font = getComputedStyle(root).fontFamily;
 
     applyWorldTransform(ctx, dpr);
-
-    // Mode P footprint tinting
-    if (app.mode === 'P') {
-      const { map: powers, max } = partPowers();
-      const weak = cssVar('--warn-weak');
-      const bad = cssVar('--bad-weak');
-      for (const fp of activeBoard.footprints) {
-        if (!powers.has(fp.ref)) continue;
-        const [x1, y1, x2, y2] = fp.box;
-        ctx.fillStyle = mixRgb(weak, bad, Math.sqrt(Math.abs(powers.get(fp.ref)) / max));
-        ctx.globalAlpha = 0.58;
-        ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
-      }
-      ctx.globalAlpha = 1;
-    }
 
     // Hover net thin halo
     const hoverNet = selectedNetOf(app.hover);
@@ -788,7 +908,7 @@ export async function init(root) {
       }
     }
 
-    // Switch to screen pixels for trace dots & crisp 11px chips
+    // Pixels of the view for the dots and the chips
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     // Trace dots
@@ -818,63 +938,23 @@ export async function init(root) {
     }
 
     // Chips
-    const chipFont = `500 11px ${font}`;
-    ctx.font = chipFont;
+    if (app.mode === 'I') chips = place(currentChips(app.hover?.ref || app.sel?.ref || ''));
+    ctx.font = `500 11px ${font}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    const placed = [];
-    const drawChip = (sx, sy, text, barColor = '') => {
-      const padL = barColor ? 7 : 5;
-      const tw = ctx.measureText(text).width;
-      const cw = tw + padL + 5;
-      const ch = 16;
-      const rect = { x1: sx - cw / 2, y1: sy - ch / 2, x2: sx + cw / 2, y2: sy + ch / 2 };
-      if (rect.x1 < 2 || rect.y1 < 2 || rect.x2 > w - 2 || rect.y2 > ht - 2) return false;
-      if (placed.some((r) => rectsOverlap(rect, r, 2))) return false;
-      placed.push(rect);
+    for (const chip of chips) {
+      const { x1, y1 } = chipBox(chip);
       ctx.fillStyle = raised;
-      ctx.fillRect(rect.x1, rect.y1, cw, ch);
+      ctx.fillRect(x1, y1, chip.width, CHIP_HIGH);
       ctx.strokeStyle = line;
       ctx.lineWidth = 1;
-      ctx.strokeRect(rect.x1 + 0.5, rect.y1 + 0.5, cw - 1, ch - 1);
-      if (barColor) {
-        ctx.fillStyle = barColor;
-        ctx.fillRect(rect.x1, rect.y1, 3, ch);
+      ctx.strokeRect(x1 + 0.5, y1 + 0.5, chip.width - 1, CHIP_HIGH - 1);
+      if (chip.color) {
+        ctx.fillStyle = chip.color;
+        ctx.fillRect(x1, y1, 3, CHIP_HIGH);
       }
       ctx.fillStyle = ink;
-      ctx.fillText(text, rect.x1 + padL, rect.y1 + ch / 2 + 0.5);
-      return true;
-    };
-
-    if ((app.mode === 'V' || app.mode === 'dV') && cam.scale >= 4) {
-      const doneNet = new Set();
-      for (const p of activeBoard.pads) {
-        if (!padVisible(p.side) || p.net < 0) continue;
-        const net = activeBoard.nets[p.net];
-        if (!net || net === app.state?.ground || doneNet.has(net)) continue;
-        const v = displayVoltage(net);
-        if (v === undefined || v === null) continue; // the colour says that a net is floating
-        const [sx, sy] = mmToLocal(p.x, p.y);
-        if (drawChip(sx, sy, fmtVolts(v, 3), voltColor(v))) doneNet.add(net);
-      }
-    } else if (app.mode === 'I') {
-      const activeRef = app.hover?.ref || app.sel?.ref || '';
-      if (activeRef) {
-        for (const p of activeBoard.pads) {
-          if (p.ref !== activeRef || !padVisible(p.side)) continue;
-          const i = currentOf(`${p.ref}.${p.num}`);
-          if (i === undefined || Math.abs(i) < MIN_CURRENT) continue;
-          const [sx, sy] = mmToLocal(p.x, p.y);
-          drawChip(sx, sy - 14, `${fmt(Math.abs(i), 'A', 3)} ${i >= 0 ? 'in' : 'out'}`);
-        }
-      }
-    } else if (app.mode === 'P' && cam.scale >= 2) {
-      const { map: powers } = partPowers();
-      for (const fp of activeBoard.footprints) {
-        if (!powers.has(fp.ref)) continue;
-        const [sx, sy] = mmToLocal((fp.box[0] + fp.box[2]) / 2, (fp.box[1] + fp.box[3]) / 2);
-        drawChip(sx, sy, fmt(powers.get(fp.ref), 'W', 3), cssVar('--warn'));
-      }
+      ctx.fillText(chip.text, x1 + (chip.color ? 7 : 5), y1 + CHIP_HIGH / 2 + 0.5);
     }
   };
 
@@ -1194,6 +1274,7 @@ export async function init(root) {
   ro.observe(root);
 
   on('view', () => {
+    tip.hide();
     if (app.view === 'pcb' || app.view === 'both') ensureLoaded();
   });
   on('board', (b) => {

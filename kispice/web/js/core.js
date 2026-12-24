@@ -471,8 +471,8 @@ export const voltageOf = (net) => (app.op && app.op.ok ? app.op.voltages[net] : 
 /** The current into a pin such as "R1.1". undefined: no data. */
 export const currentOf = (pin) => (app.op && app.op.ok ? app.op.currents[pin] : undefined);
 export const powerOf = (ref) => (app.op && app.op.ok ? app.op.powers[ref] : undefined);
-/** Why a net has no voltage: nothing drives it ("floating"), or it depends on such a net ("undefined"). */
-export const lostWord = (net) => (app.op?.floating?.includes(net) ? 'floating' : 'undefined');
+/** Why a net has no voltage: nothing drives it ("floating"), or it depends on such a net ("unknown"). */
+export const lostWord = (net) => (app.op?.floating?.includes(net) ? 'floating' : 'unknown');
 
 /** What the meter shows for an item in a mode: {expr, value, unit}, or null when the mode has no value for it. */
 export function reading(item, mode = app.mode) {
@@ -656,7 +656,7 @@ export function fmt(value, unit = '', digits = 4, fixed = false) {
 }
 
 /** Text of a voltage of the operating point. null is a net without a defined voltage: never show 0 V for it. Less than 1 µV is the error of the simulator. */
-export const fmtVolts = (volts, digits = 4, fixed = false, lost = 'undefined') => (volts === null ? lost : fmt(Math.abs(volts) < 1e-6 ? 0 : volts, 'V', digits, fixed));
+export const fmtVolts = (volts, digits = 4, fixed = false, lost = 'unknown') => (volts === null ? lost : fmt(Math.abs(volts) < 1e-6 ? 0 : volts, 'V', digits, fixed));
 
 /** Short text to edit a value: 4.7k, 100n. A text such as {2*K} stays as it is. */
 export function editText(value, unit = '') {
@@ -717,9 +717,9 @@ export function voltRange() {
 }
 
 /** Colour of a net. Floating is magenta. A net that depends on a floating net is grey. */
-export const netColor = (net, volts) => (volts === null && lostWord(net) === 'undefined' ? cssVar('--v-none') : voltColor(volts));
+export const netColor = (net, volts) => (volts === null && lostWord(net) === 'unknown' ? cssVar('--v-none') : voltColor(volts));
 
-/** Colour of a voltage: violet below 0, grey at 0, then blue, teal, orange, red. null (floating) is magenta, undefined is grey. */
+/** Colour of a voltage: violet below 0, grey at 0, then blue, teal, orange, red. null (floating) is magenta, no data is grey. */
 export function voltColor(volts) {
   if (volts === null) return cssVar('--v-float');
   if (volts === undefined) return cssVar('--v-none');

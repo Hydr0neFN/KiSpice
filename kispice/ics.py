@@ -191,6 +191,11 @@ def comparator(comp: Component, override: Dict[str, Any]) -> Model:
     return m
 
 
+# "-12" is 12 V in the name of one regulator and 1.2 V in the name of another one.
+_UNCLEAR_VOLTS = re.compile(r"-(10|12|15|18|24)(V?)(?!\d)")
+_WHOLE_VOLTS = ("LM29", "LM340", "LM108", "LM25", "L49", "MIC29", "78", "79", "LM78", "LM79", "L78", "L79", "MC78", "MC79", "UA78", "UA79")
+
+
 def fixed_voltage(text: str, is_name: bool) -> Optional[float]:
     """Return the output voltage in a part name or in a description of the KiCad library."""
     s = normalize(text)
@@ -211,6 +216,11 @@ def fixed_voltage(text: str, is_name: bool) -> Optional[float]:
     m = re.search(r"(?<!\d)(\d{1,2})[.VP](\d{1,2})(?!\d)", s)
     if m:
         return float("%s.%s" % (m.group(1), m.group(2)))
+    m = _UNCLEAR_VOLTS.search(s)
+    if m:
+        if m.group(2) or s.startswith(_WHOLE_VOLTS):
+            return float(m.group(1))
+        return int(m.group(1)) / 10.0 if "1117" in s else None
     m = re.search(r"[-_](\d)(\d)(?!\d)", s) or re.search(r"[A-Z](\d)(\d)(?:[A-Z]|$)", s)
     if m and 0.8 <= float("%s.%s" % m.groups()) <= 6.0:
         return float("%s.%s" % m.groups())
@@ -245,8 +255,11 @@ def regulator(comp: Component, override: Dict[str, Any], reference: bool = False
     title = "Voltage reference" if reference else "Linear regulator"
     if vin is None or vout is None or (gnd is None and adj is None):
         return open_model(comp, "KiSpice cannot read the pins of this regulator. Choose a model, or attach a supply to its output net.", "regulator", True, title)
+    # A type that the user wrote into the Value field counts more than the description, which belongs to the symbol.
     changed = names[0].upper() != comp.part.upper()
-    fixed = (fixed_voltage(names[0], True) if changed else None) or fixed_voltage(text, False) or next((v for v in (fixed_voltage(n, True) for n in names) if v), None)
+    fixed = fixed_voltage(names[0], True) if changed else None
+    if fixed is None and not (changed and _UNCLEAR_VOLTS.search(names[0].upper())):
+        fixed = fixed_voltage(text, False) or next((v for v in (fixed_voltage(n, True) for n in names) if v), None)
     table = partdb.adjustable(names) or (partdb.adjustable([re.sub(r"[-_]?ADJ.*", "", n) for n in names]) if adj else None)
     amps = re.search(r"(\d+(?:\.\d+)?)\s*(m|u)?A\b", text)
     imax = float(amps.group(1)) * {"m": 1e-3, "u": 1e-6}.get(amps.group(2) or "", 1.0) if amps else (0.02 if reference else 0.5)

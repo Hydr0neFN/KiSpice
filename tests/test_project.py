@@ -25,12 +25,12 @@ class Numbers(unittest.TestCase):
 
 class SheetTexts(unittest.TestCase):
     def test_boxes_of_level_and_turned_texts(self):
-        text = '<text x="%s" y="20"\ntextLength="4" font-size="2" lengthAdjust="spacingAndGlyphs"\ntext-anchor="%s" opacity="0">R1</text>'
+        text = '<text x="%s" y="20"\ntextLength="4" font-size="2" lengthAdjust="spacingAndGlyphs"\ntext-anchor="%s" opacity="0">R&amp;D 1</text>'
         lines = [text % (10, "start"), text % (10, "middle"), text % (10, "end"), '<g transform="rotate(-90.000000 10 20)">\n' + text % (10, "start") + "\n</g>"]
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "sheet.svg"
             path.write_text("<svg>\n%s\n</svg>" % "\n".join(lines), encoding="utf-8")
-            self.assertEqual(_text_boxes(path), [[10.0, 18.5, 14.0, 20.3], [8.0, 18.5, 12.0, 20.3], [6.0, 18.5, 10.0, 20.3], [8.5, 16.0, 10.3, 20.0]])
+            self.assertEqual(_text_boxes(path), [box + ["R&D 1"] for box in ([10.0, 18.5, 14.0, 20.3], [8.0, 18.5, 12.0, 20.3], [6.0, 18.5, 10.0, 20.3], [8.5, 16.0, 10.3, 20.0])])
 
 
 @unittest.skipUnless(KICAD, "KiCad is not installed")

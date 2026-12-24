@@ -83,7 +83,7 @@ function renderBringup() {
     const tbody = h('tbody');
     for (const row of rows) {
       const val = readings[row.expr] ?? null;
-      const expText = row.floating ? 'undefined' : typeof row.volts === 'number' ? `${fmt(row.volts, 'V', 3)} ± ${fmt(row.tolerance, 'V', 2)}` : 'no data';
+      const expText = row.floating ? 'unknown' : typeof row.volts === 'number' ? `${fmt(row.volts, 'V', 3)} ± ${fmt(row.tolerance, 'V', 2)}` : 'no data';
       const box = numberBox({
         value: val,
         unit: 'V',

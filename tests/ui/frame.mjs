@@ -41,6 +41,14 @@ const scenario = (theme) => async ({ page, shot, until, api, click }) => {
   await until(() => import('/js/core.js').then((c) => c.app.runs.length === 2));
   equal((await api('GET', '/api/state')).bench.analysis.type, 'tran', 'analysis');
   await shot(`frame-${theme}`);
+  // a button of the top bar keeps the focus when the bar is drawn again
+  await page.focus('#top [data-key=live]');
+  for (const pressed of ['true', 'false']) {
+    await page.keyboard.press('Enter');
+    await until((p) => document.querySelector('#top [data-key=live]').getAttribute('aria-pressed') === p, pressed);
+    equal(await page.evaluate(() => document.activeElement.dataset.key), 'live', 'focus');
+  }
+  await page.evaluate(() => document.activeElement.blur());
   await page.keyboard.press('?');
   await until(() => document.querySelector('dialog[open]'));
   await shot(`frame-help-${theme}`);

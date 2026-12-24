@@ -123,12 +123,15 @@ def _value_patterns(kind: str) -> List["re.Pattern[str]"]:
     unit = {"C": "[fF]", "L": "[hH]"}[kind]
     return [
         re.compile(r"(?<![\w.])(?P<int>\d+)(?P<pre>[fpnumk])(?P<frac>\d+)(?P<unit>" + unit + r")?(?![\w.])"),
+        re.compile(r"(?<![\w.])(?P<int>\d+)(?P<pre>[PNU])(?P<frac>\d{1,2})(?P<unit>" + unit + r")?(?![\w.])"),
+        re.compile(r"(?<![\w.])" + num + r"\s*(?P<pre>[PNU])(?P<unit>" + unit + r")?(?![\w.%])"),
         re.compile(r"(?<![\w.])" + num + r"(?:\s*(?P<pre>[fpnumkKM]))?(?:\s*(?P<unit>" + unit + r"))?(?![\w.%])"),
     ]
 
 
 _PATTERNS = {k: _value_patterns(k) for k in "RCL"}
-_VOLTS = re.compile(r"(?<![\w.])(?P<n>" + _NUM + r")\s*(?P<k>k)?[vV](?:dc|DC|ac|AC)?(?![\w])")
+_THOUSANDS = re.compile(r"(?<![\d,.])([1-9]\d{0,2},\d{3})(?![\d.,]|\s*[vVwW%])")
+_VOLTS = re.compile(r"(?<![\w.])(?:(?P<a>\d+)[vV](?P<b>\d+)|(?P<n>" + _NUM + r")\s*(?P<k>k)?[vV](?:dc|DC|ac|AC)?)(?![\w])")
 _TOL = re.compile(r"(?:\+-|\+/-)?\s*(?P<n>" + _NUM + r")\s*%")
 _WATTS = re.compile(r"(?<![\w.])(?:(?P<a>\d+)/(?P<b>\d+)|(?P<n>" + _NUM + r")\s*(?P<m>m)?)\s*[wW](?![\w])")
 _AMPS = re.compile(r"(?<![\w.])(?P<n>" + _NUM + r")\s*(?P<m>m)?A(?![\w])")
@@ -138,11 +141,12 @@ def parse_part_value(kind: str, text: str) -> PartValue:
     """Read the Value field of a part. kind is R, C or L."""
     out = PartValue(text)
     s = normalize(text or "")
+    unclear = _THOUSANDS.search(s)
     s = re.sub(r"(?<=\d),(?=\d)", ".", s)
     masked = s
     m = _VOLTS.search(masked)
     if m:
-        out.volts = float(m.group("n")) * (1e3 if m.group("k") else 1.0)
+        out.volts = float("%s.%s" % (m.group("a"), m.group("b"))) if m.group("a") else float(m.group("n")) * (1e3 if m.group("k") else 1.0)
     m = _TOL.search(masked)
     if m:
         out.tolerance = float(m.group("n")) / 100.0
@@ -155,6 +159,10 @@ def parse_part_value(kind: str, text: str) -> PartValue:
     for pattern in (_VOLTS, _WATTS, _AMPS):
         masked = pattern.sub(lambda q: " " * len(q.group()), masked)
     masked = _TOL.sub(lambda q: " " * len(q.group()), masked)
+    if unclear:
+        out.status = "ambiguous"
+        out.note = "%s: a comma for thousands or a decimal comma?" % unclear.group(1)
+        return out
     masked = masked.replace("_", " ")  # C_0805_100nF
     if kind in "CL":
         masked = re.sub(r"(?<![A-Za-z0-9])[%s](?=\d)" % kind, " ", masked)  # C100nF. R47 is 0.47 ohm.
@@ -183,6 +191,12 @@ def parse_part_value(kind: str, text: str) -> PartValue:
         out.status = "ambiguous"
         out.note = "The value %r has no unit prefix." % text.strip()
         return out
+    if kind == "C" and pre == "M":
+        out.status = "ambiguous"
+        out.note = "The unit MF is not clear: mF or uF?"
+        return out
+    if kind in "CL":
+        pre = pre.lower()  # 100NF, 10UH, 10MH
     out.value = _scaled(number, pre)
     if kind == "R" and pre == "m":
         out.note = "m is read as milliohm."

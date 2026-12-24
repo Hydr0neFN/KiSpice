@@ -230,6 +230,8 @@ def solve(sim: Simulator, project: Project, path: str, expression: str, target: 
     measure(sorted(set(points(low, high, 13, log) + ([now] if low <= now <= high else []))))
     if len(tried) < 2:
         raise ExprError(problem or "The measurement has no result in this range.")
+    # An error counts against the target. For a target near 0 it counts against the range of the results.
+    scale = lambda: max(abs(target), 0.1 * (max(tried.values()) - min(tried.values())), 1e-12)
     best: Optional[Tuple[float, float]] = None
     for _ in range(14):
         order = sorted(tried)
@@ -239,16 +241,18 @@ def solve(sim: Simulator, project: Project, path: str, expression: str, target: 
         a, b = min(pairs, key=lambda p: abs(math.log(p[0] / now)) if log and now > 0 else abs(p[0] - now)) if best is None else min(pairs, key=lambda p: abs(p[1] - p[0]))
         best = (a, b)
         close = min((a, b), key=lambda v: abs(tried[v] - target))
-        if abs(tried[close] - target) <= 1e-4 * max(abs(target), 1e-9) or abs(b - a) <= 1e-6 * max(abs(a), abs(b)):
+        if abs(tried[close] - target) <= 1e-4 * scale() or abs(b - a) <= 1e-6 * max(abs(a), abs(b)):
             break
         ya, yb = tried[a] - target, tried[b] - target
         k = min(max(ya / (ya - yb), 0.02), 0.98) if ya != yb else 0.5
         spread = (0.5 * k, k, 0.5 + 0.5 * k)
         measure([a * (b / a) ** t if log else a + (b - a) * t for t in spread])
-    value = min(tried, key=lambda v: abs(tried[v] - target))
-    out: Dict[str, Any] = {"path": path, "expr": expression, "target": target, "value": value, "result": tried[value], "found": best is not None,
-                           "range": [min(tried.values()), max(tried.values())], "standard": []}
-    if best is not None and log and model is not None and model.kind in ("R", "C", "L"):
+    value = min(tried, key=lambda v: (abs(tried[v] - target), abs(v - best[0]) if best else 0.0))
+    found = abs(tried[value] - target) <= 1e-2 * scale()
+    jump = list(best) if best and not found else None
+    out: Dict[str, Any] = {"path": path, "expr": expression, "target": target, "value": value, "result": tried[value], "found": found,
+                           "jump": jump, "range": [min(tried.values()), max(tried.values())], "standard": []}
+    if found and log and model is not None and model.kind in ("R", "C", "L"):
         for name in ("E12", "E24", "E96"):
             v = nearest(value, name)
             measure([v])

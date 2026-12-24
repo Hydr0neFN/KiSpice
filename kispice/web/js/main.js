@@ -1,7 +1,7 @@
 // The frame of the page: top bar, meter, banner, tabs, splitters and keys.
 
 import * as core from './core.js';
-import { act, app, currentRun, dialog, editBench, emit, fmt, fmtVolts, h, icon, netLabel, netMenu, numberBox, on, openTab, partOf, picker, pinsOfNet, reading, report, setLive, setMode, setTheme, setView, startRun, stopJob, toast } from './core.js';
+import { act, app, currentRun, dialog, editBench, emit, fmt, fmtVolts, h, icon, netLabel, netMenu, numberBox, on, openTab, panel, partOf, picker, pinsOfNet, reading, report, setLive, setMode, setTheme, setView, startRun, stopJob, toast } from './core.js';
 
 const $ = (id) => document.getElementById(id);
 const stored = (key, fallback) => localStorage.getItem(`kispice.${key}`) ?? fallback;
@@ -61,13 +61,13 @@ async function moreSettings() {
   await dialog({ title: 'Settings of the run', body: h('div', { class: 'fields' }, rows), buttons: [{ label: 'Done', value: true, kind: 'primary' }] });
 }
 
-function drawTop() {
+const top = panel($('top'), () => {
   const s = app.state;
   const type = s.bench.analysis.type;
   const running = [...app.jobs.values()].find((j) => j.kind !== 'op');
   document.title = `${s.name} - KiSpice`;
   const view = (id, label, title) => h('button', { 'aria-pressed': String(app.view === id), disabled: id !== 'schematic' && !s.board, title: s.board ? title : 'This project has no PCB file.', onclick: () => setView(id) }, label);
-  $('top').replaceChildren(...[
+  return [
     h('span', { class: 'brand' }, 'KiSpice'),
     h('span', { class: 'project', title: s.file }, s.name),
     s.pages.length > 1 && h('select', { title: 'Sheet', 'aria-label': 'Sheet', onchange: (e) => core.setSheet(Number(e.target.value)) },
@@ -78,26 +78,19 @@ function drawTop() {
       ...analysisFields(),
       h('button', { class: 'btn quiet icon-only', title: 'More settings of the run', onclick: moreSettings }, icon('more'))),
     running
-      ? h('button', { class: 'btn primary', id: 'run', title: running.title, onclick: () => stopJob(running.id) }, icon('stop'), 'Stop')
-      : h('button', { class: 'btn primary', id: 'run', title: 'Run the analysis (Space)', onclick: run }, icon('run'), 'Run'),
-    h('button', { class: 'btn', 'aria-pressed': String(app.live), disabled: type === 'op', title: type === 'op' ? 'The operating point is always live.' : 'Run again after each change, also while a slider moves', onclick: () => setLive(!app.live) }, icon('live'), 'Live'),
+      ? h('button', { class: 'btn primary', id: 'run', data: { key: 'run' }, title: running.title, onclick: () => stopJob(running.id) }, icon('stop'), 'Stop')
+      : h('button', { class: 'btn primary', id: 'run', data: { key: 'run' }, title: 'Run the analysis (Space)', onclick: run }, icon('run'), 'Run'),
+    h('button', { class: 'btn', data: { key: 'live' }, 'aria-pressed': String(app.live), disabled: type === 'op', title: type === 'op' ? 'The operating point is always live.' : 'Run again after each change, also while a slider moves', onclick: () => setLive(!app.live) }, icon('live'), 'Live'),
     h('span', { class: 'space' }),
     h('button', { class: 'btn quiet icon-only', title: 'Undo (Ctrl+Z)', disabled: !s.undo, onclick: () => step('undo') }, icon('undo')),
     h('button', { class: 'btn quiet icon-only', title: 'Redo (Ctrl+Shift+Z)', disabled: !s.redo, onclick: () => step('redo') }, icon('redo')),
     app.link.status !== 'off' && h('span', { id: 'link', class: app.link.status, title: app.link.text || { on: 'The PCB editor and this page select together.', other: 'KiCad shows another board.', missing: 'KiSpice cannot reach the PCB editor.' }[app.link.status] }, h('span', null, 'KiCad')),
     h('button', { class: 'btn quiet icon-only', title: 'Light or dark', onclick: () => { setTheme(app.theme === 'dark' ? 'light' : 'dark'); store('theme', app.theme); } }, icon('theme')),
     h('button', { class: 'btn quiet icon-only', title: 'Help (?)', onclick: help }, icon('help')),
-  ].filter(Boolean));
-}
+  ];
+});
 
 const step = (name) => core.api('POST', `/api/${name}`, {}).catch(report);
-
-/** Draw the top bar again, but not while the user types in it. */
-function drawTopLater() {
-  const active = document.activeElement;
-  if ($('top').contains(active) && active.matches('input')) active.addEventListener('blur', () => setTimeout(drawTop), { once: true });
-  else drawTop();
-}
 
 /** Run the analysis. A failure shows the parts and the messages of the simulator. */
 export async function run() {
@@ -128,7 +121,7 @@ function drawProgress() {
 // ---- meter ---------------------------------------------------------------------------------------------------------------------------------
 
 const MODES = [['V', 'V', 'Voltage of a net (V)'], ['dV', 'ΔV', 'Voltage between two nets (D)'], ['I', 'I', 'Current into a pin or through a part (I)'], ['P', 'P', 'Power of a part (P)']];
-const HINTS = { V: 'Point at a net.', dV: 'Click the net for the black lead.', I: 'Point at a pin or at a part.', P: 'Point at a part.' };
+const HINTS = { V: 'Point at a net. Click to plot it, right-click to attach a supply.', dV: 'Click the net for the black lead.', I: 'Point at a pin or at a part.', P: 'Point at a part.' };
 
 function subject(item) {
   if (item.kind === 'net') {
@@ -159,9 +152,8 @@ function buildMeter() {
     const item = app.hover || app.sel;
     const found = app.mode === 'dV' && !app.minus ? null : reading(item);
     const box = $('reading');
-    box.classList.toggle('empty-reading', !found);
-    box.classList.toggle('floating', Boolean(found) && found.value === null);
-    box.textContent = !found ? HINTS[app.mode] : found.unit === 'V' ? fmtVolts(found.value, 5, true) : fmt(found.value, found.unit, 5, true);
+    box.className = !found ? 'empty-reading' : found.value === null ? found.lost : '';
+    box.textContent = !found ? HINTS[app.mode] : found.unit === 'V' ? fmtVolts(found.value, 5, true, found.lost) : fmt(found.value, found.unit, 5, true);
     $('subject').replaceChildren(...(item ? [found ? h('code', null, found.expr) : '', h('span', { class: 'hint' }, subject(item))] : []));
   };
   for (const name of ['mode', 'hover', 'select', 'op', 'state', 'theme']) on(name, draw);
@@ -191,31 +183,39 @@ function bannerContent() {
   return null;
 }
 
-function drawBanner() {
+const banner = panel($('banner'), () => {
   const b = bannerContent();
-  const box = $('banner');
-  box.hidden = !b || dismissed.has(b.text);
-  if (box.hidden) return;
-  box.className = b.kind || '';
-  box.replaceChildren(icon('warn'), h('p', null, b.text, (b.parts || []).slice(0, 5).map((ref) => [' ', refButton(ref)])), b.button ? h('button', { class: 'btn small', onclick: (e) => b.button[1](e.currentTarget) }, b.button[0]) : '',
-    h('button', { class: 'btn quiet small icon-only', title: 'Hide', onclick: () => { dismissed.add(b.text); drawBanner(); } }, icon('close')));
-}
+  $('banner').hidden = !b || dismissed.has(b.text);
+  if ($('banner').hidden) return [];
+  $('banner').className = b.kind || '';
+  return [icon('warn'), h('p', null, b.text, (b.parts || []).slice(0, 5).map((ref) => [' ', refButton(ref)])), b.button && h('button', { class: 'btn small', onclick: (e) => b.button[1](e.currentTarget) }, b.button[0]),
+    h('button', { class: 'btn quiet small icon-only', title: 'Hide', onclick: () => { dismissed.add(b.text); banner.draw(); } }, icon('close'))];
+});
 
 // ---- tabs -------------------------------------------------------------------------------------------------------------------------------------------
 
 const TABS = [['power', 'Power'], ['tune', 'Tune'], ['parts', 'Parts'], ['debug', 'Debug'], ['checks', 'Checks']];
+
+const tabs = TABS.map(([id, label]) => {
+  const count = h('span', { class: 'count', hidden: true });
+  return { id, count, button: h('button', { role: 'tab', id: `for-${id}`, 'aria-controls': `tab-${id}`, onclick: () => openTab(id) }, label, count) };
+});
+$('tabs').append(...tabs.map((t) => t.button));
 
 function drawTabs() {
   const { op, state } = app;
   const failed = app.checks.filter((c) => c.status === 'fail' || c.status === 'error').length + (op?.preflight || []).filter((p) => p.level === 'error').length;
   const warnings = (op?.preflight || []).filter((p) => p.level === 'warning').length + (op?.stress || []).length;
   const issues = state.parts.filter((p) => p.issue).length;
-  const count = { checks: failed + warnings, parts: issues };
-  const had = $('tabs').contains(document.activeElement);
-  $('tabs').replaceChildren(...TABS.map(([id, label]) => h('button', { role: 'tab', id: `for-${id}`, 'aria-controls': `tab-${id}`, 'aria-selected': String(id === app.tab), tabindex: id === app.tab ? 0 : -1, onclick: () => openTab(id) },
-    label, count[id] > 0 && h('span', { class: ['count', id === 'checks' && failed > 0 && 'bad'] }, count[id]))));
-  for (const [id] of TABS) $(`tab-${id}`).hidden = id !== app.tab;
-  if (had) $(`for-${app.tab}`).focus();
+  const counts = { checks: failed + warnings, parts: issues };
+  for (const { id, count, button } of tabs) {
+    button.setAttribute('aria-selected', String(id === app.tab));
+    button.tabIndex = id === app.tab ? 0 : -1;
+    count.hidden = !counts[id];
+    count.textContent = counts[id] || '';
+    count.classList.toggle('bad', id === 'checks' && failed > 0);
+    $(`tab-${id}`).hidden = id !== app.tab;
+  }
 }
 
 function tabKeys(e) {
@@ -224,6 +224,7 @@ function tabKeys(e) {
   if (next === undefined) return;
   e.preventDefault();
   openTab(TABS.at(next % TABS.length)[0]);
+  $(`for-${app.tab}`).focus();
 }
 
 // ---- views, plot and splitters -----------------------------------------------------------------------------------------------------------------------------
@@ -337,23 +338,23 @@ async function boot() {
     return;
   }
   wait.remove();
-  drawTop();
+  top.draw();
   buildMeter();
   buildSplitters();
   drawTabs();
   drawViews();
-  drawBanner();
+  banner.draw();
   showPlot(app.runs.length > 0);
   $('tabs').addEventListener('keydown', tabKeys);
   addEventListener('keydown', keys);
-  for (const name of ['state', 'sheet', 'view', 'live', 'link']) on(name, drawTopLater);
-  for (const name of ['state', 'op', 'online']) on(name, drawBanner);
+  for (const name of ['state', 'sheet', 'view', 'live', 'link']) on(name, top.later);
+  for (const name of ['state', 'op', 'online']) on(name, banner.later);
   for (const name of ['state', 'op', 'checks', 'tab']) on(name, drawTabs);
   on('view', drawViews);
   on('job', (job) => {
     drawProgress();
     const button = $('run');
-    if (job.kind !== 'op' && (job.status !== 'running' || button.textContent !== 'Stop')) drawTopLater();
+    if (job.kind !== 'op' && (job.status !== 'running' || button.textContent !== 'Stop')) top.later();
   });
   on('runs', () => {
     if (currentRun() && $('plot').hidden && currentRun().created * 1000 > Date.now() - 4000) showPlot(true);

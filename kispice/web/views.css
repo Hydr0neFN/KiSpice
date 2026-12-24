@@ -98,10 +98,13 @@
   box-shadow: 0 1px 4px var(--shadow);
   pointer-events: none;
 }
-.volt-scale-loose {
+.volt-scale-name { font-weight: 600; }
+.volt-scale-lost {
+  --dash: var(--v-none);
   padding-left: 14px;
-  background: repeating-linear-gradient(to right, var(--v-float) 0 4px, transparent 4px 6px) left center / 10px 2px no-repeat;
+  background: repeating-linear-gradient(to right, var(--dash) 0 4px, transparent 4px 6px) left center / 10px 2px no-repeat;
 }
+.volt-scale-lost.floating { --dash: var(--v-float); }
 .volt-scale-bar {
   width: 120px;
   height: 8px;
@@ -165,6 +168,10 @@
 }
 .view-chip.power {
   border-color: var(--warn);
+}
+.view-chip.own-value {
+  border-color: var(--marker-edge);
+  background: var(--marker-weak);
 }
 .view-chip.bench {
   gap: 5px;

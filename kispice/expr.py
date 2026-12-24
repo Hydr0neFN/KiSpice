@@ -10,7 +10,7 @@ import math
 import re
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
-from .values import normalize, parse_number
+from .values import format_eng, normalize, parse_number
 
 
 class ExprError(ValueError):
@@ -320,11 +320,26 @@ def _real(a: Value, name: str) -> Wave:
     return Wave(w.x, [abs(v) for v in w.y], w.axis) if w.is_complex else w
 
 
+def _sorted(w: Wave) -> Wave:
+    """Return the trace with an axis that goes up. A DC sweep can go down."""
+    if len(w.x) < 2 or w.x[-1] >= w.x[0]:
+        return w
+    pairs = sorted(zip(w.x, w.y), key=lambda p: p[0])
+    return Wave([p[0] for p in pairs], [p[1] for p in pairs], w.axis)
+
+
 def _window(w: Wave, low: Optional[Value], high: Optional[Value]) -> Wave:
+    w = _sorted(w)
     if low is None and high is None:
         return w
-    a = float(low) if low is not None else w.x[0]  # type: ignore[arg-type]
-    b = float(high) if high is not None else w.x[-1]  # type: ignore[arg-type]
+    x_min, x_max = w.x[0], w.x[-1]
+    slack = 1e-9 * (x_max - x_min)
+    a = float(low) if low is not None else x_min  # type: ignore[arg-type]
+    b = float(high) if high is not None else x_max  # type: ignore[arg-type]
+    if a > b:
+        a, b = b, a
+    if a < x_min - slack or b > x_max + slack:
+        raise ExprError("the window %s to %s is outside the data (%s to %s)" % (format_eng(a), format_eng(b), format_eng(x_min), format_eng(x_max)))
     inner = [(x, y) for x, y in zip(w.x, w.y) if a < x < b]
     points = [(a, interpolate(w, a))] + inner + [(b, interpolate(w, b))]
     return Wave([p[0] for p in points], [p[1] for p in points], w.axis)
@@ -364,12 +379,14 @@ def crossings(w: Wave, level: float, direction: int = 0) -> List[float]:
         a, b = w.y[i] - level, w.y[i + 1] - level
         if a == b or not (a < 0 <= b or a >= 0 > b) or direction and (b > a) != (direction > 0):
             continue
-        k = a / (a - b)
-        if w.axis == "frequency" and min(w.x[i], w.x[i + 1]) > 0:
-            out.append(w.x[i] * (w.x[i + 1] / w.x[i]) ** k)
-        else:
-            out.append(w.x[i] + (w.x[i + 1] - w.x[i]) * k)
+        out.append(_between(w, i, a / (a - b)))
     return out
+
+
+def _between(w: Wave, i: int, k: float) -> float:
+    """Return the position a part k of the way from point i to the next point."""
+    a, b = w.x[i], w.x[i + 1]
+    return a * (b / a) ** k if w.axis == "frequency" and min(a, b) > 0 else a + (b - a) * k
 
 
 def _cross(direction: int) -> Callable[..., float]:
@@ -385,8 +402,9 @@ def _cross(direction: int) -> Callable[..., float]:
 def _edge(a: Value, name: str, up: bool, low: float = 0.1, high: float = 0.9) -> float:
     w = _real(a, name)
     first, last = w.y[0], w.y[-1]
-    if (last > first) != up or first == last:
-        first, last = (min(w.y), max(w.y)) if up else (max(w.y), min(w.y))
+    lo, hi = min(w.y), max(w.y)
+    if (last > first) != up or abs(last - first) < 0.5 * (hi - lo):
+        first, last = (lo, hi) if up else (hi, lo)
     span = last - first
     if span == 0:
         raise ExprError("the trace does not change")
@@ -402,6 +420,8 @@ def _edge(a: Value, name: str, up: bool, low: float = 0.1, high: float = 0.9) ->
 def _settle(a: Value, band: Value = 0.02) -> float:
     w = _real(a, "settle")
     last = w.y[-1]
+    if abs(last - w.y[0]) < 0.5 * (max(w.y) - min(w.y)):
+        raise ExprError("settle() needs a trace that ends at a new level")
     limit = abs(float(band) * (last - w.y[0])) or abs(float(band) * last)  # type: ignore[arg-type]
     for i in range(len(w.y) - 1, -1, -1):
         if abs(w.y[i] - last) > limit:
@@ -414,30 +434,51 @@ def _overshoot(a: Value) -> float:
     span = w.y[-1] - w.y[0]
     if span == 0:
         raise ExprError("the trace ends at its start value")
+    if abs(span) < 0.5 * (max(w.y) - min(w.y)):
+        raise ExprError("overshoot() needs a trace that ends at a new level")
     peak = max(w.y) if span > 0 else min(w.y)
     return max(0.0, (peak - w.y[-1]) / span)
 
 
+def _cycles(w: Wave) -> Tuple[List[float], List[float]]:
+    """Return the places where a trace goes up and down through its middle. It counts only when the trace also leaves a band of 5 % around the middle."""
+    low, high = min(w.y), max(w.y)
+    if high - low <= 1e-6 * max(abs(low), abs(high)):
+        raise ExprError("the trace does not change")
+    middle, band = (low + high) / 2, 0.05 * (high - low)
+    places: Dict[bool, List[float]] = {True: [], False: []}
+    above: Optional[bool] = None
+    at = 0.0
+    for i in range(len(w.y) - 1):
+        a, b = w.y[i] - middle, w.y[i + 1] - middle
+        if (a < 0) != (b < 0):
+            at = _between(w, i, a / (a - b))
+        if abs(b) > band and (b > 0) != above:
+            if above is not None or (a < 0) != (b < 0):
+                places[b > 0].append(at)
+            above = b > 0
+    return places[True], places[False]
+
+
 def _period(a: Value) -> float:
-    w = _real(a, "period")
-    found = crossings(w, (max(w.y) + min(w.y)) / 2, 1)
-    if len(found) < 2:
+    ups, _ = _cycles(_real(a, "period"))
+    if len(ups) < 2:
         raise ExprError("the trace has less than two full periods")
-    return (found[-1] - found[0]) / (len(found) - 1)
+    return (ups[-1] - ups[0]) / (len(ups) - 1)
 
 
 def _duty(a: Value) -> float:
-    w = _real(a, "duty")
-    middle = (max(w.y) + min(w.y)) / 2
-    ups = crossings(w, middle, 1)
+    ups, all_downs = _cycles(_real(a, "duty"))
     if len(ups) < 2:
         raise ExprError("the trace has less than two full periods")
-    downs = [x for x in crossings(w, middle, -1) if ups[0] < x < ups[-1]]
+    downs = [x for x in all_downs if ups[0] < x < ups[-1]]
     return sum(d - u for u, d in zip(ups, downs)) / (ups[-1] - ups[0])
 
 
 def _bandwidth(a: Value, drop: Value = 3.0103) -> float:
     w = _real(a, "bw")
+    if any(v < 0 for v in w.y):
+        raise ExprError("bw() needs a ratio, not dB: use bw(V(OUT)/V(IN)) without db()")
     peak = max(w.y)
     level = peak * 10 ** (-float(drop) / 20)  # type: ignore[arg-type]
     at = w.y.index(peak) if isinstance(w.y, list) else list(w.y).index(peak)
@@ -449,7 +490,10 @@ def _bandwidth(a: Value, drop: Value = 3.0103) -> float:
 
 
 def _unity(a: Value) -> float:
-    found = crossings(_real(a, "unity"), 1.0, -1)
+    w = _real(a, "unity")
+    if any(v < 0 for v in w.y):
+        raise ExprError("unity() needs a ratio, not dB: use unity(V(OUT)/V(IN)) without db()")
+    found = crossings(w, 1.0, -1)
     if not found:
         raise ExprError("the gain does not fall below 1 in this frequency range")
     return found[0]
@@ -530,7 +574,14 @@ def _thd(a: Value, f0: Optional[Value] = None, count: Value = 9.0) -> float:
 
 
 def _at(a: Value, x: Value) -> Any:
-    return interpolate(a, float(x)) if isinstance(a, Wave) else a  # type: ignore[arg-type]
+    if not isinstance(a, Wave):
+        return a
+    t = float(x)  # type: ignore[arg-type]
+    x_min, x_max = min(a.x[0], a.x[-1]), max(a.x[0], a.x[-1])
+    slack = 1e-9 * (x_max - x_min)
+    if t < x_min - slack or t > x_max + slack:
+        raise ExprError("the position %s is outside the data (%s to %s)" % (format_eng(t), format_eng(x_min), format_eng(x_max)))
+    return interpolate(a, t)
 
 
 def _place(pick: Callable[..., float], name: str) -> Callable[[Value], float]:

@@ -37,7 +37,7 @@ const scenario = (theme) => async ({ page, shot, until }) => {
     return t && !t.hidden && /OUT/.test(t.textContent);
   });
   const readingOut = await page.$eval('#reading', (e) => e.textContent);
-  assert(!/Point at/.test(readingOut) && (/\d/.test(readingOut) || readingOut === 'floating'), `#reading did not update on hover: ${readingOut}`);
+  assert(!/Point at/.test(readingOut) && (/\d/.test(readingOut) || ['floating', 'unknown'].includes(readingOut)), `#reading did not update on hover: ${readingOut}`);
 
   // 3. Real mouse click on /OUT adds trace V(/OUT) and selects the net
   await page.mouse.click(outPt.x, outPt.y);
@@ -169,5 +169,81 @@ const scenario = (theme) => async ({ page, shot, until }) => {
   if (theme === 'light') await shot('views-both');
 };
 
+/** What lies over the two views: chips, colours and words. */
+const overlays = async ({ page, shot, until }) => {
+  const board = (fn) => page.evaluate(new Function(`return import('/js/board.js').then(${fn})`));
+  const edit = (fn, ...args) => page.evaluate(new Function('args', `return import('/js/core.js').then((c) => c.editBench((b) => { (${fn})(b, ...args); }))`), args);
+  const cross = (a, b) => a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1;
+  const within = (a, b) => a.x1 >= b.x1 && a.y1 >= b.y1 && a.x2 <= b.x2 && a.y2 <= b.y2;
+  const boxes = (selector) => page.$$eval(selector, (els) => els.map((e) => {
+    const r = e.getBoundingClientRect();
+    return { text: e.textContent, x1: r.left, y1: r.top, x2: r.right, y2: r.bottom };
+  }));
+  /** The texts and the symbols of the sheet in pixels of the window. Two pins give the scale. */
+  const drawn = () => page.evaluate(async () => {
+    const [c, s] = await Promise.all([import('/js/core.js'), import('/js/sheet.js')]);
+    const data = await c.sheetData(c.app.state.pages[0].index);
+    const a = data.pins[0];
+    const b = data.pins.find((p) => Math.abs(p.x - a.x) > 50);
+    const [pa, pb] = [a, b].map((p) => s.screenOf({ ...p, kind: 'pin' }));
+    const k = (pb.x - pa.x) / (b.x - a.x);
+    const box = ([x1, y1, x2, y2], text) => ({ text, x1: pa.x + (x1 - a.x) * k, y1: pa.y + (y1 - a.y) * k, x2: pa.x + (x2 - a.x) * k, y2: pa.y + (y2 - a.y) * k });
+    return { texts: data.texts.map((t) => box(t, t[4])), symbols: data.symbols.map((t) => box(t.box, t.ref)) };
+  });
+
+  await until(() => document.querySelectorAll('#sheet .view-chip.volt').length > 3);
+  let { texts, symbols } = await drawn();
+  const noCross = (some, others, what) => {
+    for (const a of some) for (const b of others) assert(!cross(a, b), `${what}: ${a.text} covers ${b.text}`);
+  };
+  noCross(await boxes('#sheet .view-chip.volt'), texts.filter((t) => t.text !== 'VIN'), 'voltage'); // the wire of VIN is shorter than its value
+  noCross(await boxes('#sheet .volt-scale'), symbols, 'voltage scale');
+  assert(/floating/.test((await boxes('#sheet .volt-scale'))[0].text), 'The scale does not explain the dashed nets');
+
+  // The text of a label belongs to its net
+  const label = texts.find((t) => t.text === 'SENSE_F');
+  await page.mouse.move((label.x1 + label.x2) / 2, (label.y1 + label.y2) / 2);
+  await until(() => import('/js/core.js').then((c) => c.app.hover?.net === '/SENSE_F'));
+
+  // The value on the bench covers the value of the schematic. A part that is out has a word.
+  await edit((b) => { b.parts.R4 = { params: { R: 75e3 } }; });
+  await until(() => document.querySelector('#sheet .view-chip.own-value')?.textContent === '75k');
+  ({ texts, symbols } = await drawn());
+  const r4 = symbols.find((s) => s.text === 'R4');
+  const written = texts.filter((t) => t.text === '100k').sort((a, b) => Math.hypot(a.x1 - r4.x1, a.y1 - r4.y1) - Math.hypot(b.x1 - r4.x1, b.y1 - r4.y1))[0];
+  assert(cross((await boxes('#sheet .view-chip.own-value'))[0], written), 'The value 75k is not on the value of R4');
+  await edit((b) => { b.parts.R4 = { model: { type: 'open' } }; });
+  await until(() => document.querySelector('#sheet .view-chip.own-value')?.textContent === 'open');
+  assert(cross((await boxes('#sheet .view-chip.own-value'))[0], (await drawn()).symbols.find((s) => s.text === 'R4')), 'The word open is not on R4');
+
+  // A new source is visible in the first view, also beside the PCB
+  await edit((b) => { b.sources.push({ id: 'SIG1', type: 'generator', shape: 'sine', plus: '/SENSE_IN', minus: 'GND', amplitude: 0.1, frequency: 1000 }); });
+  await until(() => document.querySelectorAll('#sheet .view-chip.bench').length === 2);
+  const seen = async (what) => {
+    const [view] = await boxes('#sheet');
+    for (const chip of await boxes('#sheet .view-chip.bench')) assert(within(chip, view), `${what}: ${chip.text} is outside the view`);
+  };
+  await seen('schematic');
+  await page.$eval('#top .seg button:nth-child(3)', (b) => b.click());
+  await until(() => import('/js/core.js').then((c) => c.app.view === 'both' && Boolean(c.app.board)));
+  await new Promise((r) => setTimeout(r, 300));
+  await seen('both views');
+  await shot('views-bench');
+
+  // Values on the PCB stay off the references
+  await page.$eval('#top .seg button:nth-child(2)', (b) => b.click());
+  await new Promise((r) => setTimeout(r, 300));
+  for (const [key, least] of [['v', 6], ['p', 3]]) {
+    await page.keyboard.press(key);
+    await new Promise((r) => setTimeout(r, 150));
+    const { chips, refs } = await board((b) => b.labels());
+    assert(chips.length >= least && refs.length > 30, `mode ${key}: ${chips.length} values and ${refs.length} references`);
+    noCross(chips, refs.map((r) => ({ ...r, text: r.ref })), `PCB mode ${key}`);
+    for (const [i, chip] of chips.entries()) noCross([chip], chips.slice(i + 1), `PCB mode ${key}`);
+    await shot(`views-board-${key}`);
+  }
+};
+
 await bench('views light', scenario('light'), { width: 1440, height: 900 });
 await bench('views dark', scenario('dark'), { theme: 'dark', width: 1440, height: 900 });
+await bench('views overlays', overlays, { width: 1440, height: 900 });

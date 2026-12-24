@@ -218,7 +218,7 @@ function paintLive(id) {
   } else if (kind === 'instrument') {
     const va = voltageOf(item.plus);
     const vb = item.minus ? voltageOf(item.minus) : 0;
-    const text = va === undefined || vb === undefined ? 'no data' : va === null || vb === null ? 'undefined' : fmtVolts(va - vb, 4);
+    const text = va === undefined || vb === undefined ? 'no data' : va === null || vb === null ? 'unknown' : fmtVolts(va - vb, 4);
     nodes.push(h('span', { class: 'hint' }, text));
   }
   el.replaceChildren(...nodes);

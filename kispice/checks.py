@@ -153,9 +153,13 @@ def one_number(value: Value) -> float:
 
 def empty_row(project: Project, check: Dict[str, Any]) -> Dict[str, Any]:
     """Return the row of a check that has no result yet."""
-    analysis = benchmod.normalize({"analysis": dict(check.get("analysis") or project.bench["analysis"])})["analysis"]
-    return {"name": check.get("name") or check["expr"], "expr": check["expr"], "value": None, "min": None, "max": None, "unit": unit_of(check["expr"], analysis["type"] == "ac"),
-            "status": "error", "text": "", "assumes": [], "analysis": describe(analysis)}
+    analysis = dict(check.get("analysis") or project.bench["analysis"])
+    try:
+        name = describe(benchmod.normalize({"analysis": analysis})["analysis"])
+    except benchmod.BenchError:
+        name = str(analysis.get("type"))
+    return {"name": check.get("name") or check["expr"], "expr": check["expr"], "value": None, "min": None, "max": None, "unit": unit_of(check["expr"], analysis.get("type") == "ac"),
+            "status": "error", "text": "", "assumes": [], "analysis": name}
 
 
 def limits_text(row: Dict[str, Any]) -> str:
@@ -187,9 +191,10 @@ def judge(project: Project, result: "Result", check: Dict[str, Any]) -> Dict[str
         row["text"] = "%s, but the limit is %s" % (with_unit(v, row["unit"]), limits_text(row))
         return row
     row["assumes"] = assumptions(project, influences_of(project, check["expr"]))
-    row["status"] = "unverified" if row["assumes"] else "pass"
-    if row["assumes"]:
-        row["text"] = "in range, but it depends on %s" % reasons(row["assumes"])
+    doubts = (["it depends on %s" % reasons(row["assumes"])] if row["assumes"] else []) + result.deck.left_out
+    row["status"] = "unverified" if doubts else "pass"
+    if doubts:
+        row["text"] = "in range, but " + "; ".join(doubts)
     return row
 
 
@@ -207,7 +212,10 @@ def run_checks(sim: "Simulator", project: Project, changes: Optional[Dict[str, A
             if result is None:
                 result = sim.run(project, json.loads(key), [checks[i]["expr"] for i in members], changes)
             for i in members:
-                rows[i] = judge(project, result, checks[i])
+                try:
+                    rows[i] = judge(project, result, checks[i])
+                except (EngineError, DeckError, benchmod.BenchError) as exc:
+                    rows[i] = dict(empty_row(project, checks[i]), text=str(exc))
         except (EngineError, DeckError, benchmod.BenchError) as exc:
             for i in members:
                 rows[i] = dict(empty_row(project, checks[i]), text=str(exc))
@@ -267,9 +275,10 @@ def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> 
             continue
         lim = m.limits
         try:
+            level = _peak if result.kind == "dc" else _mean  # the points of a sweep are not a time
             if m.kind == "R" and lim.get("watts") and m.two_pin and m.p("R") > 0:
                 v = result._voltage(ref)
-                watts = _mean(Wave(v.x, [y * y for y in v.y], v.axis) if isinstance(v, Wave) else v * v) / m.p("R")
+                watts = level(Wave(v.x, [y * y for y in v.y], v.axis) if isinstance(v, Wave) else v * v) / m.p("R")
                 compare(ref, "power", watts, lim["watts"], "W", 0.7)
             elif m.kind == "C" and m.two_pin:
                 v = result._voltage(ref)
@@ -281,17 +290,27 @@ def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> 
                     if lowest < -0.5:
                         add(ref, "polarity", lowest, 0.0, "V", "bad", "%s is reversed: %s across a polarised capacitor" % (ref, with_unit(lowest, "V", 3)))
             elif m.kind in ("L", "fuse", "led") and lim.get("amps"):
-                compare(ref, "current", _peak(result._current(ref)) if m.kind != "led" else _mean(result._current(ref)), lim["amps"], "A")
+                compare(ref, "current", _peak(result._current(ref)) if m.kind != "led" else level(result._current(ref)), lim["amps"], "A")
             elif m.kind == "diode" and lim.get("volts_reverse"):
                 compare(ref, "reverse voltage", -_low(result._voltage(ref)), lim["volts_reverse"], "V")
-            elif m.kind == "mosfet" and lim.get("volts_ds"):
-                v2 = between(ref, ("D", "D1", "DRAIN"), ("S", "S1", "SOURCE"))
-                if v2 is not None:
-                    compare(ref, "drain voltage", _peak(v2), lim["volts_ds"], "V")
-            elif m.kind == "bjt" and lim.get("amps"):
-                c = first_pin(comp, "C", "C1")
-                if c is not None and c.net:
-                    compare(ref, "collector current", _peak(result._current(c.id)), lim["amps"], "A")
+            elif m.kind == "mosfet":
+                if lim.get("volts_ds"):
+                    v2 = between(ref, ("D", "D1", "DRAIN"), ("S", "S1", "SOURCE"))
+                    if v2 is not None:
+                        compare(ref, "drain voltage", _peak(v2), lim["volts_ds"], "V")
+                if lim.get("amps"):
+                    d = first_pin(comp, "D", "D1", "DRAIN")
+                    if d is not None and d.net:
+                        compare(ref, "drain current", _peak(result._current(d.id)), lim["amps"], "A")
+            elif m.kind == "bjt":
+                if lim.get("amps"):
+                    c = first_pin(comp, "C", "C1", "COLLECTOR")
+                    if c is not None and c.net:
+                        compare(ref, "collector current", _peak(result._current(c.id)), lim["amps"], "A")
+                if lim.get("volts_ce"):
+                    v2 = between(ref, ("C", "C1", "COLLECTOR"), ("E", "E1", "EMITTER"))
+                    if v2 is not None:
+                        compare(ref, "collector-emitter voltage", _peak(v2), lim["volts_ce"], "V")
             elif m.kind in ("opamp", "comparator"):
                 rows += _amplifier(result, ref, m, loose)
             elif m.kind in ("regulator", "reference"):
@@ -301,7 +320,7 @@ def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> 
     for item in project.bench["sources"]:
         name = item["id"]
         if name in result.deck.supplies and item["type"] == "psu" and item.get("limit") not in (None, "", 0):
-            limit, amps = number(item["limit"], result.values), _high(result._current(name))
+            limit, amps = number(item["limit"], result.values), _peak(result._current(name))
             if amps > 0.97 * limit:
                 add(name, "current limit", amps, limit, "A", "bad", "%s is in current limit: %s. A net is overloaded or shorted" % (name, with_unit(amps, "A", 3)))
     return sorted(rows, key=lambda r: (r["level"] != "bad", r["ref"]))
@@ -342,7 +361,7 @@ def _regulator(result: "Result", ref: str, m: Any) -> List[Dict[str, Any]]:
     if net is None:
         return out
     try:
-        watts = _mean(result._power(ref))
+        watts = (_peak if result.kind == "dc" else _mean)(result._power(ref))
         if watts > m.limits.get("watts", 1.0):
             out.append({"ref": ref, "what": "power", "value": watts, "limit": m.limits.get("watts", 1.0), "unit": "W", "level": "warn",
                         "text": "%s turns %s into heat. Check its cooling" % (ref, with_unit(watts, "W", 3))})

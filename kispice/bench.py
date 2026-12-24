@@ -108,6 +108,11 @@ def _check(raw: Dict[str, Any]) -> List[str]:
             parse(item["expr"])
         except ExprError as exc:
             problems.append("checks: %s" % exc)
+        if "analysis" in item and item["analysis"] is not None:
+            if not isinstance(item["analysis"], dict):
+                problems.append("checks: analysis must be an object")
+            elif item["analysis"].get("type", "op") not in ANALYSES:
+                problems.append("checks: analysis: the type must be one of %s" % ", ".join(ANALYSES))
     if raw.get("options", {}).get("preset", "normal") not in PRESETS:
         problems.append("options: the preset must be one of %s" % ", ".join(PRESETS))
     return problems

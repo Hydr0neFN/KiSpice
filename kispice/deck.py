@@ -53,6 +53,7 @@ class Deck:
     first: Dict[str, str] = field(default_factory=dict)
     tags: Dict[str, str] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
+    left_out: List[str] = field(default_factory=list)  # bench devices that are not in the circuit
     sweep: str = ""
 
     def text(self) -> str:
@@ -172,7 +173,8 @@ class Builder:
             plus = self.design.resolve_net(item["plus"])
             minus = self.design.resolve_net(item["minus"]) if item.get("minus") else (self.design.ground or "")
         except KeyError as exc:
-            self.deck.warnings.append("%s is not connected: %s" % (item["id"], exc.args[0]))
+            self.deck.left_out.append("%s is not in the circuit: %s" % (item["id"], exc.args[0]))
+            self.deck.warnings.append(self.deck.left_out[-1])
             return None
         if not minus:
             raise DeckError("The design has no ground net. Choose the ground net.")
@@ -224,8 +226,15 @@ class Builder:
             raise DeckError("%s needs at least two points (time, voltage)." % item["id"])
         if any(b[0] <= a[0] for a, b in zip(points, points[1:])):
             raise DeckError("%s: the time must go up from point to point." % item["id"])
-        step = max(1, len(points) // 5000)
-        return points[::step] + ([points[-1]] if (len(points) - 1) % step else [])
+        if len(points) < 10000:
+            return points
+        size = len(points) // 2500
+        keep = {0, len(points) - 1}
+        for start in range(0, len(points), size):
+            part = range(start, min(start + size, len(points)))
+            keep |= {min(part, key=lambda i: points[i][1]), max(part, key=lambda i: points[i][1])}
+        self.deck.warnings.append("%s has %d points. KiSpice uses %d of them: the peaks stay, the shape between them can differ." % (item["id"], len(points), len(keep)))
+        return [points[i] for i in sorted(keep)]
 
     def _source(self, item: Dict[str, Any], analysis: Dict[str, Any]) -> None:
         ends = self._ends(item)
@@ -255,9 +264,10 @@ class Builder:
                 if top <= 0:
                     raise DeckError("%s: the current limit must be more than 0." % name)
                 # Voltage as a function of the current. Above the limit the voltage falls, and the supply takes 1 mA at most.
-                i, steep, sink = "i(V_s_%s)" % tag, 1e3 / top, min(1e-3, top)
-                deck.lines.append("B_%s %s_e %s V=V(%s)-%s*(%s)+%s*(%s)" % (tag, tag, m, level, num(steep), smooth_positive("%s-%s" % (i, num(top)), top * 1e-4),
-                                                                          num(1e3 / sink), smooth_positive("-%s-%s" % (i, num(sink)), sink * 1e-3)))
+                s = "tanh(V(%s)/0.01)" % level
+                i, steep, sink = "(%s)*i(V_s_%s)" % (s, tag), 1e3 / top, min(1e-3, top)
+                deck.lines.append("B_%s %s_e %s V=V(%s)-(%s)*(%s*(%s)-%s*(%s))" % (tag, tag, m, level, s, num(steep), smooth_positive("%s-%s" % (i, num(top)), top * 1e-4),
+                                                                                  num(1e3 / sink), smooth_positive("-%s-%s" % (i, num(sink)), sink * 1e-3)))
                 deck.lines.append("R_%s %s_e %s %s" % (tag, tag, out, num(rout)))
             if m == "0" or p == "0":
                 deck.lines.append(".nodeset v(%s)=%s" % (p if m == "0" else m, num(volts if m == "0" else -volts)))

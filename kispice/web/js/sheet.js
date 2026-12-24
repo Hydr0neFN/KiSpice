@@ -1,8 +1,8 @@
 // Schematic view and helpers shared with board.js.
 
 import {
-  app, cssVar, currentOf, fmt, fmtVolts, h, hover, icon, menu, netLabel, netMenu, netOfPin, on,
-  openTab, partOf, pick, pinsOfNet, powerOf, probe, report, select, setPart, setSheet, sheetData,
+  app, cssVar, currentOf, fmt, fmtVolts, h, hover, icon, lostWord, menu, netColor, netLabel, netMenu, netOfPin, on,
+  openTab, ownValue, partOf, pick, pinsOfNet, powerOf, probe, reading, report, select, setPart, setSheet, sheetData,
   sheetUrl, showInKiCad, voltColor, voltRange, voltageOf,
 } from './core.js';
 
@@ -16,6 +16,16 @@ const MIN_CURRENT = 1e-6;
 const MIN_POWER = 1e-6;
 const SETTLE_MS = 80;
 const PAN_MS = 150;
+/** Height in px that "Show all" keeps free at the bottom for the voltage scale. */
+export const SCALE_ROOM = 40;
+const LOST = {
+  floating: 'Nothing sets the voltage of this net. Attach a source, or add a pull-up or a pull-down resistor.',
+  unknown: 'It depends on a floating net.',
+};
+/** Places for the chip of a supply or a load around its pin, in mm. */
+const BENCH_SPOTS = [[0, -10], [8, -10], [-8, -10], [0, -16], [10, 10], [-10, 10], [0, 10], [0, -7], [0, 16], [16, -10], [-16, -10], [0, -22], [16, 10], [-16, 10], [16, 16], [24, -10], [24, 10], [24, 16], [0, 22], [16, 22]];
+/** Parts that the bench takes out of the circuit. */
+const TAKEN_OUT = { open: 'open', short: 'short' };
 
 // ---- shared helpers (also imported by board.js) -----------------------------------------------------------------------------------
 
@@ -43,17 +53,12 @@ export function mixRgb(from, to, t) {
   return `rgb(${Math.round(a[0] + (b[0] - a[0]) * k)}, ${Math.round(a[1] + (b[1] - a[1]) * k)}, ${Math.round(a[2] + (b[2] - a[2]) * k)})`;
 }
 
-export function displayVoltage(net) {
-  if (!net) return undefined;
-  const a = voltageOf(net);
-  if (a === undefined) return undefined;
-  if (app.mode === 'dV' && app.minus) {
-    const b = voltageOf(app.minus);
-    if (b === undefined) return undefined;
-    if (a === null || b === null) return null;
-    return a - b;
-  }
-  return a;
+/** The reading of the meter for a net. The modes I and P show the voltage. */
+const voltsOn = (net) => reading({ kind: 'net', net }, app.mode === 'dV' ? 'dV' : 'V');
+export const displayVoltage = (net) => (net ? voltsOn(net).value : undefined);
+
+export function rectsOverlap(a, b, margin = 0) {
+  return !(a.x2 + margin <= b.x1 || a.x1 - margin >= b.x2 || a.y2 + margin <= b.y1 || a.y1 - margin >= b.y2);
 }
 
 export function selectedNetOf(item) {
@@ -143,24 +148,30 @@ export function partMenu(ref, x, y) {
   ]);
 }
 
+/** What the bench does with a part when the schematic says something else: "75k", "open" or "short". Otherwise ''. */
+const benchWord = (part) => TAKEN_OUT[part?.entry?.model?.type] || ownValue(part);
+
 function tipLines(item, probs) {
   const lines = [];
+  const voltsText = (net) => {
+    const { value, lost } = voltsOn(net);
+    return fmtVolts(value, 4, false, lost);
+  };
   if (item.kind === 'net') {
-    const v = displayVoltage(item.net);
     const count = pinsOfNet(item.net).length;
+    const found = probs.nets.get(item.net) || [];
     lines.push(h('div', { class: 'tip-title' }, netLabel(item.net)));
-    const found = app.mode === 'dV' && app.minus ? `ΔV: ${fmtVolts(v)}` : fmtVolts(v);
-    lines.push(h('div', null, `${found} · ${count} ${count === 1 ? 'pin' : 'pins'}`));
-    for (const p of probs.nets.get(item.net) || []) lines.push(h('div', { class: ['tip-prob', p.level] }, p.text));
+    lines.push(h('div', null, `${app.mode === 'dV' && app.minus ? 'ΔV: ' : ''}${voltsText(item.net)} · ${count} ${count === 1 ? 'pin' : 'pins'}`));
+    if (voltageOf(item.net) === null && !found.length) lines.push(h('div', { class: 'tip-sub' }, LOST[lostWord(item.net)]));
+    for (const p of found) lines.push(h('div', { class: ['tip-prob', p.level] }, p.text));
   } else if (item.kind === 'pin') {
     const part = partOf(item.ref);
     const pin = part?.pins.find((p) => p.num === String(item.num));
     const net = item.net || pin?.net || '';
-    const v = net ? displayVoltage(net) : undefined;
     const i = currentOf(`${item.ref}.${item.num}`);
     const name = pin?.name && pin.name !== '~' ? ` (${pin.name})` : '';
     lines.push(h('div', { class: 'tip-title' }, `${item.ref}.${item.num}${name}`));
-    lines.push(h('div', { class: 'tip-sub' }, net ? `${netLabel(net)}: ${fmtVolts(v)}` : 'Not connected'));
+    lines.push(h('div', { class: 'tip-sub' }, net ? `${netLabel(net)}: ${voltsText(net)}` : 'Not connected'));
     if (i !== undefined) lines.push(h('div', null, `Current: ${fmt(i, 'A')}`));
     for (const p of probs.parts.get(item.ref) || []) lines.push(h('div', { class: ['tip-prob', p.level] }, p.text));
     if (net) for (const p of probs.nets.get(net) || []) lines.push(h('div', { class: ['tip-prob', p.level] }, p.text));
@@ -169,6 +180,7 @@ function tipLines(item, probs) {
     const pwr = powerOf(item.ref);
     lines.push(h('div', { class: 'tip-title' }, part ? `${part.ref} · ${part.value}` : item.ref));
     if (part?.title) lines.push(h('div', { class: 'tip-sub' }, part.title));
+    if (benchWord(part)) lines.push(h('div', { class: 'tip-sub' }, `On the bench: ${benchWord(part)}`));
     if (pwr !== undefined) lines.push(h('div', null, `Power: ${fmt(pwr, 'W')}`));
     for (const p of probs.parts.get(item.ref) || []) lines.push(h('div', { class: ['tip-prob', p.level] }, p.text));
   }
@@ -231,11 +243,13 @@ export function createVoltScale() {
   const lowEl = h('span', null, '');
   const highEl = h('span', null, '');
   const bar = h('div', { class: 'volt-scale-bar' });
-  const loose = h('span', { class: 'volt-scale-loose', title: 'Nothing sets the voltage of these nets. Attach a source, or use a pull-up or pull-down resistor.' }, 'floating');
-  const el = h('div', { class: 'volt-scale', 'aria-label': 'Voltage colour scale' }, lowEl, bar, highEl, loose);
+  const lost = Object.keys(LOST).map((word) => h('span', { class: ['volt-scale-lost', word] }, word));
+  const colours = [lowEl, bar, highEl, ...lost];
+  const el = h('div', { class: 'volt-scale', 'aria-label': 'Voltage colour scale' }, h('span', { class: 'volt-scale-name' }, 'Operating point'), colours);
   const update = () => {
     const show = app.mode === 'V' || app.mode === 'dV';
-    el.hidden = !show;
+    el.hidden = !app.op?.ok;
+    for (const e of colours) e.hidden = !show;
     if (!show) return;
     const [rawLow, rawHigh] = voltRange();
     const ref = app.mode === 'dV' && app.minus ? voltageOf(app.minus) : 0;
@@ -251,7 +265,8 @@ export function createVoltScale() {
       stops.push(`${voltColor(v)} ${Math.round((i / count) * 100)}%`);
     }
     bar.style.background = `linear-gradient(to right, ${stops.join(', ')})`;
-    loose.hidden = !Object.values(app.op?.voltages || {}).includes(null);
+    const words = new Set(Object.keys(app.op?.voltages || {}).filter((net) => displayVoltage(net) === null).map(lostWord));
+    for (const e of lost) e.hidden = !words.has(e.textContent);
   };
   update();
   return { el, update };
@@ -336,6 +351,17 @@ export function screenOf(item) {
   return { x: rect.left + lx, y: rect.top + ly };
 }
 
+/** The box of a text of the sheet, [x1, y1, x2, y2] in mm: the nearest one to a point, up to reach mm away. null: the sheet does not show it. */
+function textBox(data, text, x, y, reach) {
+  let best = null;
+  for (const box of data.texts || []) {
+    if (box[4] !== text) continue;
+    const away = Math.hypot(Math.max(box[0] - x, 0, x - box[2]), Math.max(box[1] - y, 0, y - box[3]));
+    if (away <= reach) [best, reach] = [box, away];
+  }
+  return best;
+}
+
 function sheetHasItem(data, item) {
   return Boolean(itemMmPoint(data, item));
 }
@@ -369,15 +395,17 @@ function usedBounds(data) {
     expand(w[0], w[1]);
     expand(w[2], w[3]);
   }
-  for (const l of data.labels || []) expand(l.x, l.y);
+  for (const l of data.labels || []) {
+    const [a, b, c, d] = labelBox(data, l);
+    expand(a, b);
+    expand(c, d);
+  }
   if (!Number.isFinite(x1)) return [viewBox[0], viewBox[1], viewBox[0] + viewBox[2], viewBox[1] + viewBox[3]];
   const pad = 8;
   return [x1 - pad, y1 - pad, x2 + pad, y2 + pad];
 }
 
-function rectsOverlap(a, b, margin = 0) {
-  return !(a.x2 + margin <= b.x1 || a.x1 - margin >= b.x2 || a.y2 + margin <= b.y1 || a.y1 - margin >= b.y2);
-}
+const labelBox = (data, label) => textBox(data, label.text, label.x, label.y, 4) || [label.x - 2, label.y - 1.4, label.x + 2, label.y + 1.4];
 
 function arrowSvg(dx, dy) {
   const angle = Math.round((Math.atan2(dy, dx) * 180) / Math.PI);
@@ -472,10 +500,11 @@ export async function init(root) {
     const [x1, y1, x2, y2] = usedBounds(activeData);
     const bw = Math.max(1, x2 - x1);
     const bh = Math.max(1, y2 - y1);
-    const scale = clamp(Math.min(root.clientWidth / bw, root.clientHeight / bh), MIN_SCALE, MAX_SCALE);
+    const height = Math.max(1, root.clientHeight - SCALE_ROOM);
+    const scale = clamp(Math.min(root.clientWidth / bw, height / bh), MIN_SCALE, MAX_SCALE);
     cam.scale = scale;
     cam.tx = (root.clientWidth - bw * scale) / 2 - (x1 - viewBox[0]) * scale;
-    cam.ty = (root.clientHeight - bh * scale) / 2 - (y1 - viewBox[1]) * scale;
+    cam.ty = (height - bh * scale) / 2 - (y1 - viewBox[1]) * scale;
     cam.auto = true; // until the user moves the view, it follows the size of the window
     saveCamera();
     clearTimeout(settleTimer);
@@ -529,7 +558,7 @@ export async function init(root) {
         data: { net },
         d: wirePathD(segs),
         fill: 'none',
-        stroke: voltColor(v),
+        stroke: netColor(net, v),
         'stroke-width': strokeW,
         'stroke-opacity': 0.6,
         'stroke-linecap': 'round',
@@ -667,19 +696,38 @@ export async function init(root) {
     };
     const symRects = activeData.symbols.map((s) => toRect(normBox(s.box)));
     const textRects = (activeData.texts || []).map(toRect);
-    const placedRects = [];
-    // The first place that covers no chip and no symbol. A place on a text of the sheet is the second choice.
-    const freeSpot = (spots, w, ht, margin) => {
-      let onText = null;
-      for (const [x, y] of spots) {
-        const [sx, sy] = mmToLocal(x, y);
-        const rect = { x1: sx - w / 2, y1: sy - ht / 2, x2: sx + w / 2, y2: sy + ht / 2 };
-        if (placedRects.some((r) => rectsOverlap(rect, r, 2)) || symRects.some((r) => rectsOverlap(rect, r, margin))) continue;
-        if (!textRects.some((r) => rectsOverlap(rect, r))) return { x, y, rect };
-        onText ||= { x, y, rect };
-      }
-      return onText;
+    const wireRects = activeData.wires.map((w) => ({ net: w[4], ...toRect(normBox(w)) }));
+    // While the view shows the whole sheet, the chips stay inside it and off its buttons.
+    const placedRects = !cam.auto ? [] : [voltScale.el, controls].filter((el) => el.offsetWidth)
+      .map((el) => ({ x1: el.offsetLeft, y1: el.offsetTop, x2: el.offsetLeft + el.offsetWidth, y2: el.offsetTop + el.offsetHeight }));
+    const inside = (r) => !cam.auto || (r.x1 >= 2 && r.y1 >= 2 && r.x2 <= root.clientWidth - 2 && r.y2 <= root.clientHeight - 2);
+    const spotAt = ([x, y], w, ht) => {
+      const [sx, sy] = mmToLocal(x, y);
+      return { x, y, rect: { x1: sx - w / 2, y1: sy - ht / 2, x2: sx + w / 2, y2: sy + ht / 2 } };
     };
+    const offTexts = (r) => !textRects.some((t) => rectsOverlap(r, t));
+    /** The first place that covers no chip and no symbol, and that suits. */
+    const freeSpot = (spots, w, ht, margin, suits = () => true) => spots.map((at) => spotAt(at, w, ht)).find(({ rect }) =>
+      inside(rect) && !placedRects.some((r) => rectsOverlap(rect, r, 2)) && !symRects.some((r) => rectsOverlap(rect, r, margin)) && suits(rect));
+    const put = (el, spot) => {
+      placedRects.push(spot.rect);
+      addChip(el, spot.x, spot.y);
+    };
+    const widthOf = (text) => text.length * 6.2 + 12;
+
+    // What the bench does with a part when the schematic says something else: on the value of the part, or on the part that is out.
+    if (cam.scale >= 1.2) {
+      for (const s of activeData.symbols) {
+        const part = s.power ? null : partOf(s.ref);
+        const word = benchWord(part);
+        if (!word) continue;
+        const [x1, y1, x2, y2] = normBox(s.box);
+        const centre = [(x1 + x2) / 2, (y1 + y2) / 2];
+        const value = word === ownValue(part) ? textBox(activeData, s.value, ...centre, 25) : null;
+        const at = value ? [(value[0] + value[2]) / 2, (value[1] + value[3]) / 2] : centre;
+        put(h('div', { class: 'view-chip own-value' }, word), spotAt(at, widthOf(word), 17));
+      }
+    }
 
     // Voltage / dV chips
     if ((app.mode === 'V' || app.mode === 'dV') && cam.scale >= CHIP_MIN_SCALE) {
@@ -693,12 +741,14 @@ export async function init(root) {
         const v = displayVoltage(net);
         if (v === undefined || v === null) continue; // the dashed line says that a net is floating
         const text = fmtVolts(v, 3);
-        const spots = segs.slice(0, 12).flatMap(([x1, y1, x2, y2]) => [0.5, 0.35, 0.65, 0.2, 0.8].map((t) => [x1 + (x2 - x1) * t, y1 + (y2 - y1) * t]));
-        const spot = freeSpot(spots, text.length * 6.2 + 12, 17, 1);
-        if (spot) {
-          placedRects.push(spot.rect);
-          addChip(h('div', { class: 'view-chip volt', style: { '--chip-color': voltColor(v) } }, text), spot.x, spot.y);
-        }
+        const w = widthOf(text);
+        const along = segs.slice(0, 12).flatMap(([x1, y1, x2, y2]) => [0.5, 0.35, 0.65, 0.2, 0.8].map((t) => [x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, Math.abs(x2 - x1) >= Math.abs(y2 - y1)]));
+        const beside = along.flatMap(([x, y, level]) => [1, -1].map((side) => (level ? [x, y + (side * 12) / cam.scale] : [x + (side * (w / 2 + 4)) / cam.scale, y])));
+        // On the wire. When a text is there: beside the wire, but not on another net. The last choice is the text.
+        const spot = freeSpot(along, w, 17, 1, offTexts)
+          || freeSpot(beside, w, 17, 1, (r) => offTexts(r) && !wireRects.some((o) => o.net !== net && rectsOverlap(r, o, 2)))
+          || freeSpot(along, w, 17, 1);
+        if (spot) put(h('div', { class: 'view-chip volt', style: { '--chip-color': voltColor(v) } }, text), spot);
       }
     }
 
@@ -743,10 +793,11 @@ export async function init(root) {
         // Positive current goes into the symbol; negative leaves it.
         const adx = i >= 0 ? dx : -dx;
         const ady = i >= 0 ? dy : -dy;
-        const offMm = 18 / cam.scale;
-        const cx = pin.x - dx * offMm;
-        const cy = pin.y - dy * offMm;
-        addChip(h('div', { class: 'view-chip current' }, arrowSvg(adx, ady), fmt(Math.abs(i), 'A', 3)), cx, cy);
+        const text = fmt(Math.abs(i), 'A', 3);
+        const w = widthOf(text) + 14;
+        const spots = [18, 26, 36, 48].map((px) => [pin.x - (dx * px) / cam.scale, pin.y - (dy * px) / cam.scale]);
+        const spot = freeSpot(spots, w, 17, 0, offTexts) || freeSpot(spots, w, 17, 0) || spotAt(spots[0], w, 17);
+        put(h('div', { class: 'view-chip current' }, arrowSvg(adx, ady), text), spot);
       }
     }
 
@@ -759,7 +810,12 @@ export async function init(root) {
         if (s.power || !powers.has(s.ref) || shown.has(s.ref)) continue;
         shown.add(s.ref);
         const [x1, y1, x2, y2] = normBox(s.box);
-        addChip(h('div', { class: 'view-chip power' }, fmt(powers.get(s.ref), 'W', 3)), (x1 + x2) / 2, (y1 + y2) / 2);
+        const [cx, cy] = [(x1 + x2) / 2, (y1 + y2) / 2];
+        const text = fmt(powers.get(s.ref), 'W', 3);
+        const w = widthOf(text);
+        const [aside, above] = [(w / 2 + 3) / cam.scale, 11 / cam.scale];
+        const spots = [[x1 - aside, cy], [x2 + aside, cy], [cx, y2 + above], [cx, y1 - above]];
+        put(h('div', { class: 'view-chip power' }, text), freeSpot(spots, w, 17, 1, offTexts) || spotAt([cx, cy], w, 17));
       }
     }
 
@@ -775,10 +831,11 @@ export async function init(root) {
         const n = pinUsed.get(entry.plus) || 0;
         pinUsed.set(entry.plus, n + 1);
         const info = benchChipInfo(entry);
-        const offsets = [[0, -10], [8, -10], [-8, -10], [0, -16], [10, 10], [-10, 10], [0, 10], [0, -7], [0, 16], [16, -10], [-16, -10], [0, -22], [16, 10], [-16, 10]];
-        const spot = freeSpot(offsets.map(([ox, oy]) => [pin.x + ox + n * 14, pin.y + oy]), (entry.id.length + info.value.length) * 6.2 + 28, 18, 2);
-        const [cx, cy] = spot ? [spot.x, spot.y] : [pin.x + n * 16, pin.y - 10 - n * 6];
-        if (spot) placedRects.push(spot.rect);
+        const far = Math.max(1, 2.4 / cam.scale); // mm, and at least 24 px for a step of 10
+        const spots = BENCH_SPOTS.map(([ox, oy]) => [pin.x + (ox + n * 14) * far, pin.y + oy * far]);
+        const w = widthOf(entry.id + info.value) + 18;
+        const spot = freeSpot(spots, w, 18, 2, offTexts) || freeSpot(spots, w, 18, 2) || spots.map((at) => spotAt(at, w, 18)).find(({ rect }) => inside(rect)) || spotAt(spots[0], w, 18);
+        const { x: cx, y: cy } = spot;
         const dash = `${Math.max(0.6, 2 / cam.scale)} ${Math.max(0.5, 1.5 / cam.scale)}`;
         gBenchLines.append(h('svg:line', { x1: pin.x, y1: pin.y, x2: cx, y2: cy, stroke: ink2, 'stroke-width': Math.max(0.2, 1 / cam.scale), 'stroke-dasharray': dash }));
         const btn = h('button', {
@@ -790,7 +847,7 @@ export async function init(root) {
             openTab('power', { id: entry.id });
           },
         }, icon(info.icon), h('b', null, entry.id), info.value);
-        addChip(btn, cx, cy);
+        put(btn, spot);
       }
     }
   };
@@ -920,9 +977,8 @@ export async function init(root) {
     // 3. Label text
     for (const l of activeData.labels) {
       if (!l.net) continue;
-      const w = Math.max(4, String(l.text || '').length * 1.4);
-      const ht = 2.8;
-      if (mx >= l.x - w / 2 && mx <= l.x + w / 2 && my >= l.y - ht / 2 && my <= l.y + ht / 2) return { kind: 'net', net: l.net };
+      const [x1, y1, x2, y2] = labelBox(activeData, l);
+      if (mx >= x1 && mx <= x2 && my >= y1 && my <= y2) return { kind: 'net', net: l.net };
     }
 
     // 4. Symbol boxes (smallest box wins)
@@ -1127,6 +1183,7 @@ export async function init(root) {
     if (!root.hidden) fit();
   });
   on('view', () => {
+    tip.hide();
     if (!root.hidden && activeData && !cameras.has(activeIndex)) fit();
   });
 
