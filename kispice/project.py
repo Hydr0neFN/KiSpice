@@ -17,6 +17,7 @@ from .deck import Builder, Deck
 from .design import Component, Design, load_xml
 from .model import Model
 from .models import Context, choose
+from .safety import read_text
 from .schematic import Schematic, find_root
 from .spicefile import KicadNetlist, read_netlist, spice_net_name
 
@@ -94,17 +95,20 @@ class Project:
 
     def _check_library(self) -> None:
         """Read the model files of the schematic. Parts without a model text fall back to the models of KiSpice."""
-        self.library, missing = schematic_models(self.netlist, self.netlist.parts)
-        for ref, names in missing.items():
+        self.library, missing = schematic_models(self.netlist, self.folder)
+        for ref, text in missing.items():
             del self.netlist.parts[ref]
-            self.notes.append("%s: the schematic uses the model %s, and its text was not found." % (ref, ", ".join(names)))
+            self.notes.append("%s: %s" % (ref, text))
+        out = self.netlist.dropped
+        if out:
+            self.notes.append("KiSpice does not use this text of the schematic: %s%s." % ("; ".join(out[:6]), "" if len(out) < 7 else "; and %d more lines" % (len(out) - 6)))
 
     def _has_directives(self) -> bool:
         for f in self.schematic.files:
             try:
-                if re.search(r'\(text\s+"\s*[.*]', Path(f).read_text(encoding="utf-8", errors="replace")):
+                if re.search(r'\(text\s+"\s*[.*]', read_text(f, errors="replace")):
                     return True
-            except OSError:
+            except (OSError, ValueError):
                 continue
         return False
 
@@ -135,8 +139,8 @@ class Project:
     def _workbook(self) -> Tuple[List[str], List[str]]:
         """Return the analysis lines and the traces in the first tab of the KiCad simulator (the .wbk file of the project)."""
         try:
-            name = json.loads(self.root.with_suffix(".kicad_pro").read_text(encoding="utf-8"))["schematic"]["ngspice"]["workbook_filename"]
-            tab = json.loads((self.folder / name).read_text(encoding="utf-8"))["tabs"][0]
+            name = json.loads(read_text(self.root.with_suffix(".kicad_pro")))["schematic"]["ngspice"]["workbook_filename"]
+            tab = json.loads(read_text(self.folder / name))["tabs"][0]
             lines, signals = [str(c) for c in tab["commands"]], [str(t["signal"]) for t in tab.get("traces", [])]
         except (OSError, ValueError, KeyError, IndexError, TypeError):
             return [], []

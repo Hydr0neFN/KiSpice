@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
-from . import kicad
+from . import kicad, safety
 
 
 class EngineError(RuntimeError):
@@ -147,13 +147,16 @@ class Worker:
         flags = {"creationflags": 0x08000000} if os.name == "nt" else {}
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
         env.pop("PYTHONHOME", None)
+        empty = kicad.cache_dir() / "empty"  # ngspice runs a .spiceinit, spice.rc or spinit of its folder, and models look there for files
+        empty.mkdir(exist_ok=True)
         with self._lock:
             if self._closed:
                 raise EngineError("KiSpice is closing")
             self._queue = queue.Queue()
             self._errors = []
             proc = subprocess.Popen(
-                [python, "-I", str(Path(__file__).with_name("ngworker.py"))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, **flags)
+                [python, "-I", str(Path(__file__).resolve().with_name("ngworker.py"))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=env, cwd=str(empty), **flags)
             self._proc = proc
             q, errors = self._queue, self._errors
         threading.Thread(target=_pump, args=(proc.stdout, q), daemon=True).start()
@@ -218,18 +221,22 @@ class Worker:
             return message
 
     def run(self, deck: Sequence[str], commands: Sequence[str], folder: Optional[Path] = None, timeout: float = 60.0,
-            progress: Optional[Callable[[str], None]] = None, cancel: Optional[threading.Event] = None, cwd: Optional[Path] = None) -> Run:
-        """Load the deck, run the commands and return the result. cwd is the folder for files that the circuit reads."""
+            progress: Optional[Callable[[str], None]] = None, cancel: Optional[threading.Event] = None) -> Run:
+        """Load the deck, run the commands and return the result. No other way leads to ngspice, so the deck is tested here."""
+        try:
+            request = {"do": "run", "deck": safety.check_deck(deck), "commands": safety.check_commands(commands)}
+        except safety.Refused as exc:
+            raise EngineError(str(exc)) from exc
         proc = self._proc
         if proc is None or proc.poll() is not None or self.runs >= 200:
             self.stop()
             self._start()
         temporary = folder is None
-        where = Path(tempfile.mkdtemp(prefix="kispice-")) if folder is None else Path(folder)
+        where = Path(tempfile.mkdtemp(prefix="kispice-")) if folder is None else Path(folder).resolve()
         where.mkdir(parents=True, exist_ok=True)
         self.runs += 1
         try:
-            answer = self._ask({"do": "run", "deck": list(deck), "commands": list(commands), "path": str(where / "data.bin"), "folder": str(cwd) if cwd else None}, timeout, progress, cancel)
+            answer = self._ask(dict(request, path=str(where / "data.bin")), timeout, progress, cancel)
         except EngineError:
             if temporary:
                 shutil.rmtree(str(where), ignore_errors=True)

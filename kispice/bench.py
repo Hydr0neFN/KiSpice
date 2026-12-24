@@ -17,6 +17,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from .design import Design, is_ground_name
 from .expr import ExprError, number, parse, variables
 from .model import Model
+from .safety import read_text
 from .values import net_voltage
 
 SCHEMA = 1
@@ -172,7 +173,7 @@ def normalize(raw: Any) -> Dict[str, Any]:
 def load(path: Path) -> Dict[str, Any]:
     """Read a bench file."""
     try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        raw = json.loads(read_text(path))
     except json.JSONDecodeError as exc:
         raise BenchError("%s is not correct JSON: %s" % (Path(path).name, exc)) from exc
     return normalize(raw)

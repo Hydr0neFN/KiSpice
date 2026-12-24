@@ -61,7 +61,7 @@ def _stub(comp: Component, amps: float) -> Model:
 
 def _user_text(comp: Component, text: str) -> Model:
     """SPICE lines of the user. {1} or {VCC} stands for a pin, other names in braces are internal nodes."""
-    from .translate_guard import safe_lines
+    from .safety import safe_lines
 
     m = Model(comp.ref, "spice", "user", "SPICE lines of the bench")
     lines, dropped = safe_lines(text)

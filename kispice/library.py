@@ -7,10 +7,11 @@ from __future__ import annotations
 import json
 import os
 import re
-import stat
 import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
+
+from .safety import check_file
 
 _CHARS = {
     0xB5: "u", 0x3BC: "u", 0x3A9: "Ohm", 0x2126: "Ohm", 0xB0: "deg",
@@ -126,6 +127,7 @@ def decode(data: bytes) -> Tuple[str, str]:
 
 def read_text(path) -> Tuple[str, str]:
     """Return (text, encoding) of a file."""
+    check_file(path)
     return decode(Path(path).read_bytes())
 
 
@@ -311,9 +313,10 @@ def _close(lib: LibFile, stack: List[Definition], line: str) -> None:
 
 
 def include_target(line: str) -> str:
-    """File name of a .lib or .include line."""
+    """File name of a .lib or .include line. A name in quotes can have the name of a section after it."""
     parts = line.split(None, 1)
-    return parts[1].strip().strip("\"'").strip() if len(parts) > 1 else ""
+    quoted = re.match(r"([\"'])(.*?)\1", parts[1]) if len(parts) > 1 else None
+    return quoted.group(2).strip() if quoted else parts[1].strip().strip("\"'").strip() if len(parts) > 1 else ""
 
 
 _loaded: Dict[Tuple[str, int, int], LibFile] = {}
@@ -331,21 +334,14 @@ def _status(data: bytes) -> str:
     return "text"
 
 
-_MAX_FILE = 64 * 1024 * 1024
-
-
 def load(path) -> LibFile:
     """Read one file. The result is cached by path, time and size."""
     path = str(path)
     target = Path(path)
     try:
-        info = os.stat(path)
+        info = check_file(path)
     except OSError:
         return LibFile(path, "missing")
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError("%s is not a file." % target.name)
-    if info.st_size > _MAX_FILE:
-        raise ValueError("%s is larger than 64 MB." % target.name)
     key = (path, info.st_mtime_ns, info.st_size)
     if key in _loaded:
         return _loaded[key]
@@ -554,12 +550,10 @@ class LtIndex:
     def _peek(path: str) -> LibFile:
         """Classify by the first bytes, then parse only text."""
         try:
-            info = os.stat(path)
-            if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_FILE:
-                return LibFile(path, "missing")
+            check_file(path)
             with open(path, "rb") as handle:
                 status = _status(handle.read(200))
-        except OSError:
+        except (OSError, ValueError):
             return LibFile(path, "missing")
         return load(path) if status == "text" else LibFile(path, status)
 

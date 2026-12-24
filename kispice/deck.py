@@ -12,6 +12,7 @@ from . import bench as benchmod
 from .design import Component, Design
 from .expr import ExprError, number
 from .model import Block, Model, Writer, num, smooth_positive
+from .safety import check_deck, check_file, full_paths
 from .spicefile import KicadNetlist, spice_net_name
 from .values import net_voltage, with_unit
 
@@ -57,8 +58,8 @@ class Deck:
     sweep: str = ""
 
     def text(self) -> str:
-        """Return a deck that ngspice can run alone."""
-        body = ["* " + self.title] + self.lines
+        """Return a deck that ngspice can run alone. It holds only lines that KiSpice gives to ngspice, so a user can run it without risk."""
+        body = ["* " + " ".join(self.title.split())] + check_deck(self.to_worker())[1:-1]
         return "\n".join(body + ["." + c for c in self.commands if c.split()[0] in ("op", "tran", "ac", "dc")] + [".end", ""])
 
     def to_worker(self) -> List[str]:
@@ -117,7 +118,7 @@ class Builder:
     def _use(self, block: Block) -> str:
         """Add model text once, under a name that no other model has. Return the name."""
         if block.key not in self.blocks:
-            name = "k%d_%s" % (len(self.blocks) + 1, re.sub(r"\W+", "_", block.name.lower()))
+            name = "k%d_%s" % (len(self.blocks) + 1, re.sub(r"[^a-z0-9]+", "_", block.name.lower()))
             pattern = re.compile(r"(\.(?:subckt|model)\s+)%s(?=\s|\(|$)" % re.escape(block.name), re.I)
             self.deck.lines += [pattern.sub(lambda m: m.group(1) + name, ln) if ln[:1] == "." else ln for ln in block.lines]
             self.blocks[block.key] = name
@@ -211,11 +212,8 @@ class Builder:
         if item["shape"] == "csv":
             path = Path(item.get("file") or "")
             path = path if path.is_absolute() else (self.folder or Path(".")) / path
-            if not path.is_file():
-                raise DeckError("%s is not a file." % path.name)
             try:
-                if path.stat().st_size > 64 * 1024 * 1024:
-                    raise DeckError("%s is larger than 64 MB." % path.name)
+                check_file(path)
                 with open(str(path), newline="", encoding="utf-8-sig") as f:
                     for row in csv.reader(f):
                         try:
@@ -224,6 +222,8 @@ class Builder:
                             continue
             except OSError as exc:
                 raise DeckError("%s: the file %s cannot be read: %s" % (item["id"], path.name, exc.strerror)) from exc
+            except ValueError as exc:
+                raise DeckError("%s: %s" % (item["id"], exc)) from exc
         else:
             points = [(self.number(p[0], item["id"]), self.number(p[1], item["id"])) for p in item["points"]]
         if len(points) < 2:
@@ -336,8 +336,8 @@ class Builder:
                         words[i] = "L_%s" % tag
             self.deck.lines.append(" ".join(words))
         for line in n.other:
-            words = line.split()
-            self.deck.lines.append(" ".join([words[0]] + [names.get(w.lower(), w) for w in nodes(" ".join(words[1:])).split(" ")]))
+            name, _, rest = " ".join(line.split()).partition(" ")
+            self.deck.lines.append("%s %s" % (name, re.sub(r"[^\s\[\]]+", lambda m: names.get(m.group().lower(), m.group()), nodes(rest))))
 
     def _held(self) -> Set[str]:
         """Return the nodes on an ideal voltage source of the schematic. ngspice stops at a jump of such a source when a capacitor is on it."""
@@ -445,6 +445,8 @@ class Builder:
             keep = ["v(%s)" % n for n in nodes] + ["i(%s)" % v[:-7] for v in sorted({c[0] for c in deck.currents.values()} | {s[0] for s in deck.supplies.values()})]
             for i in range(0, len(keep), 40):
                 deck.lines.append(".save " + " ".join(keep[i:i + 40]))
+        if self.folder is not None:
+            deck.lines = [full_paths(line, self.folder) for line in deck.lines]
         return deck
 
 

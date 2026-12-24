@@ -8,7 +8,11 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from .design import Component, Design
-from .translate_guard import join_lines
+from .library import include_target
+from .safety import fault, join_lines, split_options
+
+# Statements that hold other lines, and their last lines.
+_BLOCKS = {".control": ".endc", ".if": ".endif", ".subckt": ".ends"}
 
 
 @dataclass
@@ -24,14 +28,14 @@ class KicadPart:
 @dataclass
 class KicadNetlist:
     parts: Dict[str, KicadPart] = field(default_factory=dict)
-    models: List[str] = field(default_factory=list)
+    models: List[str] = field(default_factory=list)  # .model lines, and .subckt blocks from a text of the schematic
     includes: List[str] = field(default_factory=list)
     params: List[str] = field(default_factory=list)
     options: List[str] = field(default_factory=list)
     couplings: List[str] = field(default_factory=list)
     analyses: List[str] = field(default_factory=list)
     other: List[str] = field(default_factory=list)
-    dropped: List[str] = field(default_factory=list)
+    dropped: List[str] = field(default_factory=list)  # what KiSpice leaves out, for the user
 
 
 def spice_net_name(net: str) -> str:
@@ -66,40 +70,43 @@ def read_netlist(path: Path, design: Design) -> KicadNetlist:
     out = KicadNetlist()
     explicit = {c.ref.lower(): c for c in design.components.values() if c.explicit_model()}
     refs = {c.ref.lower() for c in design.components.values()}
-    control = False
+    blocks: List[str] = []
     for line in join_lines(path.read_text(encoding="utf-8", errors="replace")):
-        low = line.lower()
-        if low.startswith(".control"):
-            control = True
-        if control:
-            if low.startswith(".endc"):
-                control = False
-            else:
-                out.dropped.append(line)
+        word = line.split(None, 1)[0].lower()
+        if word in _BLOCKS and blocks[-1:] != [".control"]:
+            blocks.append(word)
+            if blocks == [word] and word != ".subckt":
+                out.dropped.append("%s to %s" % (line, _BLOCKS[word]))
+        if blocks:
+            if blocks[0] == ".subckt":
+                out.models.append(line)
+            if word == _BLOCKS[blocks[-1]]:
+                blocks.pop()
             continue
-        if low.startswith("."):
-            word = low.split()[0]
+        if word[0] == ".":
             if word == ".model":
                 out.models.append(line)
-            elif word in (".include", ".inc", ".lib"):
-                out.includes.append(line.split(None, 1)[1].strip().strip('"'))
+            elif word in (".include", ".incl", ".inc", ".lib"):
+                out.includes.append(include_target(line))
             elif word in (".param", ".params", ".func"):
                 out.params.append(line)
-            elif word in (".option", ".options", ".ic", ".nodeset", ".temp", ".global"):
+            elif word in (".option", ".options"):
+                good, bad = split_options(line)
+                out.options += [".options " + " ".join(good)] if good else []
+                out.dropped += [".options " + " ".join(bad)] if bad else []
+            elif word in (".ic", ".nodeset", ".temp", ".global"):
                 out.options.append(line)
             elif word in (".tran", ".ac", ".dc", ".op", ".noise"):
                 out.analyses.append(line)
             elif word not in (".title", ".end", ".save", ".probe", ".backanno"):
-                out.other.append(line)
+                out.dropped.append(line)
             continue
         tokens = line.split()
         name = tokens[0].lower()
         comp: Optional[Component] = explicit.get(name) or explicit.get(name[1:])
         if comp is None:
-            if name[0] == "k" and name not in refs:
-                out.couplings.append(line)
-            elif name not in refs and name[1:] not in refs:
-                out.other.append(line)
+            if name not in refs and (name[0] == "k" or name[1:] not in refs):
+                (out.dropped if fault(line) else out.couplings if name[0] == "k" else out.other).append(line)
             continue
         nets = {spice_net_name(p.net).lower() for p in comp.pins.values() if p.net}
         count = 0

@@ -1,0 +1,179 @@
+"""Keep the project of a stranger from starting a program through ngspice.
+
+ngspice runs commands that stand in a circuit (.control, "*#", a title "*ng_script"), reads other files (.include), and has models that start a program
+or load a library. So a line gets in only when KiSpice knows its form. ngspice gets the joined lines that were tested, without a comment.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+from pathlib import Path
+from typing import Iterable, List, Sequence, Tuple, Union
+
+MAX_FILE = 64 * 1024 * 1024
+TITLE = "* KiSpice"
+
+# What a model file may hold, and what a deck holds besides.
+MODEL_WORDS = frozenset(".subckt .ends .model .param .params .func .ic .nodeset .global .if .elseif .else .endif".split())
+DECK_WORDS = MODEL_WORDS | {".option", ".options", ".temp", ".save"}
+COMMANDS = ("op", "tran", "ac", "dc", "alter", "optran")
+
+# Options that change the numbers of a simulation. ngspice takes any other name as a variable of its command language.
+OPTIONS = frozenset("""
+    absdv abstol autopartial badmos3 bypass chgtol convabsstep convlimit convstep copynodesets cshunt defad defas defl defm defw epsmin gmin gminfactor
+    gminsteps gshunt indverbosity interp itl1 itl2 itl3 itl4 itl5 itl6 keepopinfo klu klu_memgrow_factor maxevtiter maxopalter maxord method minbreak
+    nodedamping noopac noopalter noopiter oldlimit pivrel pivtol ramptime reldv reltol rshunt savecurrents scale seed sparse srcsteps temp tnom trtol
+    trytocompact vntol xmu""".split())
+
+# The devices of ngspice, the types of PSpice that ngspice converts, and the code models that use no file.
+MODEL_TYPES = frozenset("""
+    r res c cap l ind d npn pnp lpnp njf pjf nmf pmf nhfet phfet nmos pmos nsoi psoi vdmos vdmosn vdmosp sw csw vswitch iswitch urc ltra txl cpl
+    ugate utgate ueff ugff udly uio
+    climit d_dt delay divide gain hyst ilimit int limit mult multi_input_pwl oneshot pwl pwlts s_xfer sine slew spice2poly square summer triangle
+    adc_bridge bidi_bridge dac_bridge d_and d_buffer d_dff d_dlatch d_fdiv d_genlut d_inverter d_jkff d_lut d_nand d_nor d_open_c d_open_e d_or d_osc
+    d_pulldown d_pullup d_pwm d_ram d_srff d_srlatch d_tff d_to_real d_tristate d_xnor d_xor real_delay real_gain real_to_v
+    aswitch capacitoric cmeter core inductoric lcouple lmeter memristor potentiometer pswitch seegen sidiode zener cpline cpmlin mlin msopen tline
+    """.split())
+# These code models read a file. full_paths() gives its full name, and check_file() must permit it.
+FILE_TYPES = frozenset("filesource xfer d_source d_state table2d table3d".split())
+
+# ngspice splits a name at = ( ) and a comma, and some systems see a blank in a character that is not ASCII. Such a name could hide a model type.
+_NAME = r"[!#-&*+\-./0-:<>-_a-z|~]+"
+_PART = re.compile(r"[a-z](?:%s)?(?=[ \t]|$)" % _NAME, re.A | re.I)
+_MODEL = re.compile(r"\.model[ \t]+%s[ \t]+(?:ako:[ \t]*%s[ \t]+)?([a-z]\w*)(?=[ \t(]|$)" % (_NAME, _NAME), re.A | re.I)
+_FILE = re.compile(r'(file[ \t]*=[ \t]*")([^"{}]+)"', re.I)
+_OPTION = re.compile(r"(\w+)(?:=[\w.+\-*/{}]*)?", re.A)
+_COMMAND = re.compile(r"(?:%s)(?: [\w .+\-=]*)?" % "|".join(COMMANDS), re.A)
+
+
+class Refused(ValueError):
+    """The circuit holds something that KiSpice does not give to ngspice."""
+
+
+def join_lines(text: str) -> List[str]:
+    """Return logical lines: continuation lines are joined and comments are removed."""
+    out: List[str] = []
+    for raw in re.split(r"\r\n|\r|\n", text):
+        line = raw.split(";", 1)[0].strip()
+        if not line or line[0] == "*":
+            continue
+        if line[0] == "+" and out:
+            out[-1] += " " + line[1:].strip()
+        else:
+            out.append(line)
+    return out
+
+
+def safe_lines(text: str) -> Tuple[List[str], List[str]]:
+    """Return the lines of a model text that define a circuit, and the lines that were removed."""
+    keep: List[str] = []
+    dropped: List[str] = []
+    control = False
+    for line in join_lines(text):
+        word = line.split(None, 1)[0].lower()
+        control = control or word.startswith(".control")
+        if control or not (word in MODEL_WORDS or re.match(r"[a-z]", word)):
+            dropped.append(line[:80])
+        else:
+            keep.append(line)
+        control = control and not word.startswith(".endc")
+    return keep, dropped
+
+
+def split_options(line: str) -> Tuple[List[str], List[str]]:
+    """Return the options of a line that a deck may hold, and the others."""
+    words = re.sub(r"[ \t]*=[ \t]*", "=", line).split()[1:]
+    good = [w for w in words if _OPTION.fullmatch(w) and w.split("=")[0].lower() in OPTIONS]
+    return good, [w for w in words if w not in good]
+
+
+def fault(line: str) -> str:
+    """Return why ngspice must not get this line, or "" for a good line."""
+    if line[-1] == "\\":
+        return "a backslash at its end hides the start of the next line"
+    if line[0] != ".":
+        return "" if _PART.match(line) else "it does not start with the name of a part"
+    word = re.split(r"[ \t]", line, maxsplit=1)[0].lower()
+    if word not in DECK_WORDS:
+        return "KiSpice does not know the statement %s" % word
+    if word in (".option", ".options"):
+        bad = split_options(line)[1]
+        return "KiSpice does not know the option %s" % bad[0] if bad else ""
+    if word == ".model":
+        found = _MODEL.match(line)
+        kind = found.group(1).lower() if found else ""
+        if found and kind in FILE_TYPES:
+            return _file_fault(line[found.end():])
+        if kind in ("d_process", "d_cosim"):
+            return "a model of the type %s can start a program" % kind
+        if kind not in MODEL_TYPES:
+            return "KiSpice does not know this type of model"
+    return ""
+
+
+def _file_fault(text: str) -> str:
+    if "file" in _FILE.sub("", text).lower():
+        return "KiSpice cannot read the name of its file"
+    for _, name in _FILE.findall(text):
+        if not os.path.isabs(name):
+            return "the name of its file %s is not a full path" % name
+        try:
+            check_file(name)
+        except OSError:
+            return "its file %s cannot be read" % name
+        except ValueError as exc:
+            return str(exc).rstrip(".")
+    return ""
+
+
+def full_paths(line: str, folder: Path) -> str:
+    """Give the file of a code model its full name: ngspice runs in a folder of its own."""
+    found = _MODEL.match(line)
+    if not found or found.group(1).lower() not in FILE_TYPES:
+        return line
+    return _FILE.sub(lambda m: '%s%s"' % (m.group(1), (folder / m.group(2)).as_posix()), line)
+
+
+def first_fault(lines: Iterable[str]) -> str:
+    """Return the first reason why ngspice must not get these lines, or ""."""
+    return next(filter(None, map(fault, lines)), "")
+
+
+def check_deck(deck: Sequence[str]) -> List[str]:
+    """Return the deck that ngspice may get, or raise Refused. The first line is the title. It can hold any text, so a fixed title replaces it."""
+    lines = join_lines("\n".join(deck[1:]))
+    if lines and lines[-1].lower() == ".end":
+        lines.pop()
+    for i, line in enumerate(lines):
+        problem = fault(line)
+        if problem:
+            raise Refused("KiSpice does not run this circuit, because of the line %r: %s." % (line[:100], problem))
+        # Without a blank before "(", an old ngspice takes the type for a function that .func can change.
+        lines[i] = _MODEL.sub(r"\g<0> ", line, count=1)
+    return [TITLE] + lines + [".end"]
+
+
+def check_commands(commands: Sequence[str]) -> List[str]:
+    """Return the commands, or raise Refused."""
+    for text in commands:
+        if not _COMMAND.fullmatch(text):
+            raise Refused("KiSpice does not run the command %r." % text[:100])
+    return list(commands)
+
+
+def check_file(path: Union[str, Path]) -> os.stat_result:
+    """Return the size and the time of a normal file of 64 MB or less. The project can name a pipe or a device, and reading that has no end."""
+    info = os.stat(str(path))
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("%s is not a file." % Path(path).name)
+    if info.st_size > MAX_FILE:
+        raise ValueError("%s is larger than 64 MB." % Path(path).name)
+    return info
+
+
+def read_text(path: Union[str, Path], errors: str = "strict") -> str:
+    """Return the text of a UTF-8 file that check_file permits."""
+    check_file(path)
+    return Path(path).read_text(encoding="utf-8", errors=errors)

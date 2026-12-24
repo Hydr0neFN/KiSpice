@@ -13,8 +13,8 @@ from .design import Component
 from .kicad import cache_dir
 from .model import Block, Model, Param, Writer, norm, num, open_model
 from .spicefile import KicadNetlist, KicadPart
+from .safety import first_fault, full_paths, safe_lines
 from .translate import translate
-from .translate_guard import safe_lines
 from .values import parse_number
 
 _LETTER = {"d": "D", "npn": "Q", "pnp": "Q", "lpnp": "Q", "nmos": "M", "pmos": "M", "vdmos": "M", "njf": "J", "pjf": "J", "sw": "S", "csw": "W"}
@@ -131,9 +131,10 @@ def read_model(path: Path, name: str, folders: Sequence[Path] = ()) -> Found:
         raise LookupError("The file %s has no model %r." % (path.name, name))
     got = library.extract(name, [lib], [path.parent] + list(folders))
     done = translate(got.defs, got.globals)
+    lines = [full_paths(ln, path.parent) for ln in done.lines]
     letter = "X" if main.kind == "subckt" else _LETTER.get(main.mtype.lower(), "")
     pins = list(main.pins) if letter == "X" else list(_MODEL_PINS.get(letter, []))
-    found = Found(main.name, letter, pins, Block("%s|%s" % key, main.name, _nest(done.lines, main.name)), dict(main.params), path=str(path))
+    found = Found(main.name, letter, pins, Block("%s|%s" % key, main.name, _nest(lines, main.name)), dict(main.params), path=str(path))
     if letter == "X" and all(p.isdigit() for p in pins):
         named = _pin_comment(path, main.line, len(pins))
         found.order_is_guess = named is None
@@ -150,6 +151,8 @@ def read_model(path: Path, name: str, folders: Sequence[Path] = ()) -> Found:
         found.problem = "KiSpice cannot use a model of the type %s." % main.mtype
     elif done.unsupported:
         found.problem = "KiSpice cannot translate %d lines: %s" % (len(done.unsupported), "; ".join(sorted({"%s (%s)" % (c.rule, c.before[:40]) for c in done.unsupported})[:3]))
+    elif first_fault(lines):
+        found.problem = "KiSpice does not use this model: %s." % first_fault(lines)
     _files[key] = (mark, found)
     return found
 
@@ -313,31 +316,51 @@ def _is_vdmos(block: Block) -> bool:
 
 # ---- models of the schematic -----------------------------------------------------------------------------------------------------
 
-def schematic_models(netlist: KicadNetlist, parts: Dict[str, KicadPart]) -> Tuple[List[str], Dict[str, List[str]]]:
-    """Return the text of the models that the schematic uses, and the missing names of each part.
+def schematic_models(netlist: KicadNetlist, folder: Path) -> Tuple[List[str], Dict[str, str]]:
+    """Return the text of the models that the schematic uses, and why KiSpice does not use the models of some parts.
 
-    The text is for ngspice already, so it is not translated. Lines that can start a program are removed.
+    The text is for ngspice already, so it is not translated. Statements that do not define a circuit are removed.
     """
-    files = [library.load(Path(p)) for p in netlist.includes]
-    known = {ln.split()[1].lower() for ln in netlist.models if len(ln.split()) > 1}
-    lines: List[str] = list(netlist.models)
-    seen: Dict[str, bool] = {}
-    missing: Dict[str, List[str]] = {}
+    own = library.parse_text("\n".join(netlist.models))
+    files = [own]
+    for p in netlist.includes:
+        try:
+            files.append(library.load(folder / Path(p).expanduser()))
+        except ValueError as exc:
+            netlist.dropped.append(".include %s (%s)" % (p, str(exc).rstrip(".")))
+    lines: List[str] = []
     for f in files:
         lines += safe_lines("\n".join(f.globals))[0]
-    for ref, part in parts.items():
+    faults: Dict[str, str] = {}
+
+    def take(d: library.Definition) -> str:
+        """Add a model once, or return why KiSpice does not use it."""
+        key = d.name.lower()
+        if key not in faults:
+            text = [full_paths(ln, folder) for ln in safe_lines("\n".join(d.lines))[0]]
+            faults[key] = first_fault(text)
+            if not faults[key]:
+                lines.extend(text)
+        return faults[key]
+
+    missing: Dict[str, str] = {}
+    told = set()
+    for ref, part in netlist.parts.items():
         kind, names = library.references("%s %s %s" % (part.element, " ".join("n%d" % i for i in range(len(part.pins))), part.tail))
+        if part.element[:1].upper() == "A":
+            kind, names = "model", part.tail.split()[-1:]
         if kind not in ("subckt", "model") or not names:
             continue
-        candidates = [n for n in names if n.lower() in known] or [n for n in names if any(n.lower() in f.defs for f in files)]
-        if not candidates:
-            missing[ref] = names[:1]
+        name = next((n for n in names if any(n.lower() in f.defs for f in files)), "")
+        got = library.extract(name, files, []) if name else None
+        if got is None or got.missing:
+            missing[ref] = "the schematic uses the model %s, and its text was not found." % ", ".join(got.missing if got else names[:1])
             continue
-        got = library.extract(candidates[0], files, []) if candidates[0].lower() not in known else None
-        for d in got.defs if got else []:
-            if d.name.lower() not in seen and d.name.lower() not in known:
-                seen[d.name.lower()] = True
-                lines += safe_lines("\n".join(d.lines))[0]
-        if got and got.missing:
-            missing[ref] = got.missing
+        reason = next(filter(None, map(take, got.defs)), "")
+        if reason:
+            missing[ref] = "KiSpice does not use the model %s of the schematic: %s." % (name, reason)
+            told.add(name.lower())
+    for key, d in own.defs.items():  # a text of the schematic can use them
+        if take(d) and key not in told:
+            netlist.dropped.append("%s (%s)" % (d.lines[0][:80], take(d)))
     return lines, missing

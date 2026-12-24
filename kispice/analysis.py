@@ -256,7 +256,7 @@ class Simulator:
             deck = project.deck(analysis, sense, options=options, bench=bench, models=models)
             place = folder / ("try%d" % (i + 1)) if folder is not None else None  # a later try must not write over the data of the best one
             try:
-                run = worker.run(deck.to_worker(), [start] + deck.commands, place, _share(end, len(steps) - i) if point else timeout, progress, cancel, project.folder)
+                run = worker.run(deck.to_worker(), [start] + deck.commands, place, _share(end, len(steps) - i) if point else timeout, progress, cancel)
             except EngineError as exc:
                 if not point or isinstance(exc, Cancelled):
                     raise
@@ -291,7 +291,7 @@ class Simulator:
         """Return True when the circuit is settled at the end of the start-up run. The data of a sweep or a transient does not show it."""
         deck = project.deck({"type": "op"}, None, options=options, bench=bench, models=models)
         try:
-            run = worker.run(deck.to_worker(), [start.replace("1 1 1", "0 0 0", 1)] + deck.commands, timeout=timeout, cancel=cancel, cwd=project.folder)
+            run = worker.run(deck.to_worker(), [start.replace("1 1 1", "0 0 0", 1)] + deck.commands, timeout=timeout, cancel=cancel)
         except Cancelled:
             raise
         except EngineError:
@@ -401,7 +401,7 @@ def operating_point(sim: Simulator, project: Project, changes: Optional[Dict[str
         for i, (name, options, start) in enumerate(LADDER):
             deck = project.deck({"type": "op"}, None, options=options, bench=bench, models=models, float_test=True, lifted=lifted, bridges=bridges)
             try:
-                run = own.run(deck.to_worker(), [start] + deck.commands, timeout=_share(end, len(LADDER) - i), cancel=cancel, cwd=project.folder)
+                run = own.run(deck.to_worker(), [start] + deck.commands, timeout=_share(end, len(LADDER) - i), cancel=cancel)
             except EngineError as exc:
                 if isinstance(exc, Cancelled):
                     raise

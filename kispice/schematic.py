@@ -10,6 +10,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import kicad, sexpr
 from .design import Design
+from .safety import read_text
 from .sexpr import child, children, flag, numbers, unescape, value
 
 Point = Tuple[float, float]
@@ -174,7 +175,7 @@ class Schematic:
         if path not in self._trees:
             # Take the mark before reading so a save during reload is noticed.
             self.marks[path] = kicad.file_stat(path)
-            tree = sexpr.parse(path.read_text(encoding="utf-8"))
+            tree = sexpr.parse(read_text(path))
             if not tree or tree[0] != "kicad_sch":
                 raise ValueError("%s is not a KiCad schematic" % path.name)
             self._trees[path] = tree

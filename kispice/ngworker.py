@@ -46,11 +46,15 @@ class Ngspice(object):
         self.models = []
         if codemodels:
             for path in sorted(glob.glob(os.path.join(codemodels, "*.cm"))):
-                self.command("codemodel '%s'" % path)
+                quote = '"' if "'" in path else "'"
+                self.command("codemodel %s%s%s" % (quote, path, quote))
                 self.models.append(os.path.basename(path))
         self.command("set ngbehavior=ltpsa")
         self.command("set noaskquit")
         self.command("set nomoremode")
+        self.command("set no_auto_bridge_family")  # else a circuit can make ngspice include a file
+        self.command("set num_threads=1")  # _no_programs() also stops new threads on Linux
+        _no_programs()
 
     def _text(self, text, ident, user):
         line = text.decode("utf-8", "replace") if text else ""
@@ -105,7 +109,7 @@ class Ngspice(object):
                 code = self.command(text)
                 after = self.plot()
                 bad = [ln for ln in self.log[mark:] if "aborted" in ln.lower() or "simulation(s) aborted" in ln.lower() or "no such vector" in ln.lower()]
-                if text.startswith(("set ", "option ", "alter ", "optran ")):
+                if text.startswith(("alter ", "optran ")):
                     continue
                 if after == before or after in ("", "const"):
                     ok, error = False, "no result from: " + text
@@ -135,6 +139,16 @@ class Ngspice(object):
             out.write(C.string_at(v.comp if is_complex else v.real, size))
             entry["vectors"][name.lower()] = [offset, v.length, 1 if is_complex else 0]
         return entry
+
+
+def _no_programs():
+    """Keep this process from starting a program. This is the second wall: safety.py keeps such lines out of the circuit."""
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
+    except (ImportError, AttributeError, OSError, ValueError):
+        pass  # Windows
 
 
 def main():
@@ -167,8 +181,6 @@ def main():
                 spice = Ngspice(request["library"], request.get("codemodels"), send)
                 send({"ok": True, "models": spice.models, "log": spice.log})
             elif request["do"] == "run":
-                if request.get("folder"):
-                    os.chdir(request["folder"])
                 send(spice.run(request["deck"], request["commands"], request["path"]))
         except Exception as exc:
             send({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc), "log": spice.log[-60:] if spice else [], "plots": []})

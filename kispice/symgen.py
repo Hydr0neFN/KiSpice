@@ -12,6 +12,7 @@ from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tu
 
 from . import library
 from .attach import Found, LtspiceLibrary, _role, read_model
+from .safety import read_text
 from .sexpr import children, parse, quote, value
 from .writeback import write_file
 
@@ -243,7 +244,7 @@ def _put_symbol(path: Path, name: str, text: str) -> None:
     if not path.exists():
         write_file(path, '(kicad_symbol_lib\n\t(version 20241209)\n\t(generator "kispice")\n\t(generator_version "9.0")\n%s\n)\n' % text)
         return
-    old = path.read_text(encoding="utf-8")
+    old = read_text(path)
     head = "(symbol %s" % quote(name)
     for start, end in _lists(old):
         if old.startswith(head, start) and old[start + len(head)] in " \t\r\n)":
@@ -258,7 +259,7 @@ def _put_symbol(path: Path, name: str, text: str) -> None:
 def _put_table(path: Path) -> Tuple[str, bool]:
     """Add the library to the table of the project. Return its name, and True when the table changed."""
     uri = "${KIPRJMOD}/" + SYMBOLS
-    old = path.read_text(encoding="utf-8") if path.exists() else ""
+    old = read_text(path) if path.exists() else ""
     names = set()
     if old.strip():
         for row in children(parse(old), "lib"):

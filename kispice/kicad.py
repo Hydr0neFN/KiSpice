@@ -69,7 +69,7 @@ def _find_cli() -> Optional[List[str]]:
 def _find_ngspice(cli: Optional[Sequence[str]]) -> Optional[str]:
     env = os.environ.get("KISPICE_NGSPICE")
     if env:
-        return env
+        return os.path.abspath(env) if os.path.exists(env) else env  # the worker has a folder of its own
     if cli and len(cli) == 1:
         bin_dir = Path(cli[0]).resolve().parent
         for pattern in ("../PlugIns/sim/libngspice*.dylib", "ngspice.dll", "libngspice-0.dll", "../lib/libngspice.so*"):
@@ -86,7 +86,7 @@ def _find_ngspice(cli: Optional[Sequence[str]]) -> Optional[str]:
 def _find_codemodels(ngspice: Optional[str]) -> Optional[str]:
     env = os.environ.get("KISPICE_CODEMODELS")
     if env:
-        return env
+        return os.path.abspath(env)
     if not ngspice or not os.path.isabs(ngspice):
         return None
     folder = Path(ngspice).resolve().parent

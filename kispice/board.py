@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import sexpr
+from .safety import read_text
 from .sexpr import child, children, numbers, value
 
 Point = Tuple[float, float]
@@ -85,7 +86,7 @@ class Board:
 
     def __init__(self, path: Path, max_zone_points: int = 400000):
         self.path = Path(path)
-        tree = sexpr.parse(self.path.read_text(encoding="utf-8"))
+        tree = sexpr.parse(read_text(self.path))
         if tree[0] != "kicad_pcb":
             raise ValueError("%s is not a KiCad board" % self.path.name)
         self._codes = {n[1]: n[2] for n in children(tree, "net") if len(n) > 2}
