@@ -473,7 +473,7 @@ def _phase(a: Value) -> Value:
 def _phase_margin(a: Value) -> float:
     w = _need_wave(a, "pm")
     p = interpolate(Wave(w.x, unwrap_degrees(w.y), w.axis), _unity(a))
-    return (p + 180.0) % 360.0
+    return 180.0 - -p % 360.0  # 180 degrees + p, between -180 and 180
 
 
 def _db(v: Any) -> float:

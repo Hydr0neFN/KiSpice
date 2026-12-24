@@ -1,0 +1,173 @@
+// Schematic and PCB views: overlays, probing, modes, pan/zoom, menus, board canvas, both view and fit.
+import { bench } from './harness.mjs';
+
+const assert = (ok, what) => {
+  if (!ok) throw new Error(what);
+};
+
+const equal = (a, b, what) => {
+  if (a !== b) throw new Error(`${what}: ${JSON.stringify(a)} is not ${JSON.stringify(b)}`);
+};
+
+const scenario = (theme) => async ({ page, shot, until }) => {
+  const core = (fn, ...args) => page.evaluate(new Function('args', `return import('/js/core.js').then((core) => (${fn})(core, ...args))`), args);
+  const sheet = (fn, ...args) => page.evaluate(new Function('args', `return import('/js/sheet.js').then((s) => (${fn})(s, ...args))`), args);
+  const board = (fn, ...args) => page.evaluate(new Function('args', `return import('/js/board.js').then((b) => (${fn})(b, ...args))`), args);
+
+  await until(() => document.querySelector('#top .project').textContent === 'sensor-board');
+  await until(() => document.querySelectorAll('#sheet .sheet-wires path.wire-v').length > 0);
+
+  // Initial schematic screenshot
+  await shot(`views-sheet-${theme}`);
+
+  // 1. Overlay has a path for +5V with voltColor(4.9999)
+  const wireColor = await page.evaluate(() => {
+    const p = document.querySelector('#sheet .sheet-wires path[data-net="+5V"]');
+    return p ? p.getAttribute('stroke') : null;
+  });
+  const expectedColor = await core((c) => c.voltColor(4.9999));
+  equal(wireColor, expectedColor, '+5V wire colour');
+
+  // 2. Pointer over a wire of /OUT shows tooltip with "OUT" and changes #reading
+  const outPt = await sheet((s) => s.screenOf({ kind: 'net', net: '/OUT' }));
+  assert(outPt, 'screenOf /OUT returned null');
+  await page.mouse.move(outPt.x, outPt.y);
+  await until(() => {
+    const t = document.querySelector('.tip.view-tip');
+    return t && !t.hidden && /OUT/.test(t.textContent);
+  });
+  const readingOut = await page.$eval('#reading', (e) => e.textContent);
+  assert(!/Point at/.test(readingOut) && (/\d/.test(readingOut) || readingOut === 'floating'), `#reading did not update on hover: ${readingOut}`);
+
+  // 3. Real mouse click on /OUT adds trace V(/OUT) and selects the net
+  await page.mouse.click(outPt.x, outPt.y);
+  await until(() => import('/js/core.js').then((c) => c.app.sel?.net === '/OUT' && c.app.traces.some((t) => t.expr === 'V(/OUT)')));
+  if (theme === 'light') await shot('views-selected');
+
+  // 4. Shift + click on another net (+5V) gives two traces
+  const v5Pt = await sheet((s) => s.screenOf({ kind: 'net', net: '+5V' }));
+  assert(v5Pt, 'screenOf +5V returned null');
+  await page.keyboard.down('Shift');
+  await page.mouse.click(v5Pt.x, v5Pt.y);
+  await page.keyboard.up('Shift');
+  await until(() => import('/js/core.js').then((c) => c.app.traces.length === 2));
+  const twoExprs = await core((c) => c.app.traces.map((t) => t.expr));
+  assert(twoExprs.includes('V(/OUT)') && twoExprs.includes('V(+5V)'), `Expected V(/OUT) and V(+5V), got ${twoExprs.join(', ')}`);
+
+  // 5. Mode I: click on pin 1 of U2 adds I(U2.1)
+  await page.keyboard.press('i');
+  await until(() => import('/js/core.js').then((c) => c.app.mode === 'I'));
+  if (theme === 'light') await shot('views-sheet-i');
+  const u2p1 = await sheet((s) => s.screenOf({ kind: 'pin', ref: 'U2', num: '1' }));
+  assert(u2p1, 'screenOf U2.1 returned null');
+  await page.mouse.click(u2p1.x, u2p1.y);
+  await until(() => import('/js/core.js').then((c) => c.app.traces.some((t) => t.expr === 'I(U2.1)')));
+
+  // 6. Mode P: click on U1 adds P(U1)
+  await page.keyboard.press('p');
+  await until(() => import('/js/core.js').then((c) => c.app.mode === 'P'));
+  if (theme === 'light') await shot('views-sheet-p');
+  const u1Pt = await sheet((s) => s.screenOf({ kind: 'part', ref: 'U1' }));
+  assert(u1Pt, 'screenOf U1 returned null');
+  await page.mouse.click(u1Pt.x, u1Pt.y);
+  await until(() => import('/js/core.js').then((c) => c.app.traces.some((t) => t.expr === 'P(U1)')));
+
+  // Back to mode V for pan/zoom tests
+  await page.keyboard.press('v');
+  await until(() => import('/js/core.js').then((c) => c.app.mode === 'V'));
+
+  // 7. Drag of 200 px moves the view and does not add a trace
+  const firstFitPt = await sheet((s) => s.screenOf({ kind: 'net', net: '/OUT' }));
+  const firstRefPt = await sheet((s) => s.screenOf({ kind: 'part', ref: 'U1' }));
+  const beforeTraces = await core((c) => c.app.traces.map((t) => t.expr).join(','));
+  const sheetRect = await page.$eval('#sheet', (e) => {
+    const r = e.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  });
+  await page.mouse.move(sheetRect.x, sheetRect.y);
+  await page.mouse.down();
+  await page.mouse.move(sheetRect.x + 200, sheetRect.y + 40, { steps: 10 });
+  await page.mouse.up();
+  await new Promise((r) => setTimeout(r, 150));
+  const afterDragPt = await sheet((s) => s.screenOf({ kind: 'net', net: '/OUT' }));
+  assert(Math.hypot(afterDragPt.x - firstFitPt.x, afterDragPt.y - firstFitPt.y) > 150, `Drag did not move view: ${JSON.stringify(firstFitPt)} -> ${JSON.stringify(afterDragPt)}`);
+  equal(await core((c) => c.app.traces.map((t) => t.expr).join(',')), beforeTraces, 'Drag must not change traces');
+
+  // Fit restores the first view
+  await page.keyboard.press('f');
+  await new Promise((r) => setTimeout(r, 150));
+  const restoredPt = await sheet((s) => s.screenOf({ kind: 'net', net: '/OUT' }));
+  assert(Math.hypot(restoredPt.x - firstFitPt.x, restoredPt.y - firstFitPt.y) <= 1.5, `Fit did not restore view: ${JSON.stringify(firstFitPt)} -> ${JSON.stringify(restoredPt)}`);
+
+  // 8. Wheel changes the scale and keeps the point under the pointer in place (<= 1 px)
+  const wheelTarget = await sheet((s) => s.screenOf({ kind: 'net', net: '/OUT' }));
+  const refBefore = await sheet((s) => s.screenOf({ kind: 'part', ref: 'U1' }));
+  await page.mouse.move(wheelTarget.x, wheelTarget.y);
+  await page.mouse.wheel({ deltaY: -400 });
+  await new Promise((r) => setTimeout(r, 180));
+  const wheelAfter = await sheet((s) => s.screenOf({ kind: 'net', net: '/OUT' }));
+  const refAfter = await sheet((s) => s.screenOf({ kind: 'part', ref: 'U1' }));
+  assert(Math.hypot(wheelAfter.x - wheelTarget.x, wheelAfter.y - wheelTarget.y) <= 1.0, `Wheel anchor drifted: ${JSON.stringify(wheelTarget)} -> ${JSON.stringify(wheelAfter)}`);
+  assert(Math.hypot(refAfter.x - refBefore.x, refAfter.y - refBefore.y) > 5, 'Wheel did not change scale');
+
+  // Fit after zoom restores the first view back
+  await page.keyboard.press('f');
+  await new Promise((r) => setTimeout(r, 150));
+  const refRestored = await sheet((s) => s.screenOf({ kind: 'part', ref: 'U1' }));
+  assert(Math.hypot(refRestored.x - firstRefPt.x, refRestored.y - firstRefPt.y) <= 1.5, 'Fit after zoom did not restore view');
+
+  // 9. Double click on R4 opens the tab parts
+  const r4Pt = await sheet((s) => s.screenOf({ kind: 'part', ref: 'R4' }));
+  assert(r4Pt, 'screenOf R4 returned null');
+  await page.mouse.click(r4Pt.x, r4Pt.y, { count: 2 });
+  await until(() => import('/js/core.js').then((c) => c.app.tab === 'parts'));
+
+  // 10. Right click on /SENSE_IN opens the menu
+  const sensePt = await sheet((s) => s.screenOf({ kind: 'net', net: '/SENSE_IN' }));
+  assert(sensePt, 'screenOf /SENSE_IN returned null');
+  await page.mouse.click(sensePt.x, sensePt.y, { button: 'right' });
+  await until(() => {
+    const m = document.querySelector('.menu');
+    return m && /SENSE_IN/.test(m.textContent);
+  });
+  await page.keyboard.press('Escape');
+  await until(() => !document.querySelector('.menu'));
+
+  const clickView = (n) => page.$eval(`#top .seg button:nth-child(${n})`, (b) => b.click());
+  // 11. PCB view draws (> 3 distinct colours)
+  await core((c) => c.select(null));
+  await clickView(2);
+  await until(() => import('/js/core.js').then((c) => c.app.view === 'pcb' && Boolean(c.app.board)));
+  await new Promise((r) => setTimeout(r, 200));
+  await shot(`views-board-${theme}`);
+  const colourCount = await page.evaluate(() => {
+    const c = document.querySelector('#board canvas');
+    const ctx = c.getContext('2d');
+    const data = ctx.getImageData(0, 0, c.width, c.height).data;
+    const seen = new Set();
+    const step = 4 * 16;
+    for (let i = 0; i < data.length; i += step) {
+      if (data[i + 3] === 0) continue;
+      seen.add(`${data[i]},${data[i + 1]},${data[i + 2]}`);
+      if (seen.size > 32) break;
+    }
+    return seen.size;
+  });
+  assert(colourCount > 3, `PCB canvas drew only ${colourCount} colours`);
+
+  // 12. Click on pad J1.1 selects /VIN
+  const j1p1 = await board((b) => b.screenOf({ kind: 'pin', ref: 'J1', num: '1' }));
+  assert(j1p1, 'board screenOf J1.1 returned null');
+  await page.mouse.click(j1p1.x, j1p1.y);
+  await until(() => import('/js/core.js').then((c) => c.app.sel?.kind === 'net' && c.app.sel?.net === '/VIN'));
+
+  // 13. "Both" shows the two views
+  await clickView(3);
+  await until(() => import('/js/core.js').then((c) => c.app.view === 'both'));
+  const bothVisible = await page.evaluate(() => !document.getElementById('sheet').hidden && !document.getElementById('board').hidden);
+  assert(bothVisible, 'Both view did not show #sheet and #board');
+  if (theme === 'light') await shot('views-both');
+};
+
+await bench('views light', scenario('light'), { width: 1440, height: 900 });
+await bench('views dark', scenario('dark'), { theme: 'dark', width: 1440, height: 900 });

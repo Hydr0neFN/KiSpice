@@ -13,11 +13,11 @@ from xml.sax.saxutils import escape, quoteattr
 
 from . import __version__, bench, kicad
 from .analysis import Simulator, operating_point
-from .checks import preflight, run_checks
+from .checks import limits_text, preflight, run_checks
 from .engine import EngineError
 from .project import LTSPICE, Project
 from .session import USER_ERRORS, Session, _text
-from .values import format_eng, parse_number
+from .values import parse_number, with_unit
 
 PASS, FAIL, ERROR, UNVERIFIED = 0, 1, 2, 3  # exit codes of the command check
 
@@ -55,7 +55,7 @@ def _table(head: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
 
 
 def _unit(value: Optional[float], unit: str) -> str:
-    return "-" if value is None else "%s%s" % (format_eng(value), unit)
+    return "-" if value is None else with_unit(value, unit)
 
 
 # ---- commands --------------------------------------------------------------------------------------------------------------------
@@ -91,7 +91,7 @@ def op(args: argparse.Namespace) -> int:
     if args.json:
         _show({"voltages": point.voltages, "currents": point.currents, "powers": point.powers, "supplies": point.supplies, "floating": sorted(point.floating), "warnings": warnings})
         return 0
-    _table(["Net", "Voltage"], [[net, "undefined" if v is None else _unit(v, "V")] for net, v in sorted(point.voltages.items())])
+    _table(["Net", "Voltage"], [[net, "floating" if v is None else _unit(v, "V")] for net, v in sorted(point.voltages.items())])
     if point.supplies:
         print()
         _table(["Supply", "Voltage", "Current", "Power"], [[n, _unit(s["volts"], "V"), _unit(s["amps"], "A"), _unit(s["watts"], "W")] for n, s in point.supplies.items()])
@@ -179,8 +179,7 @@ def check(args: argparse.Namespace) -> int:
         _show(rows)
     else:
         for r in rows:
-            limits = "%s to %s" % tuple("-" if r[k] is None else format_eng(r[k]) for k in ("min", "max"))
-            print("%-10s  %s: %s (limits %s)%s" % (r["status"].upper(), r["name"], "-" if r["value"] is None else format_eng(r["value"]), limits, "  " + r["text"] if r["text"] else ""))
+            print("%-10s  %s: %s (limit: %s)%s" % (r["status"].upper(), r["name"], _unit(r["value"], r["unit"]), limits_text(r), "  " + r["text"] if r["text"] else ""))
     found = {r["status"] for r in rows}
     if "error" in found:
         return ERROR

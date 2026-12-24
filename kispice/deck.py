@@ -13,7 +13,7 @@ from .design import Component, Design
 from .expr import ExprError, number
 from .model import Block, Model, Writer, num, smooth_positive
 from .spicefile import KicadNetlist, spice_net_name
-from .values import format_eng, net_voltage
+from .values import net_voltage, with_unit
 
 OPTIONS = {
     "fast": "reltol=3e-3 abstol=1e-10 vntol=1e-5",
@@ -419,7 +419,7 @@ def describe(analysis: Dict[str, Any]) -> str:
 
     def show(value: Any, unit: str) -> str:
         try:
-            return format_eng(number(value)) + unit
+            return with_unit(number(value), unit)
         except ExprError:
             return str(value)
 

@@ -10,10 +10,10 @@ from . import bench as benchmod
 from .deck import DeckError, describe
 from .design import is_ground_name
 from .engine import EngineError
-from .expr import ExprError, Value, Wave, number, parse, signals
+from .expr import ExprError, Value, Wave, number, parse, signals, unit_of
 from .model import first_pin
 from .project import Project
-from .values import format_eng
+from .values import with_unit
 
 if TYPE_CHECKING:
     from .analysis import Point, Result, Simulator
@@ -143,10 +143,24 @@ def one_number(value: Value) -> float:
     return float(value)
 
 
+def _row(project: Project, check: Dict[str, Any]) -> Dict[str, Any]:
+    """Return the row of a check that has no result yet."""
+    analysis = benchmod.normalize({"analysis": dict(check.get("analysis") or project.bench["analysis"])})["analysis"]
+    return {"name": check.get("name") or check["expr"], "expr": check["expr"], "value": None, "min": None, "max": None, "unit": unit_of(check["expr"], analysis["type"] == "ac"),
+            "status": "error", "text": "", "assumes": [], "analysis": describe(analysis)}
+
+
+def limits_text(row: Dict[str, Any]) -> str:
+    """Return the limits of a check as text, for example 4.8 V to 5.2 V."""
+    low, high = ("" if row[k] is None else with_unit(row[k], row["unit"]) for k in ("min", "max"))
+    if low and high:
+        return "%s to %s" % (low, high)
+    return "%s or more" % low if low else "%s or less" % high if high else "none"
+
+
 def judge(project: Project, result: "Result", check: Dict[str, Any]) -> Dict[str, Any]:
     """Compare one check with a result."""
-    row: Dict[str, Any] = {"name": check.get("name") or check["expr"], "expr": check["expr"], "value": None, "min": None, "max": None, "status": "error",
-                           "text": "", "assumes": [], "analysis": describe(benchmod.normalize({"analysis": dict(check.get("analysis") or project.bench["analysis"])})["analysis"])}
+    row = _row(project, check)
     try:
         for key in ("min", "max"):
             if check.get(key) not in (None, ""):
@@ -162,7 +176,7 @@ def judge(project: Project, result: "Result", check: Dict[str, Any]) -> Dict[str
         return row
     if row["min"] is not None and v < row["min"] or row["max"] is not None and v > row["max"]:
         row["status"] = "fail"
-        row["text"] = "%s is outside %s to %s" % tuple("-" if x is None else format_eng(x) for x in (v, row["min"], row["max"]))
+        row["text"] = "%s, but the limit is %s" % (with_unit(v, row["unit"]), limits_text(row))
         return row
     row["assumes"] = assumptions(project, influences_of(project, check["expr"]))
     row["status"] = "unverified" if row["assumes"] else "pass"
@@ -188,8 +202,7 @@ def run_checks(sim: "Simulator", project: Project, changes: Optional[Dict[str, A
                 rows[i] = judge(project, result, checks[i])
         except (EngineError, DeckError, benchmod.BenchError) as exc:
             for i in members:
-                rows[i] = {"name": checks[i].get("name") or checks[i]["expr"], "expr": checks[i]["expr"], "value": None, "min": None, "max": None, "status": "error",
-                           "text": str(exc), "assumes": [], "analysis": ""}
+                rows[i] = dict(_row(project, checks[i]), text=str(exc))
         finally:
             if own and result is not None:
                 result.run.close()
@@ -231,7 +244,7 @@ def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> 
     def compare(ref: str, what: str, value: float, limit: float, unit: str, near: float = 0.8) -> None:
         if limit > 0 and value > limit * near:
             over = value > limit
-            add(ref, what, value, limit, unit, "bad" if over else "warn", "%s %s: %s%s, limit %s%s" % (ref, what, format_eng(value, 3), unit, format_eng(limit, 3), unit))
+            add(ref, what, value, limit, unit, "bad" if over else "warn", "%s %s: %s, limit %s" % (ref, what, with_unit(value, unit, 3), with_unit(limit, unit, 3)))
 
     def between(ref: str, plus: Sequence[str], minus: Sequence[str]) -> Optional[Value]:
         comp = design.components[ref]
@@ -258,7 +271,7 @@ def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> 
                 if plus is not None or "polarized" in comp.part.lower() and "un" not in comp.part.lower():
                     lowest = _low(v) if plus is None or plus.number == m.pins[0] else -_high(v)
                     if lowest < -0.5:
-                        add(ref, "polarity", lowest, 0.0, "V", "bad", "%s is reversed: %sV across a polarised capacitor" % (ref, format_eng(lowest, 3)))
+                        add(ref, "polarity", lowest, 0.0, "V", "bad", "%s is reversed: %s across a polarised capacitor" % (ref, with_unit(lowest, "V", 3)))
             elif m.kind in ("L", "fuse", "led") and lim.get("amps"):
                 compare(ref, "current", _peak(result._current(ref)) if m.kind != "led" else _mean(result._current(ref)), lim["amps"], "A")
             elif m.kind == "diode" and lim.get("volts_reverse"):
@@ -282,7 +295,7 @@ def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> 
         if name in result.deck.supplies and item["type"] == "psu" and item.get("limit") not in (None, "", 0):
             limit, amps = number(item["limit"], result.values), _high(result._current(name))
             if amps > 0.97 * limit:
-                add(name, "current limit", amps, limit, "A", "bad", "%s is in current limit: %sA. A net is overloaded or shorted" % (name, format_eng(amps, 3)))
+                add(name, "current limit", amps, limit, "A", "bad", "%s is in current limit: %s. A net is overloaded or shorted" % (name, with_unit(amps, "A", 3)))
     return sorted(rows, key=lambda r: (r["level"] != "bad", r["ref"]))
 
 
@@ -297,10 +310,10 @@ def _amplifier(result: "Result", ref: str, m: Any, loose: Set[str]) -> List[Dict
     span = _high(result.signal("V", (vp.net, vn.net)))
     if m.limits.get("supply_max") and span > m.limits["supply_max"]:
         out.append({"ref": ref, "what": "supply", "value": span, "limit": m.limits["supply_max"], "unit": "V", "level": "bad",
-                    "text": "%s has %sV supply, limit %sV" % (ref, format_eng(span, 3), format_eng(m.limits["supply_max"], 3))})
+                    "text": "%s has %s supply, limit %s" % (ref, with_unit(span, "V", 3), with_unit(m.limits["supply_max"], "V", 3))})
     elif 0.1 < span < 0.95 * m.limits.get("supply_min", 0):
         out.append({"ref": ref, "what": "supply", "value": span, "limit": m.limits["supply_min"], "unit": "V", "level": "warn",
-                    "text": "%s has %sV supply, but it needs %sV" % (ref, format_eng(span, 3), format_eng(m.limits["supply_min"], 3))})
+                    "text": "%s has %s supply, but it needs %s" % (ref, with_unit(span, "V", 3), with_unit(m.limits["supply_min"], "V", 3))})
     if m.kind != "opamp" or result.kind != "op" or span < 0.5:
         return out
     for plus, minus, output in amplifiers(comp):
@@ -310,7 +323,7 @@ def _amplifier(result: "Result", ref: str, m: Any, loose: Set[str]) -> List[Dict
         a, b, o = (float(result.node_voltage(n)) for n in nets)  # type: ignore[arg-type]
         if abs(a - b) > 0.02 and min(float(high) - o, o - float(low)) < 0.35 * span:  # type: ignore[arg-type]
             out.append({"ref": ref, "what": "saturation", "value": o, "limit": 0.0, "unit": "V", "level": "warn",
-                        "text": "%s output (pin %s) is at its limit: the inputs differ by %sV, so the feedback does not work" % (ref, output, format_eng(a - b, 3))})
+                        "text": "%s output (pin %s) is at its limit: the inputs differ by %s, so the feedback does not work" % (ref, output, with_unit(a - b, "V", 3))})
     return out
 
 
@@ -324,14 +337,14 @@ def _regulator(result: "Result", ref: str, m: Any) -> List[Dict[str, Any]]:
         watts = _mean(result._power(ref))
         if watts > m.limits.get("watts", 1.0):
             out.append({"ref": ref, "what": "power", "value": watts, "limit": m.limits.get("watts", 1.0), "unit": "W", "level": "warn",
-                        "text": "%s turns %sW into heat. Check its cooling" % (ref, format_eng(watts, 3))})
+                        "text": "%s turns %s into heat. Check its cooling" % (ref, with_unit(watts, "W", 3))})
     except ExprError:
         pass
     if "Vout" in m.params and result.kind == "op":
         v, wanted = abs(float(result.node_voltage(net))), m.p("Vout")  # type: ignore[arg-type]
         if v < 0.97 * wanted:
             out.append({"ref": ref, "what": "regulation", "value": v, "limit": wanted, "unit": "V", "level": "bad" if v < 0.9 * wanted else "warn",
-                        "text": "%s gives %sV instead of %sV: input too low, disabled or overloaded" % (ref, format_eng(v, 3), format_eng(wanted, 3))})
+                        "text": "%s gives %s instead of %s: input too low, disabled or overloaded" % (ref, with_unit(v, "V", 3), with_unit(wanted, "V", 3))})
     return out
 
 
@@ -398,7 +411,7 @@ def _reversed_supplies(project: Project, point: Optional["Point"]) -> List[Dict[
         b = volts.get(vn.net) if vn is not None and vn.net else None
         if a is not None and b is not None and a < b - 0.3:
             out.append({"level": "error", "code": "reversed-supply", "refs": [ref], "nets": [vp.net, vn.net],
-                        "text": "%s has its supply reversed: pin %s (%s) is at %sV and pin %s (%s) at %sV" % (ref, vp.number, vp.name, format_eng(a, 3), vn.number, vn.name, format_eng(b, 3))})
+                        "text": "%s has its supply reversed: pin %s (%s) is at %s and pin %s (%s) at %s" % (ref, vp.number, vp.name, with_unit(a, "V", 3), vn.number, vn.name, with_unit(b, "V", 3))})
     return out
 
 

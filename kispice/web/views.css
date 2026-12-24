@@ -1,1 +1,233 @@
-/* views.css: see docs/DESIGN.md. Colours come from the tokens in style.css. */
+/* Schematic and PCB views. Colours come only from tokens in style.css. */
+
+#sheet, #board {
+  position: relative;
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+  cursor: crosshair;
+  outline: none;
+}
+#sheet { background: var(--paper); }
+#board { background: var(--mask); }
+#sheet.dragging, #board.dragging { cursor: grabbing; }
+
+.sheet-stage {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+  pointer-events: none;
+}
+.sheet-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+[data-theme="dark"] .sheet-img {
+  filter: invert(1) hue-rotate(180deg);
+  mix-blend-mode: lighten;
+}
+.sheet-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.sheet-chips {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.board-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* ---- overlay controls --------------------------------------------------------------------------------------------------------- */
+
+.view-controls {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+.view-buttons {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.view-controls .btn {
+  box-shadow: 0 1px 4px var(--shadow);
+}
+.view-controls .seg {
+  box-shadow: 0 1px 4px var(--shadow);
+}
+.view-controls .seg button {
+  min-height: 24px;
+  padding: 1px 8px;
+  font-size: 12px;
+}
+
+.volt-scale {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 7px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--raised);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1;
+  box-shadow: 0 1px 4px var(--shadow);
+  pointer-events: none;
+}
+.volt-scale-loose {
+  padding-left: 14px;
+  background: repeating-linear-gradient(to right, var(--v-float) 0 4px, transparent 4px 6px) left center / 10px 2px no-repeat;
+}
+.volt-scale-bar {
+  width: 120px;
+  height: 8px;
+  border-radius: 2px;
+  border: 1px solid var(--line-weak);
+}
+
+.also-on {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  z-index: 4;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--raised);
+  font-size: 12px;
+  box-shadow: 0 1px 4px var(--shadow);
+  white-space: nowrap;
+}
+
+/* ---- chips --------------------------------------------------------------------------------------------------------------------- */
+
+.view-chip {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 4px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--raised);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 1px 2px var(--shadow);
+  pointer-events: none;
+}
+.view-chip.volt {
+  border-left: 3px solid var(--chip-color, var(--v-none));
+  padding-left: 4px;
+}
+.view-chip.minus {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--on-ink);
+  font-weight: 600;
+  padding: 2px 5px;
+}
+.view-chip.current {
+  border-left: 2px solid var(--ink-2);
+}
+.view-chip.power {
+  border-color: var(--warn);
+}
+.view-chip.bench {
+  gap: 4px;
+  padding: 2px 6px 2px 4px;
+  border-color: var(--ink-2);
+  font: 500 11px/1 var(--text);
+  cursor: pointer;
+  pointer-events: auto;
+}
+.view-chip.bench:hover {
+  background: var(--marker-weak);
+  border-color: var(--ink);
+}
+.view-chip.bench .icon {
+  width: 12px;
+  height: 12px;
+}
+.chip-arrow {
+  width: 10px;
+  height: 10px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* ---- view tooltip ------------------------------------------------------------------------------------------------------------- */
+
+.tip.view-tip {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  line-height: 1.3;
+  box-shadow: 0 4px 14px var(--shadow);
+}
+.tip.view-tip .tip-title {
+  font-weight: 600;
+}
+.tip.view-tip .tip-sub {
+  opacity: 0.85;
+  font-size: 12px;
+}
+.tip.view-tip .tip-prob {
+  margin-top: 2px;
+  padding-left: 6px;
+  border-left: 3px solid var(--line);
+  font-size: 12px;
+}
+.tip.view-tip .tip-prob.error {
+  border-left-color: var(--bad);
+}
+.tip.view-tip .tip-prob.warning {
+  border-left-color: var(--warn);
+}
+
+/* ---- board empty state -------------------------------------------------------------------------------------------------------- */
+
+.board-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  color: var(--ink-2);
+}

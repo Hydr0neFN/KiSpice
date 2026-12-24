@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from . import partdb
 from .design import Component
 from .model import VT, Model, Param, Writer, devices, first_pin, norm, num, open_model, part_names, terminals
-from .values import format_eng, normalize, parse_part_value
+from .values import normalize, parse_part_value, with_unit
 
 
 def diode_parameters(points: Sequence[Tuple[float, float]]) -> Tuple[float, float, float]:
@@ -272,7 +272,7 @@ def diode(comp: Component, override: Dict[str, Any], sort: str) -> Model:
         else:
             m.title = "Diode with typical values of %s" % names[0]
         mid = data["points"][1]
-        m.params["Vf"] = Param(mid[1], "V", 0.1, 1.5, False, "Forward voltage at %sA" % format_eng(mid[0]))
+        m.params["Vf"] = Param(mid[1], "V", 0.1, 1.5, False, "Forward voltage at %s" % with_unit(mid[0], "A"))
         m.limits["volts_reverse"] = data["bv"]
 
         def card(mm: Model) -> str:

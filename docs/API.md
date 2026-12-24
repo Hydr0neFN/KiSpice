@@ -43,7 +43,7 @@ suggested/unpowered [] 0
 - `parts[].mapping`: only for model files: `{"pins": names of the model pins, "rows": [[KiCad pin numbers], ...] one row for each instance, "guess": true}`.
 
 ### GET /api/op
-The operating point. A voltage is `null` for a floating net (no DC path): show "undefined", never 0 V.
+The operating point. A voltage is `null` for a floating net (no DC path) and for a net that depends on one: show "floating", never 0 V.
 ```json
 {"rev": 2, "ok": true, "error": "", "parts": [], "log": [], "attempt": "", "stress": [], "running": false, "preflight": [], "voltages": {"+5V": 4.9998916056209, "+12V": 11.769111478305675, "/ALARM": 0.019926297605178025, "...": "17 more"}, "currents": {"C1.1": 1.1769111478305674e-11, "C1.2": -1.1769111478305674e-11, "C2.1": 1.1769111478305674e-11, "...": "68 more"}, "powers": {"C1": 1.3851198498878638e-10, "C2": 1.3851198498878638e-10, "C3": 2.499891606795834e-11, "...": "25 more"}, "supplies": {"PSU1": {"volts": 11.999919783222849, "amps": 0.010034719877233148, "watts": 0.12041583357390961}, "SIG1": {"volts": 0.19999999989, "amps": 2.0000002211018933e-12, "watts": 4.0000004400037863e-13}}, "floating": [], "warnings": []}
 ```

@@ -59,7 +59,7 @@ Density 8, variance 3, motion 2 (only state changes, 120 ms, opacity and transfo
 - The page needs a window of 1100 x 700 or more. The views get the space: the side panel is 300 to 620 px, the plot 140 px to 65 % of the height, both with a splitter. Below 1180 px the project name goes away first.
 - Sentence case. No capitals with tracking. No icon without a label or a title. No card in a card: a panel has rows and lines.
 - A control says what happens: "Add supply", "Find the fault", "Write to the schematic".
-- A value that is not known shows "undefined" or "no data", never 0.
+- A value that is not known shows "floating" or "no data", never 0.
 - An error says what is wrong and what to do next, next to the control that caused it.
 - Keyboard: every control can be reached, visible focus ring (2 px, ink colour, 2 px offset).
 - Colour literals only in the token block of style.css. Canvas code reads them with cssVar().

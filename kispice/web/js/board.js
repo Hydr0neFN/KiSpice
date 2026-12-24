@@ -1,2 +1,1248 @@
-// Not written yet.
-export function init() {}
+// PCB canvas view with spatial hit index and offscreen static copper cache.
+
+import { app, cssVar, currentOf, fmt, fmtVolts, h, hover, icon, needBoard, netLabel, netMenu, on, openTab, partOf, pick, report, select, showInKiCad, voltColor } from './core.js';
+import {
+  buildProblems, clamp, createTooltip, createVoltScale, displayVoltage, distToSegment, mixRgb,
+  parseTraces, partMenu, partPowers, reducedMotion, selectedNetOf, worstLevel,
+} from './sheet.js';
+
+const MIN_SCALE = 0.5;
+const MAX_SCALE = 120;
+const DRAG_PX = 4;
+const CELL_MM = 2;
+const SETTLE_MS = 60;
+const PAN_MS = 150;
+const MIN_CURRENT = 1e-6;
+const STORE_LAYERS = 'kispice.board.layers';
+const STORE_FLIP = 'kispice.board.flip';
+
+const cellKey = (cx, cy) => (cx + 32768) * 65536 + (cy + 32768);
+
+function readStored(key, fallback) {
+  try {
+    return localStorage.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStored(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch { /* ignore storage errors */ }
+}
+
+/** Chain unordered Edge.Cuts segments into closed loops so the board outline can be filled cleanly. */
+function buildEdgeLoops(edges) {
+  const remaining = edges.filter((e) => e.length >= 2).map((e) => e.map(([x, y]) => [x, y]));
+  const loops = [];
+  const near = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) <= 0.1;
+  while (remaining.length) {
+    const loop = remaining.shift().slice();
+    let grew = true;
+    while (grew) {
+      grew = false;
+      const tail = loop.at(-1);
+      if (loop.length >= 3 && near(tail, loop[0])) break;
+      for (let i = 0; i < remaining.length; i++) {
+        const seg = remaining[i];
+        if (near(tail, seg[0])) {
+          loop.push(...seg.slice(1));
+          remaining.splice(i, 1);
+          grew = true;
+          break;
+        }
+        if (near(tail, seg.at(-1))) {
+          loop.push(...seg.slice(0, -1).reverse());
+          remaining.splice(i, 1);
+          grew = true;
+          break;
+        }
+      }
+    }
+    if (loop.length >= 3) loops.push(loop);
+  }
+  return loops;
+}
+
+function pointInFlatPoly(x, y, pts) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 2; i < pts.length; j = i, i += 2) {
+    const xi = pts[i];
+    const yi = pts[i + 1];
+    const xj = pts[j];
+    const yj = pts[j + 1];
+    const hit = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi;
+    if (hit) inside = !inside;
+  }
+  return inside;
+}
+
+function flatPolyBbox(pts) {
+  let x1 = Infinity;
+  let y1 = Infinity;
+  let x2 = -Infinity;
+  let y2 = -Infinity;
+  for (let i = 0; i < pts.length; i += 2) {
+    const x = pts[i];
+    const y = pts[i + 1];
+    if (x < x1) x1 = x;
+    if (y < y1) y1 = y;
+    if (x > x2) x2 = x;
+    if (y > y2) y2 = y;
+  }
+  return [x1, y1, x2, y2];
+}
+
+function padContains(pad, mx, my, padMargin) {
+  const dx = mx - pad.x;
+  const dy = my - pad.y;
+  // Pad rotation is CCW in KiCad (y down), so inverse rotation to pad-local is +rot.
+  const rad = (pad.rot * Math.PI) / 180;
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  const lx = dx * c - dy * s;
+  const ly = dx * s + dy * c;
+  const hw = pad.w / 2 + padMargin;
+  const hh = pad.h / 2 + padMargin;
+  if (pad.shape === 'circle') {
+    const r = Math.max(hw, hh);
+    return lx * lx + ly * ly <= r * r;
+  }
+  if (pad.shape === 'oval') {
+    const rx = Math.max(hw, 1e-4);
+    const ry = Math.max(hh, 1e-4);
+    return (lx * lx) / (rx * rx) + (ly * ly) / (ry * ry) <= 1;
+  }
+  return Math.abs(lx) <= hw && Math.abs(ly) <= hh;
+}
+
+function tracePadShape(ctx, pad) {
+  const hw = pad.w / 2;
+  const hh = pad.h / 2;
+  ctx.beginPath();
+  if (pad.shape === 'circle') {
+    ctx.arc(0, 0, Math.min(hw, hh), 0, Math.PI * 2);
+  } else if (pad.shape === 'oval') {
+    if (Math.abs(pad.w - pad.h) < 1e-4) {
+      ctx.arc(0, 0, hw, 0, Math.PI * 2);
+    } else if (pad.w > pad.h) {
+      const r = hh;
+      const off = hw - r;
+      ctx.arc(-off, 0, r, Math.PI / 2, (Math.PI * 3) / 2);
+      ctx.arc(off, 0, r, -Math.PI / 2, Math.PI / 2);
+      ctx.closePath();
+    } else {
+      const r = hw;
+      const off = hh - r;
+      ctx.arc(0, -off, r, Math.PI, 0);
+      ctx.arc(0, off, r, 0, Math.PI);
+      ctx.closePath();
+    }
+  } else if (pad.shape === 'roundrect') {
+    const rr = pad.rr ?? 0.25;
+    const r = Math.min(pad.w, pad.h) * rr;
+    if (ctx.roundRect) ctx.roundRect(-hw, -hh, pad.w, pad.h, r);
+    else ctx.rect(-hw, -hh, pad.w, pad.h);
+  } else {
+    ctx.rect(-hw, -hh, pad.w, pad.h);
+  }
+}
+
+function traceDrillHole(ctx, pad) {
+  const drill = pad.drill;
+  if (!drill?.length) return;
+  const ox = pad.off?.[0] || 0;
+  const oy = pad.off?.[1] || 0;
+  const dw = drill[0];
+  const dh = drill.length > 1 ? drill[1] : dw;
+  if (dw <= 0) return;
+  ctx.beginPath();
+  if (Math.abs(dw - dh) < 1e-4) {
+    ctx.arc(ox, oy, dw / 2, 0, Math.PI * 2);
+  } else if (dw > dh) {
+    const r = dh / 2;
+    const off = dw / 2 - r;
+    ctx.arc(ox - off, oy, r, Math.PI / 2, (Math.PI * 3) / 2);
+    ctx.arc(ox + off, oy, r, -Math.PI / 2, Math.PI / 2);
+    ctx.closePath();
+  } else {
+    const r = dw / 2;
+    const off = dh / 2 - r;
+    ctx.arc(ox, oy - off, r, Math.PI, 0);
+    ctx.arc(ox, oy + off, r, 0, Math.PI);
+    ctx.closePath();
+  }
+  ctx.fill();
+}
+
+function buildSpatialIndex(board) {
+  const pads = new Map();
+  const vias = new Map();
+  const tracks = new Map();
+  const arcs = new Map();
+  const zones = new Map();
+  const fps = new Map();
+  const put = (map, x1, y1, x2, y2, idx) => {
+    const cx1 = Math.floor(x1 / CELL_MM);
+    const cy1 = Math.floor(y1 / CELL_MM);
+    const cx2 = Math.floor(x2 / CELL_MM);
+    const cy2 = Math.floor(y2 / CELL_MM);
+    for (let cx = cx1; cx <= cx2; cx++) {
+      for (let cy = cy1; cy <= cy2; cy++) {
+        const k = cellKey(cx, cy);
+        let list = map.get(k);
+        if (!list) {
+          list = [];
+          map.set(k, list);
+        }
+        list.push(idx);
+      }
+    }
+  };
+  for (let i = 0; i < board.pads.length; i++) {
+    const p = board.pads[i];
+    const r = Math.hypot(p.w, p.h) / 2 + 0.5;
+    put(pads, p.x - r, p.y - r, p.x + r, p.y + r, i);
+  }
+  for (let i = 0; i < board.vias.length; i++) {
+    const v = board.vias[i];
+    const r = v[3] / 2 + 0.5;
+    put(vias, v[1] - r, v[2] - r, v[1] + r, v[2] + r, i);
+  }
+  for (let i = 0; i < board.tracks.length; i++) {
+    const t = board.tracks[i];
+    const r = t[2] / 2 + 0.5;
+    put(tracks, Math.min(t[3], t[5]) - r, Math.min(t[4], t[6]) - r, Math.max(t[3], t[5]) + r, Math.max(t[4], t[6]) + r, i);
+  }
+  for (let i = 0; i < board.arcs.length; i++) {
+    const a = board.arcs[i];
+    const [x1, y1, x2, y2] = flatPolyBbox(a[3]);
+    const r = a[2] / 2 + 0.5;
+    put(arcs, x1 - r, y1 - r, x2 + r, y2 + r, i);
+  }
+  for (let i = 0; i < board.zones.length; i++) {
+    const [x1, y1, x2, y2] = flatPolyBbox(board.zones[i][2]);
+    put(zones, x1, y1, x2, y2, i);
+  }
+  for (let i = 0; i < board.footprints.length; i++) {
+    const [x1, y1, x2, y2] = board.footprints[i].box;
+    put(fps, x1, y1, x2, y2, i);
+  }
+  return { pads, vias, tracks, arcs, zones, fps };
+}
+
+function rectsOverlap(a, b, margin = 0) {
+  return !(a.x2 + margin <= b.x1 || a.x1 - margin >= b.x2 || a.y2 + margin <= b.y1 || a.y1 - margin >= b.y2);
+}
+
+// ---- module state -----------------------------------------------------------------------------------------------------------------
+
+let activeRoot = null;
+let activeBoard = null;
+let bbox = [0, 0, 100, 100];
+let cam = { scale: 1, tx: 0, ty: 0 };
+let flip = readStored(STORE_FLIP, 'false') === 'true';
+
+function mmToLocal(x, y) {
+  const ox = bbox[0];
+  const oy = bbox[1];
+  const bw = bbox[2] - bbox[0];
+  const mx = flip ? ox + bw - (x - ox) : x;
+  return [(mx - ox) * cam.scale + cam.tx, (y - oy) * cam.scale + cam.ty];
+}
+
+function localToMm(sx, sy) {
+  const ox = bbox[0];
+  const oy = bbox[1];
+  const bw = bbox[2] - bbox[0];
+  const mx = (sx - cam.tx) / cam.scale + ox;
+  const x = flip ? ox + bw - (mx - ox) : mx;
+  return [x, (sy - cam.ty) / cam.scale + oy];
+}
+
+function itemMmPoint(board, item) {
+  if (!board || !item) return null;
+  if (item.kind === 'pin') {
+    const pad = board.pads.find((p) => p.ref === item.ref && p.num === String(item.num));
+    return pad ? [pad.x, pad.y] : null;
+  }
+  if (item.kind === 'net' && item.net) {
+    const nid = board.nets.indexOf(item.net);
+    if (nid < 0) return null;
+    const pad = board.pads.find((p) => p.net === nid);
+    if (pad) return [pad.x, pad.y];
+    const tr = board.tracks.find((t) => t[1] === nid);
+    if (tr) return [(tr[3] + tr[5]) / 2, (tr[4] + tr[6]) / 2];
+    const via = board.vias.find((v) => v[0] === nid);
+    return via ? [via[1], via[2]] : null;
+  }
+  if (item.kind === 'part' && item.ref) {
+    const fp = board.footprints.find((f) => f.ref === item.ref);
+    if (!fp) return null;
+    const [x1, y1, x2, y2] = fp.box;
+    return [(x1 + x2) / 2, (y1 + y2) / 2];
+  }
+  return null;
+}
+
+/** Window pixel coordinates of a net (first pad), pin centre (pad), or footprint box centre. */
+export function screenOf(item) {
+  if (!activeRoot || !activeBoard || !item) return null;
+  const pt = itemMmPoint(activeBoard, item);
+  if (!pt) return null;
+  const rect = activeRoot.getBoundingClientRect();
+  const [lx, ly] = mmToLocal(pt[0], pt[1]);
+  return { x: rect.left + lx, y: rect.top + ly };
+}
+
+export async function init(root) {
+  activeRoot = root;
+  const canvas = h('canvas', { class: 'board-canvas', 'aria-label': 'PCB layout' });
+  const ctx = canvas.getContext('2d');
+  const staticCanvas = document.createElement('canvas');
+  const sctx = staticCanvas.getContext('2d');
+  const emptyEl = h('p', { class: 'board-empty', hidden: true }, 'This project has no PCB file.');
+  const voltScale = createVoltScale();
+  const tip = createTooltip();
+
+  let layerMode = readStored(STORE_LAYERS, 'both');
+  if (!['front', 'back', 'both'].includes(layerMode)) layerMode = 'both';
+  let loaded = false;
+  let fitted = false;
+  let edgeLoops = [];
+  let index = null;
+  let cacheKey = '';
+  let cacheCam = { scale: 1, tx: 0, ty: 0 };
+  let settleTimer = null;
+  let animFrame = 0;
+  let lastSize = { w: 0, h: 0 };
+
+  const layerButtons = [['front', 'Front'], ['back', 'Back'], ['both', 'Both']].map(([id, label]) =>
+    h('button', {
+      type: 'button',
+      data: { layer: id },
+      'aria-pressed': String(layerMode === id),
+      onclick: () => {
+        layerMode = id;
+        writeStored(STORE_LAYERS, id);
+        updateControls();
+        render(true);
+      },
+    }, label));
+
+  const flipBtn = h('button', {
+    type: 'button',
+    class: 'btn small icon-only',
+    title: 'Flip horizontally',
+    'aria-label': 'Flip horizontally',
+    'aria-pressed': String(flip),
+    onclick: () => {
+      flip = !flip;
+      writeStored(STORE_FLIP, String(flip));
+      updateControls();
+      render(true);
+    },
+  }, icon('flip'));
+
+  const kicadBtn = h('button', {
+    type: 'button',
+    class: 'btn small icon-only',
+    title: 'Show in KiCad',
+    'aria-label': 'Show in KiCad',
+    hidden: true,
+    onclick: () => app.sel && showInKiCad(app.sel),
+  }, icon('link'));
+
+  const controls = h('div', { class: 'view-controls' },
+    h('div', { class: 'seg', role: 'group', 'aria-label': 'Copper layers' }, layerButtons),
+    h('div', { class: 'view-buttons' },
+      flipBtn,
+      h('button', { type: 'button', class: 'btn small icon-only', title: 'Zoom in', 'aria-label': 'Zoom in', onclick: () => zoomBy(1.25) }, icon('plus')),
+      h('button', { type: 'button', class: 'btn small icon-only', title: 'Zoom out', 'aria-label': 'Zoom out', onclick: () => zoomBy(0.8) }, icon('minus')),
+      h('button', { type: 'button', class: 'btn small icon-only', title: 'Show all (F)', 'aria-label': 'Show all', onclick: () => fit() }, icon('fit')),
+      kicadBtn));
+
+  root.replaceChildren(canvas, emptyEl, voltScale.el, controls);
+
+  const updateControls = () => {
+    for (const b of layerButtons) b.setAttribute('aria-pressed', String(b.dataset.layer === layerMode));
+    flipBtn.setAttribute('aria-pressed', String(flip));
+    kicadBtn.hidden = !(app.link.status === 'on' && app.sel);
+    voltScale.update();
+  };
+
+  // ---- visibility and colour helpers ----------------------------------------------------------------------------------------------
+
+  const layerVisible = (layer) => {
+    if (layerMode === 'front') return layer !== 'B.Cu' && layer !== 'B.SilkS';
+    if (layerMode === 'back') return layer !== 'F.Cu' && layer !== 'F.SilkS';
+    return true;
+  };
+
+  const padVisible = (side) => {
+    if (side === '*') return true;
+    if (layerMode === 'front') return side !== 'B';
+    if (layerMode === 'back') return side !== 'F';
+    return true;
+  };
+
+  const layerOrder = () => {
+    const layers = activeBoard.layers || ['F.Cu', 'B.Cu'];
+    const inner = layers.filter((l) => l !== 'F.Cu' && l !== 'B.Cu');
+    return layerMode === 'back' ? ['F.Cu', ...inner, 'B.Cu'] : ['B.Cu', ...inner, 'F.Cu'];
+  };
+
+  const baseCopperColor = (layer) => {
+    if (layer === 'F.Cu') return cssVar('--copper-f');
+    if (layer === 'B.Cu') return cssVar('--copper-b');
+    return cssVar('--copper-in');
+  };
+
+  const netColor = (netIdx, fallbackLayer) => {
+    if (app.mode === 'I') return cssVar('--v-none');
+    if (app.mode === 'P') return cssVar('--v-none');
+    if (netIdx < 0) return baseCopperColor(fallbackLayer);
+    const v = displayVoltage(activeBoard.nets[netIdx]);
+    if (v === undefined) return baseCopperColor(fallbackLayer);
+    return voltColor(v);
+  };
+
+  // ---- camera and transforms ------------------------------------------------------------------------------------------------------
+
+  const applyWorldTransform = (targetCtx, dpr) => {
+    const ox = bbox[0];
+    const oy = bbox[1];
+    const bw = bbox[2] - bbox[0];
+    targetCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    targetCtx.translate(cam.tx, cam.ty);
+    targetCtx.scale(cam.scale, cam.scale);
+    if (flip) {
+      targetCtx.translate(ox + bw, -oy);
+      targetCtx.scale(-1, 1);
+    } else {
+      targetCtx.translate(-ox, -oy);
+    }
+  };
+
+  const fit = () => {
+    if (!activeBoard || !root.clientWidth || !root.clientHeight) return;
+    const padMm = 3;
+    const bw = Math.max(1, bbox[2] - bbox[0] + padMm * 2);
+    const bh = Math.max(1, bbox[3] - bbox[1] + padMm * 2);
+    const scale = clamp(Math.min(root.clientWidth / bw, root.clientHeight / bh), MIN_SCALE, MAX_SCALE);
+    cam.scale = scale;
+    cam.tx = (root.clientWidth - (bbox[2] - bbox[0]) * scale) / 2;
+    cam.ty = (root.clientHeight - (bbox[3] - bbox[1]) * scale) / 2;
+    cam.auto = true; // until the user moves the view, it follows the size of the window
+    fitted = true;
+    clearTimeout(settleTimer);
+    render(true);
+  };
+
+  const zoomAt = (px, py, nextScale) => {
+    const clamped = clamp(nextScale, MIN_SCALE, MAX_SCALE);
+    const [wx, wy] = localToMm(px, py);
+    cam.scale = clamped;
+    const ox = bbox[0];
+    const oy = bbox[1];
+    const bw = bbox[2] - bbox[0];
+    const mx = flip ? ox + bw - (wx - ox) : wx;
+    cam.tx = px - (mx - ox) * clamped;
+    cam.ty = py - (wy - oy) * clamped;
+    cam.auto = false;
+    render(false);
+    scheduleSettle();
+  };
+
+  const zoomBy = (factor) => zoomAt(root.clientWidth / 2, root.clientHeight / 2, cam.scale * factor);
+
+  const scheduleSettle = () => {
+    clearTimeout(settleTimer);
+    settleTimer = setTimeout(() => render(true), SETTLE_MS);
+  };
+
+  const revealIfOutside = (item) => {
+    if (!activeBoard || !item || !root.clientWidth || !root.clientHeight) return;
+    const pt = itemMmPoint(activeBoard, item);
+    if (!pt) return;
+    const [sx, sy] = mmToLocal(pt[0], pt[1]);
+    const margin = 24;
+    if (sx >= margin && sx <= root.clientWidth - margin && sy >= margin && sy <= root.clientHeight - margin) return;
+    const ox = bbox[0];
+    const oy = bbox[1];
+    const bw = bbox[2] - bbox[0];
+    const mx = flip ? ox + bw - (pt[0] - ox) : pt[0];
+    const targetTx = root.clientWidth / 2 - (mx - ox) * cam.scale;
+    const targetTy = root.clientHeight / 2 - (pt[1] - oy) * cam.scale;
+    cancelAnimationFrame(animFrame);
+    cam.auto = false;
+    if (reducedMotion()) {
+      cam.tx = targetTx;
+      cam.ty = targetTy;
+      render(true);
+      return;
+    }
+    const startTx = cam.tx;
+    const startTy = cam.ty;
+    const t0 = performance.now();
+    const step = (now) => {
+      const p = clamp((now - t0) / PAN_MS, 0, 1);
+      const ease = 1 - (1 - p) * (1 - p);
+      cam.tx = startTx + (targetTx - startTx) * ease;
+      cam.ty = startTy + (targetTy - startTy) * ease;
+      render(false);
+      if (p < 1) animFrame = requestAnimationFrame(step);
+      else render(true);
+    };
+    animFrame = requestAnimationFrame(step);
+  };
+
+  // ---- drawing --------------------------------------------------------------------------------------------------------------------
+
+  const strokePoly = (c, pts) => {
+    if (pts.length < 4) return;
+    c.beginPath();
+    c.moveTo(pts[0], pts[1]);
+    for (let i = 2; i < pts.length; i += 2) c.lineTo(pts[i], pts[i + 1]);
+    c.stroke();
+  };
+
+  const fillPoly = (c, pts) => {
+    if (pts.length < 6) return;
+    c.beginPath();
+    c.moveTo(pts[0], pts[1]);
+    for (let i = 2; i < pts.length; i += 2) c.lineTo(pts[i], pts[i + 1]);
+    c.closePath();
+    c.fill();
+  };
+
+  const drawStatic = (w, ht, dpr) => {
+    staticCanvas.width = Math.max(1, Math.round(w * dpr));
+    staticCanvas.height = Math.max(1, Math.round(ht * dpr));
+    sctx.setTransform(1, 0, 0, 1, 0, 0);
+    sctx.clearRect(0, 0, staticCanvas.width, staticCanvas.height);
+    if (!activeBoard) return;
+
+    applyWorldTransform(sctx, dpr);
+    const selNet = selectedNetOf(app.sel);
+    const selNetIdx = selNet ? activeBoard.nets.indexOf(selNet) : -1;
+    const dimOther = selNetIdx >= 0;
+    const marker = cssVar('--marker');
+    const hole = cssVar('--hole');
+    const order = layerOrder();
+
+    // 1. Board area inside edges
+    sctx.fillStyle = cssVar('--board');
+    if (edgeLoops.length) {
+      sctx.beginPath();
+      for (const loop of edgeLoops) {
+        sctx.moveTo(loop[0][0], loop[0][1]);
+        for (let i = 1; i < loop.length; i++) sctx.lineTo(loop[i][0], loop[i][1]);
+        sctx.closePath();
+      }
+      sctx.fill('evenodd');
+    } else {
+      sctx.fillRect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
+    }
+
+    // 2. Zones (lower layers first, 35% opacity)
+    for (const layer of order) {
+      if (!layerVisible(layer)) continue;
+      for (const z of activeBoard.zones) {
+        if (z[0] !== layer) continue;
+        const isSel = dimOther && z[1] === selNetIdx;
+        sctx.globalAlpha = dimOther && !isSel ? 0.14 : isSel ? 0.5 : 0.35;
+        sctx.fillStyle = netColor(z[1], layer);
+        fillPoly(sctx, z[2]);
+      }
+    }
+    sctx.globalAlpha = 1;
+
+    // 3. Tracks and arcs (round caps). Selected net gets a wide marker halo first.
+    sctx.lineCap = 'round';
+    sctx.lineJoin = 'round';
+    if (dimOther) {
+      sctx.strokeStyle = marker;
+      sctx.globalAlpha = 0.85;
+      for (const t of activeBoard.tracks) {
+        if (t[1] !== selNetIdx || !layerVisible(t[0])) continue;
+        sctx.lineWidth = t[2] + Math.max(0.5, 4 / cam.scale);
+        sctx.beginPath();
+        sctx.moveTo(t[3], t[4]);
+        sctx.lineTo(t[5], t[6]);
+        sctx.stroke();
+      }
+      for (const a of activeBoard.arcs) {
+        if (a[1] !== selNetIdx || !layerVisible(a[0])) continue;
+        sctx.lineWidth = a[2] + Math.max(0.5, 4 / cam.scale);
+        strokePoly(sctx, a[3]);
+      }
+      sctx.globalAlpha = 1;
+    }
+
+    for (const layer of order) {
+      if (!layerVisible(layer)) continue;
+      for (const t of activeBoard.tracks) {
+        if (t[0] !== layer) continue;
+        sctx.globalAlpha = dimOther && t[1] !== selNetIdx ? 0.35 : 1;
+        sctx.strokeStyle = netColor(t[1], layer);
+        sctx.lineWidth = Math.max(t[2], 1 / cam.scale);
+        sctx.beginPath();
+        sctx.moveTo(t[3], t[4]);
+        sctx.lineTo(t[5], t[6]);
+        sctx.stroke();
+      }
+      for (const a of activeBoard.arcs) {
+        if (a[0] !== layer) continue;
+        sctx.globalAlpha = dimOther && a[1] !== selNetIdx ? 0.35 : 1;
+        sctx.strokeStyle = netColor(a[1], layer);
+        sctx.lineWidth = Math.max(a[2], 1 / cam.scale);
+        strokePoly(sctx, a[3]);
+      }
+    }
+    sctx.globalAlpha = 1;
+
+    // Selected net halo under pads and vias
+    if (dimOther) {
+      sctx.fillStyle = marker;
+      sctx.globalAlpha = 0.85;
+      const halo = Math.max(0.45, 3.5 / cam.scale);
+      for (const p of activeBoard.pads) {
+        if (p.net !== selNetIdx || !padVisible(p.side)) continue;
+        sctx.save();
+        sctx.translate(p.x, p.y);
+        sctx.rotate((-p.rot * Math.PI) / 180);
+        tracePadShape(sctx, { ...p, w: p.w + halo * 2, h: p.h + halo * 2 });
+        sctx.fill();
+        sctx.restore();
+      }
+      for (const v of activeBoard.vias) {
+        if (v[0] !== selNetIdx) continue;
+        sctx.beginPath();
+        sctx.arc(v[1], v[2], v[3] / 2 + halo, 0, Math.PI * 2);
+        sctx.fill();
+      }
+      sctx.globalAlpha = 1;
+    }
+
+    // 4. Pads (single-layer pads in layer order, through pads on top)
+    const padLayer = (side) => (side === 'F' ? 'F.Cu' : side === 'B' ? 'B.Cu' : 'In1.Cu');
+    for (const p of activeBoard.pads) {
+      if (!padVisible(p.side)) continue;
+      sctx.globalAlpha = dimOther && p.net !== selNetIdx ? 0.35 : 1;
+      sctx.fillStyle = netColor(p.net, padLayer(p.side));
+      sctx.save();
+      sctx.translate(p.x, p.y);
+      sctx.rotate((-p.rot * Math.PI) / 180);
+      tracePadShape(sctx, p);
+      sctx.fill();
+      sctx.restore();
+    }
+    sctx.globalAlpha = 1;
+
+    // 5. Holes in pads
+    sctx.fillStyle = hole;
+    for (const p of activeBoard.pads) {
+      if (!p.drill?.length || !padVisible(p.side)) continue;
+      sctx.save();
+      sctx.translate(p.x, p.y);
+      sctx.rotate((-p.rot * Math.PI) / 180);
+      traceDrillHole(sctx, p);
+      sctx.restore();
+    }
+
+    // 6. Vias
+    for (const v of activeBoard.vias) {
+      sctx.globalAlpha = dimOther && v[0] !== selNetIdx ? 0.35 : 1;
+      sctx.fillStyle = netColor(v[0], 'In1.Cu');
+      sctx.beginPath();
+      sctx.arc(v[1], v[2], v[3] / 2, 0, Math.PI * 2);
+      sctx.fill();
+      if (v[4] > 0) {
+        sctx.globalAlpha = 1;
+        sctx.fillStyle = hole;
+        sctx.beginPath();
+        sctx.arc(v[1], v[2], v[4] / 2, 0, Math.PI * 2);
+        sctx.fill();
+      }
+    }
+    sctx.globalAlpha = 1;
+
+    // 7. Silkscreen
+    sctx.strokeStyle = cssVar('--silk');
+    for (const s of activeBoard.silk) {
+      if (!layerVisible(s[0])) continue;
+      sctx.lineWidth = Math.max(s[1] || 0.12, 0.8 / cam.scale);
+      strokePoly(sctx, s[2]);
+    }
+
+    // 8. Board edges
+    sctx.strokeStyle = cssVar('--edge');
+    sctx.lineWidth = Math.max(0.15, 1 / cam.scale);
+    for (const e of activeBoard.edges) {
+      if (e.length < 2) continue;
+      sctx.beginPath();
+      sctx.moveTo(e[0][0], e[0][1]);
+      for (let i = 1; i < e.length; i++) sctx.lineTo(e[i][0], e[i][1]);
+      sctx.stroke();
+    }
+
+    // 9. Footprint references (screen-space so flipped board text stays readable)
+    const refPx = clamp(cam.scale * 1.1, 0, 12);
+    if (refPx >= 7) {
+      sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      sctx.font = `500 ${refPx.toFixed(1)}px ${getComputedStyle(root).fontFamily}`;
+      sctx.textAlign = 'center';
+      sctx.textBaseline = 'middle';
+      sctx.lineJoin = 'round';
+      const refBg = cssVar('--board');
+      const refInk = cssVar('--silk');
+      for (const fp of activeBoard.footprints) {
+        if (!fp.ref || (layerMode === 'front' && fp.side === 'B') || (layerMode === 'back' && fp.side === 'F')) continue;
+        const [sx, sy] = mmToLocal(fp.x, fp.y);
+        sctx.strokeStyle = refBg;
+        sctx.lineWidth = 2.5;
+        sctx.strokeText(fp.ref, sx, sy);
+        sctx.fillStyle = refInk;
+        sctx.fillText(fp.ref, sx, sy);
+      }
+    }
+
+    cacheCam = { ...cam };
+    cacheKey = currentCacheKey(w, ht, dpr);
+  };
+
+  const currentCacheKey = (w, ht, dpr) => [
+    activeBoard?.file || '', w, ht, dpr, layerMode, flip, app.mode, app.minus,
+    app.op?.rev ?? -1, app.theme, selectedNetOf(app.sel),
+  ].join('|');
+
+  const drawOverlay = (w, ht, dpr) => {
+    if (!activeBoard) return;
+    const marker = cssVar('--marker');
+    const markerEdge = cssVar('--marker-edge');
+    const paper = cssVar('--paper');
+    const raised = cssVar('--raised');
+    const ink = cssVar('--ink');
+    const line = cssVar('--line');
+    const font = getComputedStyle(root).fontFamily;
+
+    applyWorldTransform(ctx, dpr);
+
+    // Mode P footprint tinting
+    if (app.mode === 'P') {
+      const { map: powers, max } = partPowers();
+      const weak = cssVar('--warn-weak');
+      const bad = cssVar('--bad-weak');
+      for (const fp of activeBoard.footprints) {
+        if (!powers.has(fp.ref)) continue;
+        const [x1, y1, x2, y2] = fp.box;
+        ctx.fillStyle = mixRgb(weak, bad, Math.sqrt(Math.abs(powers.get(fp.ref)) / max));
+        ctx.globalAlpha = 0.58;
+        ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // Hover net thin halo
+    const hoverNet = selectedNetOf(app.hover);
+    const selNet = selectedNetOf(app.sel);
+    if (hoverNet && hoverNet !== selNet) {
+      const hIdx = activeBoard.nets.indexOf(hoverNet);
+      if (hIdx >= 0) {
+        ctx.strokeStyle = marker;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.globalAlpha = 0.55;
+        for (const t of activeBoard.tracks) {
+          if (t[1] !== hIdx || !layerVisible(t[0])) continue;
+          ctx.lineWidth = t[2] + Math.max(0.25, 2 / cam.scale);
+          ctx.beginPath();
+          ctx.moveTo(t[3], t[4]);
+          ctx.lineTo(t[5], t[6]);
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    // Problem outlines & selected part outline
+    const probs = buildProblems();
+    const selRef = app.sel?.kind === 'part' ? app.sel.ref : '';
+    for (const fp of activeBoard.footprints) {
+      const [x1, y1, x2, y2] = fp.box;
+      const lvl = worstLevel(probs.parts.get(fp.ref));
+      if (lvl) {
+        ctx.strokeStyle = cssVar(lvl === 'error' ? '--bad' : '--warn');
+        ctx.lineWidth = Math.max(0.25, 1.5 / cam.scale);
+        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+      }
+      if (selRef && fp.ref === selRef) {
+        ctx.strokeStyle = markerEdge;
+        ctx.lineWidth = Math.max(0.55, 3.5 / cam.scale);
+        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+        ctx.strokeStyle = marker;
+        ctx.lineWidth = Math.max(0.32, 2 / cam.scale);
+        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+      }
+    }
+
+    // Switch to screen pixels for trace dots & crisp 11px chips
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // Trace dots
+    const { nets: tNets, pins: tPins, parts: tParts } = parseTraces();
+    const dotAt = (wx, wy, color) => {
+      const [sx, sy] = mmToLocal(wx, wy);
+      ctx.beginPath();
+      ctx.arc(sx, sy, 5, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = paper;
+      ctx.stroke();
+    };
+    for (const [net, colors] of tNets) {
+      const pt = itemMmPoint(activeBoard, { kind: 'net', net });
+      if (pt) colors.forEach((c, i) => dotAt(pt[0] + i * (11 / cam.scale), pt[1], c));
+    }
+    for (const [id, colors] of tPins) {
+      const dot = id.lastIndexOf('.');
+      const pt = itemMmPoint(activeBoard, { kind: 'pin', ref: id.slice(0, dot), num: id.slice(dot + 1) });
+      if (pt) colors.forEach((c, i) => dotAt(pt[0] + i * (11 / cam.scale), pt[1], c));
+    }
+    for (const [ref, colors] of tParts) {
+      const fp = activeBoard.footprints.find((f) => f.ref === ref);
+      if (fp) colors.forEach((c, i) => dotAt(fp.box[2] + i * (11 / cam.scale), fp.box[1], c));
+    }
+
+    // Chips
+    const chipFont = `500 11px ${font}`;
+    ctx.font = chipFont;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const placed = [];
+    const drawChip = (sx, sy, text, barColor = '') => {
+      const padL = barColor ? 7 : 5;
+      const tw = ctx.measureText(text).width;
+      const cw = tw + padL + 5;
+      const ch = 16;
+      const rect = { x1: sx - cw / 2, y1: sy - ch / 2, x2: sx + cw / 2, y2: sy + ch / 2 };
+      if (rect.x1 < 2 || rect.y1 < 2 || rect.x2 > w - 2 || rect.y2 > ht - 2) return false;
+      if (placed.some((r) => rectsOverlap(rect, r, 2))) return false;
+      placed.push(rect);
+      ctx.fillStyle = raised;
+      ctx.fillRect(rect.x1, rect.y1, cw, ch);
+      ctx.strokeStyle = line;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(rect.x1 + 0.5, rect.y1 + 0.5, cw - 1, ch - 1);
+      if (barColor) {
+        ctx.fillStyle = barColor;
+        ctx.fillRect(rect.x1, rect.y1, 3, ch);
+      }
+      ctx.fillStyle = ink;
+      ctx.fillText(text, rect.x1 + padL, rect.y1 + ch / 2 + 0.5);
+      return true;
+    };
+
+    if ((app.mode === 'V' || app.mode === 'dV') && cam.scale >= 4) {
+      const doneNet = new Set();
+      for (const p of activeBoard.pads) {
+        if (!padVisible(p.side) || p.net < 0) continue;
+        const net = activeBoard.nets[p.net];
+        if (!net || net === app.state?.ground || doneNet.has(net)) continue;
+        const v = displayVoltage(net);
+        if (v === undefined || v === null) continue; // the colour says that a net is floating
+        const [sx, sy] = mmToLocal(p.x, p.y);
+        if (drawChip(sx, sy, fmtVolts(v, 3), voltColor(v))) doneNet.add(net);
+      }
+    } else if (app.mode === 'I') {
+      const activeRef = app.hover?.ref || app.sel?.ref || '';
+      if (activeRef) {
+        for (const p of activeBoard.pads) {
+          if (p.ref !== activeRef || !padVisible(p.side)) continue;
+          const i = currentOf(`${p.ref}.${p.num}`);
+          if (i === undefined || Math.abs(i) < MIN_CURRENT) continue;
+          const [sx, sy] = mmToLocal(p.x, p.y);
+          drawChip(sx, sy - 14, `${fmt(Math.abs(i), 'A', 3)} ${i >= 0 ? 'in' : 'out'}`);
+        }
+      }
+    } else if (app.mode === 'P' && cam.scale >= 2) {
+      const { map: powers } = partPowers();
+      for (const fp of activeBoard.footprints) {
+        if (!powers.has(fp.ref)) continue;
+        const [sx, sy] = mmToLocal((fp.box[0] + fp.box[2]) / 2, (fp.box[1] + fp.box[3]) / 2);
+        drawChip(sx, sy, fmt(powers.get(fp.ref), 'W', 3), cssVar('--warn'));
+      }
+    }
+  };
+
+  const render = (rebuildStatic = false) => {
+    const w = root.clientWidth;
+    const ht = root.clientHeight;
+    if (!w || !ht || !activeBoard) return;
+    const dpr = window.devicePixelRatio || 1;
+    const cw = Math.round(w * dpr);
+    const ch = Math.round(ht * dpr);
+    if (canvas.width !== cw || canvas.height !== ch) {
+      canvas.width = cw;
+      canvas.height = ch;
+    }
+    const wantKey = currentCacheKey(w, ht, dpr);
+    if (rebuildStatic || cacheKey !== wantKey) drawStatic(w, ht, dpr);
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, cw, ch);
+    const scaleRatio = cam.scale / cacheCam.scale;
+    const offX = (cam.tx - cacheCam.tx * scaleRatio) * dpr;
+    const offY = (cam.ty - cacheCam.ty * scaleRatio) * dpr;
+    ctx.drawImage(staticCanvas, offX, offY, staticCanvas.width * scaleRatio, staticCanvas.height * scaleRatio);
+    drawOverlay(w, ht, dpr);
+  };
+
+  // ---- hit testing ----------------------------------------------------------------------------------------------------------------
+
+  const hitAt = (sx, sy) => {
+    if (!activeBoard || !index) return null;
+    const [mx, my] = localToMm(sx, sy);
+    const k = cellKey(Math.floor(mx / CELL_MM), Math.floor(my / CELL_MM));
+    const minPxMm = 5 / cam.scale;
+
+    // 1. Pads
+    const padList = index.pads.get(k);
+    if (padList) {
+      for (const i of padList) {
+        const p = activeBoard.pads[i];
+        if (!padVisible(p.side)) continue;
+        if (padContains(p, mx, my, Math.max(0.1, 2 / cam.scale))) {
+          const net = p.net >= 0 ? activeBoard.nets[p.net] : '';
+          if (app.mode === 'I' || app.mode === 'P' || !net) return { kind: 'pin', ref: p.ref, num: p.num, net };
+          return { kind: 'net', net };
+        }
+      }
+    }
+
+    // 2. Vias
+    const viaList = index.vias.get(k);
+    if (viaList) {
+      let best = null;
+      let bestD = Infinity;
+      for (const i of viaList) {
+        const v = activeBoard.vias[i];
+        const r = Math.max(v[3] / 2, minPxMm);
+        const d = Math.hypot(mx - v[1], my - v[2]);
+        if (d <= r && d < bestD && v[0] >= 0) {
+          bestD = d;
+          best = { kind: 'net', net: activeBoard.nets[v[0]] };
+        }
+      }
+      if (best) return best;
+    }
+
+    // 3. Tracks and arcs
+    let bestTrack = null;
+    let bestTrackD = Infinity;
+    const trackList = index.tracks.get(k);
+    if (trackList) {
+      for (const i of trackList) {
+        const t = activeBoard.tracks[i];
+        if (!layerVisible(t[0]) || t[1] < 0) continue;
+        const tol = Math.max(t[2] / 2 + 0.15, minPxMm);
+        const d = distToSegment(mx, my, t[3], t[4], t[5], t[6]);
+        if (d <= tol && d < bestTrackD) {
+          bestTrackD = d;
+          bestTrack = { kind: 'net', net: activeBoard.nets[t[1]] };
+        }
+      }
+    }
+    const arcList = index.arcs.get(k);
+    if (arcList) {
+      for (const i of arcList) {
+        const a = activeBoard.arcs[i];
+        if (!layerVisible(a[0]) || a[1] < 0) continue;
+        const tol = Math.max(a[2] / 2 + 0.15, minPxMm);
+        const pts = a[3];
+        for (let j = 0; j < pts.length - 2; j += 2) {
+          const d = distToSegment(mx, my, pts[j], pts[j + 1], pts[j + 2], pts[j + 3]);
+          if (d <= tol && d < bestTrackD) {
+            bestTrackD = d;
+            bestTrack = { kind: 'net', net: activeBoard.nets[a[1]] };
+          }
+        }
+      }
+    }
+    if (bestTrack) return bestTrack;
+
+    // 4. Zones (front layer first)
+    const zoneList = index.zones.get(k);
+    if (zoneList) {
+      const order = layerOrder().reverse();
+      for (const layer of order) {
+        if (!layerVisible(layer)) continue;
+        for (const i of zoneList) {
+          const z = activeBoard.zones[i];
+          if (z[0] !== layer || z[1] < 0) continue;
+          if (pointInFlatPoly(mx, my, z[2])) return { kind: 'net', net: activeBoard.nets[z[1]] };
+        }
+      }
+    }
+
+    // 5. Footprint boxes (smallest box wins)
+    const fpList = index.fps.get(k);
+    if (fpList) {
+      let bestFp = null;
+      let bestArea = Infinity;
+      for (const i of fpList) {
+        const fp = activeBoard.footprints[i];
+        if (!fp.ref) continue;
+        const [x1, y1, x2, y2] = fp.box;
+        if (mx >= x1 && mx <= x2 && my >= y1 && my <= y2) {
+          const area = (x2 - x1) * (y2 - y1);
+          if (area < bestArea) {
+            bestArea = area;
+            bestFp = { kind: 'part', ref: fp.ref };
+          }
+        }
+      }
+      if (bestFp) return bestFp;
+    }
+
+    return null;
+  };
+
+  // ---- board loading --------------------------------------------------------------------------------------------------------------
+
+  const applyBoard = (board) => {
+    activeBoard = board;
+    if (!board) {
+      emptyEl.hidden = false;
+      canvas.hidden = true;
+      controls.hidden = true;
+      voltScale.el.hidden = true;
+      return;
+    }
+    emptyEl.hidden = true;
+    canvas.hidden = false;
+    controls.hidden = false;
+    bbox = board.bbox || [0, 0, 100, 100];
+    edgeLoops = buildEdgeLoops(board.edges || []);
+    index = buildSpatialIndex(board);
+    cacheKey = '';
+    updateControls();
+    if (!fitted && root.clientWidth && root.clientHeight) fit();
+    else render(true);
+  };
+
+  const ensureLoaded = async () => {
+    if (loaded || root.hidden) return;
+    loaded = true;
+    try {
+      applyBoard(await needBoard());
+    } catch (error) {
+      loaded = false;
+      report(error);
+    }
+  };
+
+  // ---- pointer, touch and wheel events --------------------------------------------------------------------------------------------
+
+  const pointers = new Map();
+  let dragging = false;
+  let moved = false;
+  let downPt = { x: 0, y: 0 };
+  let panStart = { tx: 0, ty: 0 };
+  let pinchDist = 0;
+
+  const localPos = (e) => {
+    const r = root.getBoundingClientRect();
+    return [e.clientX - r.left, e.clientY - r.top];
+  };
+
+  root.addEventListener('wheel', (e) => {
+    if (!activeBoard) return;
+    e.preventDefault();
+    const [lx, ly] = localPos(e);
+    const step = e.ctrlKey ? -e.deltaY * 0.01 : -e.deltaY * 0.002;
+    zoomAt(lx, ly, cam.scale * Math.exp(clamp(step, -0.5, 0.5)));
+  }, { passive: false });
+
+  root.addEventListener('pointerdown', (e) => {
+    if (!activeBoard || e.target.closest?.('.view-controls')) return;
+    if (e.button !== 0 && e.button !== 1) return;
+    if (e.button === 1) e.preventDefault();
+    const [lx, ly] = localPos(e);
+    pointers.set(e.pointerId, { x: lx, y: ly });
+    root.setPointerCapture(e.pointerId);
+    if (pointers.size === 1) {
+      dragging = true;
+      moved = false;
+      downPt = { x: lx, y: ly };
+      panStart = { tx: cam.tx, ty: cam.ty };
+    } else if (pointers.size === 2) {
+      moved = true;
+      const [a, b] = [...pointers.values()];
+      pinchDist = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+    }
+  });
+
+  root.addEventListener('pointermove', (e) => {
+    if (!activeBoard) return;
+    const [lx, ly] = localPos(e);
+    if (pointers.has(e.pointerId)) {
+      pointers.set(e.pointerId, { x: lx, y: ly });
+      if (pointers.size === 2) {
+        const [a, b] = [...pointers.values()];
+        const dist = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+        zoomAt((a.x + b.x) / 2, (a.y + b.y) / 2, cam.scale * (dist / pinchDist));
+        pinchDist = dist;
+        return;
+      }
+      if (dragging) {
+        const dx = lx - downPt.x;
+        const dy = ly - downPt.y;
+        if (!moved && Math.hypot(dx, dy) >= DRAG_PX) {
+          moved = true;
+          root.classList.add('dragging');
+          tip.hide();
+        }
+        if (moved) {
+          cam.tx = panStart.tx + dx;
+          cam.ty = panStart.ty + dy;
+          cam.auto = false;
+          render(false);
+          scheduleSettle();
+        }
+        return;
+      }
+    }
+    const hit = hitAt(lx, ly);
+    hover(hit);
+    tip.show(hit, e.clientX, e.clientY);
+  });
+
+  const endPointer = (e) => {
+    if (!pointers.has(e.pointerId)) return;
+    pointers.delete(e.pointerId);
+    if (pointers.size === 0) {
+      const wasMoved = moved;
+      dragging = false;
+      root.classList.remove('dragging');
+      if (!wasMoved && e.button === 0 && e.type === 'pointerup') {
+        const [lx, ly] = localPos(e);
+        const hit = hitAt(lx, ly);
+        if (hit) pick(hit, e);
+        else select(null, 'click');
+      }
+      moved = false;
+    }
+  };
+  root.addEventListener('pointerup', endPointer);
+  root.addEventListener('pointercancel', endPointer);
+  root.addEventListener('pointerleave', () => {
+    if (!dragging) {
+      hover(null);
+      tip.hide();
+    }
+  });
+
+  root.addEventListener('dblclick', (e) => {
+    if (!activeBoard || e.target.closest?.('.view-controls')) return;
+    const [lx, ly] = localPos(e);
+    const hit = hitAt(lx, ly);
+    if (hit && hit.ref && partOf(hit.ref)) openTab('parts', { ref: hit.ref });
+  });
+
+  root.addEventListener('contextmenu', (e) => {
+    if (!activeBoard || e.target.closest?.('.view-controls')) return;
+    e.preventDefault();
+    const [lx, ly] = localPos(e);
+    const hit = hitAt(lx, ly);
+    if (!hit) return;
+    if (hit.kind === 'net' && hit.net) netMenu(hit.net, e.clientX, e.clientY);
+    else if (hit.kind === 'pin' && hit.net) netMenu(hit.net, e.clientX, e.clientY);
+    else if (hit.kind === 'part' && hit.ref && partOf(hit.ref)) partMenu(hit.ref, e.clientX, e.clientY);
+  });
+
+  // ---- resize and events ----------------------------------------------------------------------------------------------------------
+
+  const ro = new ResizeObserver(() => {
+    const w = root.clientWidth;
+    const ht = root.clientHeight;
+    if (!w || !ht || !activeBoard) return;
+    if (!fitted || !lastSize.w || !lastSize.h) {
+      lastSize = { w, h: ht };
+      if (!fitted || cam.auto) fit();
+      else render(true);
+      return;
+    }
+    if (cam.auto) {
+      lastSize = { w, h: ht };
+      fit();
+      return;
+    }
+    const [cx, cy] = localToMm(lastSize.w / 2, lastSize.h / 2);
+    const ox = bbox[0];
+    const oy = bbox[1];
+    const bw = bbox[2] - bbox[0];
+    const mx = flip ? ox + bw - (cx - ox) : cx;
+    cam.tx = w / 2 - (mx - ox) * cam.scale;
+    cam.ty = ht / 2 - (cy - oy) * cam.scale;
+    lastSize = { w, h: ht };
+    render(true);
+  });
+  ro.observe(root);
+
+  on('view', () => {
+    if (app.view === 'pcb' || app.view === 'both') ensureLoaded();
+  });
+  on('board', (b) => {
+    loaded = true;
+    applyBoard(b);
+  });
+  on('op', () => {
+    voltScale.update();
+    tip.refresh();
+    if (activeBoard && !root.hidden) render(true);
+  });
+  on('state', () => {
+    tip.refresh();
+    if (activeBoard && !root.hidden) render(true);
+  });
+  on('mode', () => {
+    updateControls();
+    tip.refresh();
+    if (activeBoard && !root.hidden) render(true);
+  });
+  on('theme', () => {
+    updateControls();
+    if (activeBoard && !root.hidden) render(true);
+  });
+  on('traces', () => {
+    if (activeBoard && !root.hidden) render(false);
+  });
+  on('hover', () => {
+    if (activeBoard && !root.hidden) render(false);
+  });
+  on('link', updateControls);
+  on('select', ({ item, source }) => {
+    updateControls();
+    if (activeBoard && !root.hidden) {
+      render(true);
+      if (source === 'link' || source === 'kicad' || source === 'click') revealIfOutside(item);
+    }
+  });
+  on('kicad-select', (data) => {
+    if (!activeBoard) return;
+    if (data.nets?.length) revealIfOutside({ kind: 'net', net: data.nets[0] });
+    else if (data.pads?.length) {
+      const dot = data.pads[0].lastIndexOf('.');
+      revealIfOutside({ kind: 'pin', ref: data.pads[0].slice(0, dot), num: data.pads[0].slice(dot + 1) });
+    } else if (data.refs?.length) revealIfOutside({ kind: 'part', ref: data.refs[0] });
+  });
+  on('fit', () => {
+    if (!root.hidden && activeBoard) fit();
+  });
+
+  if (app.view === 'pcb' || app.view === 'both') await ensureLoaded();
+}

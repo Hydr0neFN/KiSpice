@@ -634,8 +634,8 @@ export function fmt(value, unit = '', digits = 4, fixed = false) {
   return `${text.replace('-', '−')}${name === '' || name === '°' ? '' : '\u00a0'}${prefix}${name}`;
 }
 
-/** Text of a voltage. A floating net is undefined, never 0 V. */
-export const fmtVolts = (volts, digits = 4, fixed = false) => (volts === null ? 'undefined' : fmt(volts, 'V', digits, fixed));
+/** Text of a voltage. A floating net has no voltage: never show 0 V for it. */
+export const fmtVolts = (volts, digits = 4, fixed = false) => (volts === null ? 'floating' : fmt(volts, 'V', digits, fixed));
 
 /** Short text to edit a value: 4.7k, 100n. A text such as {2*K} stays as it is. */
 export function editText(value, unit = '') {
@@ -876,7 +876,8 @@ export async function act(button, work) {
  * value: a number or such a text. empty: the text for no value (then onChange can get null).
  */
 export function numberBox({ value = null, unit = '', title = '', onChange, empty = null, digits = 5, min = -Infinity, max = Infinity }) {
-  let present = value;
+  const plain = typeof value === 'string' ? parseNumber(value) : NaN; // a bench file can hold "50m"
+  let present = Number.isNaN(plain) ? value : plain;
   const show = () => (typeof present === 'string' ? present : present === null || present === undefined ? '' : fmt(present, unit, digits));
   const input = h('input', { class: 'number', type: 'text', inputmode: 'text', spellcheck: 'false', autocomplete: 'off', title, 'aria-label': title, value: show(), placeholder: empty ?? '' });
   const wrong = (text) => {

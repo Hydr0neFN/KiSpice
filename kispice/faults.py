@@ -24,7 +24,7 @@ from .engine import Cancelled, EngineError, Worker
 from .expr import Env, ExprError, Value, evaluate, number, parse, signals
 from .model import Model, Writer, open_model, terminals
 from .project import Project
-from .values import format_eng
+from .values import with_unit
 
 _CONTACT = ("short", "fuse", "bead", "nettie", "jumper", "switch")
 _SERIES = _CONTACT + ("R", "L", "diode", "led", "zener", "thermistor", "pot")
@@ -238,7 +238,7 @@ def list_faults(project: Project) -> List[Fault]:
             if m.kind == "R" and "R" in m.params:
                 value = m.p("R")
                 for factor, word in ((10.0, "too high"), (0.1, "too low")):
-                    add(Fault("%s %s" % (word, ref), "value", "%s is %s" % (ref, word), ["%s has %s ohm instead of %s ohm" % (ref, format_eng(value * factor), format_eng(value))],
+                    add(Fault("%s %s" % (word, ref), "value", "%s is %s" % (ref, word), ["%s has %s instead of %s" % (ref, with_unit(value * factor, "ohm"), with_unit(value, "ohm"))],
                               [ref], nets, pads, 0.5, models={ref: _with_param(m, "R", value * factor)}))
             if m.kind in ("diode", "led", "zener") and m.origin == "generic":
                 add(Fault("turned " + ref, "turned", "%s is the wrong way round" % ref, ["%s is the wrong way round" % ref], [ref], nets, pads,
@@ -473,7 +473,7 @@ class FaultFinder:
                 r.text = "%s can drive this net and KiSpice has no model for it. This reading does not count." % ", ".join(unsure[:4])
             elif abs(r.value - r.expected) > r.tolerance:
                 r.status = "off"
-                r.text = "%s%s instead of %s%s" % (format_eng(r.value, 3), unit, format_eng(r.expected, 3), unit)
+                r.text = "%s instead of %s" % (with_unit(r.value, unit, 3), with_unit(r.expected, unit, 3))
             elif floating:
                 r.text = "The net floats: a meter shows about 0 V."
         return out

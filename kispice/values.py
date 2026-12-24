@@ -75,6 +75,20 @@ def format_eng(x: float, digits: int = 4) -> str:
     return text + names[exp]
 
 
+_SIGNS = {"ohm": "Ω", "degC": "°C", "deg": "°"}
+
+
+def with_unit(x: float, unit: str, digits: int = 4) -> str:
+    """Return x as text for a reader, for example 4.7 kΩ. parse_number() does not read all of these texts back."""
+    sign = _SIGNS.get(unit, unit)
+    if sign in ("°C", "°", "%", "dB"):
+        return "%.*g%s%s" % (digits, x, "" if sign == "°" else " ", sign)
+    m = re.match(r"(-?[\d.]+)([fpnumkMGT]?)$", format_eng(x, digits))
+    if not m or not sign:
+        return format_eng(x, digits)
+    return "%s %s%s" % (m.group(1), "µ" if m.group(2) == "u" else m.group(2), sign)
+
+
 @dataclass
 class PartValue:
     """The value of a resistor, capacitor or inductor as read from its Value field."""
