@@ -45,10 +45,16 @@ class Ngspice(object):
         self.lib.ngSpice_Command.argtypes = [C.c_char_p]
         self.models = []
         if codemodels:
-            for path in sorted(glob.glob(os.path.join(codemodels, "*.cm"))):
-                quote = '"' if "'" in path else "'"
-                self.command("codemodel %s%s%s" % (quote, path, quote))
-                self.models.append(os.path.basename(path))
+            home = os.getcwd()
+            for path in sorted(glob.glob(os.path.join(glob.escape(codemodels), "*.cm"))):
+                name = os.path.basename(path)
+                if "'" in path:  # ngspice has no way to write this character
+                    os.chdir(codemodels)
+                    self.command("codemodel ./" + name)
+                    os.chdir(home)
+                else:
+                    self.command("codemodel '%s'" % path)
+                self.models.append(name)
         self.command("set ngbehavior=ltpsa")
         self.command("set noaskquit")
         self.command("set nomoremode")

@@ -2,6 +2,7 @@
 
 Each attack tries to start a program that makes the file MARKER. They are real: without kispice/safety.py ngspice starts the program.
 """
+import dataclasses
 import json
 import os
 import shutil
@@ -240,6 +241,16 @@ class Attacks(unittest.TestCase):
             finally:
                 worker.stop()
             self.assertFalse(self.marker.exists(), deck)
+
+    def test_code_models_in_a_folder_with_a_quote(self):
+        folder = self.folder / "o'b x"
+        shutil.copytree(KICAD.codemodels, str(folder))
+        worker = Worker(dataclasses.replace(KICAD, codemodels=str(folder)))
+        self.addCleanup(worker.stop)
+        run = worker.run(["* t", "V1 a 0 1", "a1 a b g", ".model g gain(gain=2)", "R1 b 0 1", ".end"], ["op"])
+        self.addCleanup(run.close)
+        self.assertTrue(run.ok, run.messages())
+        self.assertAlmostEqual(run.plots[-1].scalar("b"), 2.0)
 
     def test_a_transistor_model_with_threads_runs(self):
         """The second wall also stops new threads on Linux. ngspice must not need one."""
