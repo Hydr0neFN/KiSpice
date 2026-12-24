@@ -18,17 +18,19 @@ from .expr import Env, ExprError, Value, Wave, evaluate, parse, signals
 from .model import Model
 from .project import Project
 
-# Name, options and settings of the start-up run that ngspice uses when all other methods fail (optran: step, stop time and ramp).
-_START, _MORE = "optran 1 1 1 100n 10u 0", "itl1=1000 itl2=500 itl4=200 "
+# Name, options and settings of the start-up run that ngspice uses when all other methods fail (optran: step, stop time and ramp in seconds).
+_START, _LONG, _MORE = "optran 1 1 1 1e-7 1e-5 0", "optran 1 1 1 2e-6 2e-2 0", "itl1=1000 itl2=500 itl4=200 "
 LADDER = (
     ("", "", _START),
-    ("more iterations", _MORE + "rshunt=1e12", _START),
-    ("a larger gmin and tolerance", "method=gear itl1=2000 itl2=1000 itl4=500 gmin=1e-10 reltol=5e-3 abstol=1e-9 vntol=1e-5 rshunt=1e12 cshunt=1e-12", "optran 1 1 1 2u 20m 0"),
+    ("more iterations", _MORE + "rshunt=1e12", _LONG),
+    ("a larger gmin and tolerance", "method=gear itl1=2000 itl2=1000 itl4=500 gmin=1e-10 reltol=5e-3 abstol=1e-9 vntol=1e-5 rshunt=1e12 cshunt=1e-12", _LONG),
 )
-# The LTspice models that need the second step of a transient give the right result there. A capacitor on each node inside the models lets more
-# circuits run, but a model can then be wrong by 10 % or more. Gear integration damps a resonance too much, so it comes late.
+# pivrel=0.1 let all of 108 variants of the example board run, the normal settings 94. It is not the first step, because the methods for the operating
+# point then fail more often. Two LTspice models that stop at the first step give the right result with trtol=7. A capacitor on each node inside the
+# models lets more circuits run, but a model can then be wrong by 10 % or more. Gear integration damps a resonance too much, so it comes late.
 TRAN_LADDER = (
     ("", "", _START),
+    ("a stricter pivot rule", "pivrel=0.1", _START),
     ("more iterations and looser time steps", _MORE + "trtol=7", _START),
     ("0.1 pF on each node inside the models", _MORE + "rshunt=1e12 cshunt=1e-13", _START),
     ("Gear integration and 1 pF on each node inside the models", _MORE + "method=gear rshunt=1e12 cshunt=1e-12", _START),
@@ -262,8 +264,11 @@ class Simulator:
                 continue
             result = Result(design, models, deck, run, values)
             result.attempt = name
-            if run.ok and analysis["type"] == "op" and not settled(result):
-                run.ok, run.error = False, UNSETTLED
+            if run.ok and started_up(run) and not (settled(result, start) if point else self._settles(worker, project, bench, models, options, start, timeout, cancel)):
+                if analysis["type"] == "tran":
+                    deck.warnings.append("ngspice found no operating point. The transient starts while the circuit still settles, so the first part of the curves can be wrong.")
+                else:
+                    run.ok, run.error = False, UNSETTLED
             if run.ok:
                 if best is not None:
                     best.run.delete()
@@ -280,6 +285,22 @@ class Simulator:
             raise trouble or EngineError("ngspice gave no result")
         return best
 
+    @staticmethod
+    def _settles(worker: Worker, project: Project, bench: Dict[str, Any], models: Dict[str, Model], options: str, start: str, timeout: float,
+                 cancel: Optional[threading.Event]) -> bool:
+        """Return True when the circuit is settled at the end of the start-up run. The data of a sweep or a transient does not show it."""
+        deck = project.deck({"type": "op"}, None, options=options, bench=bench, models=models)
+        try:
+            run = worker.run(deck.to_worker(), [start.replace("1 1 1", "0 0 0", 1)] + deck.commands, timeout=timeout, cancel=cancel, cwd=project.folder)
+        except Cancelled:
+            raise
+        except EngineError:
+            return False
+        try:
+            return run.ok and settled(Result(project.design, models, deck, run, {}), start)
+        finally:
+            run.close()
+
 
 def _share(end: float, steps: int) -> float:
     """Return the time limit of a step: half of the time that is left, or all of it for the last step."""
@@ -290,17 +311,27 @@ def _share(end: float, steps: int) -> float:
 UNSETTLED = "The circuit has no steady state, or it needs more time to settle. Use a transient analysis"
 
 
-def settled(result: Result) -> bool:
-    """Return False for a false operating point.
+def started_up(run: Run) -> bool:
+    """Return True when all methods for the operating point failed. ngspice then simulates the start-up for a short time and takes its last state."""
+    return any("Transient op" in line for line in run.log)
 
-    When all methods fail, ngspice simulates the start-up for a short time and gives its last state. Capacitors that still charge show it.
+
+def settled(result: Result, start: str) -> bool:
+    """Return False when the last state of a start-up run is no operating point.
+
+    A capacitor or an inductor still charges when its value would change by more than 0.1 % in a second run of the same length.
     """
-    if not any("Transient op" in line for line in result.run.log):
-        return True
-    top = max([abs(float(result._vector(s[0]))) for s in result.deck.supplies.values()] + [0.0])  # type: ignore[arg-type]
+    seconds = float(start.split()[5])
     for ref, m in result.models.items():
-        found = result.deck.currents.get("%s.%s" % (ref, m.pins[0])) if m.kind == "C" and m.pins else None
-        if found and abs(float(result._vector(found[0]))) > 1e-6 + 1e-3 * top:  # type: ignore[arg-type]
+        if m.kind not in ("C", "L") or m.write is None or not m.two_pin:
+            continue
+        try:
+            volts, amps = abs(float(result._voltage(ref))), abs(float(result._current(ref)))  # type: ignore[arg-type]
+        except ExprError:
+            continue
+        if m.kind == "C" and amps > 1e-8 and amps * seconds > (1e-3 * volts + 1e-6) * m.p("C"):
+            return False
+        if m.kind == "L" and volts - amps * m.p("DCR") > 1e-5 and (volts - amps * m.p("DCR")) * seconds > (1e-3 * amps + 1e-6) * m.p("L"):
             return False
     return all(abs(float(result._vector(node))) < 1e6 for node in result.deck.nodes.values() if node != "0")  # type: ignore[arg-type]
 
@@ -377,7 +408,7 @@ def operating_point(sim: Simulator, project: Project, changes: Optional[Dict[str
                 trouble = exc
                 continue
             first = Result(design, models, deck, run, values, 0) if run.ok else None
-            if first is not None and not settled(first):
+            if first is not None and started_up(run) and not settled(first, start):
                 run.ok, run.error = False, UNSETTLED
             if run.ok and first is not None:
                 second = Result(design, models, deck, run, values, 1)

@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 
 from . import bench as benchmod
 from . import studies
-from .analysis import Point, Simulator, operating_point
+from .analysis import LADDER, Point, Simulator, operating_point
 from .board import natural_key
 from .deck import DeckError
 from .design import Pin, is_ground_name
@@ -438,7 +438,7 @@ class FaultFinder:
             deck = self.project.deck({"type": "op"}, set(), bench=dict(bench, instruments=bench["instruments"] + [meter]))
             run = None
             try:
-                run = self.sim.pool.run(deck.to_worker(), deck.commands, timeout=10.0, cwd=self.project.folder)
+                run = self.sim.pool.run(deck.to_worker(), [LADDER[0][2]] + deck.commands, timeout=10.0, cwd=self.project.folder)
                 node = self.project.design.nodes[net]
                 self.loads[net] = run.plots[0].scalar(node) - before if run.ok and run.plots else 0.0
             except (EngineError, KeyError):

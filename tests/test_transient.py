@@ -62,8 +62,8 @@ class TransientOptions(unittest.TestCase):
         self.assertLess(result.value("max(V(/ALARM))"), 2.3)
 
     def test_the_doubtful_steps_come_late(self):
-        self.assertEqual([("cshunt" in options) for _, options, _ in TRAN_LADDER], [False, False, True, True, True])
-        self.assertEqual([("gear" in options) for _, options, _ in TRAN_LADDER], [False, False, False, True, True])
+        self.assertEqual([("cshunt" in options) for _, options, _ in TRAN_LADDER], [False, False, False, True, True, True])
+        self.assertEqual([("gear" in options) for _, options, _ in TRAN_LADDER], [False, False, False, False, True, True])
 
     def test_only_the_nets_get_a_stray_capacitor(self):
         # The options rshunt and cshunt also act inside a model. 0.1 pF there makes many LTspice models wrong.
