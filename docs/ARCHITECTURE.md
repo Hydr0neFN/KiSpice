@@ -1,0 +1,103 @@
+# How KiSpice works
+
+KiSpice reads a normal KiCad project, adds the bench of the user (supplies, loads, probes) and simulates both with the ngspice library that KiCad installs.
+It needs Python 3.9 or later and no other package. The user interface is a web page that a small server on 127.0.0.1 delivers.
+
+```mermaid
+flowchart TD
+  sch[".kicad_sch, .kicad_pcb"] -->|kicad-cli, own readers| project["Project: design, sheets, board"]
+  lib["LTspice library, model files"] -->|translate| models
+  project --> models["A model for each part"]
+  bench["NAME.kispice.json: the bench"] --> deck
+  models --> deck["Deck for ngspice"]
+  deck -->|safety.py| worker["Worker process with libngspice"]
+  worker --> result["Result with KiCad names"]
+  result --> studies["Checks, studies, fault finder"]
+  result --> session["Session"]
+  studies --> session
+  session --> server["Server, HTTP API"] --> page["Page"]
+```
+
+## Packages
+
+| Package | Module | Content |
+|---|---|---|
+| `kispice` | `__main__.py` | the command line |
+| | `project.py` | one project with its design, board, models and bench |
+| | `bench.py` | the bench file: defaults, tests, changes |
+| | `values.py`, `expr.py` | numbers with units, part values, E-series; expressions and measurements |
+| | `safety.py` | the gate for each line, command and file that ngspice gets |
+| | `session.py`, `server.py`, `web/` | an open project with its jobs and results; the [HTTP API](API.md); the [page](PAGE.md) |
+| `kispice.kicad` | `cli.py` | find KiCad, run kicad-cli, keep its exports |
+| | `sexpr.py`, `design.py`, `schematic.py`, `board.py` | the KiCad files: parts and nets, click targets, copper |
+| | `spicefile.py` | the parts with `Sim.*` fields, from the SPICE netlist of KiCad |
+| | `writeback.py`, `link.py` | write values into the schematic; talk to the PCB editor |
+| `kispice.ltspice` | `library.py`, `translate.py` | find and read LTspice models; translate them to ngspice |
+| | `symgen.py` | make a KiCad symbol from a model |
+| `kispice.parts` | `choose.py` | choose a model for each part |
+| | `model.py`, `discrete.py`, `ics.py` | the generic models: passives, diodes, transistors, amplifiers, regulators |
+| | `partdb.py` | typical data of common parts, see [the sources](PART-DATA.md) |
+| | `attach.py` | connect a model file to the pins of a part |
+| `kispice.ngspice` | `deck.py` | write the circuit for ngspice |
+| | `engine.py`, `worker.py` | start the worker processes and read their results |
+| `kispice.sim` | `analysis.py` | run an analysis, and test its result |
+| | `studies.py` | sweep, sensitivity, Monte Carlo, goal seek |
+| | `checks.py` | problems before a run, limits after it, parts under stress |
+| | `faults.py` | the list for the first power-on, and the fault finder |
+
+## Names and signs
+
+- Net names are KiCad names. A pin is `REF.NUMBER`, for example `U1.3`.
+- A current is positive into the pin. `I(R1)` flows from pin 1 to pin 2. `P(X)` is the power that the part X takes.
+- Values are SI numbers. In a text, `M` is mega and `m` is milli: `"4.7k"`, `"100n"`, `"1M"`.
+- Each model has an origin: `ideal` (R, L, C), `generic` (typical numbers of KiSpice), `kicad` (fields of the schematic), `file`, `ltspice`, `user` (SPICE lines
+  of the bench), `stub` (supply current only) or `open` (no model).
+
+## A run
+
+1. `choose.py` takes the model of the bench, the model of the schematic, or a generic model. An unknown IC stays open. KiSpice never invents one.
+2. `deck.py` writes the circuit. Each net gets 1 Tohm to ground, and in a transient 0.1 pF. A 0 V source at a pin measures its current.
+3. `safety.py` tests each line. ngspice gets only the lines that passed.
+4. A worker process runs the circuit. When it hangs or ends, only this process is lost.
+5. When ngspice stops, the run starts again with more robust settings: `LADDER` and `TRAN_LADDER` in `analysis.py`. A result that needs more capacitance
+   inside the models has a warning.
+
+## When a result is wrong
+
+ngspice can give a number for a value that it does not know. KiSpice looks for these cases:
+
+| Case | Test | Answer |
+|---|---|---|
+| A net floats | a second operating point with 1 pA into each net | no voltage, the word "floating", and the reason |
+| ngspice lost the digits of a net | the 0 V sources must have 0 V (`misfit()`) | another run with a different pivot rule, or a warning |
+| No operating point was found, only the end of a start-up | the currents of the capacitors must be 0 (`settled()`) | an error, or a warning for a transient |
+| The model is only typical | the origin of each part that has an effect | the check says "unverified", not "pass" |
+
+## Safety
+
+A project of a stranger must not start a program. ngspice can do that from a circuit (`.control`, some models), so `safety.py` holds a list of the forms that
+KiSpice knows, and refuses all others. The worker process also switches off the commands of ngspice that start a program or write a file.
+The server listens on 127.0.0.1 only, needs a token, and refuses other host names and pages.
+
+## Files that KiSpice writes
+
+| File | When |
+|---|---|
+| `NAME.kispice.json` | the bench, with each change |
+| `kispice-models/` | model files that you add |
+| `kispice.kicad_sym`, `sym-lib-table` | when you make a symbol |
+| `NAME.kicad_sch` | only with "Write to the schematic": the text of the changed values, after a copy to `kispice-backups/` |
+| the cache folder of the system | exports of KiCad and results. `kispice doctor` shows the place |
+
+## Tests
+
+```
+python3 -m unittest discover -s tests     # the tests with a simulation need KiCad
+for f in tests/ui/*.mjs; do node $f; done   # the page in a real browser, needs puppeteer-core and Chrome
+```
+
+## Limits
+
+- KiSpice does not decrypt models, and does not ship models of LTspice or of a part maker.
+- It does not simulate tracks: no resistance, no crosstalk, no fields.
+- In a model file with sections (`.lib tt` ... `.endl`), the first section counts.

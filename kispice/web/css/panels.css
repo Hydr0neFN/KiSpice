@@ -11,6 +11,7 @@
 .entry.off { opacity: 0.62; }
 .entry.marked { background: var(--marker-weak); box-shadow: inset 3px 0 0 var(--marker); padding-left: 8px; padding-right: 6px; margin-left: -8px; margin-right: -6px; border-radius: 3px; }
 .entry-head { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 6px; min-height: 28px; }
+.entry-switch { min-width: 40px; justify-content: center; }
 .entry-id { font-weight: 600; white-space: nowrap; }
 .entry-head input.picker { flex: 1 1 82px; min-width: 68px; max-width: 130px; min-height: 26px; padding: 2px 6px; }
 .entry-actions { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; }

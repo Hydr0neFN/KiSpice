@@ -1,4 +1,4 @@
-/* KiSpice page. Colour literals live only in the token block. See docs/DESIGN.md. */
+/* KiSpice page. Colour literals live only in the token block. See docs/PAGE.md. */
 
 @font-face { font-family: "Barlow Semi Condensed"; font-weight: 400; font-display: swap; src: url("../fonts/barlow-semi-condensed-400.woff2") format("woff2"); }
 @font-face { font-family: "Barlow Semi Condensed"; font-weight: 500; font-display: swap; src: url("../fonts/barlow-semi-condensed-500.woff2") format("woff2"); }
