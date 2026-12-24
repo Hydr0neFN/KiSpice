@@ -156,7 +156,8 @@ class Files(unittest.TestCase):
         if KICAD:
             worker = Worker(KICAD)
             self.addCleanup(worker.stop)
-            run = worker.run(["* t", "a1 %v([a]) m", good, "R1 a 0 1k", ".end"], ["op"])
+            shutil.copy(str(self.folder / "Data 1.txt"), str(self.folder / "data 2.txt"))  # ngspice 39 opens only names without capitals
+            run = worker.run(["* t", "a1 %v([a]) m", line % (self.folder / "data 2.txt").as_posix(), "R1 a 0 1k", ".end"], ["op"])
             self.addCleanup(run.close)
             self.assertAlmostEqual(run.plots[-1].scalar("a"), 5.0)
 

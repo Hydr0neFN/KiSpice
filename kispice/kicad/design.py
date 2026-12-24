@@ -53,6 +53,14 @@ class Component:
         m = re.match(r"[^\d?]*", self.ref)
         return (m.group() if m else "").upper()
 
+    def set_units(self, units: List[Tuple[str, List[str]]]) -> None:
+        """Take the units, each with its name and pin numbers. A pin of more than one unit belongs to the first."""
+        self.units = units
+        for name, numbers in reversed(units):
+            for n in numbers:
+                if n in self.pins:
+                    self.pins[n].unit = name
+
     def explicit_model(self) -> bool:
         """Return True when the schematic gives this part a SPICE model."""
         f = self.fields
@@ -199,17 +207,12 @@ def load_xml(path: Path, name: str = "") -> Design:
         if sp is not None:
             comp.sheet = sp.get("names") or "/"
         comp.uuids = _text(c, "tstamps").split()
-        unit_of: Dict[str, str] = {}
-        for u in c.iterfind("units/unit"):
-            numbers = [p.get("num") or "" for p in u.iterfind("pins/pin")]
-            comp.units.append((u.get("name") or "A", numbers))
-            for n in numbers:
-                unit_of.setdefault(n, u.get("name") or "A")
         lp = libparts.get((lib, part))
         if lp is not None:
             for p in lp.iterfind("pins/pin"):
                 num = p.get("num") or ""
-                comp.pins[num] = Pin(comp.ref, num, p.get("name") or "", p.get("type") or "passive", None, unit_of.get(num, "A"))
+                comp.pins[num] = Pin(comp.ref, num, p.get("name") or "", p.get("type") or "passive")
+        comp.set_units([(u.get("name") or "A", [p.get("num") or "" for p in u.iterfind("pins/pin")]) for u in c.iterfind("units/unit")])
         design.components[comp.ref] = comp
     for n in root.iterfind("nets/net"):
         net = n.get("name") or ("net-%s" % n.get("code"))

@@ -218,6 +218,10 @@ def _power(a: float, b: float) -> float:
     return a ** b
 
 
+def _remainder(a: str, b: str) -> str:
+    return "(%s-%s*sgn(%s/%s)*floor(abs(%s/%s)))" % (a, b, a, b, a, b)
+
+
 def _sgn(x: float) -> float:
     return (x > 0) - (x < 0)
 
@@ -344,6 +348,8 @@ def call(name: str, args: List[Node]) -> Node:
     """Build a function call. LTspice functions become plain arithmetic."""
     name = _ALIAS.get(name, name)
     count = len(args)
+    if name == "int" and count == 1 and args[0][0] != "n":  # the int() of ngspice 39 calls a function that ngspice 39 does not have
+        return mul(fn("sgn", args[0]), fn("floor", fn("abs", args[0])))
     if name in _FOLD1 and count == 1:
         return fn(name, args[0])
     if count == 0:
@@ -610,7 +616,7 @@ def write_param(node: Node) -> str:
         if op == "**":
             return "pow(%s,%s)" % (a, b)
         if op == "%":
-            return "(%s-%s*int(%s/%s))" % (a, b, a, b)
+            return _remainder(a, b)
         if op in ("&", "|", "^"):
             a, b = write_cond(node[2], write_param), write_cond(node[3], write_param)
             return "((%s%s%s)?1:0)" % (a, {"&": "&&", "|": "||", "^": "!="}[op], b)
@@ -831,8 +837,7 @@ class Translator:
                     a = fmax(a, ZERO)
                 return "pow(%s,%s)" % (self.write(a), self.write(b))
             if op == "%":
-                x, y = self.write(a), self.write(b)
-                return "(%s-%s*int(%s/%s))" % (x, y, x, y)
+                return _remainder(self.write(a), self.write(b))
             if op in ("&", "|", "^"):
                 return "(%s%s%s)" % (write_cond(a, self.write), {"&": "&&", "|": "||", "^": "!="}[op], write_cond(b, self.write))
             return "(%s%s%s)" % (self.write(a), op, self.write(b))

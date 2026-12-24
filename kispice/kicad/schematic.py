@@ -36,6 +36,15 @@ class LibSymbol:
     pins: List[LibPin] = field(default_factory=list)
     shapes: List[Tuple[int, int, List[Point]]] = field(default_factory=list)
     power: bool = False
+    unit_names: Dict[int, str] = field(default_factory=dict)
+
+    def units(self) -> List[Tuple[str, List[str]]]:
+        """Return the name and the pin numbers of each unit, as KiCad 10 writes them into its netlist: from left to right, then from top to bottom."""
+        out = []
+        for unit in range(1, max([1] + [p.unit for p in self.pins]) + 1):
+            pins = sorted((p for p in self.pins if p.unit in (0, unit)), key=lambda p: (p.x, -p.y))
+            out.append((self.unit_names.get(unit) or _letters(unit), list(dict.fromkeys(p.number for p in pins if p.number))))
+        return out
 
 
 @dataclass
@@ -116,11 +125,22 @@ def _place(px: float, py: float, at: List[float], mirror: Optional[str]) -> Poin
     return (_r(at[0] + x), _r(at[1] + y))
 
 
+def _letters(unit: int) -> str:
+    """Return A for 1, Z for 26 and AA for 27."""
+    text = ""
+    while unit > 0:
+        unit, rest = divmod(unit - 1, 26)
+        text = chr(65 + rest) + text
+    return text
+
+
 def _read_lib(node: List[Any]) -> LibSymbol:
     out = LibSymbol(power=child(node, "power") is not None)
     for part in children(node, "symbol"):
         m = _UNIT.match(part[1])
         unit, style = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+        if value(part, "unit_name"):
+            out.unit_names[unit] = value(part, "unit_name", "")
         for p in children(part, "pin"):
             at = numbers(child(p, "at")) + [0.0, 0.0, 0.0]
             length = numbers(child(p, "length"))
@@ -161,6 +181,7 @@ class Schematic:
         self.warnings: List[str] = []
         self._trees: Dict[Path, List[Any]] = {}
         self._libs: Dict[Path, Dict[str, LibSymbol]] = {}
+        self._symbols: Dict[str, LibSymbol] = {}  # by the uuid of the placed symbol
         tree = self._tree(self.root)
         self._old_instances = {
             p[1]: (value(p, "reference", "?"), int(value(p, "unit", "1")))
@@ -202,7 +223,7 @@ class Schematic:
             style = int(value(s, "body_style") or value(s, "convert") or 1)
             found = self._instance(s, path)
             ref, unit = found if found else (props.get("Reference", "?"), int(value(s, "unit", "1")))
-            symbol = libs.get(lib) or LibSymbol()
+            symbol = self._symbols[value(s, "uuid", "")] = libs.get(lib) or LibSymbol()
             outline, ends = [], []
             for p in symbol.pins:
                 if p.unit in (0, unit) and p.style in (0, style):
@@ -261,6 +282,8 @@ class Schematic:
                 if comp is not None:
                     comp.dnp = comp.dnp or s.dnp
                     comp.exclude_from_sim = comp.exclude_from_sim or s.exclude_from_sim
+                    if not comp.units:  # the netlist of KiCad 9 does not have them
+                        comp.set_units(self._symbols[s.uuid].units())
 
 
 class _Points:
@@ -379,11 +402,14 @@ def find_root(path: Path) -> Path:
     """Return the root schematic for a project folder, a .kicad_pro, a .kicad_pcb or a .kicad_sch file."""
     p = Path(path).expanduser().resolve()
     if p.is_dir():
-        projects = sorted(p.glob("*.kicad_pro"))
+        def files(pattern: str) -> List[Path]:  # macOS puts a "._" file beside each file on a disk with another file system
+            return sorted(f for f in p.glob(pattern) if not f.name.startswith("._"))
+
+        projects = files("*.kicad_pro")
         if len(projects) == 1:
             p = projects[0]
         else:
-            sheets = sorted(p.glob("*.kicad_sch"))
+            sheets = files("*.kicad_sch")
             if len(sheets) == 1:
                 return sheets[0]
             names = ", ".join(f.name for f in (projects or sheets)[:8])
