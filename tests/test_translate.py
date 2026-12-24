@@ -27,6 +27,21 @@ CASES = [
      {"out": 1 - math.exp(-1)}, 5e-3),
     ("capacitor ic", ["V1 in 0 5", "R1 in out 1k", "C1 out 0 1n ic=2"], None, {"out": 2}, 1e-4),
     ("node ic", ["V1 in 0 5", "R1 in out 1k", "C1 out 0 1n", ".ic V(out)=1.5"], None, {"out": 1.5}, 1e-4),
+    # A devices: the values of LTspice 26
+    ("SR flip-flop at the start", ["V1 s 0 1", "A1 s 0 0 0 0 0 out 0 SRFLOP", "R1 out 0 1k"], None, {"out": 0}, 1e-3),
+    ("SR flip-flop after the start", ["V1 s 0 1", "A1 s 0 0 0 0 0 out 0 SRFLOP", "R1 out 0 1k"], 1e-6, {"out": 1}, 2e-3),
+    ("SR flip-flop ic", ["V1 r 0 1", "A1 0 r 0 0 0 0 out 0 SRFLOP ic=1", "R1 out 0 1k"], None, {"out": 1}, 2e-3),
+    ("D flip-flop at the start", ["V1 s 0 1", "A1 0 0 0 s 0 0 out 0 DFLOP", "R1 out 0 1k"], None, {"out": 0}, 1e-3),
+    ("D flip-flop after the start", ["V1 s 0 1", "A1 0 0 0 s 0 0 out 0 DFLOP", "R1 out 0 1k"], 1e-6, {"out": 1}, 2e-3),
+    ("slow output is weak", ["V1 in 0 1", "A1 in 0 0 0 0 0 out 0 BUF Trise=1m", "R1 out 0 1k"], None, {"out": 0.1}, 1e-4),
+    ("slow output near its level", ["V1 in 0 1", "A1 in 0 0 0 0 0 out 0 BUF Trise=100u", "R1 out 0 1k"], None, {"out": 0.95238}, 1e-4),
+    ("slow output that is low", ["V1 in 0 1", "Vh h 0 1", "A1 in 0 0 0 0 out 0 0 BUF Trise=395u Tfall=100u", "R1 h out 1k"], None, {"out": 0.0739}, 1e-4),
+    ("slow output with Rout", ["V1 in 0 1", "A1 in 0 0 0 0 0 out 0 BUF Trise=1m Rout=5", "R1 out 0 1k"], None, {"out": 0.00049751}, 1e-6),
+    ("slow edge", ["V1 in 0 PULSE(0 1 100u 1n 1n 1)", "A1 in 0 0 0 0 0 out 0 BUF Trise=100u Cout=1n", "R1 out 0 1k"], 2e-4, {"out": 0.6321}, 3e-3),
+    ("VDMOS Is=0 has no body diode", ["V1 in 0 2.5", "R1 in out 100k", "M1 out out 0 0 MX",
+     ".model MX VDMOS(Kp=.12 Vto=-.5 pchan Is=0 mtriode=1.05 Cgs=.2p Ksubthres=.02)"], None, {"out": 2.5}, 1e-3),
+    ("VDMOS Is=0 as a square law", ["V1 in 0 2.5", "R1 in out 100k", "M1 out out 0 0 MX", ".model MX VDMOS(Kp=.12 Vto=-.5 pchan Is=0)"],
+     None, {"out": 2.5}, 1e-3),
     ("inductor default Rser", ["I1 0 out 1", "L1 out 0 1u", "R1 out 0 1k"], None, {"out": 1e-3}, 1e-6),
     ("inductor Rpar", ["I1 0 out PWL(0 0 1n 10m)", "L1 out 0 1 Rser=0 Rpar=100"], 1e-6, {"out": 1}, 3e-3),
     ("voltage source Rser", ["V1 out 0 10 Rser=1k", "R1 out 0 1k"], None, {"out": 5}, 1e-5),
@@ -145,6 +160,16 @@ class RuleTest(unittest.TestCase):
         vectors, log, good = ngrun.run("\n".join(["* test"] + out.lines + translate_lines([call]).lines + list(bench) + [".op", ".end", ""]))
         self.assertTrue(good, log[-1500:])
         return {k: v[-1] for k, v in vectors.items()}, out
+
+    def test_an_initial_condition_does_not_hold_in_ac(self):
+        for part in (["C1 out 0 159.155n ic=2"], ["C1 out 0 159.155n", ".ic V(out)=2"]):
+            out = translate_lines(part)
+            self.assertNotIn("hertz", "\n".join(out.lines))  # with it, ngspice finds a new operating point at each frequency
+            deck = ["* t", "V1 in 0 5 AC 1", "R1 in out 1k", "B1 0 q I=v(out)*v(out)*1m", "R2 q 0 1k"] + out.lines + [".ac lin 1 1k 1k", ".end", ""]
+            vec, log, ok = ngrun.run("\n".join(deck))
+            self.assertTrue(ok, log)
+            self.assertAlmostEqual(abs(complex(*vec["out"][0])), math.sqrt(0.5), delta=1e-4)
+            self.assertAlmostEqual(abs(complex(*vec["q"][0])), 4 * math.sqrt(0.5), delta=1e-3)  # the slope at 2 V
 
     def test_subcircuit_parameters(self):
         text = ".subckt div in out params: ratio=2\nR1 in out {1k*(ratio-1)}\nR2 out 0 1k\n.ends other\n"

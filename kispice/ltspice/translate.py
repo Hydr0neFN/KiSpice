@@ -1075,9 +1075,15 @@ class Translator:
                   "B%s_i %s %s I=(%s)*i(V%s)" % (name, a, b, self.write(gain), name))
 
     def hold(self, name: str, a: str, b: str, volts: Node) -> None:
-        """Fix a voltage in the operating point only. LTspice applies initial conditions there, ngspice does not."""
-        self.note("initial condition", "ic", "conductance of 1e6 while time and hertz are 0")
-        self.emit("B%s_ic %s %s I=((time<=0)&&(hertz<=0))?(1e6*(%s)):0" % (name, a, b, self.write(sub(("v", a, b), volts))))
+        """Fix a voltage in the operating point only. LTspice applies initial conditions there, ngspice does not.
+
+        The low-pass takes the conductance out of the AC analysis. The word hertz can not do that: with it ngspice finds
+        a new operating point at each frequency, and there the voltage is free.
+        """
+        self.note("initial condition", "ic", "conductance of 1e6 while time is 0, behind a low-pass that blocks it in the AC analysis")
+        copy = name + "_ich"
+        self.emit("B%s 0 %s I=(time<=0)?(%s):0" % (copy, copy, self.write(sub(("v", a, b), volts))), "R%s %s 0 1 noisy=0" % (copy, copy),
+                  "C%s %s 0 1e18" % (copy, copy), "B%s_ic %s %s I=(time<=0)?(1e6*v(%s)):0" % (name, a, b, copy))
 
     @staticmethod
     def _over(node: Optional[Node], many: Node) -> Optional[Node]:
@@ -1679,21 +1685,28 @@ class Translator:
     def srflop(self, nodes: List[str], keys: Dict[str, str]) -> None:
         level, com = self.levels(keys)[2], nodes[7]
         high = lambda n: op2(">", ("v", n, com), level) if n != com else ZERO
-        control = self.hoist(iif(high(nodes[1]), num(-1), iif(high(nodes[0]), ONE, ZERO)))
+        start = self.initial(keys)
+        control = self.hoist(self.at_start(num(1 if start else -1), iif(high(nodes[1]), num(-1), iif(high(nodes[0]), ONE, ZERO))))
         soft = self.fresh("s")
         self.emit("R%s %s %s 1k" % (soft, control, soft), "C%s %s 0 1p" % (soft, soft))
-        self.drive(nodes, keys, self.latch(soft + " 0", ZERO, num(0.5), self.initial(keys)))
+        self.drive(nodes, keys, self.latch(soft + " 0", ZERO, num(0.5), start))
+
+    @staticmethod
+    def at_start(first: Node, later: Node) -> Node:
+        """In the operating point a flip-flop of LTspice has its initial state. Set, reset, preset and clear work after it."""
+        return iif(op2("<=", ("id", "time"), ZERO), first, later)
 
     def dflop(self, nodes: List[str], keys: Dict[str, str]) -> None:
         level, com = self.levels(keys)[2], nodes[7]
         bit = lambda n: self.step(("v", n, com), level) if n != com else ZERO
         clear = bit(nodes[4])
-        inputs = [bit(nodes[0]), bit(nodes[2]), fmin(bit(nodes[3]), sub(ONE, clear)), clear]
+        inputs = [bit(nodes[0]), bit(nodes[2])] + [self.at_start(ZERO, n) if n != ZERO else n for n in (fmin(bit(nodes[3]), sub(ONE, clear)), clear)]
         analog = [self.hoist(n) for n in inputs]
         name = self.fresh("f")
         digital = " ".join("%s_i%d" % (name, i) for i in range(4))
-        rise = self.option(keys, "trise", self.option(keys, "tfall", num(1e-10)))
-        fall = self.option(keys, "tfall", rise)
+        slow = self.slow(*self.edges(keys))
+        rise, fall = (None, None) if slow else self.edges(keys)
+        rise, fall = rise or num(1e-10), fall or num(1e-10)
         self.emit("A%s_a [%s] [%s] %s_a" % (name, " ".join(analog), digital, name),
                   ".model %s_a adc_bridge(in_low=0.5 in_high=0.5 rise_delay=1e-12 fall_delay=1e-12)" % name,
                   "A%s_f %s %s_q %s_n %s_f" % (name, digital, name, name, name),
@@ -1701,16 +1714,16 @@ class Translator:
                   "A%s_d [%s_q] [%s] %s_d" % (name, name, name, name),
                   ".model %s_d dac_bridge(out_low=0 out_high=1 out_undef=0 t_rise=%s t_fall=%s)"
                   % (name, brace(fmax(rise, num(1e-12))), brace(fmax(fall, num(1e-12)))))
-        self.drive(nodes, {k: v for k, v in keys.items() if k not in ("trise", "tfall")}, ("v", name, "0"))
+        self.drive(nodes, keys if slow else {k: v for k, v in keys.items() if k not in ("trise", "tfall")}, ("v", name, "0"))
 
     def drive(self, nodes: List[str], keys: Dict[str, str], state: Node) -> None:
         """Turn a 0 to 1 state into the two output pins with timing and impedance."""
         com = nodes[7]
         if nodes[5] == com and nodes[6] == com:
             return
-        rise, fall = self.opt(keys, "trise"), self.opt(keys, "tfall")
-        rise, fall = rise or fall, fall or rise
-        if rise is not None and fall is not None:
+        rise, fall = self.edges(keys)
+        slow = self.slow(rise, fall)
+        if rise is not None and fall is not None and not slow:
             source, name = self.hoist(state), self.fresh("r")
             self.emit("A%s %s %s %s_m" % (name, source, name, name),
                       ".model %s_m slew(rise_slope=%s fall_slope=%s)" % (name, brace(div(ONE, rise)), brace(div(ONE, fall))))
@@ -1726,6 +1739,12 @@ class Translator:
             if node == com:
                 continue
             level = add(low, mul(sub(high, low), bit))
+            if rise is not None and fall is not None:
+                self.ramp(node, com, tag, level, fn("abs", sub(high, low)), rise, fall, slow)
+                if any(k in keys for k in ("rout", "rhigh", "rlow")):
+                    g = add(div(ONE, down), mul(bit, sub(div(ONE, up), div(ONE, down))))
+                    self.behave(node, com, "I", mul(g, ("v", node, com)), "_r" + tag)
+                continue
             if up == down and self.guess(up) != 0:
                 inner = "%s_%s" % (self.elem, tag)
                 self.behave(inner, com, "V", level, "_" + tag)
@@ -1738,6 +1757,34 @@ class Translator:
                 self.emit("C%s_t%s %s %s %s" % (self.elem, tag, node, com, brace(size)))
             if cout is not None:
                 self.emit("C%s_c%s %s %s %s" % (self.elem, tag, node, com, brace(cout)))
+
+    def edges(self, keys: Dict[str, str]) -> Tuple[Optional[Node], Optional[Node]]:
+        rise, fall = self.opt(keys, "trise"), self.opt(keys, "tfall")
+        return rise or fall, fall or rise
+
+    def slow(self, rise: Optional[Node], fall: Optional[Node]) -> bool:
+        return rise is not None and fall is not None and max(self.guess(rise) or 0, self.guess(fall) or 0) >= 1e-6
+
+    def ramp(self, node: str, com: str, tag: str, level: Node, span: Node, rise: Node, fall: Node, slow: bool) -> None:
+        """Drive an output that has a rise and a fall time, as LTspice does (measured with LTspice 26).
+
+        A current of 100 nF * span / time charges 100 nF at the pin, so a slow output is a weak one. In the last 5 % the
+        source is a resistor. LTspice puts Rout from the pin to the common terminal and does not use Cout.
+        """
+        inner = "%s_%s" % (self.elem, tag)
+        if not slow:
+            self.behave(inner, com, "V", level, "_" + tag)
+            self.emit("R%s %s %s 1" % (inner, inner, node))
+            return
+        size = num(1e-7)
+        up, down = div(mul(size, span), rise), div(mul(size, span), fall)
+        ohms = div(mul(num(1e6), rise, fall), add(rise, fall))
+        load: Node = ("i", "i", "v" + inner)
+        # the limit is a large resistor: a solver that starts from any current finds the only solution
+        over = add(fmax(sub(load, up), ZERO), fmin(add(load, down), ZERO))
+        self.behave(inner, com, "V", sub(level, mul(num(1e5), ohms, over)), "_" + tag)
+        self.emit("V%s %s %s_r 0" % (inner, inner, inner), "R%s %s_r %s %s" % (inner, inner, node, brace(ohms)),
+                  "C%s %s %s %s" % (inner, node, com, brace(size)))
 
     def ota(self, nodes: List[str], keys: Dict[str, str]) -> None:
         com = nodes[7]
@@ -1826,13 +1873,13 @@ class Translator:
         params, name = model.params, safe_name(model.name)
         pick = lambda pairs: "".join(" %s=%s" % (new, brace(self.expr(params[old]))) for old, new in pairs if params.get(old))
         channel = pick((("vto", "vto"), ("lambda", "lambda"), ("rd", "rd"), ("rs", "rs"), ("cgs", "cgso"), ("tnom", "tnom")))
-        self.emit(".model %s %s(level=1 kp=%s%s is=1e-30)"
+        self.emit(".model %s %s(level=1 kp=%s%s is=0)"
                   % (name, "PMOS" if self.pchannel(model) else "NMOS", brace(self.expr(params.get("kp") or "1")), channel))
-        body = pick([("rb", "rs")] + [(k, k) for k in ("n", "bv", "ibv", "nbv", "cjo", "vj", "m", "tt", "eg", "xti", "fc", "tnom")])
+        none = self.guess(self.expr(params.get("is") or "1e-14")) == 0
+        body = pick([("rb", "rs")] + [(k, k) for k in ("n", "bv", "ibv", "nbv", "cjo", "vj", "m", "tt", "eg", "xti", "fc", "tnom") if k != "n" or not none])
         if params.get("bv"):
             body += "".join(" %s=%s" % (k, v) for k, v in (("ibv", "1e-10"), ("nbv", "1")) if not params.get(k))
-        start = self.guess(self.expr(params.get("is") or "1e-14"))
-        self.emit(".model %s_body D(is=%s%s)" % (name, "1e-30" if start == 0 else brace(self.expr(params.get("is") or "1e-14")), body))
+        self.emit(".model %s_body D(is=%s%s)" % (name, "1e-30 n=200" if none else brace(self.expr(params.get("is") or "1e-14")), body))
         small = [k for k in ("subthres", "ksubthres") if params.get(k)]
         if small:
             self.note("VDMOS subthres", ".model %s: %s" % (model.name, " ".join(small)), "no subthreshold current", "approx")
@@ -1883,8 +1930,8 @@ class Translator:
             params["cgdmax"] = params["cgdmin"] = "0"
         for key, value in (("cgdmin", "0"), ("cgs", "0"), ("cjo", "0"), ("vj", "1")):
             params.setdefault(key, value)
-        if (number(params.get("is", "1")) or 0) == 0:
-            params["is"] = "1e-30"
+        if (number(params.get("is", "1")) or 0) == 0:  # no body diode: 1e-30 alone conducts from 1.4 V
+            params["is"], params["n"] = "1e-30", "200"
         power = (number(params["cgs"]) or 0) > 1e-10
         least = 0.03 if power else 0.01
         if "ksubthres" not in params:
