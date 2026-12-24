@@ -86,7 +86,7 @@ export async function bench(name, scenario, { theme = 'light', width = 1440, hei
     await until(() => document.body.dataset.ready === 'true');
     const shot = async (label) => {
       await new Promise((r) => setTimeout(r, 250));
-      const path = join(OUT, `${label}.png`);
+      const path = resolve(OUT, `${label}.png`);
       await page.screenshot({ path });
       console.log(`picture ${path}`);
     };
