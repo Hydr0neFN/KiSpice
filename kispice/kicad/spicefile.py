@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from ..ltspice.library import include_target
-from ..safety import fault, join_lines, split_options
+from ..safety import fault, join_lines, normalize, split_options
 from .design import Component, Design
 
 # Statements that hold other lines, and their last lines.
@@ -40,7 +40,7 @@ class KicadNetlist:
 
 def spice_net_name(net: str) -> str:
     """Return the node name that the KiCad exporter writes for a net."""
-    s = re.sub(r"~\{([^{}]*)\}", r"~\1", net)
+    s = re.sub(r"~\{([^{}]*)\}", r"~\1", normalize(net))
     s = re.sub(r"[_^]\{([^{}]*)\}", r"\1", s)
     s = re.sub(r"[%(),\[\]<>~ ]", "_", s)
     if s.endswith("/0") and not s.endswith("//0"):
@@ -71,7 +71,7 @@ def read_netlist(path: Path, design: Design) -> KicadNetlist:
     explicit = {c.ref.lower(): c for c in design.components.values() if c.explicit_model()}
     refs = {c.ref.lower() for c in design.components.values()}
     blocks: List[str] = []
-    for line in join_lines(path.read_text(encoding="utf-8", errors="replace")):
+    for line in join_lines(normalize(path.read_text(encoding="utf-8", errors="replace"))):
         word = line.split(None, 1)[0].lower()
         if word in _BLOCKS and blocks[-1:] != [".control"]:
             blocks.append(word)

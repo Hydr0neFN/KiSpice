@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -11,6 +12,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from . import bench as benchmod
 from . import kicad
+from .expr import ExprError
 from .kicad.board import Board
 from .kicad.design import Component, Design, load_xml
 from .kicad.schematic import Schematic, find_root, project_settings
@@ -18,8 +20,9 @@ from .kicad.spicefile import KicadNetlist, read_netlist, spice_net_name
 from .ngspice.deck import Builder, Deck
 from .parts.attach import LtspiceLibrary, bind, schematic_models
 from .parts.choose import Context, choose
-from .parts.model import Model
-from .safety import read_text
+from .parts.imported import Imported, Setting, is_imported, restore_blocks
+from .parts.model import Model, num
+from .safety import normalize, read_text
 
 
 LTSPICE = LtspiceLibrary()
@@ -35,6 +38,7 @@ class Project:
         self.schematic: Schematic
         self.design: Design
         self.netlist = KicadNetlist()
+        self.imported: Optional[Imported] = None
         self.exports: kicad.Exports
         self.notes: List[str] = []
         self._board: Optional[Board] = None
@@ -45,6 +49,7 @@ class Project:
         self.bench_is_new = True
         self.models: Dict[str, Model] = {}
         self.library: List[str] = []
+        self.given: Dict[str, Any] = {}  # what the texts of an imported schematic give to a new bench: vars, analysis and temperature
         self.reload()
         if use_bench and self.bench_path.exists():
             self.bench = benchmod.load(self.bench_path)
@@ -80,17 +85,27 @@ class Project:
             read_mark = kicad.fingerprint(schematic.files, text, schematic.marks)
             exports = kicad.Exports(self.root, schematic.files, self.info, schematic.marks, text)
             design = load_xml(exports.netlist(), self.root.stem)
+            notes = restore_blocks(schematic, design, self.root, LTSPICE)
             schematic.attach(design)
             self.schematic, self.exports, self.design = schematic, exports, design
             self._mark = read_mark
-            self.notes = list(schematic.warnings)
-            self.netlist, self.library = KicadNetlist(), []
-            if any(c.explicit_model() for c in design.components.values()) or self._has_directives():
+            self.notes = list(schematic.warnings) + notes
+            self.netlist, self.library, self.imported = KicadNetlist(), [], None
+            own = [c for c in design.components.values() if not is_imported(c)]
+            if len(own) < len(design.components):  # the export of KiCad has wrong lines for these parts
+                self.imported = Imported(design, schematic.pages, self.root, LTSPICE)
+                self.notes += self.imported.notes
+            if any(c.explicit_model() for c in own) or self.imported is None and self._has_directives():
                 try:
                     self.netlist = read_netlist(exports.spice(), design)
+                    if self.imported:  # it reads the texts itself
+                        parts = {ref: p for ref, p in self.netlist.parts.items() if not is_imported(design.components[ref])}
+                        self.netlist = KicadNetlist(parts, self.netlist.models, self.netlist.includes, self.netlist.params)
                     self._check_library()
                 except kicad.KiCadError as exc:
                     self.notes.append("KiCad cannot write the SPICE netlist, so KiSpice uses its own models. %s" % exc)
+            before, self.given = self.given, self._given()
+            self._follow(before)
             return True
 
     def changed(self) -> bool:
@@ -107,14 +122,19 @@ class Project:
         if out:
             self.notes.append("KiSpice does not use this text of the schematic: %s%s." % ("; ".join(out[:6]), "" if len(out) < 7 else "; and %d more lines" % (len(out) - 6)))
 
+    def _texts(self) -> List[str]:
+        """Return the texts of the sheets, each once."""
+        return list(dict.fromkeys(t for page in self.schematic.pages for t in page.texts))
+
     def _has_directives(self) -> bool:
-        for f in self.schematic.files:
-            try:
-                if re.search(r'\(text\s+"\s*[.*]', read_text(f, errors="replace")):
-                    return True
-            except (OSError, ValueError):
-                continue
-        return False
+        return any(re.match(r"\s*[.*]", t) for t in self._texts())
+
+    def _setting(self, bench: Dict[str, Any]) -> Optional[Setting]:
+        """Return the imported part of the schematic with the variables of a bench."""
+        if self.imported is None:
+            return None
+        known = benchmod.values(bench)
+        return self.imported.at(known, _resolve(bench["temperature"], known))
 
     def board(self) -> Optional[Board]:
         """Return the PCB, or None when the project has no board file."""
@@ -131,14 +151,56 @@ class Project:
     def _first_bench(self) -> None:
         """Fill a new bench: the analysis and the traces of the KiCad simulator, and a supply for each net with a voltage in its name."""
         lines, traces = self._workbook()
+        given = self.given
+        analysis = given.get("analysis")
         for line in self.netlist.analyses + lines:
-            found = read_directive(line)
-            if found:
-                self.bench["analysis"] = found
-                break
+            analysis = analysis or read_directive(line)
+        if analysis:
+            self.bench["analysis"] = analysis
         self.bench["probes"] += [t for t in traces if t not in self.bench["probes"]]
-        self.bench["sources"] += benchmod.suggest_sources(self.design, self.models, self.bench)
+        if given:
+            for item in given["vars"]:
+                self.bench = _with_variable(self.bench, item)
+            self.bench["temperature"] = given["temperature"]
+        else:
+            self.bench["sources"] += benchmod.suggest_sources(self.design, self.models, self.bench)
         self.bench = benchmod.normalize(self.bench)
+        if given:
+            self.apply_bench()
+
+    def _given(self) -> Dict[str, Any]:
+        """Read self.given. It is empty for a schematic that is not from LTspice."""
+        new = benchmod.empty()
+        setting = self._setting(new)
+        if setting is None:
+            return {}
+        heat = setting.temperature()
+        return {"vars": setting.variables(), "analysis": setting.analysis(), "temperature": new["temperature"] if heat is None else heat}
+
+    def _follow(self, before: Dict[str, Any]) -> None:
+        """After a change of an imported schematic, give the bench the new values where it still has the old ones. before is what the schematic gave until now."""
+        now, known = self.given, _numbers(self.bench)
+        if not before or not now or known is None:
+            return
+        bench = copy.deepcopy(self.bench)
+        old, own = ({v["name"].lower(): v for v in items} for items in (before["vars"], bench["vars"]))
+        for item in now["vars"]:
+            key = item["name"].lower()
+            if key in own and key in old and known[own[key]["name"]] == old[key]["value"]:
+                own[key].update(item, name=own[key]["name"])
+            elif key not in own and key not in old:
+                bench = _with_variable(bench, item)
+        if now["analysis"] and bench["analysis"] == _whole(before["analysis"]):
+            bench["analysis"] = _whole(now["analysis"])
+        if bench["temperature"] == before["temperature"]:
+            bench["temperature"] = now["temperature"]
+        if bench != self.bench:
+            self.bench = bench
+
+    def other_numbers(self) -> List[str]:
+        """Return the variables of the bench that have another number than in an imported schematic."""
+        given, known = {v["name"].lower(): v["value"] for v in self.given.get("vars", [])}, _numbers(self.bench) or {}
+        return ["%s = %s (%s in the schematic)" % (name, num(x), num(given[name.lower()])) for name, x in known.items() if given.get(name.lower(), x) != x]
 
     def _workbook(self) -> Tuple[List[str], List[str]]:
         """Return the analysis lines and the traces in the first tab of the KiCad simulator (the .wbk file of the project)."""
@@ -160,7 +222,9 @@ class Project:
         return lines, out
 
     def context(self, bench: Dict[str, Any]) -> Context:
-        return Context(self.netlist.parts, bool(bench["options"].get("fit_dnp")), lambda comp, spec: bind(comp, spec, self.folder, LTSPICE))
+        setting = self._setting(bench)
+        return Context(self.netlist.parts, bool(bench["options"].get("fit_dnp")), lambda comp, spec: bind(comp, spec, self.folder, LTSPICE),
+                       setting.model if setting else None)
 
     def settings_of(self, bench: Dict[str, Any], ref: str) -> Dict[str, Any]:
         """Return the settings of a part in a bench: the settings of the rule for its value, and its own settings over them."""
@@ -229,7 +293,32 @@ class Project:
                 models = self.choose_models(bench)
             what = benchmod.normalize({"analysis": dict(analysis or bench["analysis"])})["analysis"]
             used = models or self.models
-            return Builder(self.design, used, bench, self.netlist, self.library, self.folder, lifted, bridges).build(what, sense, float_test, options, probe)
+            setting = self._setting(bench)
+            deck = Builder(self.design, used, bench, self.netlist, self.library, self.folder, lifted, bridges, setting.write if setting else None)
+            out = deck.build(what, sense, float_test, options, probe)
+            out.warnings += setting.warnings if setting else []
+            return out
+
+
+def _with_variable(bench: Dict[str, Any], item: Dict[str, Any]) -> Dict[str, Any]:
+    """Return the bench with one more variable. A name that a bench cannot have changes nothing."""
+    try:
+        return benchmod.normalize(dict(bench, vars=bench["vars"] + [item]))
+    except benchmod.BenchError:
+        return bench
+
+
+def _whole(analysis: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Return an analysis with all its fields, as a bench has it."""
+    return dict(benchmod.normalize({"analysis": dict(analysis or {"type": "op"})})["analysis"])
+
+
+def _numbers(bench: Dict[str, Any]) -> Optional[Dict[str, float]]:
+    """Return the variables of a bench, or None when one has an expression that KiSpice cannot calculate."""
+    try:
+        return benchmod.values(bench)
+    except ExprError:
+        return None
 
 
 def _resolve(value: Any, known: Dict[str, float]) -> float:
@@ -252,15 +341,16 @@ def read_directive(line: str) -> Optional[Dict[str, Any]]:
     """Return the analysis of a line such as .tran 1u 10m."""
     from .values import parse_number
 
-    words = line.split()
-    kind = words[0].lower().lstrip(".")
+    words = normalize(line).split()
+    kind = words[0].lower().lstrip(".") if words else ""
     try:
         if kind == "tran":
-            uic = any(w.lower() == "uic" for w in words)
-            n = [spice_number(w) for w in words[1:] if w.lower() not in ("uic", "startup")]
+            flags = {w.lower() for w in words} & {"uic", "startup"}
+            n = [spice_number(w) for w in words[1:] if w.lower() not in flags]
             if len(n) == 1:
                 n = [0.0, n[0]]
-            return {"type": "tran", "step": n[0] or None, "stop": n[1], "start": n[2] if len(n) > 2 else 0.0, "max_step": n[3] if len(n) > 3 else None, "uic": uic}
+            return {"type": "tran", "step": n[0] or None, "stop": n[1], "start": n[2] if len(n) > 2 else 0.0, "max_step": n[3] if len(n) > 3 else None,
+                    "uic": "uic" in flags, "startup": "startup" in flags}
         if kind == "ac" and words[1].lower() == "dec":
             return {"type": "ac", "points": int(parse_number(words[2])), "start": spice_number(words[3]), "stop": spice_number(words[4]), "source": ""}
         if kind == "op":

@@ -11,13 +11,8 @@ import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
 
-from ..safety import check_file
+from ..safety import check_file, normalize
 
-_CHARS = {
-    0xB5: "u", 0x3BC: "u", 0x3A9: "Ohm", 0x2126: "Ohm", 0xB0: "deg",
-    0xA0: " ", 0x2007: " ", 0x202F: " ", 0x2009: " ", 0xFEFF: "", 0x200B: "",
-    0x2013: "-", 0x2212: "-", 0x2018: "'", 0x2019: "'", 0x201C: '"', 0x201D: '"',
-}
 _OPEN = {"(": ")", "{": "}", "[": "]"}
 _HSPICE = {"macro": ".subckt", "eom": ".ends"}
 _KEY = re.compile(r"([A-Za-z_][\w.\[\]]*)\s*=(?!=)")
@@ -92,13 +87,14 @@ class Pin(NamedTuple):
 
 
 class Symbol:
-    """An LTspice symbol: pins, attributes and raw graphics."""
+    """An LTspice symbol: pins, attributes and raw graphics. pins has the order of SPICE, written the order of the file."""
 
-    __slots__ = ("path", "pins", "attrs", "graphics")
+    __slots__ = ("path", "pins", "written", "attrs", "graphics")
 
     def __init__(self, path: str) -> None:
         self.path = path
         self.pins: List[Pin] = []
+        self.written: List[Pin] = []
         self.attrs: Dict[str, str] = {}
         self.graphics: List[Tuple] = []
 
@@ -139,11 +135,6 @@ def read_text(path) -> Tuple[str, str]:
     """Return (text, encoding) of a file."""
     check_file(path)
     return decode(Path(path).read_bytes())
-
-
-def normalize(text: str) -> str:
-    """Replace micro, ohm, degree and typographic characters by ASCII."""
-    return text if text.isascii() else text.translate(_CHARS)
 
 
 def logical_lines(text: str) -> List[Tuple[int, str]]:
@@ -471,8 +462,8 @@ def read_asy(path) -> Symbol:
         elif kind == "TEXT" and len(words) > 4:
             symbol.graphics.append((kind, words[3], _numbers(words[1:3]) + _numbers(words[4:5]),
                                     line.split(None, 5)[5] if len(words) > 5 else ""))
-    symbol.pins = [Pin(p["name"], p["order"], p["x"], p["y"], _side(p["x"], p["y"], p["just"]))
-                   for p in sorted(pins, key=lambda p: p["order"])]
+    symbol.written = [Pin(p["name"], p["order"], p["x"], p["y"], _side(p["x"], p["y"], p["just"])) for p in pins]
+    symbol.pins = sorted(symbol.written, key=lambda p: p.spice_order)
     return symbol
 
 
@@ -620,7 +611,7 @@ class LtIndex:
         return [self.entries[row[3]] for row in ranked[:limit]]
 
 
-def _find_file(target: str, base: str, search_dirs: Sequence) -> Optional[str]:
+def find_file(target: str, base: str, search_dirs: Sequence) -> Optional[str]:
     parts = [p for p in re.split(r"[\\/]+", target) if p not in ("", ".")]
     if not parts:
         return None
@@ -648,6 +639,9 @@ def _walk_nocase(folder: str, parts: Sequence[str]) -> Optional[str]:
             direct = os.path.join(folder, names[0])
         folder = direct
     return folder if os.path.isfile(folder) else None
+
+
+_AFTER_MODEL = re.compile(r"(?i)[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?[a-z]?|\{.*\}|on|off")  # the area of a device, and its first state
 
 
 def references(line: str) -> Tuple[str, List[str]]:
@@ -679,7 +673,7 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
     done: Dict[str, bool] = {}
 
     def include(target: str, base: str) -> None:
-        path = _find_file(target, base, search_dirs)
+        path = find_file(target, base, search_dirs)
         if path is None:
             if target not in result.missing:
                 result.missing.append(target)
@@ -740,8 +734,9 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
                 continue
             kind, names = references(line)
             found = [n for n in names if n.lower() in local or need(n.lower(), n, False)]
-            if names and not found and kind in ("subckt", "model") and names[0] not in result.missing:
-                result.missing.append(names[0])
+            shown = next((n for n in reversed(names) if not _AFTER_MODEL.fullmatch(n)), "")  # the fourth node of a MOSFET can be in front of the model
+            if shown and not found and kind in ("subckt", "model") and shown not in result.missing:
+                result.missing.append(shown)
 
     need(name.lower(), name, True)
     used = {d.path for d in result.defs}

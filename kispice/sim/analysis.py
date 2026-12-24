@@ -387,7 +387,7 @@ def settled(result: Result, start: str) -> bool:
         if m.kind not in ("C", "L") or m.write is None or not m.two_pin:
             continue
         try:
-            volts, amps = abs(float(result._voltage(ref))), abs(float(result._current(ref)))  # type: ignore[arg-type]
+            volts, amps = abs(float(result._voltage(ref))), abs(float(result._current(ref))) / m.count  # type: ignore[arg-type]
         except ExprError:
             continue
         if m.kind == "C" and amps > 1e-8 and amps * seconds > (1e-3 * volts + 1e-6) * m.p("C"):

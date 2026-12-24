@@ -12,7 +12,7 @@ from ..expr import ExprError, Value, Wave, number, parse, signals, unit_of
 from ..kicad.design import is_ground_name
 from ..ngspice.deck import DeckError, describe
 from ..ngspice.engine import Cancelled, EngineError
-from ..parts.model import first_pin
+from ..parts.model import first_pin, norm
 from ..project import Project
 from ..values import with_unit
 
@@ -296,7 +296,7 @@ def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> 
                     if lowest < -0.5:
                         add(ref, "polarity", lowest, 0.0, "V", "bad", "%s is reversed: %s across a polarised capacitor" % (ref, with_unit(lowest, "V", 3)))
             elif m.kind in ("L", "fuse", "led") and lim.get("amps"):
-                compare(ref, "current", _peak(result._current(ref)) if m.kind != "led" else level(result._current(ref)), lim["amps"], "A")
+                compare(ref, "current", (_peak(result._current(ref)) if m.kind != "led" else level(result._current(ref))) / m.count, lim["amps"], "A")
             elif m.kind == "diode" and lim.get("volts_reverse"):
                 compare(ref, "reverse voltage", -_low(result._voltage(ref)), lim["volts_reverse"], "V")
             elif m.kind == "mosfet":
@@ -307,12 +307,12 @@ def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> 
                 if lim.get("amps"):
                     d = first_pin(comp, "D", "D1", "DRAIN")
                     if d is not None and d.net:
-                        compare(ref, "drain current", _peak(result._current(d.id)), lim["amps"], "A")
+                        compare(ref, "drain current", _peak(result._current(d.id)) / m.count, lim["amps"], "A")
             elif m.kind == "bjt":
                 if lim.get("amps"):
                     c = first_pin(comp, "C", "C1", "COLLECTOR")
                     if c is not None and c.net:
-                        compare(ref, "collector current", _peak(result._current(c.id)), lim["amps"], "A")
+                        compare(ref, "collector current", _peak(result._current(c.id)) / m.count, lim["amps"], "A")
                 if lim.get("volts_ce"):
                     v2 = between(ref, ("C", "C1", "COLLECTOR"), ("E", "E1", "EMITTER"))
                     if v2 is not None:
@@ -394,6 +394,10 @@ def preflight(project: Project, point: Optional["Point"] = None) -> List[Dict[st
     if design.ground is None:
         add("error", "no-ground", "The design has no ground net. Choose the net that is 0 V.")
         return out
+    for note in project.notes:
+        add("warning", "schematic", note)
+    if project.other_numbers():
+        add("info", "other-number", "The bench has other numbers than the schematic, and KiSpice uses the bench: %s" % _some(project.other_numbers()))
     for item in bench["sources"] + bench["loads"] + bench["instruments"]:
         for end in ("plus", "minus"):
             if item.get(end):
@@ -417,7 +421,7 @@ def preflight(project: Project, point: Optional["Point"] = None) -> List[Dict[st
     unfitted = [ref for ref, m in models.items() if m.kind == "dnp"]
     if unfitted:
         add("info", "unfitted", "Not fitted: %s" % _some(unfitted, 8), unfitted)
-    unused = benchmod.unused_variables(bench)
+    unused = benchmod.unused_variables(bench, project.imported.words if project.imported else ())
     if unused:
         add("info", "unused-variable", "No value uses the variable %s" % _some(unused))
     out += _reversed_supplies(project, point)
@@ -450,12 +454,16 @@ def _reversed_supplies(project: Project, point: Optional["Point"]) -> List[Dict[
     for ref, m in project.models.items():
         if m.write is None or m.kind not in ("opamp", "comparator", "timer", "kicad", "file", "ltspice"):
             continue
-        vp, vn = supply_pins(project.design.components[ref])
-        a = volts.get(vp.net) if vp is not None and vp.net else None
+        comp = project.design.components[ref]
+        vp, vn = supply_pins(comp)
         b = volts.get(vn.net) if vn is not None and vn.net else None
-        if a is not None and b is not None and a < b - 0.3:
-            out.append({"level": "error", "code": "reversed-supply", "refs": [ref], "nets": [vp.net, vn.net],
-                        "text": "%s has its supply reversed: pin %s (%s) is at %s and pin %s (%s) at %s" % (ref, vp.number, vp.name, with_unit(a, "V", 3), vn.number, vn.name, with_unit(b, "V", 3))})
+        vin = first_pin(comp, "VIN") if vn is not None and "GND" in norm(vn.name) else None  # VCC of a regulator is often the output of its own LDO
+        for pin in (vp, vin):
+            a = volts.get(pin.net) if pin is not None and pin.net else None
+            if a is not None and b is not None and a < b - 0.3:
+                out.append({"level": "error", "code": "reversed-supply", "refs": [ref], "nets": [pin.net, vn.net],
+                            "text": "%s has its supply reversed: pin %s (%s) is at %s and pin %s (%s) at %s" % (ref, pin.number, pin.name, with_unit(a, "V", 3), vn.number, vn.name, with_unit(b, "V", 3))})
+                break
     return out
 
 

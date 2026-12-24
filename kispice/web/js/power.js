@@ -370,14 +370,16 @@ function render() {
 
   const { sources, loads, instruments } = app.state.bench;
   const addBtn = h('button', { class: 'btn small', type: 'button', onclick: (e) => openAddMenu(e.currentTarget) }, icon('plus'), 'Add');
-  const firstTime = app.state.new && !sources.length;
+  const own = app.state.parts.filter((p) => /^[VI]$/.test(p.element) && !p.open).map((p) => p.ref);
+  const firstTime = app.state.new && !sources.length && !own.length;
 
   const parts = [];
   if (firstTime) parts.push(h('p', { class: 'panel-intro' }, 'Attach a supply to a net, then point at the circuit.'));
 
   parts.push(h('div', { class: 'group' },
     h('header', null, h('h3', null, 'Supplies and signals'), addBtn),
-    sources.length ? sources.map(renderSource) : h('p', { class: 'panel-empty' }, 'No supplies or signal generators.')));
+    sources.map(renderSource),
+    own.length ? h('p', { class: 'panel-empty' }, `The schematic has its own sources: ${own.slice(0, 6).join(', ')}${own.length > 6 ? ` and ${own.length - 6} more` : ''}.`) : !sources.length && h('p', { class: 'panel-empty' }, 'No supplies or signal generators.')));
 
   if (loads.length) {
     parts.push(h('div', { class: 'group' },

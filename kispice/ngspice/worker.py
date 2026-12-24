@@ -9,6 +9,7 @@ import glob
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -20,6 +21,8 @@ class _VecInfo(C.Structure):
     ]
 
 
+# Only these lines tell that a run failed or how it found its operating point. The log keeps them also when it is full.
+_TELLS = re.compile("(?i)aborted|no such vector|transient op")
 _TEXT = C.CFUNCTYPE(C.c_int, C.c_char_p, C.c_int, C.c_void_p)
 _EXIT = C.CFUNCTYPE(C.c_int, C.c_int, C.c_bool, C.c_bool, C.c_int, C.c_void_p)
 _DATA = C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_int, C.c_int, C.c_void_p)
@@ -64,7 +67,7 @@ class Ngspice(object):
 
     def _text(self, text, ident, user):
         line = text.decode("utf-8", "replace") if text else ""
-        if len(self.log) < 4000:
+        if len(self.log) < 4000 or _TELLS.search(line):
             self.log.append(line)
         return 0
 
@@ -114,14 +117,14 @@ class Ngspice(object):
                 mark = len(self.log)
                 code = self.command(text)
                 after = self.plot()
-                bad = [ln for ln in self.log[mark:] if "aborted" in ln.lower() or "simulation(s) aborted" in ln.lower() or "no such vector" in ln.lower()]
+                bad = [ln for ln in self.log[mark:] if "aborted" in ln.lower() or "no such vector" in ln.lower()]
                 if text.startswith(("alter ", "optran ")):
                     continue
                 if after == before or after in ("", "const"):
                     ok, error = False, "no result from: " + text
                     break
                 plots.append(self._save(after, text, out))
-                if code != 0 or bad:
+                if code != 0 or bad or not plots[-1]["vectors"]:
                     ok, error = False, (bad[0] if bad else "failed: " + text)
                     plots[-1]["partial"] = True
                     break

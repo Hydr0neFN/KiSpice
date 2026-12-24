@@ -694,9 +694,10 @@ def _quadratic_knee(x: Node, g: Node, eps: Node, limit: Optional[Node], low: Nod
     Without epsilon: g*x, or limit*tanh(g*x/limit). With epsilon the current
     starts as a parabola and joins the straight line or the tanh smoothly.
     The slope of the parabola starts at low, the conductance before the knee.
+    LTspice takes a negative epsilon as 0.
     """
     on = fmax(x, ZERO)
-    if eps == ZERO:
+    if eps[0] == "n" and eps[1] <= 0:
         return mul(g, on) if limit is None else mul(limit, fn("tanh", div(mul(g, on), limit)))
     if eps[0] != "n":
         eps = fmax(eps, num(1e-12))
@@ -715,7 +716,7 @@ def _quadratic_knee(x: Node, g: Node, eps: Node, limit: Optional[Node], low: Nod
 
 
 _IDEAL = {"ron", "roff", "vfwd", "vrev", "rrev", "ilimit", "revilimit", "epsilon", "revepsilon"}
-_NOTES = {"mfg", "manufacturer", "type", "vds", "vceo", "icrating", "iave", "irms", "vpk", "qg", "date", "part", "diss",
+NOTES = {"mfg", "manufacturer", "type", "vds", "vceo", "icrating", "iave", "irms", "vpk", "qg", "date", "part", "diss",
           "vgs", "vces", "package", "lot", "source", "note"}
 _COMMANDS = set("""alias alter altermod cd circbyline codemodel codemodels destroy echo edit exec fopen fread fclose hardcopy history load
 option osdi pre_osdi print quit rusage run save set setcs shell snload snsave source strcmp system unset use version while wrdata wrnodev
@@ -726,12 +727,114 @@ mtriode subthres ksubthres nchan pchan t_abs""".split())
 _MODEL_TYPES = {"D": "d", "NPN": "q", "PNP": "q", "LPNP": "q", "NMOS": "m", "PMOS": "m", "VDMOS": "m", "NJF": "j", "PJF": "j", "NMF": "z", "PMF": "z",
                 "SW": "s", "VSWITCH": "s", "CSW": "w", "ISWITCH": "w", "RES": "r", "R": "r", "CAP": "c", "C": "c", "IND": "l", "L": "l", "LTRA": "o",
                 "URC": "u"}
-_WAVES = {"pulse": "PULSE", "sine": "SIN", "sin": "SIN", "exp": "EXP", "sffm": "SFFM", "pwl": "PWL", "am": "AM"}
+WAVES = {"pulse": "PULSE", "sine": "SIN", "sin": "SIN", "exp": "EXP", "sffm": "SFFM", "pwl": "PWL", "am": "AM"}
 _ANALYSES = {".tran", ".ac", ".dc", ".op", ".noise", ".tf", ".four", ".step", ".temp", ".meas", ".measure", ".save", ".probe",
              ".print", ".plot", ".backanno", ".end", ".options", ".option", ".wave", ".net", ".sens", ".pz", ".disto", ".title",
              ".lib", ".include", ".inc", ".text", ".width", ".savestate", ".savebias", ".loadbias", ".loadstate", ".ferret"}
 _GATES = {"buf", "inv", "and", "or", "xor"}
+_LINE = ".model %s ltra(g=0 %s lininterp rel=0.5)"  # with rel below 1 ngspice puts a time step where a corner of the signal comes out
 _LAW_KS = [(2e-5, 0.02722), (2e-4, 0.02722), (2e-3, 0.05969), (2e-2, 0.17115), (0.2, 0.4549)]
+
+
+class SourceText(NamedTuple):
+    """The parts of a V or I source: the DC value or "", the AC values or None, and the waveform with its arguments."""
+
+    level: str
+    small: Optional[List[str]]
+    shape: str
+    args: List[str]
+
+
+def source_fields(text: str) -> Tuple[List[str], Dict[str, str]]:
+    """Split a source line. DC=5 and AC=2,90 become DC 5 and AC 2 90, because a value without a name can follow them."""
+    words, pairs = parse_fields(_LEVELS.sub(lambda m: " ".join(p for p in m.groups() if p), text))
+    return words, {k.lower(): v for k, v in pairs}
+
+
+def read_source(words: Sequence[str], keys: Dict[str, str]) -> SourceText:
+    """Read the words after the nodes of a V or I source. The parts can stand in any order."""
+    level, shape = keys.get("dc") or "", ""
+    small: Optional[List[str]] = None
+    args: List[str] = []
+    items: List[str] = []
+    for word in words:
+        match = re.match(r"(?i)([a-z]+)\((.*)\)$", word, re.S)
+        items.extend([match.group(1), "(" + match.group(2) + ")"] if match and match.group(1).lower() in WAVES else [word])
+    index = 0
+    while index < len(items):
+        low = items[index].lower()
+        if low in WAVES:
+            end = next((k for k in range(index, len(items)) if items[k].lower() in ("ac", "dc")), len(items))
+            body, index = " ".join(items[index + 1:end]).strip(), end
+            match = re.match(r"\((.*?)\)$", body, re.S)
+            body = match.group(1) if match else body
+            if "=" in body or re.search(r"(?i)\b(repeat|file|trigger)\b", body):
+                raise Unsupported("waveform option")
+            shape, args = low, split_top(body, " ,\t")
+            if low == "pwl":
+                for i in range(2, len(args), 2):
+                    if args[i][0] == "+":  # a time after the one before it
+                        args[i] = "{(%s)+(%s)}" % (args[i - 2].strip("{}"), args[i][1:].strip("{}"))
+        elif low == "ac":
+            index, small = index + 1, []
+            for item in items[index:index + 2]:
+                if number(item) is None and item[0] not in "{'":
+                    break
+                small.append(item)
+                index += 1
+        else:
+            index += low == "dc" and index + 1 < len(items)
+            if level:
+                raise Unsupported("second value of a source")
+            level = items[index]
+            index += 1
+    if keys.get("ac"):
+        small = split_top(keys["ac"], " ,")[:2]
+    return SourceText(level, small, shape, args)
+
+
+def first_level(shape: str, args: Sequence[Node], value: Callable[[Node], Optional[float]]) -> Node:
+    """Return the value of a waveform at time 0. LTspice takes it as the DC value too."""
+    if not args:
+        return ZERO
+    if shape != "SIN" or len(args) < 4:
+        return args[1 if shape == "PWL" else 0]
+    wait, damping, phase = (list(args[3:6]) + [ZERO, ZERO])[:3]
+    known = value(wait)
+    early = ZERO if known is not None and known >= 0 else fmin(wait, ZERO)
+    angle = mul(num(math.pi / 180), phase)
+    if early == ZERO:
+        return args[0] if value(phase) == 0 else add(args[0], mul(args[1], fn("sin", angle)))
+    return add(args[0], mul(args[1], fn("exp", mul(early, damping)), fn("sin", sub(angle, mul(num(2 * math.pi), args[2], early)))))
+
+
+def rest_of_wave(shape: str, args: Sequence[Node], start: Node) -> Optional[Node]:
+    """Return what comes on top of the first level of a waveform that ngspice does not have: its sine does not stop, and its SFFM has other numbers."""
+    now, turn = ("id", "time"), num(2 * math.pi)
+    if shape == "SFFM":
+        offset, size, carrier, index, signal = (list(args) + [ZERO] * 5)[:5]
+        total = add(offset, mul(size, fn("sin", add(mul(turn, carrier, now), mul(index, fn("sin", mul(turn, signal, now)))))))
+    elif shape == "SIN" and len(args) > 6:
+        offset, size, rate, wait, damping, phase, cycles = args[:7]
+        t, angle = sub(now, wait), mul(num(math.pi / 180), phase)
+        swing = mul(size, fn("exp", neg(mul(t, damping))), fn("sin", add(mul(turn, rate, t), angle)))
+        on = op2("&", op2(">", t, ZERO), op2("<", t, iif(op2(">", cycles, ZERO), div(cycles, rate), num(1e30))))  # a parameter can give no end
+        total = add(offset, iif(on, swing, mul(size, fn("sin", angle))))
+    else:
+        return None
+    return iif(op2(">", now, ZERO), sub(total, start), ZERO)
+
+
+def pulse_times(rise: float, fall: float = 0.0, on: Optional[float] = None, period: float = 0.0) -> Tuple[float, float, Optional[float]]:
+    """Return the rise, fall and on time with which PULSE() of ngspice gives the waveform of LTspice. No on time: the source stays on.
+
+    For a rise or fall time of 0 LTspice takes a tenth of the on time or of the off time, the shorter one, and 10 ns without them. ngspice takes its
+    time step. For an on time of 0 LTspice gives a short pulse, and ngspice stays on.
+    """
+    spans = [s for s in (on or 0.0, period - (on or 0.0)) if s > 0]
+    edge = min(spans) / 10 if spans else 1e-8
+    rise, fall = rise or edge, fall or edge
+    return rise, fall, on if on is None or on > 0 else min(rise, fall) / 1000
 
 
 def _polynomials(node: Node) -> Tuple[List[Node], List[Node], Node]:
@@ -927,10 +1030,36 @@ class Translator:
             return self.write(add(sub(total, mul(args[2], turns)), offset))
         if name in ("delay", "absdelay") and len(args) >= 2:
             return "v(%s)" % self.delayed(self.hoist(args[0]), args[1])
-        if name in ("white", "rand", "random"):
-            self.note("random function", name, "constant", "approx")
-            return "0" if name == "white" else "0.5"
+        if name in ("white", "rand", "random") and len(args) == 1:
+            return self.random(name, args[0])
         raise Unsupported("function %s" % name)
+
+    def random(self, name: str, x: Node) -> str:
+        """Write a function that has a random number for each whole number of x. The steps are those of LTspice, the numbers are not."""
+        self.note("random numbers", name, "KiSpice has other random numbers than LTspice", "approx")
+        values = [self.scope.value(rebuild(x, lambda n: num(t) if n == ("id", "time") else None)) for t in (0, 1, 2)]
+        start, one, two = [math.nan if v is None else v for v in values]
+        rate = one - start
+        if rate > 0 and abs(two - one - rate) <= 1e-6 * rate:  # x grows with the time: a source gives a time point at each step
+            clock, late = self.fresh("beat"), (1 - start % 1 - 1e-6) / rate
+            self.emit("V%s %s 0 PULSE(0 1 %s)" % (clock, clock, " ".join(fmt(n / rate) for n in (late * rate, 1e-3, 1e-3, 0.999, 2))))
+        else:
+            x = ("v", self.hoist(x), "0")
+        whole = fn("floor", x)
+
+        def number_at(n: Node) -> Node:
+            long = add(num(0.5), mul(num(43758.5453), fn("sin", mul(num(12.9898), n))))
+            return sub(long, fn("floor", long))
+
+        low = number_at(whole)
+        if name == "rand":
+            return self.write(low)
+        part = sub(x, whole)
+        if name == "random":  # its value stays for the first and the last eighth
+            part = clamp(mul(num(4 / 3), sub(part, num(0.125))), ZERO, ONE)
+        curve = mul(part, part, sub(num(3), mul(num(2), part)))
+        value = add(low, mul(sub(number_at(add(whole, ONE)), low), curve))
+        return self.write(sub(value, num(0.5)) if name == "white" else value)
 
     def hoist(self, node: Node) -> str:
         """Put an expression on its own node."""
@@ -951,9 +1080,18 @@ class Translator:
         value = self.const(wait)
         if value is not None and value <= 0:
             return source
-        name = self.fresh("d")
-        self.emit("T%s %s 0 %s 0 z0=50 td=%s" % (name, source, name, brace(wait)), "R%s %s 0 50" % (name, name))
-        return name
+        name, some = self.fresh("d"), op2(">", wait, ZERO)
+        self.lossless(name, "%s 0 %s 0" % (source, name), num(50), wait if value else iif(some, wait, ONE), "late")
+        self.emit("R%s %s 0 50" % (name, name))
+        return name if value else self.hoist(iif(some, ("v", name, "0"), ("v", source, "0")))  # a parameter can give the delay 0, and a line cannot have it
+
+    def lossless(self, name: str, nodes: str, z0: Node, wait: Node, kind: str = "line") -> None:
+        """A line without loss. Element T of ngspice gives wrong values after a step that is longer than its delay. Element O does not take such a step.
+
+        The deck looks for the names of these models, see _pace() there. The kind "late" is for the function delay().
+        """
+        name_ = "%s_%s" % (name, kind)
+        self.emit("O%s %s %s" % (name, nodes, name_), _LINE % (name_, "r=0 l=%s c=%s len=1" % (brace(mul(z0, wait)), brace(div(wait, z0)))))
 
     def sense_name(self, kind: str, target: str) -> str:
         tail = kind[1:]
@@ -1182,57 +1320,44 @@ class Translator:
             for j in range(i + 1, len(coils)):
                 self.emit("%s_%d_%d %s %s %s" % (self.elem, i, j, first, coils[j], value))
 
-    def source(self, text: str) -> Tuple[List[str], Dict[str, str]]:
-        """Split a source line. DC=5 and AC=2,90 become DC 5 and AC 2 90, because a value without a name can follow them."""
-        return self.split(_LEVELS.sub(lambda m: " ".join(p for p in m.groups() if p), text))
-
-    def source_value(self, words: List[str], keys: Dict[str, str]) -> str:
-        """Write DC, AC and waveform parts of a V or I source. They can stand in any order."""
-        level = brace(self.expr(keys["dc"])) if keys.get("dc") else ""
-        first = small = wave = ""
-        items = []
-        for word in words:
-            match = re.match(r"(?i)([a-z]+)\((.*)\)$", word, re.S)
-            if match and match.group(1).lower() in _WAVES:
-                items.extend([match.group(1), "(" + match.group(2) + ")"])
-            else:
-                items.append(word)
-        index = 0
-        while index < len(items):
-            low = items[index].lower()
-            if low in _WAVES:
-                end = next((k for k in range(index, len(items)) if items[k].lower() in ("ac", "dc")), len(items))
-                body, index = " ".join(items[index + 1:end]).strip(), end
-                match = re.match(r"\((.*?)\)$", body, re.S)
-                body = match.group(1) if match else body
-                if "=" in body or re.search(r"(?i)\b(repeat|file|trigger)\b", body):
-                    raise Unsupported("waveform option")
-                args = [brace(self.expr(p)) for p in split_top(body, " ,\t")]
-                if low in ("sine", "sin") and len(args) > 6:
-                    self.note("sine cycles", body, "Ncycles removed", "approx")
+    def source(self, kind: str, a: str, b: str, words: List[str], keys: Dict[str, str]) -> None:
+        """Write a V or I source with its DC, AC and waveform parts."""
+        parts = read_source(words, keys)
+        args = [self.expr(a) for a in parts.args]
+        shape = WAVES.get(parts.shape, "")
+        if shape == "SIN" and len(args) > 6 and self.scope.value(args[6]) == 0:
+            args = args[:6]
+        steady = shape == "SIN" and (len(args) < 3 or self.scope.value(args[2]) == 0)
+        start = first_level(shape, args, self.scope.value)
+        level = self.expr(parts.level) if parts.level else start
+        rest, wave = None if steady else rest_of_wave(shape, args, start), ""
+        if rest is not None:
+            self.note("waveform", "%s(%s)" % (parts.shape, " ".join(parts.args)), "B source")
+            clock, inner = self.fresh("beat"), self.fresh("w") if kind == "V" else b
+            if shape == "SFFM":  # this sine sets the longest time step, see _pace() of the deck
+                self.emit("V%s %s 0 SIN(0 1 %s)" % (clock, clock, brace(add(args[2], mul(args[3], args[4])) if len(args) > 4 else args[2])))
+            else:  # four time points in each period, from the start of the sine to its end
+                quarter = brace(div(num(0.25), args[2]))
+                self.emit("V%s %s 0 PULSE(0 1 %s %s %s %s %s %s)" % (clock, clock, brace(args[3]), quarter, quarter, quarter, brace(div(ONE, args[2])), brace(args[6])))
+            self.behave(inner, b, kind, rest, "_w") if kind == "V" else self.behave(a, b, kind, rest, "_w")
+            wave = "" if level == start else " PULSE(%s %s)" % (brace(start), brace(start))  # a transient does not start from the DC value
+            shape, b = "", inner
+        elif steady:  # ngspice takes 1/stop time for no frequency
+            shape = ""
+        elif shape == "PULSE" and len(args) > 3:
+            if (self.scope.value(args[2]) or 0) < 0:  # LTspice does not start in the middle of a pulse
+                args[2] = ZERO
+            times = [self.scope.value(a) for a in args[3:7]]
+            if None not in times:
+                rise, fall, on = pulse_times(*times)  # type: ignore[arg-type]
+                args[3:6] = [num(rise), num(fall)] + ([] if on is None else [num(on)])
+                if times[3:] == [0.0]:
                     args = args[:6]
-                first = args[1] if low == "pwl" else args[0]
-                wave = " %s(%s)" % (_WAVES[low], " ".join(args))
-            elif low == "ac":
-                index += 1
-                small = " AC"
-                for item in items[index:index + 2]:
-                    if number(item) is None and item[0] not in "{'":
-                        break
-                    small += " " + brace(self.expr(item))
-                    index += 1
-            else:
-                index += low == "dc" and index + 1 < len(items)
-                if level:
-                    raise Unsupported("second value of a source")
-                level = brace(self.expr(items[index]))
-                index += 1
-        if keys.get("ac"):
-            small = " AC " + " ".join(brace(self.expr(p)) for p in split_top(keys["ac"], " ,")[:2])
-        return (level or first or "0") + small + wave
+        small = "" if parts.small is None else " ".join([" AC"] + [brace(self.expr(p)) for p in parts.small])
+        self.emit("%s %s %s %s%s%s" % (self.elem, a, b, brace(level), small, " %s(%s)" % (shape, " ".join(map(brace, args))) if shape else wave))
 
     def do_v(self, text: str) -> None:
-        words, keys = self.source(text)
+        words, keys = source_fields(text)
         a, b = [node_name(n) for n in words[1:3]]
         self.extras(text, [], keys, ("v", "value", "rser", "cpar", "ac", "dc", "tripdv", "tripdt"))
         if any(k in keys for k in ("wavefile", "file")):
@@ -1243,10 +1368,10 @@ class Translator:
         if formula or len(words) == 4 and not re.match(r"(?i)[a-z]+(\(|$)", words[3]) and is_dynamic(self.expr(words[3])):
             self.behave(inner, b, "V", self.expr(formula or words[3]))
             return
-        self.emit("%s %s %s %s" % (self.elem, inner, b, self.source_value(words[3:], keys)))
+        self.source("V", inner, b, words[3:], keys)
 
     def do_i(self, text: str) -> None:
-        words, keys = self.source(text)
+        words, keys = source_fields(text)
         a, b = self.pins(words[0], words[1:3])
         rest = [w for w in words[3:] if w.lower() != "load"]
         self.extras(text, [], keys, ("i", "value", "ac", "dc", "tbl", "table", "r", "load"))
@@ -1268,7 +1393,7 @@ class Translator:
         elif len(rest) == 1 and not re.match(r"(?i)[a-z]+(\(|$)", rest[0]) and is_dynamic(self.expr(rest[0])):
             self.behave(a, b, "I", self.expr(rest[0]))
         else:
-            self.emit("%s %s %s %s" % (self.elem, a, b, self.source_value(rest, keys)))
+            self.source("I", a, b, rest, keys)
 
     def points(self, text: str) -> List[Tuple[Node, Node]]:
         """Read table points in any of the LTspice notations."""
@@ -1501,7 +1626,8 @@ class Translator:
             return
         serial = self.const(self.expr(keys["n"])) if keys.get("n") else 1
         if model and serial is not None and serial != int(serial) and 0 < serial <= 200:
-            name, serial = self.stretched_diode(model, serial), 1
+            model, serial = self.stretched_diode(model, serial), 1
+            name = model.name
             self.note("diodes in series", text, "one diode with the parameters of %s in series" % keys["n"])
         if serial is None or serial != int(serial) or not 1 <= serial <= 200:
             raise Unsupported("diodes in series with n=")
@@ -1511,9 +1637,12 @@ class Translator:
             self.note("diodes in series", text, "%d diodes" % serial)
         chain = [a] + ["%s_%d" % (self.elem, i) for i in range(1, int(serial))] + [k]
         for i, (top, low) in enumerate(zip(chain, chain[1:])):
-            self.emit("%s %s %s %s%s" % (self.elem + ("_%d" % i if i else ""), top, low, safe_name(name), tail))
+            own = self.elem + ("_%d" % i if i else "")
+            self.emit("%s %s %s %s%s" % (own, top, low, safe_name(name), tail))
+            if model:
+                self.breakdown(own, top, low, model, (" " + brace(self.expr(area)) if area else "") + self.numbers(keys, ("m", "temp")))
 
-    def stretched_diode(self, model: Model, serial: float) -> str:
+    def stretched_diode(self, model: Model, serial: float) -> Model:
         """Write one diode model that has the voltage of a number of diodes in series, also when the number is not an integer."""
         params = {"n": "1", "eg": "1.11", "xti": "3", "vj": "1", **model.params}
         if params.get("bv"):
@@ -1523,9 +1652,9 @@ class Translator:
                 params[key] = "(%s)*%.12g" % (params[key], serial)
         if params.get("cjo"):
             params["cjo"] = "(%s)/%.12g" % (params["cjo"], serial)
-        name = "%s_%s" % (safe_name(model.name), self.fresh("n"))
-        self.model(Model(name, "D", params, model.flags))
-        return name
+        out = Model("%s_%s" % (safe_name(model.name), self.fresh("n")), "D", params, model.flags)
+        self.model(out)
+        return out
 
     def model_value(self, model: Model, key: str, default: Optional[Node]) -> Optional[Node]:
         return self.expr(model.params[key]) if model.params.get(key) else default
@@ -1609,10 +1738,20 @@ class Translator:
 
     def do_t(self, text: str) -> None:
         words, keys = self.split(text)
+        nodes, name = [node_name(n) for n in words[1:5]], self.elem + "_line"
+        if keys.get("len"):  # the line of PSpice with losses
+            self.extras(text, words[5:], keys, ("len", "r", "l", "c"))
+            self.emit("O%s %s %s" % (self.elem, " ".join(nodes), name), _LINE % (name, self.numbers(dict({"r": "0", "l": "0"}, **keys), ("r", "l", "c", "len")).strip()))
+            return
         self.extras(text, words[5:], keys, ("z0", "zo", "td", "f", "nl"))
-        keys.setdefault("z0", keys.get("zo", ""))  # some files write the letter O
-        self.emit("%s %s%s" % (self.elem, " ".join(node_name(n) for n in words[1:5]),
-                               self.numbers(keys, ("z0", "td", "f", "nl"))))
+        z0, wait, tone = self.opt(keys, "z0") or self.opt(keys, "zo"), self.opt(keys, "td"), self.opt(keys, "f")  # some files write the letter O
+        if wait is None:  # LTspice takes 1 GHz when the line has no frequency
+            wait = div(self.option(keys, "nl", num(0.25)), tone or num(1e9))
+        if z0 is None or self.const(wait) == 0:
+            raise Unsupported("line without an impedance or a delay")
+        inner = self.elem + "_a"
+        self.emit("R%s %s %s %s" % (inner, nodes[0], inner, brace(mul(num(1e-6), z0))))  # without it, two lines in parallel have no operating point
+        self.lossless(self.elem, " ".join([inner] + nodes[1:]), z0, wait)
 
     def do_o(self, text: str) -> None:
         nodes, name, rest, keys = self.device(text, 5, 6)
@@ -1827,7 +1966,7 @@ class Translator:
         bits = [self.step(("v", n, com), level) for n in nodes[:5] if n != com]
         if kind == "xor":
             total = add(*bits) if bits else ZERO
-            state = fmax(sub(ONE, fn("abs", sub(total, ONE))), ZERO)
+            state = fn("abs", sub(*bits)) if len(bits) == 2 else fmax(sub(ONE, fn("abs", sub(total, ONE))), ZERO)
         else:
             state = bits[0] if bits else num(1 if kind == "and" else 0)
             for bit in bits[1:]:
@@ -1844,7 +1983,10 @@ class Translator:
             self.drive(nodes, keys, self.latch("%s %s" % (nodes[0], nodes[1]), level, half, self.initial(keys)))
 
     def initial(self, keys: Dict[str, str]) -> bool:
-        return bool(keys.get("ic")) and (self.guess(self.expr(keys["ic"])) or 0) > 0
+        """LTspice compares the initial state with the threshold of the inputs."""
+        if not keys.get("ic"):
+            return False
+        return (self.guess(self.expr(keys["ic"])) or 0) > (self.guess(self.levels(keys)[2]) or 0)
 
     def srflop(self, nodes: List[str], keys: Dict[str, str]) -> None:
         level, com = self.levels(keys)[2], nodes[7]
@@ -1864,37 +2006,59 @@ class Translator:
         level, com = self.levels(keys)[2], nodes[7]
         bit = lambda n: self.step(("v", n, com), level) if n != com else ZERO
         clear = bit(nodes[4])
-        inputs = [bit(nodes[0]), bit(nodes[2])] + [self.at_start(ZERO, n) if n != ZERO else n for n in (fmin(bit(nodes[3]), sub(ONE, clear)), clear)]
+        data = bit(nodes[0]) if nodes[0] != com else ONE  # an open D is high: such a flip-flop makes one pulse per edge
+        inputs = [data, bit(nodes[2])] + [self.at_start(ZERO, n) if n != ZERO else n for n in (fmin(bit(nodes[3]), sub(ONE, clear)), clear)]
         analog = [self.hoist(n) for n in inputs]
         name = self.fresh("f")
         digital = " ".join("%s_i%d" % (name, i) for i in range(4))
-        slow = self.slow(*self.edges(keys))
-        rise, fall = (None, None) if slow else self.edges(keys)
-        rise, fall = rise or num(1e-10), fall or num(1e-10)
+        self.sample(name, analog, digital)
+        self.emit("A%s_f %s %s_q %s_n %s_f" % (name, digital, name, name, name),
+                  ".model %s_f d_dff(clk_delay=1e-12 set_delay=1e-12 reset_delay=1e-12 ic=%d)" % (name, self.initial(keys)))
+        self.leave(name, name + "_q", keys)
+        self.drive(nodes, keys, ("v", name, "0"), True)
+
+    def sample(self, name: str, analog: List[str], digital: str) -> None:
+        """Take 0 to 1 voltages into the digital part of ngspice."""
         self.emit("A%s_a [%s] [%s] %s_a" % (name, " ".join(analog), digital, name),
-                  ".model %s_a adc_bridge(in_low=0.5 in_high=0.5 rise_delay=1e-12 fall_delay=1e-12)" % name,
-                  "A%s_f %s %s_q %s_n %s_f" % (name, digital, name, name, name),
-                  ".model %s_f d_dff(clk_delay=1e-12 set_delay=1e-12 reset_delay=1e-12 ic=%d)" % (name, self.initial(keys)),
-                  "A%s_d [%s_q] [%s] %s_d" % (name, name, name, name),
+                  ".model %s_a adc_bridge(in_low=0.5 in_high=0.5 rise_delay=1e-12 fall_delay=1e-12)" % name)
+
+    def leave(self, name: str, bit: str, keys: Dict[str, str]) -> None:
+        """Bring a digital node to the 0 to 1 voltage of the node with this name, with Td and with a rise and a fall time below 1 µs.
+
+        In LTspice a pulse that is shorter than Td does not come out.
+        """
+        wait = self.opt(keys, "td")
+        if wait is not None:
+            if is_dynamic(wait):
+                raise Unsupported("delay time is not constant")
+            self.emit("A%s_b %s %s_o %s_b" % (name, bit, name, name),
+                      ".model %s_b d_buffer(rise_delay=%s fall_delay=%s inertial_delay=true)" % (name, brace(wait), brace(wait)))
+            bit = name + "_o"
+        rise, fall = self.edges(keys)
+        if rise is None or fall is None or self.slow(rise, fall):
+            rise = fall = num(1e-10)
+        self.emit("A%s_d [%s] [%s] %s_d" % (name, bit, name, name),
                   ".model %s_d dac_bridge(out_low=0 out_high=1 out_undef=0 t_rise=%s t_fall=%s)"
                   % (name, brace(fmax(rise, num(1e-12))), brace(fmax(fall, num(1e-12)))))
-        self.drive(nodes, keys if slow else {k: v for k, v in keys.items() if k not in ("trise", "tfall")}, ("v", name, "0"))
 
-    def drive(self, nodes: List[str], keys: Dict[str, str], state: Node) -> None:
-        """Turn a 0 to 1 state into the two output pins with timing and impedance."""
+    def drive(self, nodes: List[str], keys: Dict[str, str], state: Node, timed: bool = False) -> None:
+        """Turn a 0 to 1 state into the two output pins with timing and impedance. A timed state comes from leave()."""
         com = nodes[7]
         if nodes[5] == com and nodes[6] == com:
             return
         rise, fall = self.edges(keys)
         slow = self.slow(rise, fall)
-        if rise is not None and fall is not None and not slow:
+        if not timed and self.opt(keys, "td") is not None:
+            source, name = self.hoist(state), self.fresh("d")
+            self.sample(name, [source], name + "_i")
+            self.leave(name, name + "_i", keys)
+            # gates in a ring have no digital operating point
+            state = iif(op2("<=", ("id", "time"), ZERO), ("v", source, "0"), ("v", name, "0"))
+        elif not timed and rise is not None and fall is not None and not slow:
             source, name = self.hoist(state), self.fresh("r")
             self.emit("A%s %s %s %s_m" % (name, source, name, name),
                       ".model %s_m slew(rise_slope=%s fall_slope=%s)" % (name, brace(div(ONE, rise)), brace(div(ONE, fall))))
             state = ("v", name, "0")
-        wait = self.opt(keys, "td")
-        if wait is not None:
-            state = ("v", self.delayed(self.hoist(state), wait), "0")
         high, low, _ = self.levels(keys)
         rout = self.option(keys, "rout", ONE)
         up, down = self.option(keys, "rhigh", rout), self.option(keys, "rlow", rout)
@@ -2039,7 +2203,7 @@ class Translator:
 
     def square_law(self, model: Model) -> bool:
         """True for a VDMOS without a subthreshold region and without a variable gate-drain charge."""
-        if model.mtype != "VDMOS" or set(model.params) - _SQUARE - set(_NOTES):
+        if model.mtype != "VDMOS" or set(model.params) - _SQUARE - set(NOTES):
             return False
         value = lambda key, other: self.guess(self.expr(model.params[key])) if model.params.get(key) else other
         strength, most = value("kp", 1.0), value("cgdmax", 0.0)
@@ -2056,8 +2220,8 @@ class Translator:
         self.emit(".model %s %s(level=1 kp=%s%s is=0)"
                   % (name, "PMOS" if self.pchannel(model) else "NMOS", brace(self.expr(params.get("kp") or "1")), channel))
         none = self.guess(self.expr(params.get("is") or "1e-14")) == 0
-        body = pick([("rb", "rs")] + [(k, k) for k in ("n", "bv", "ibv", "nbv", "cjo", "vj", "m", "tt", "eg", "xti", "fc", "tnom") if k != "n" or not none])
-        if params.get("bv"):
+        body = pick([("rb", "rs")] + [(k, k) for k in ("n", "bv", "ibv", "nbv", "cjo", "vj", "m", "tt", "eg", "xti", "fc", "tnom") if not none or k not in ("n", "bv", "ibv", "nbv")])
+        if params.get("bv") and not none:
             body += "".join(" %s=%s" % (k, v) for k, v in (("ibv", "1e-10"), ("nbv", "1")) if not params.get(k))
         self.emit(".model %s_body D(is=%s%s)" % (name, "1e-30 n=200" if none else brace(self.expr(params.get("is") or "1e-14")), body))
         small = [k for k in ("subthres", "ksubthres") if params.get(k)]
@@ -2085,6 +2249,8 @@ class Translator:
         if kind == "D" and params.get("ikf") and self.guess(self.expr(params["ikf"])) != 0:
             self.note("diode IKF", shown + ": ikf", "ngspice uses its own high-current formula, up to 0.48*n*Vt more voltage", "approx")
         flags = ""
+        if kind == "D":
+            self.open_junction(params)
         if kind == "VDMOS":
             flags = self.vdmos(model, params)
         allowed = _MODEL_KEYS.get(kind) or set(params)
@@ -2093,11 +2259,28 @@ class Translator:
                 params["version"] = "3.3"
             allowed = set(params)
         used = {"NMOS": {"l", "w"}, "PMOS": {"l", "w"}, "C": {"c"}, "L": {"l"}}.get(kind, set())
-        lost = sorted(k for k in params if k not in allowed and k not in _NOTES and k not in used)
+        lost = sorted(k for k in params if k not in allowed and k not in NOTES and k not in used)
         if lost:
             self.note("model parameter", shown + ": " + " ".join(lost), "", "approx")
         body = "".join(" %s=%s" % (k, brace(self.expr(v))) for k, v in params.items() if k in allowed and v)
         self.emit(".model %s %s(%s)" % (safe_name(model.name), kind, (flags + body).strip()))
+
+    def open_junction(self, params: Dict[str, str]) -> None:
+        """Keep a junction without a saturation current open. ngspice takes at least 1e-28 A, and that conducts from 1.6 V. For its breakdown, see breakdown()."""
+        if params.get("is") and self.guess(self.expr(params["is"])) == 0:
+            params["is"], params["n"] = "1e-30", "200"
+            for key in ("bv", "ibv", "nbv"):
+                params.pop(key, None)
+
+    def breakdown(self, name: str, a: str, k: str, model: Model, size: str) -> None:
+        """Write the breakdown of a diode without a saturation current as a second diode and a source. In LTspice such a diode has it, and a VDMOS does not."""
+        params = model.params
+        if not params.get("bv") or self.guess(self.expr(params.get("is") or "1e-14")) != 0:
+            return
+        slope, start = self.expr(params.get("nbv") or "1"), self.expr(params.get("ibv") or "1e-10")
+        drop = mul(num(0.0258649), slope, fn("ln", add(ONE, div(start, num(1e-14)))))
+        self.emit("D%s_z %s %s_z %s_z%s" % (name, k, name, name, size), "V%s_z %s_z %s %s" % (name, name, a, brace(sub(self.expr(params["bv"]), drop))),
+                  ".model %s_z D(is=1e-14 n=%s eg=%s xti=0%s)" % (name, brace(slope), brace(drop), " rs=" + brace(self.expr(params["rs"])) if params.get("rs") else ""))
 
     def vdmos(self, model: Model, params: Dict[str, str]) -> str:
         """Set the LTspice defaults of VDMOS parameters."""
@@ -2111,8 +2294,7 @@ class Translator:
             params["cgdmax"] = params["cgdmin"] = "0"
         for key, value in (("cgdmin", "0"), ("cgs", "0"), ("cjo", "0"), ("vj", "1")):
             params.setdefault(key, value)
-        if (number(params.get("is", "1")) or 0) == 0:  # no body diode: 1e-30 alone conducts from 1.4 V
-            params["is"], params["n"] = "1e-30", "200"
+        self.open_junction(params)
         power = (number(params["cgs"]) or 0) > 1e-10
         least = 0.03 if power else 0.01
         if "ksubthres" not in params:
@@ -2197,7 +2379,7 @@ def _read_functions(line: str, scope: Scope) -> bool:
     return bool(match)
 
 
-def _read_params(lines: Iterable[str], scope: Scope) -> Dict[str, str]:
+def read_params(lines: Iterable[str], scope: Scope) -> Dict[str, str]:
     """Collect .param values and .func bodies."""
     found: Dict[str, str] = {}
     for line in lines:
@@ -2241,7 +2423,7 @@ def _calls(lines: Iterable[str], found: Dict[str, Set[str]]) -> None:
             found.setdefault(words[-1].lower(), set()).update(k.lower() for k, _ in pairs)
 
 
-def _order(values: Dict[str, Node]) -> List[str]:
+def in_order(values: Dict[str, Node]) -> List[str]:
     """Sort parameters so that each follows the ones it uses."""
     out: List[str] = []
     state: Dict[str, int] = {}
@@ -2303,7 +2485,7 @@ def _translate_body(result: Translation, scope: Scope, where: str, lines: Sequen
     if removed:
         worker.note("security", ".control", "", "dropped")
     worker.joined = {node.lower(): joined for node, joined in optional_nodes(head)} if head else {}
-    texts = _read_params(body, scope)
+    texts = read_params(body, scope)
     name, pins, defaults = parse_subckt(head) if head else ("", [], {})
     formal = {k.lower(): v for k, v in defaults.items()}
     for key in sorted(calls.get(name.lower(), ())) if head else ():
@@ -2335,7 +2517,7 @@ def _translate_body(result: Translation, scope: Scope, where: str, lines: Sequen
                 worker.refuse("parameter", "%s=%s" % (key, text), str(error))
     first: List[str] = []
     shown: List[str] = []
-    order = _order(values)
+    order = in_order(values)
     needed = {n[1] for key in formal if key in values for n in walk(values[key]) if n[0] == "id"}
     for key in reversed(order):
         if key in needed and key not in formal:
@@ -2454,6 +2636,11 @@ def _write_model(worker: Translator, model: Model) -> None:
         worker.model(model)
     except Unsupported as error:
         worker.refuse("model", shown, str(error))
+
+
+def needs_device(params: Dict[str, str]) -> bool:
+    """Return whether a diode is more than its .model line. do_d() writes the ideal diode of LTspice, and the breakdown of a diode without a saturation current."""
+    return bool(_IDEAL & set(params)) or bool(params.get("bv")) and number(params.get("is") or "1") == 0
 
 
 def translate(defs: Sequence[Definition], globals: Sequence[str] = (), calls: Sequence[str] = ()) -> Translation:

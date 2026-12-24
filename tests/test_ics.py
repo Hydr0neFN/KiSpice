@@ -1,5 +1,6 @@
 """The generic models of ICs: the delay of a comparator, and an output that sinks a constant current."""
 import unittest
+from types import SimpleNamespace
 
 from kispice import kicad
 from kispice.expr import Wave
@@ -8,6 +9,7 @@ from kispice.ngspice.deck import OPTIONS, TRAN_OPTIONS, options_line
 from kispice.ngspice.engine import Worker
 from kispice.parts import ics
 from kispice.parts.model import Writer, sink
+from kispice.sim.checks import _reversed_supplies
 
 try:
     KICAD = kicad.find()
@@ -69,6 +71,27 @@ class Ics(unittest.TestCase):
                 _, lines = self.comparator(name)
                 run = self.run_deck(lines + ["Vcc vcc 0 5", "Rp vcc o 10k", "Vm m 0 1", "Vp p 0 %g" % plus], "op")
                 self.assertAlmostEqual(run.plots[0].read("o")[0], volts, delta=0.03, msg=name)
+
+
+class SupplyPins(unittest.TestCase):
+    def test_an_input_is_no_supply(self):
+        for names, wanted in (("VS- VCC FIL VEE OUT A2 A4 VS+", "VCC VEE"),  # current monitor
+                              ("BW VIN V- OUT V+", "V+ V-"), ("V+ V- I+ I- VCC GND", "VCC GND"), ("VIN GND EN OUT", "VIN GND"),
+                              ("OUT - + VS- VS+", "VS+ VS-"), ("OUT IN- IN+ V- V+", "V+ V-"), ("A B", "None None"),
+                              ("VIN VS+ VS- GND VOUT", "VIN GND"), ("VS+ VS- GND OUT", "VS+ GND")):  # VS+ and VS- measure the output, or a shunt
+            pins = {str(i): Pin("U1", str(i), name, "passive", "net") for i, name in enumerate(names.split(), 1)}
+            found = ics.supply_pins(Component("U1", "X", pins=pins))
+            self.assertEqual(" ".join(str(p and p.name) for p in found), wanted, names)
+
+    def test_a_reversed_supply_of_a_regulator(self):
+        def find(names, **volts):
+            pins = {str(i): Pin("U1", str(i), name, "passive", name) for i, name in enumerate(names.split(), 1)}
+            project = SimpleNamespace(models={"U1": SimpleNamespace(write=print, kind="ltspice")}, design=SimpleNamespace(components={"U1": Component("U1", "X", pins=pins)}))
+            return [row["nets"] for row in _reversed_supplies(project, SimpleNamespace(voltages=volts))]
+        self.assertEqual(find("VCC VIN SW GND", VIN=-12.0, GND=0.0), [["VIN", "GND"]])  # VCC is the output of its own LDO
+        self.assertEqual(find("VCC VIN SW GND", VIN=12.0, VCC=5.0, GND=0.0), [])
+        self.assertEqual(find("VCC VIN SW GND", VIN=-12.0, VCC=-5.0, GND=0.0), [["VCC", "GND"]])
+        self.assertEqual(find("BW VIN V- OUT V+", **{"VIN": -13.0, "V+": 12.0, "V-": -12.0}), [])  # an input
 
 
 if __name__ == "__main__":

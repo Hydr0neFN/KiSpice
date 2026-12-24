@@ -14,13 +14,18 @@ from ..values import normalize
 from . import partdb
 from .model import VT, Model, Param, Writer, first_pin, gate, norm, num, open_model, part_names, sink, smooth_min, smooth_positive
 
-_VPLUS = ("V+", "VCC", "VCC+", "VDD", "VS+", "+VS", "VS", "V_S+", "AVDD", "AVCC", "VP", "VDDA", "+V", "+VCC", "VIN")
-_VMINUS = ("V-", "VEE", "VSS", "VS-", "-VS", "VCC-", "GND", "VN", "AGND", "AVSS", "-V", "GNDA", "-VCC", "VDD-")
+_VPLUS = ("VCC", "VCC+", "+VCC", "VDD", "V+", "+V", "+VS", "VS", "AVDD", "AVCC", "VDDA", "VIN", "VS+", "V_S+", "VP")  # the first one that a part has is its supply
+_VMINUS = ("VEE", "VSS", "VCC-", "-VCC", "VDD-", "V-", "-V", "-VS", "GND", "VS-", "AVSS", "AGND", "GNDA", "VN")
 
 
 def supply_pins(comp: Component) -> Tuple[Optional[Pin], Optional[Pin]]:
-    """Return the positive and the negative supply pin."""
-    return first_pin(comp, *_VPLUS), first_pin(comp, *_VMINUS)
+    """Return the positive and the negative supply pin. VIN of a buffer with V+ is an input, and so are VS+ and VS- of a current monitor with VCC."""
+    def choose(names: Sequence[str]) -> Optional[Pin]:
+        found = [p for p in (first_pin(comp, n) for n in names) if p is not None]
+        return next((p for p in found if p.net), found[0] if found else None)
+
+    vp = choose(_VPLUS)
+    return vp, choose([n for n in _VMINUS if "-" not in n or first_pin(comp, n.replace("-", "+")) in (None, vp)])
 
 
 def amplifiers(comp: Component) -> List[Tuple[str, str, str]]:

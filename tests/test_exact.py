@@ -66,6 +66,13 @@ class ExactTest(unittest.TestCase):
                 self.assertIn(len(some), range(20, 41))
                 self.assertEqual(run.plots[0].sample([], 20), {})
 
+    def test_a_failure_after_many_messages(self):
+        # The log is full before ngspice says that it stops. The result has no values.
+        lines = ["* test", "V1 a 0 1", "V2 a 0 2"] + ["R%d a 0 0" % i for i in range(4500)] + [".end"]
+        with self.sim.pool.run(lines, ["op"], timeout=60) as run:
+            self.assertFalse(run.ok)
+            self.assertIn("aborted", run.error)
+
     def test_a_wrong_operating_point_is_an_error(self):
         with mock.patch("kispice.sim.analysis.misfit", return_value=WRONG):
             with self.assertRaisesRegex(EngineError, r"the voltage of \+5V can be wrong by 0\.05 V"):

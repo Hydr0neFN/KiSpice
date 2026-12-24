@@ -57,9 +57,12 @@ class Model:
     capacitor: bool = False  # the whole current of the part flows through the capacitor C_<tag>
     pins: Tuple[str, ...] = ()
     outputs: Tuple[str, ...] = ()
+    element: str = ""  # the letter of the element line <letter>_<tag> that stands for the whole part
+    stiff: Tuple[str, ...] = ()  # the pins on an ideal voltage source
     write: Optional[Callable[["Writer", "Model"], None]] = field(default=None, repr=False)
     limits: Dict[str, float] = field(default_factory=dict)
     mapping: Optional[Dict[str, Any]] = None
+    count: int = 1  # the equal parts in parallel that the symbol stands for. The params are those of one part.
 
     def p(self, name: str) -> float:
         return self.params[name].value
@@ -75,6 +78,10 @@ class Writer:
     def __init__(self, ref: str, tag: str, nodes: Callable[[str], str], lines: List[str], use: Callable[[Block], str]):
         self.ref, self.tag, self.node, self.lines, self.use = ref, tag, nodes, lines, use
         self.unit = ""
+        self.startup = False  # True in a transient in which the DC sources rise from 0
+        self.warnings: List[str] = []
+        self.net: Callable[[str], str] = lambda net: "0"  # the node of a net
+        self.element: Callable[[str, str], str] = lambda ref, letter: ""  # the name of the element line of another part, or ""
 
     def local(self, name: str) -> str:
         """Return the name of an internal node."""
@@ -95,6 +102,11 @@ class Writer:
 
 def num(x: float) -> str:
     return "%.10g" % x
+
+
+def rise(value: str) -> str:
+    """Return the time function of a DC source that starts at 0. The time is the one of ".tran ... startup" in LTspice."""
+    return "PWL(0 0 20u %s)" % value
 
 
 def norm(name: str) -> str:

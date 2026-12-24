@@ -6,13 +6,13 @@ import re
 import threading
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 from ..kicad import cache_dir
 from ..kicad.design import Component
 from ..kicad.spicefile import KicadNetlist, KicadPart
 from ..ltspice import library
-from ..ltspice.translate import LOGIC_SUPPLY, number, param_name, safe_name, translate
+from ..ltspice.translate import LOGIC_SUPPLY, NOTES, needs_device, number, param_name, safe_name, translate
 from ..safety import first_fault, full_paths, safe_lines
 from . import ics
 from .model import Block, Model, Param, Writer, norm, num, open_model
@@ -51,6 +51,8 @@ class Found:
     problem: str = ""
     path: str = ""
     order_is_guess: bool = False
+    idle: List[str] = field(default_factory=list)  # the parameters of .model lines that have no effect
+    tuned: Optional[Callable[[Dict[str, float]], Block]] = None  # returns a .model line with other values. A subcircuit gets them from its element line
 
 
 class Part(NamedTuple):
@@ -68,6 +70,7 @@ class LtspiceLibrary:
         self._index: Optional[library.LtIndex] = None
         self._lock = threading.Lock()
         self._folders: Optional[List[Path]] = None
+        self._symbols: Optional[Dict[str, Path]] = None
 
     @property
     def folder(self) -> Optional[Path]:
@@ -81,6 +84,17 @@ class LtspiceLibrary:
             if self._index is None and self.folder is not None:
                 self._index = library.LtIndex(self.folder, cache_dir() / "ltspice-index.json")
             return self._index
+
+    def symbol(self, name: str) -> Optional[Path]:
+        """Return the file of a symbol. name is in lower case, and it can have folders before it."""
+        if self._symbols is None:
+            table: Dict[str, Path] = {}
+            for path in sorted((self.folder / "sym").rglob("*.asy")) if self.folder else []:
+                key = path.relative_to(self.folder / "sym").as_posix().lower()[:-4]  # type: ignore[operator]
+                table[key] = path
+                table.setdefault(key.rsplit("/", 1)[-1], path)
+            self._symbols = table
+        return self._symbols.get(name) or self._symbols.get(name.rsplit("/", 1)[-1])
 
     def search(self, query: str, limit: int = 50) -> List[Any]:
         found = self.index()
@@ -144,26 +158,27 @@ def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Option
     letter = "X" if main.kind == "subckt" else _LETTER.get(main.mtype.lower(), "")
     pins = list(main.pins) if letter == "X" else list(_MODEL_PINS.get(letter, []))
     notes = []
-    files = [lib]
+    files, title, source = [lib], main.name, main
+    if letter == "D" and needs_device(main.params):
+        while title.lower() in lib.defs:
+            title += "_part"
+        letter, lines = "X", [".subckt %s A K" % title, "D1 A K %s" % main.name, ".ends " + title]
+        files.insert(0, library.LibFile(""))
+        title, main = main.name, library.Definition(title, "subckt", "", "", 0, pins, {}, lines)
+        files[0].defs[main.name.lower()] = main
     if part and letter == "X":
         drawn = {p.spice_order: p.name for p in part.pins if p.spice_order <= len(pins)}
         if part.name.lower() != main.name.lower() or part.params or len(drawn) < len(pins):
             notes.append("LTspice uses the model %s%s for this part." % (main.name, " with %s" % part.params if part.params else ""))
-            main = _shell(part, main, lib)
+            main = shell(part, main, lib)
             files.insert(0, library.LibFile(""))
             files[0].defs[main.name.lower()] = main
         pins = [drawn[i] for i in sorted(drawn)]
     got = library.extract(main.name, files, [path.parent] + list(folders))
-    done = translate(got.defs, got.globals)
-    lines = [full_paths(ln, path.parent) for ln in done.lines]
-    known = safe_name(main.name)
-    found = Found(part.name if part else main.name, letter, pins, Block("|".join(key), known, _nest(lines, known)), dict(main.params), notes, path=str(path))
-    if letter == "X" and done.digital:
-        head = found.block.lines[0]
-        if not any(re.search(r"\b%s=" % LOGIC_SUPPLY, ln) for ln in found.block.lines if ln.startswith((head, ".param"))):
-            found.block.lines[0] = head + "%s %s=5" % ("" if " params: " in head else " params:", LOGIC_SUPPLY)
-            found.params[LOGIC_SUPPLY] = "5"
-        found.notes.append("Digital outputs are 0 V or %s, and digital inputs switch at half of it. Set this parameter to the supply voltage." % LOGIC_SUPPLY)
+    found = finish(got, Found(part.name if part else title, letter, pins, Block("|".join(key), "", []), dict((main if source.kind == "subckt" else source).params), notes, path=str(path)))
+    if source.kind == "model":
+        found.params = {k: v for k, v in found.params.items() if k not in NOTES and k not in found.idle}
+        found.tuned = lambda values: _tuned(got, source, found, values)
     if letter == "X" and not part and all(p.isdigit() for p in pins):
         named = _pin_comment(path, main.line, len(pins))
         found.order_is_guess = named is None
@@ -171,23 +186,54 @@ def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Option
             found.pins = named
         elif len(pins) == 5:
             found.pins = list(_BOYLE)
-    changes = sorted({c.rule for c in done.changes if c.level == "approx"})
+    if not letter and not got.missing:
+        found.problem = "KiSpice cannot use a model of the type %s." % main.mtype
+    _files[key] = (mark, found)
+    return found
+
+
+def _tuned(got: library.Extract, source: library.Definition, found: Found, values: Dict[str, float]) -> Block:
+    """Return the text of a model with other values for some parameters of its .model line."""
+    name, mtype, params, flags, base = library.parse_model(source.lines[0])
+    params.update((k, num(v)) for k, v in values.items())
+    line = ".model %s %s%s(%s)" % (name, "ako:%s " % base if base else "", mtype, " ".join(flags + ["%s=%s" % pair for pair in params.items()]))
+    new = library.Extract()
+    new.globals, new.missing = got.globals, got.missing
+    new.defs = [library.Definition(name, "model", mtype, source.path, source.line, [], params, [line]) if d.kind == "model" and d.name == name else d for d in got.defs]
+    return finish(new, replace(found, notes=[], block=Block("%s|%s" % (found.block.key, sorted(values.items())), "", []))).block
+
+
+def finish(got: library.Extract, found: Found, params: Sequence[str] = ()) -> Found:
+    """Translate the definitions of a model for ngspice, and put them into found. The last definition is the model. params holds .param and .func lines."""
+    main = got.defs[-1]
+    done = translate(got.defs, list(params) + got.globals)
+    lines = [full_paths(ln, Path(found.path).parent) for ln in done.lines]
+    known = safe_name(main.name)
+    found.block = Block(found.block.key, known, _nest(lines, known))
+    if found.letter == "X" and done.digital:
+        head = found.block.lines[0]
+        if not any(re.search(r"\b%s=" % LOGIC_SUPPLY, ln) for ln in found.block.lines if ln.startswith((head, ".param"))):
+            found.block.lines[0] = head + "%s %s=5" % ("" if " params: " in head else " params:", LOGIC_SUPPLY)
+            found.params[LOGIC_SUPPLY] = "5"
+        found.notes.append("Digital outputs are 0 V or %s, and digital inputs switch at half of it. Set this parameter to the supply voltage." % LOGIC_SUPPLY)
+    lost = sorted({word for c in done.changes if c.rule == "model parameter" for word in c.before.rsplit(": ", 1)[-1].split()})
+    found.idle = lost
+    if lost:
+        found.notes.append("These model parameters have no effect in ngspice: %s." % ", ".join(lost[:12]))
+    changes = sorted({c.rule for c in done.changes if c.level == "approx" and c.rule != "model parameter"})
     if changes:
         found.notes.append("Approximate translation: %s." % ", ".join(changes[:6]))
     if got.missing:
         found.problem = "The model needs %s, which KiSpice cannot find." % ", ".join(got.missing[:4])
-    elif not letter:
-        found.problem = "KiSpice cannot use a model of the type %s." % main.mtype
     elif done.unsupported:
         reasons = sorted({"%s: %s" % (c.before[:40].strip(), c.after or c.rule) for c in done.unsupported})
         found.problem = "KiSpice cannot translate %d line%s. %s" % (len(done.unsupported), "s"[:len(done.unsupported) > 1], "; ".join(reasons[:3]))
     elif first_fault(lines):
         found.problem = "KiSpice does not use this model: %s." % first_fault(lines)
-    _files[key] = (mark, found)
     return found
 
 
-def _shell(part: Part, model: library.Definition, lib: library.LibFile) -> library.Definition:
+def shell(part: Part, model: library.Definition, lib: library.LibFile) -> library.Definition:
     """Return a subcircuit that uses the model as LTspice does for the symbol: with its parameters, and with open nodes for the pins that it does not have."""
     name = re.sub(r"[^\w.+-]", "_", part.name)
     while name.lower() in lib.defs:
@@ -317,9 +363,14 @@ def bind(comp: Component, spec: Dict[str, Any], folder: Path, ltspice: LtspiceLi
         return open_model(comp, str(exc), kind, True, "Model file")
     except (OSError, ValueError, RecursionError) as exc:
         return open_model(comp, "KiSpice cannot read this model: %s" % exc, kind, True, "Model file")
-    rows = [[str(p) for p in row] for row in spec.get("pins") or []] or guess_pins(comp, found.pins)
+    rows = [[str(p) for p in row] for row in spec.get("pins") or []]
+    return connect(comp, found, rows or guess_pins(comp, found.pins), kind, not rows)
+
+
+def connect(comp: Component, found: Found, rows: List[List[str]], kind: str, guess: bool = False) -> Model:
+    """Return the model of a part. Each row holds the pins of the part for one instance of the model, in the pin order of the model."""
     m = Model(comp.ref, kind, kind, "%s model %s" % ("LTspice" if kind == "ltspice" else "File", found.name), notes=list(found.notes))
-    m.mapping = {"pins": found.pins, "rows": rows, "guess": not spec.get("pins")}
+    m.mapping = {"pins": found.pins, "rows": rows, "guess": guess}
     if found.problem:
         m.issue = found.problem
         return m
@@ -330,20 +381,21 @@ def bind(comp: Component, spec: Dict[str, Any], folder: Path, ltspice: LtspiceLi
     open_pins = sorted({found.pins[i] for row in rows for i, p in enumerate(row) if not p})
     if open_pins:
         m.issue = "These pins of the model have no pin of the part: %s. Set them in the pin table." % ", ".join(open_pins)
-    elif found.order_is_guess and not spec.get("pins"):
+    elif found.order_is_guess and guess:
         m.issue = "The model file has pin numbers without names. Check the pin table."
     for name, text in found.params.items():
         v = number(text)
         if v is None:
             continue
-        m.params[name] = Param(v, "", v / 10 if v > 0 else None, v * 10 if v > 0 else None, v > 0, "Parameter of the model")
+        m.params[name] = Param(v, "", v / 10 if v > 0 else None, v * 10 if v > 0 else None, v > 0, name.upper())
     if len(rows) == 1 and len(found.pins) == 2:
         m.two_pin, m.pins = True, tuple(rows[0])
     original = {k: p.value for k, p in m.params.items()}
 
     def write(w: Writer, mm: Model) -> None:
-        name = w.use(found.block)
-        extra = "".join(" %s=%s" % (param_name(k), num(p.value)) for k, p in mm.params.items() if p.value != original[k])
+        changed = {k: p.value for k, p in mm.params.items() if p.value != original[k]}
+        name = w.use(found.tuned(changed) if changed and found.tuned else found.block)
+        extra = "" if found.tuned else "".join(" %s=%s" % (param_name(k), num(v)) for k, v in changed.items())
         for i, row in enumerate(rows):
             nodes = [w.node(p) if p else w.local("open%d_%d" % (i, j)) for j, p in enumerate(row)]
             if found.letter == "M" and not _is_vdmos(found.block):

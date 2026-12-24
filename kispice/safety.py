@@ -54,6 +54,18 @@ class Refused(ValueError):
     """The circuit holds something that KiSpice does not give to ngspice."""
 
 
+_CHARS = {
+    0xB5: "u", 0x3BC: "u", 0x3A9: "Ohm", 0x2126: "Ohm", 0xB0: "deg",
+    0xA0: " ", 0x2007: " ", 0x202F: " ", 0x2009: " ", 0xFEFF: "", 0x200B: "",
+    0x2013: "-", 0x2212: "-", 0x2018: "'", 0x2019: "'", 0x201C: '"', 0x201D: '"',
+}
+
+
+def normalize(text: str) -> str:
+    """Replace micro, ohm, degree and typographic characters by ASCII. ngspice stops at them, or it reads 1\u03bc as 1."""
+    return text if text.isascii() else text.translate(_CHARS)
+
+
 def join_lines(text: str) -> List[str]:
     """Return logical lines: continuation lines are joined and comments are removed."""
     out: List[str] = []
@@ -145,7 +157,7 @@ def first_fault(lines: Iterable[str]) -> str:
 
 def check_deck(deck: Sequence[str]) -> List[str]:
     """Return the deck that ngspice may get, or raise Refused. The first line is the title. It can hold any text, so a fixed title replaces it."""
-    lines = join_lines("\n".join(deck[1:]))
+    lines = join_lines(normalize("\n".join(deck[1:])))
     if lines and lines[-1].lower() == ".end":
         lines.pop()
     for i, line in enumerate(lines):

@@ -12,7 +12,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Container, Dict, Iterable, List, Optional, Set, Tuple
 
 from .expr import ExprError, number, parse, variables
 from .kicad.design import Design, is_ground_name
@@ -40,7 +40,7 @@ INSTRUMENTS: Dict[str, Tuple[str, float, float]] = {
 SHAPES = ("dc", "sine", "square", "triangle", "pwl", "csv")
 ANALYSES: Dict[str, Dict[str, Any]] = {
     "op": {},
-    "tran": {"stop": 10e-3, "step": None, "start": 0.0, "max_step": None, "uic": False},
+    "tran": {"stop": 10e-3, "step": None, "start": 0.0, "max_step": None, "uic": False, "startup": False},
     "ac": {"start": 10.0, "stop": 1e6, "points": 20, "source": ""},
     "dc": {"source": "", "start": 0.0, "stop": 5.0, "step": 0.05},
 }
@@ -337,8 +337,8 @@ def with_values(bench: Dict[str, Any], changes: Dict[str, Any], models: Optional
     return out
 
 
-def unused_variables(bench: Dict[str, Any]) -> List[str]:
-    """Return the variables that no value uses."""
+def unused_variables(bench: Dict[str, Any], words: Container[str] = ()) -> List[str]:
+    """Return the variables that no value uses. words has the names in the SPICE texts of the schematic, in lower case."""
     text: List[str] = []
 
     def collect(x: Any) -> None:
@@ -359,7 +359,7 @@ def unused_variables(bench: Dict[str, Any]) -> List[str]:
             used.update(variables(parse(t)))
         except (ExprError, ValueError):
             continue
-    return [v["name"] for v in bench["vars"] if v["name"] not in used]
+    return [v["name"] for v in bench["vars"] if v["name"] not in used and v["name"].lower() not in words]
 
 
 # ---- first power-up --------------------------------------------------------------------------------------------------------------

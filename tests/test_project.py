@@ -9,6 +9,7 @@ from pathlib import Path
 from kispice import kicad
 from kispice.kicad.design import load_xml
 from kispice.kicad.schematic import Schematic, find_root, page_svg
+from kispice.parts.attach import LtspiceLibrary, bind
 from kispice.project import Project, spice_number
 from kispice.session import _text_boxes
 
@@ -155,6 +156,28 @@ class FirstBench(unittest.TestCase):
         for text in (None, "", "{", "[]", '{"tabs": []}', '{"tabs": [{"commands": 5}]}', '{"tabs": [{"commands": [], "traces": [1]}]}'):
             bench = self.open(text)
             self.assertEqual((bench["analysis"]["type"], bench["probes"]), ("op", []), text)
+
+
+@unittest.skipUnless(KICAD, "KiCad is not installed")
+class TunedModels(unittest.TestCase):
+    """A number of a model that the user tunes reaches ngspice: a subcircuit gets it from its element line, and a .model line has to change."""
+
+    def test_the_deck_has_the_new_value(self):
+        project = Project(EXAMPLE)
+        with tempfile.TemporaryDirectory(prefix="kispice-test-") as folder:
+            path = Path(folder) / "parts.lib"
+            path.write_text(".model base D(Is=1e-14 Rs=2)\n.model zener AKO:base D(Bv=5.1 Iave=1 mfg=me)\n.model ideal D(Ron=1k Vfwd=0.4 Vpk=9)\n.subckt load a k params: r=1k\nR1 a k {r}\n.ends\n")
+            for name, key, element, wanted in (("zener", "bv", "D_c1", " bv=10.2 "), ("ideal", "ron", "X_c1", "0.0005*max("), ("load", "r", "X_c1", " r=2000")):
+                with self.subTest(name=name):
+                    model = bind(project.design.components["C1"], {"type": "file", "path": str(path), "name": name}, Path(folder), LtspiceLibrary())
+                    self.assertEqual((model.issue, {"iave", "vpk"} & set(model.params)), ("", set()))
+                    before = project.deck({"type": "op"}, models=dict(project.models, C1=model)).lines
+                    model.params[key].value *= 2
+                    after = project.deck({"type": "op"}, models=dict(project.models, C1=model)).lines
+                    changed = [new for old, new in zip(before, after) if old != new]
+                    self.assertEqual((len(before), len(changed)), (len(after), 1))
+                    self.assertIn(wanted, changed[0])
+                    self.assertEqual([len(x.split()) for x in after if x.startswith(element + " ")], [4 + (name == "load")])
 
 
 if __name__ == "__main__":

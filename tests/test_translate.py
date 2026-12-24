@@ -26,6 +26,10 @@ CASES = [
     ("capacitor of a voltage", ["V1 in 0 " + STEP, "Vc c 0 1", "R1 in out 1k", "C1 out 0 {0.5n*(1+V(c))}"], 2e-6,
      {"out": 1 - math.exp(-1)}, 5e-3),
     ("capacitor ic", ["V1 in 0 5", "R1 in out 1k", "C1 out 0 1n ic=2"], None, {"out": 2}, 1e-4),
+    ("a transient does not start from the DC value", ["V1 out 0 5 SINE(1 1 1k 0 0 0 3)", "R1 out x 1k", "C1 x 0 1u"], 1e-7, {"out": 1, "x": 1}, 1e-3),
+    ("DC value of a sine that stops", ["V1 out 0 5 SINE(1 1 1k 0 0 0 3)", "I1 0 o2 4 SFFM(1 1 1k 2 100)", "R2 o2 0 1"], None, {"out": 5, "o2": 4}, 1e-6),
+    ("cycles of a parameter", [".subckt burst out params: n=3", "V1 out 0 SINE(0 1 1k 0 0 0 {n})", ".ends", "X1 out burst n=2", "X2 o2 burst", "X3 o3 burst n=0", "R1 out 0 1k", "R2 o2 0 1k",
+                               "R3 o3 0 1k"], 2.25e-3, {"out": 0, "o2": 1, "o3": 1}, 2e-3),
     ("node ic", ["V1 in 0 5", "R1 in out 1k", "C1 out 0 1n", ".ic V(out)=1.5"], None, {"out": 1.5}, 1e-4),
     # A devices: the values of LTspice 26
     ("SR flip-flop at the start", ["V1 s 0 1", "A1 s 0 0 0 0 0 out 0 SRFLOP", "R1 out 0 1k"], None, {"out": 0}, 1e-3),
@@ -51,6 +55,13 @@ CASES = [
      ".model MX VDMOS(Kp=.12 Vto=-.5 pchan Is=0 mtriode=1.05 Cgs=.2p Ksubthres=.02)"], None, {"out": 2.5}, 1e-3),
     ("VDMOS Is=0 as a square law", ["V1 in 0 2.5", "R1 in out 100k", "M1 out out 0 0 MX", ".model MX VDMOS(Kp=.12 Vto=-.5 pchan Is=0)"],
      None, {"out": 2.5}, 1e-3),
+    # LTspice 26: -5.55548, -5.14132 and -6.00543 V, and a VDMOS has no breakdown. ngspice gives none to any junction without a saturation current.
+    ("breakdown with Is=0", ["V1 a 0 -10", "R1 a out 1k", "D1 out 0 DA", "R2 a o2 1k", "D2 o2 0 DB", "R3 a o3 1k", "D3 o3 0 DC", ".model DA D(Is=0 Bv=5.1)", ".model DB D(Is=0 N=2 Bv=5.1 Ibv=1m)",
+                             ".model DC D(Is=0 Bv=5.1 Nbv=2)"], None, {"out": -5.5555, "o2": -5.1411, "o3": -6.0054}, 5e-4),
+    ("no breakdown of a VDMOS with Is=0", ["V1 a 0 200", "R1 a out 10k", "M1 out 0 0 0 MX", "R2 a o2 10k", "M2 o2 0 0 0 MY", "R3 a o3 10k", "M3 o3 0 0 0 MZ", ".model MX VDMOS(Vto=2 Kp=1 Is=0 Bv=20)",
+                                           ".model MY VDMOS(Vto=2 Kp=1 Is=0 Bv=20 Ksubthres=.05)", ".model MZ VDMOS(Vto=2 Kp=1 Is=1e-14 Bv=20 Ibv=1m)"],
+     None, {"out": 200, "o2": 200, "o3": 20.0747}, 0.01),
+    ("no current forward with Is=0", ["V1 a 0 40", "R1 a out 1k", "D1 out 0 DA", ".model DA D(Is=0 Bv=5.1)"], None, {"out": 40}, 1e-3),
     ("inductor default Rser", ["I1 0 out 1", "L1 out 0 1u", "R1 out 0 1k"], None, {"out": 1e-3}, 1e-6),
     ("inductor Rpar", ["I1 0 out PWL(0 0 1n 10m)", "L1 out 0 1 Rser=0 Rpar=100"], 1e-6, {"out": 1}, 3e-3),
     ("voltage source Rser", ["V1 out 0 10 Rser=1k", "R1 out 0 1k"], None, {"out": 5}, 1e-5),
@@ -96,6 +107,13 @@ CASES = [
     ("gate OR", ["V1 a 0 1", "V2 b 0 0", "A1 a b 0 0 0 inv out 0 OR", "R1 out 0 1G", "R2 inv 0 1G"], None, {"out": 1, "inv": 0}, 1e-3),
     ("gate XOR", ["V1 a 0 1", "V2 b 0 1", "A1 a b 0 0 0 inv out 0 XOR", "R1 out 0 1G", "R2 inv 0 1G"], None, {"out": 0, "inv": 1}, 1e-3),
     ("gate delay", ["V1 a 0 " + STEP, "A1 a 0 0 0 0 0 out 0 BUF Td=1u", "R1 out 0 1G"], 1.9e-6, {"out": 0}, 1e-3),
+    ("gate delay of a long pulse", ["V1 a 0 PULSE(0 1 1u 1n 1n 2u)", "A1 a 0 0 0 0 0 out 0 BUF Td=1u", "R1 out 0 1G"], 3.9e-6, {"out": 1}, 1e-3),
+    ("gate delay of a short pulse", ["V1 a 0 PULSE(0 1 1u 1n 1n 0.5u)", "A1 a 0 0 0 0 0 out 0 BUF Td=1u", "R1 out 0 1G"], 2.2e-6, {"out": 0}, 1e-3),
+    ("gate delay and rise time", ["V1 a 0 " + STEP, "A1 a 0 0 0 0 0 out 0 BUF Td=1u Trise=0.4u", "R1 out 0 1G"], 2.1e-6, {"out": 0.25}, 0.01),
+    ("DFLOP before its delay", ["V1 d 0 1", "V2 c 0 " + STEP, "A1 d 0 c 0 0 inv out 0 DFLOP Td=1u", "R1 out 0 1G", "R2 inv 0 1G"], 1.9e-6, {"out": 0, "inv": 1}, 1e-3),
+    ("DFLOP after its delay", ["V1 d 0 1", "V2 c 0 " + STEP, "A1 d 0 c 0 0 inv out 0 DFLOP Td=1u", "R1 out 0 1G", "R2 inv 0 1G"], 2.1e-6, {"out": 1, "inv": 0}, 1e-3),
+    ("SCHMITT ic below Ref", ["V1 a 0 0.5", "A1 a 0 0 0 0 0 out 0 SCHMITT Vt=0.5 Vh=0.1 Vhigh=5 ic=2.4", "R1 out 0 1G"], None, {"out": 0}, 1e-3),
+    ("SCHMITT ic above Ref", ["V1 a 0 0.5", "A1 a 0 0 0 0 0 out 0 SCHMITT Vt=0.5 Vh=0.1 Vhigh=5 ic=2.6", "R1 out 0 1G"], None, {"out": 5}, 1e-3),
     ("gate rise time", ["V1 a 0 " + STEP, "A1 a 0 0 0 0 0 out 0 BUF Trise=1u", "R1 out 0 1G"], 1.5e-6, {"out": 0.5}, 0.01),
     ("gate threshold", ["V1 a 0 0.6", "A1 a 0 0 0 0 0 low 0 AND Vt=0.8", "A2 a 0 0 0 0 0 high 0 AND Ref=0.8", "R1 low 0 1G", "R2 high 0 1G"], None, {"low": 1, "high": 0}, 1e-3),
     ("SCHMITT default threshold", ["V1 a 0 0.8", "A1 a 0 0 0 0 0 out 0 SCHMITT Vhigh=2 Vh=0.1", "R1 out 0 1G"], None, {"out": 0}, 1e-3),
@@ -144,6 +162,12 @@ CASES = [
     ("integral start", ["B1 out 0 V=sdt(0,3)", "R1 out 0 1k"], None, {"out": 3}, 1e-3),
     ("derivative", ["V1 a 0 PWL(0 0 1m 1)", "B1 out 0 V=ddt(V(a))*1m", "R1 out 0 1k"], 5e-4, {"out": 1}, 5e-3),
     ("delay", ["V1 a 0 PWL(0 0 1m 1)", "B1 out 0 V=delay(V(a),0.2m)", "R1 out 0 1k"], 7e-4, {"out": 0.5}, 5e-3),
+    ("delay 0 of a parameter", ["V1 a 0 SINE(0 1 1k)", "X1 a out late tp=0", "X2 a o2 late", "R1 out 0 1k", "R2 o2 0 1k", ".subckt late in out params: tp=10u",
+                                "B1 out 0 V=delay(V(in),{tp})", ".ends"], 0.25e-3, {"out": 1, "o2": math.sin(0.48 * math.pi)}, 2e-3),
+    ("two lines in parallel", ["V1 a 0 1", "R1 a b 50", "T1 b 0 out 0 Td=10n Z0=50", "T2 b 0 out 0 Td=10n Z0=50", "R2 out 0 50"], None, {"b": 0.5, "out": 0.5}, 1e-5),
+    ("line without a delay", ["V1 a 0 PULSE(0 1 100n 1n 1n 1)", "R1 a b 50", "T1 b 0 out 0 Z0=50", "R2 out 0 50"], 1.02e-7, {"out": 0.5}, 1e-3),
+    ("line with a frequency", ["V1 a 0 PULSE(0 1 100n 1n 1n 1)", "R1 a b 50", "T1 b 0 out 0 Z0=50 F=10Meg", "T2 b 0 o2 0 Z0=1Meg F=10Meg NL=0.5", "R2 out 0 50", "R3 o2 0 1Meg"], 1.3e-7,
+     {"out": 0.5, "o2": 0}, 1e-3),
     ("parameter order", [".param b={a*2}", ".param a=3", "V1 out 0 {b}", "R1 out 0 1k"], None, {"out": 6}, 1e-5),
     ("function", [".func f(x,y) {x*y+1}", "V1 a 0 2", "B1 out 0 V=f(V(a),3)", "R1 out 0 1k"], None, {"out": 7}, 1e-4),
     ("nested braces", [".param a=2", "V1 out 0 {a*{a+1}}", "R1 out 0 1k"], None, {"out": 6}, 1e-5),
@@ -218,6 +242,85 @@ class RuleTest(unittest.TestCase):
             self.assertTrue(good, log[-1500:])
             last = vectors["out"][-1]
             self.assertAlmostEqual((math.hypot(*last) if isinstance(last, list) else last) / volts, 1, delta=0.02, msg=command)
+
+    def wave(self, lines, command, node="out"):
+        out = translate_lines(lines)
+        self.assertEqual(out.unsupported, [])
+        vectors, log, good = ngrun.run("\n".join(["* test"] + out.lines + [command, ".end", ""]))
+        self.assertTrue(good, log[-1500:])
+        return vectors["time"], vectors[node]
+
+    def test_a_delay_that_is_shorter_than_the_time_step(self):
+        # element T of ngspice gives -4 V to 2.25 V here
+        for line in ("T1 a 0 out 0 ZO=50 TD=100n", "T1 a 0 out 0 Z0=50 F=2.5Meg", "T1 a 0 out 0 LEN=2 L=2.5u C=1n", "B1 out 0 V=delay(V(a),100n)"):
+            with self.subTest(line=line):
+                x, y = self.wave(["V1 a 0 PULSE(0 1 1u 1n 1n 5u 10u)", "R1 out 0 50", line], ".tran 100n 20u 0 1u")
+                self.assertTrue(-1e-3 < min(y) and max(y) < 1.001, (min(y), max(y)))
+                edges = [b for b, before, after in zip(x[1:], y, y[1:]) if (before < 0.5) != (after < 0.5)]
+                self.assertEqual(len(edges), 4)
+                for edge, wanted in zip(edges, (1.1e-6, 6.1e-6, 11.1e-6, 16.1e-6)):
+                    self.assertAlmostEqual(edge, wanted, delta=3e-9)
+
+    def test_gates_in_a_ring_have_an_operating_point_and_oscillate(self):
+        x, y = self.wave(["A1 out 0 0 0 0 b 0 0 BUF Td=10n", "A2 b 0 0 0 0 c 0 0 BUF Td=10n", "A3 c 0 0 0 0 out 0 0 BUF Td=10n"], ".tran 1n 1u 0 5n")
+        edges = [b for b, before, after in zip(x[1:], y, y[1:]) if b > 1e-7 and (before < 0.5) != (after < 0.5)]
+        self.assertAlmostEqual((edges[-1] - edges[0]) / (len(edges) - 1), 31e-9, delta=1e-9)
+
+    def test_random_numbers_change_at_each_whole_number(self):
+        lines = ["B1 bit 0 V=rand(time*1Meg)", "B2 smooth 0 V=random(time*1Meg)", "B3 out 0 V=white(time*1Meg)", "R1 bit a 1k", "C1 a 0 1p"]
+        x, bits = self.wave(lines, ".tran 100n 60u 0 1u", "bit")
+        edges = [b for b, before, after in zip(x[1:], bits, bits[1:]) if before != after]
+        self.assertEqual(len(edges), 59)
+        for k, edge in enumerate(edges, 1):
+            self.assertAlmostEqual(edge, k * 1e-6, delta=1e-9)
+        near = lambda x, y, spot: min(zip(x, y), key=lambda pair: abs(pair[0] - spot))[1]  # noqa: E731
+        values = [near(x, bits, (k + 0.5) * 1e-6) for k in range(60)]
+        self.assertAlmostEqual(values[0], 0.5)  # as in LTspice, so the operating point is the same
+        self.assertTrue(min(values) < 0.15 and max(values) > 0.85 and 0.4 < sum(values) / 60 < 0.6, values)
+        x, smooth = self.wave(lines, ".tran 100n 60u 0 50n", "smooth")
+        self.assertAlmostEqual(near(x, smooth, 7.05e-6), values[7], delta=1e-6)
+        self.assertAlmostEqual(near(x, smooth, 7.95e-6), values[8], delta=1e-6)
+        x, white = self.wave(lines, ".tran 100n 60u 0 50n")
+        self.assertAlmostEqual(near(x, white, 7e-6), values[7] - 0.5, delta=2e-3)
+        self.assertLess(max(abs(b - a) for a, b in zip(white, white[1:])), 0.12)  # no jumps
+        x, y = self.wave(["V1 a 0 SIN(0 5 100k)", "B1 out 0 V=rand(V(a)+5)"], ".tran 100n 20u 0 50n")  # not a function of the time alone
+        self.assertGreater(len({round(v, 6) for v in y}), 6)
+
+    def test_waveforms_that_ngspice_does_not_have(self):
+        turn = 2 * math.pi
+        cases = [  # the source, its value at a time
+            ("SFFM(1 2 1k 3 100)", lambda t: 1 + 2 * math.sin(turn * 1e3 * t + 3 * math.sin(turn * 100 * t))),
+            ("SINE(1 2 1k 1m 100 30 3)", lambda t: 1 + 2 * (math.exp(-100 * (t - 1e-3)) * math.sin(turn * 1e3 * (t - 1e-3) + math.pi / 6) if 1e-3 < t < 4e-3 else 0.5)),
+            ("SINE(1 2 0 0 0 90)", lambda t: 3), ("PULSE(1 2 -1m 1u 1u 2m 5m)", lambda t: 2 if 0 < t % 5e-3 < 2e-3 else 1),
+        ]
+        for text, value in cases:
+            for line, bench in (("V1 out 0 " + text, []), ("I1 0 out " + text, ["R1 out 0 1"])):
+                with self.subTest(line=line):
+                    x, y = self.wave([line] + bench, ".tran 10u 8m 0 10u")
+                    self.assertLess(max(abs(b - value(a)) for a, b in zip(x, y) if all(abs(a - edge) > 2e-5 for edge in (0, 2e-3, 5e-3, 7e-3))), 1e-3)
+        # LTspice takes the value at time 0 as the DC value, ngspice takes the offset
+        for text, volts in (("SINE(1 2 1k 0 0 90)", 3), ("SINE(1 2 1k -0.25m)", 3), ("SINE(1 2 1k 0 0 90 3)", 3), ("5 SINE(1 2 1k 0 0 90)", 5), ("PWL(1m 3 2m 4)", 3)):
+            self.check(["V1 out 0 " + text], None, {"out": volts}, 1e-6)
+
+    def test_an_open_data_input_of_a_flip_flop_is_high(self):
+        clock = ["V1 clk 0 PULSE(0 1 1u 1n 1n 1u)", "V2 low 0 0"]
+        for data, volts in (("0", 1), ("low", 0)):  # LTspice writes 0 for an open pin
+            self.check(clock + ["A1 %s 0 clk 0 0 0 out 0 DFLOP" % data], 3e-6, {"out": volts}, 1e-6)
+
+    def test_a_junction_without_a_saturation_current_does_not_conduct(self):
+        self.check(["V1 a 0 10", "R1 a out 1k", "D1 out 0 dx", ".model dx D(is=0 cjo=1n)"], None, {"out": 10}, 1e-3)
+        mos = ["V1 a 0 -5", "R1 a out 1k", "M1 out out 0 0 mx"]  # the gate is on the drain: only the body diode can conduct
+        self.check(mos + [".model mx VDMOS(vto=2 kp=1 mtriode=.5 is=0)"], None, {"out": -5}, 1e-2)
+        self.check(mos + [".param i0=1e-14", ".model mx VDMOS(vto=2 kp=1 mtriode=.5 is={i0})"], None, {"out": -0.7}, 0.05)
+
+    def test_a_negative_epsilon_is_0(self):
+        ideal = "D(Ron=100 Roff=1G Vfwd=.3 Vrev=.1 %s)"
+        for volts, more, wanted in ((-0.6, "revepsilon=-.1", -0.35), (0.9, "epsilon=-.1", 0.6), (-0.6, "revepsilon=.1", -0.375)):
+            self.check(["V1 a 0 %g" % volts, "R1 a out 100", "D1 out 0 dx", ".model dx " + ideal % more], None, {"out": wanted}, 1e-4)
+
+    def test_an_exclusive_or_of_two_equal_inputs_is_0(self):
+        for volts in (-1, 0, 1):
+            self.check(["V1 a 0 %d" % volts, "A1 a a 0 0 0 0 out 0 XOR Ref=0"], None, {"out": 0}, 1e-6)
 
     def test_an_initial_condition_does_not_hold_in_ac(self):
         for part in (["C1 out 0 159.155n ic=2"], ["C1 out 0 159.155n", ".ic V(out)=2"]):
@@ -417,7 +520,6 @@ class Names(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertAlmostEqual(self.volts([line, "R1 out 0 1k"]), volts, delta=1e-3)
         self.assertTrue(translate_lines(["V1 a 0 AC=2,90"]).lines[0].endswith("AC 2 90"))
-        self.assertIn("z0=50", " ".join(translate_lines(["T1 a 0 b 0 ZO=50 TD=1n"]).lines))
 
     def test_the_flag_off(self):
         for line, model in (("D1 a 0 m OFF", "D(is=1e-14)"), ("Q1 a b 0 m OFF", "NPN(bf=100)"), ("M1 a b 0 0 m OFF", "NMOS(level=1)"), ("J1 a b 0 m off", "NJF(vto=-1)")):

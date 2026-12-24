@@ -7,12 +7,12 @@ import re
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ..safety import read_text
 from . import sexpr
 from .cli import file_stat
-from .design import Design
+from .design import Component, Design
 from .sexpr import child, children, flag, numbers, unescape, value
 
 Point = Tuple[float, float]
@@ -38,6 +38,7 @@ class LibSymbol:
     pins: List[LibPin] = field(default_factory=list)
     shapes: List[Tuple[int, int, List[Point]]] = field(default_factory=list)
     power: bool = False
+    local: bool = False  # a power symbol that names a net of its own sheet only
     unit_names: Dict[int, str] = field(default_factory=dict)
 
     def units(self) -> List[Tuple[str, List[str]]]:
@@ -87,12 +88,26 @@ class Wire:
 
 @dataclass
 class Label:
-    kind: str  # local, global, hier, sheet
+    kind: str  # local, global, hier, sheet, power
     text: str
     x: float
     y: float
     group: int = -1
     target: str = ""
+    net: Optional[str] = None
+
+
+@dataclass
+class Block:
+    """A sheet symbol without a circuit. KiCad 10 makes one of each LTspice symbol of the type BLOCK, also when the symbol is an IC with a model."""
+
+    ref: str
+    name: str  # the name of the symbol, from the name of the sheet file
+    uuid: str
+    box: Tuple[float, float, float, float]
+    pins: List[Tuple[str, float, float]] = field(default_factory=list)
+    dnp: bool = False
+    exclude_from_sim: bool = False
 
 
 @dataclass
@@ -108,8 +123,13 @@ class Page:
     pins: List[PlacedPin] = field(default_factory=list)
     wires: List[Wire] = field(default_factory=list)
     labels: List[Label] = field(default_factory=list)
+    powers: List[Label] = field(default_factory=list)  # the pins of the power symbols
+    blocks: List[Block] = field(default_factory=list)
     junctions: List[Point] = field(default_factory=list)
+    texts: List[str] = field(default_factory=list)
     group_nets: List[Optional[str]] = field(default_factory=list)
+    instance: str = ""  # the LTspice name of its sheet symbol, for a sheet that comes from LTspice
+    suffix: str = ""  # KiCad adds it to the LTspice name of each part on the sheet
 
 
 def _r(v: float) -> float:
@@ -138,7 +158,8 @@ def _letters(unit: int) -> str:
 
 
 def _read_lib(node: List[Any]) -> LibSymbol:
-    out = LibSymbol(power=child(node, "power") is not None)
+    power = child(node, "power")
+    out = LibSymbol(power=power is not None, local="local" in (power or []))
     for part in children(node, "symbol"):
         m = _UNIT.match(part[1])
         unit, style = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
@@ -185,6 +206,7 @@ class Schematic:
         self._trees: Dict[Path, List[Any]] = {}
         self._libs: Dict[Path, Dict[str, LibSymbol]] = {}
         self._symbols: Dict[str, LibSymbol] = {}  # by the uuid of the placed symbol
+        self._added: List[Component] = []
         tree = self._tree(self.root)
         self._old_instances = {
             p[1]: (value(p, "reference", "?"), int(value(p, "unit", "1")))
@@ -221,9 +243,9 @@ class Schematic:
                     return value(p, "reference", "?"), int(value(p, "unit", "1"))
         return self._old_instances.get("/" + "/".join((path + "/" + value(sym, "uuid", "")).split("/")[2:]))
 
-    def _load(self, file: Path, path: str, name: str, number: str, depth: int, picture: str) -> None:
+    def _load(self, file: Path, path: str, name: str, number: str, depth: int, picture: str, suffix: str = "", instance: str = "") -> None:
         tree, libs = self._tree(file), self._libs[file]
-        page = Page(name, path, file, number, picture)
+        page = Page(name, path, file, number, picture, instance=instance, suffix=suffix)
         self.pages.append(page)
         for s in children(tree, "symbol"):
             lib = value(s, "lib_name") or value(s, "lib_id", "")
@@ -239,6 +261,8 @@ class Schematic:
                     x, y = _place(p.x, p.y, at, mirror)
                     ends.append((x, y))
                     page.pins.append(PlacedPin(ref, p.number, p.name, x, y, p.hidden))
+                    if symbol.power and not symbol.local:
+                        page.powers.append(Label("power", props.get("Value", ""), x, y))
             for u, st, pts in symbol.shapes:
                 if u in (0, unit) and st in (0, style):
                     outline += [_place(px, py, at, mirror) for px, py in pts]
@@ -256,15 +280,23 @@ class Schematic:
         for j in children(tree, "junction"):
             at = numbers(child(j, "at"))
             page.junctions.append((_r(at[0]), _r(at[1])))
+        for key in ("text", "text_box"):
+            page.texts += [unescape(t[1]) for t in children(tree, key) if not flag(t, "exclude_from_sim")]
         for sh in children(tree, "sheet"):
             props = {p[1]: p[2] for p in children(sh, "property") if len(p) > 2}
             sub = props.get("Sheetfile") or props.get("Sheet file")
             title = unescape(props.get("Sheetname") or props.get("Sheet name") or "sheet")
             sub_path = path + "/" + value(sh, "uuid", "")
-            for p in children(sh, "pin"):
-                at = numbers(child(p, "at"))
-                page.labels.append(Label("sheet", unescape(p[1]), _r(at[0]), _r(at[1]), target=sub_path))
+            pins = [(unescape(p[1]), numbers(child(p, "at"))) for p in children(sh, "pin")]
             target = (file.parent / sub.replace("\\", "/")).resolve() if sub else None
+            instance = props.get("LT_InstName", "")  # KiCad gives it to a sheet that comes from LTspice
+            if instance and target is not None and target.exists() and self._is_empty(target):
+                at, size = numbers(child(sh, "at")), numbers(child(sh, "size"))
+                page.blocks.append(Block(instance.upper() + suffix, target.stem, value(sh, "uuid", ""), _box([(at[0], at[1]), (at[0] + size[0], at[1] + size[1])]),
+                                         [(text, _r(xy[0]), _r(xy[1])) for text, xy in pins], flag(sh, "dnp"), flag(sh, "exclude_from_sim")))
+                continue
+            for text, xy in pins:
+                page.labels.append(Label("sheet", text, _r(xy[0]), _r(xy[1]), target=sub_path))
             if target is None or not target.exists():
                 self.warnings.append("Sheet file %s is missing (sheet %s%s)." % (sub, name, title))
                 continue
@@ -275,7 +307,20 @@ class Schematic:
                 for p in children(project, "path"):
                     if p[1] == path:
                         sub_number = value(p, "page", "")
-            self._load(target, sub_path, name + title + "/", sub_number, depth + 1, "%s-%s" % (picture, title))
+            self._load(target, sub_path, name + title + "/", sub_number, depth + 1, "%s-%s" % (picture, title),
+                       suffix + ("_" + instance if instance else ""), instance)
+
+    def _is_empty(self, file: Path) -> bool:
+        tree = self._tree(file)
+        return not any(child(tree, key) for key in ("symbol", "sheet", "wire", "label", "global_label", "hierarchical_label"))
+
+    def add_part(self, page: Page, block: Block, comp: Component, numbers_: List[str]) -> None:
+        """Show a block as a part. numbers_ are the pin numbers in the order of the pins of the block. Do this before attach()."""
+        x1, y1, x2, y2 = block.box
+        page.symbols.append(PlacedSymbol(comp.ref, 1, block.uuid, "%s:%s" % (comp.lib, comp.part), comp.value, _r((x1 + x2) / 2), _r((y1 + y2) / 2), block.box,
+                                         dnp=block.dnp, exclude_from_sim=block.exclude_from_sim, path=page.path))
+        page.pins += [PlacedPin(comp.ref, number, text, x, y) for number, (text, x, y) in zip(numbers_, block.pins)]
+        self._added.append(comp)
 
     def attach(self, design: Design) -> None:
         """Give each pin and each wire group its net."""
@@ -283,7 +328,10 @@ class Schematic:
         for page in self.pages:
             for pin in page.pins:
                 pin.net = net_of.get((pin.ref, pin.number))
-        _name_groups(self.pages, design)
+        design.components.update((c.ref, c) for c in self._added)
+        _name_groups(self.pages, design, {c.ref for c in self._added})
+        if self._added or design.earth not in (None, design.ground):
+            design.set_ground()
         by_uuid = {u: c for c in design.components.values() for u in c.uuids}
         for page in self.pages:
             for s in page.symbols:
@@ -347,9 +395,10 @@ def _group_wires(page: Page) -> None:
     for i, w in enumerate(page.wires):
         w.group = ids.setdefault(find(i), len(ids))
     page.group_nets = [None] * len(ids)
-    labels = _Points([(l.x, l.y) for l in page.labels])
+    named = page.labels + page.powers
+    labels = _Points([(l.x, l.y) for l in named])
     at: Dict[Point, List[Label]] = {}
-    for l in page.labels:
+    for l in named:
         at.setdefault((l.x, l.y), []).append(l)
     for w in page.wires:
         for p in labels.on(w):
@@ -357,7 +406,8 @@ def _group_wires(page: Page) -> None:
                 l.group = w.group
 
 
-def _name_groups(pages: List[Page], design: Design) -> None:
+def _name_groups(pages: List[Page], design: Design, added: Set[str]) -> None:
+    """Give each wire group its net. The netlist of KiCad does not know the parts in added: their pins get the net of the wires and labels, or a new one."""
     parent: Dict[Any, Any] = {}
 
     def find(k: Any) -> Any:
@@ -368,29 +418,68 @@ def _name_groups(pages: List[Page], design: Design) -> None:
         return k
 
     nets: Dict[Any, str] = {}
+    names: List[Tuple[bool, Any, str]] = []  # of the labels: is it local, its key, the net name that it gives
     for n, page in enumerate(pages):
         placed = _Points([(p.x, p.y) for p in page.pins if p.net])
         net_at = {(p.x, p.y): p.net for p in page.pins if p.net}
         for w in page.wires:
             for p in placed.on(w):
                 nets.setdefault(("g", n, w.group), net_at[p])
-        for l in page.labels:
-            key = {"local": ("l", page.path, l.text), "global": ("x", l.text), "hier": ("h", page.path, l.text), "sheet": ("h", l.target, l.text)}[l.kind]
+        own = _Points([(p.x, p.y) for p in page.pins if p.ref in added])
+        for w in page.wires if added else []:
+            for p in own.on(w):
+                parent[find(("p", n, p))] = find(("g", n, w.group))
+        for p in own.all:
+            if p in net_at:
+                nets.setdefault(("p", n, p), net_at[p])
+        for l in page.labels + page.powers:
+            key = {"local": ("l", page.path, l.text), "hier": ("h", page.path, l.text), "sheet": ("h", l.target, l.text)}.get(l.kind, ("x", l.text))
+            names.append((l.kind in ("local", "hier", "sheet"), key, l.text if key[0] == "x" else page.name + l.text))
             if l.group >= 0:
                 parent[find(("g", n, l.group))] = find(key)
             elif (l.x, l.y) in net_at:
                 nets.setdefault(key, net_at[(l.x, l.y)])
+            elif (l.x, l.y) in own.all:
+                parent[find(("p", n, (l.x, l.y)))] = find(key)
     resolved: Dict[Any, str] = {}
     for key, net in nets.items():
         resolved.setdefault(find(key), net)
+    if added:
+        _name_added(pages, design, added, find, names, resolved)
+    design.earth = next((resolved[find(key)] for key in (("x", "0"), ("x", "GND")) if find(key) in resolved), None)
     for n, page in enumerate(pages):
         for g in range(len(page.group_nets)):
             page.group_nets[g] = nets.get(("g", n, g)) or resolved.get(find(("g", n, g)))
+        at = {(p.x, p.y): p.net for p in page.pins if p.net}
         for l in page.labels:
             if l.group >= 0 and page.group_nets[l.group] is None:
                 full = l.text if l.kind == "global" else page.name + l.text
                 if full in design.nets:
                     page.group_nets[l.group] = full
+            l.net = page.group_nets[l.group] if l.group >= 0 else at.get((l.x, l.y))
+
+
+def _name_added(pages: List[Page], design: Design, added: Set[str], find: Callable[[Any], Any], names: List[Tuple[bool, Any, str]], resolved: Dict[Any, str]) -> None:
+    """Give the pins of the added parts their nets. A net that only such pins use is not in the netlist of KiCad: name it as KiCad does."""
+    groups: Dict[Any, List[PlacedPin]] = {}
+    for n, page in enumerate(pages):
+        for p in page.pins:
+            if p.ref in added:
+                groups.setdefault(find(("p", n, (p.x, p.y))), []).append(p)
+    labels: Dict[Any, str] = {}
+    for _, key, text in sorted(names, key=lambda item: item[0]):  # the global ones first
+        labels.setdefault(find(key), text)
+    for root, pins in groups.items():
+        if root not in resolved:
+            p = min(pins, key=lambda q: (len(q.ref), q.ref, q.number))
+            net = labels.get(root) or ("Net-(%s-%s)" % (p.ref, p.name) if len(pins) > 1 else "unconnected-(%s-%s-Pad%s)" % (p.ref, p.name, p.number))
+            while net in design.nets:
+                net += "_"
+            resolved[root] = net
+        for p in pins:
+            pin = design.components[p.ref].pins[p.number]
+            pin.net = p.net = resolved[root]
+            design.nets.setdefault(p.net, []).append(pin)
 
 
 def page_svg(svg_dir: Path, page: Page) -> Optional[Path]:

@@ -140,6 +140,19 @@ class LibraryTest(unittest.TestCase):
         found = read_model(self.lib, "amp", (), Part("AMP", [library.Pin("A", 1, 0, 0, "left"), library.Pin("B", 3, 0, 0, "left")], ""))
         self.assertEqual((found.name, found.block.name, found.pins), ("AMP", "amp_part", ["A", "B"]))
 
+    @unittest.skipUnless(ngrun.available(), "ngspice is not installed")
+    def test_a_diode_that_is_more_than_its_model_line(self):
+        path = self.root / "diodes.lib"
+        path.write_text(".model ideal D(Ron=1k Roff=1G Vfwd=0.4)\n.model zener D(Is=0 Bv=5.1 Ibv=1m)\n.model plain D(Is=1e-14 Bv=5.1 Ibv=1m)\n")
+        for name, letter, volts, wanted in (("ideal", "X", 1.4, 0.9), ("zener", "X", -10, -5.141), ("zener", "X", 10, 10), ("plain", "D", -10, -5.141)):
+            with self.subTest(name=name, volts=volts):
+                found = read_model(path, name)
+                self.assertEqual((found.name, found.letter, found.pins, found.problem), (name, letter, ["A", "K"], ""))
+                deck = ["* t"] + found.block.renamed("part") + ["V1 a 0 %g" % volts, "R1 a out 1k", "%s1 out 0 part" % letter, ".op", ".end", ""]
+                got, log, ok = ngrun.run("\n".join(deck))
+                self.assertTrue(ok, log)
+                self.assertAlmostEqual(got["out"][-1], wanted, delta=2e-3)
+
     def test_extract(self):
         got = library.extract("AMP", [library.load(self.lib)], [])
         names = [d.name.lower() for d in got.defs]

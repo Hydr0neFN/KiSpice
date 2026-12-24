@@ -18,10 +18,13 @@ const setAnalysis = (changes) => editBench((bench) => {
   bench.analysis = { type, ...app.info.analyses[type], ...(type === bench.analysis.type ? bench.analysis : lastUsed[type]), ...changes };
   if (type === 'ac' && !bench.analysis.source) bench.analysis.source = (bench.sources.find((s) => s.type === 'generator') || bench.sources[0])?.id || '';
   if (type === 'dc' && !bench.analysis.source) {
-    const first = bench.sources[0];
+    const first = bench.sources[0] || app.state.parts.filter((p) => p.element === 'V').map((p) => ({ id: p.ref, volts: p.params.find((q) => q.name === 'V')?.value }))[0];
     if (first) Object.assign(bench.analysis, { source: first.id, stop: first.volts || 5 });
   }
 }).catch(report);
+
+const SWEPT = { R: 'ohm', V: 'V', I: 'A' }; // the units of the parts that a DC sweep can drive
+const letterOf = (part) => (part?.kind === 'R' ? 'R' : part?.element);
 
 /** What an AC or a DC sweep can drive. */
 function sweepOptions(type) {
@@ -29,17 +32,17 @@ function sweepOptions(type) {
   const list = sources.map((s) => ({ value: s.id, label: s.id, hint: `${s.type} at ${netLabel(s.plus)}` }));
   if (type === 'ac') return list;
   return [...list, ...loads.filter((l) => l.type === 'cc').map((l) => ({ value: l.id, label: l.id, hint: `load at ${netLabel(l.plus)}` })), { value: 'temp', label: 'Temperature', hint: '°C' },
-    ...app.state.parts.filter((p) => p.kind === 'R' && !p.open).map((p) => ({ value: p.ref, label: p.ref, hint: p.value }))];
+    ...app.state.parts.filter((p) => SWEPT[letterOf(p)] && !p.open).map((p) => ({ value: p.ref, label: p.ref, hint: p.value }))];
 }
 
 function analysisFields() {
   const a = app.state.bench.analysis;
   const number = (key, unit, title, min) => numberBox({ value: a[key], unit, title, min, onChange: (v) => setAnalysis({ [key]: v }) });
-  const source = (title) => picker({ value: a.source, options: () => sweepOptions(a.type), title, placeholder: 'choose', onChange: (v) => setAnalysis({ source: v }) });
+  const source = (title) => picker({ value: a.source, options: () => sweepOptions(a.type), title, placeholder: a.type === 'ac' && app.state.parts.some((p) => /^[VI]$/.test(p.element)) ? 'schematic' : 'choose', onChange: (v) => setAnalysis({ source: v }) });
   if (a.type === 'tran') return [h('label', null, 'for', number('stop', 's', 'Length of the run', 1e-15))];
   if (a.type === 'ac') return [h('label', null, 'of', source('The supply or generator that gives the AC signal')), h('label', null, 'from', number('start', 'Hz', 'Lowest frequency', 1e-6)), h('label', null, 'to', number('stop', 'Hz', 'Highest frequency', 1e-6))];
   if (a.type === 'dc') {
-    const unit = a.source === 'temp' ? 'degC' : partOf(a.source) ? 'ohm' : app.state.bench.loads.some((l) => l.id === a.source) ? 'A' : 'V';
+    const unit = a.source === 'temp' ? 'degC' : SWEPT[letterOf(partOf(a.source))] || (app.state.bench.loads.some((l) => l.id === a.source) ? 'A' : 'V');
     return [h('label', null, 'of', source('What the sweep changes')), h('label', null, 'from', number('start', unit, 'Start value')), h('label', null, 'to', number('stop', unit, 'Stop value')), h('label', null, 'step', number('step', unit, 'Step', 0))];
   }
   return [];
@@ -53,6 +56,7 @@ async function moreSettings() {
     row('Save from', numberBox({ value: a.start, unit: 's', title: 'Save from', min: 0, onChange: (v) => setAnalysis({ start: v }) }));
     row('Longest step', numberBox({ value: a.max_step, unit: 's', title: 'Longest step', empty: 'automatic', min: 1e-18, onChange: (v) => setAnalysis({ max_step: v }) }));
     row('Start', h('label', { class: 'tick' }, h('input', { type: 'checkbox', checked: a.uic, onchange: (e) => setAnalysis({ uic: e.target.checked }) }), 'from 0 V, without the operating point'));
+    row('DC sources', h('label', { class: 'tick' }, h('input', { type: 'checkbox', checked: a.startup, onchange: (e) => setAnalysis({ startup: e.target.checked }) }), 'rise from 0 in the first 20 µs'));
   }
   if (a.type === 'ac') row('Points per decade', numberBox({ value: a.points, title: 'Points per decade', min: 1, max: 1000, onChange: (v) => setAnalysis({ points: v }) }));
   const setOption = (changes) => editBench((b) => Object.assign(b.options, changes) && undefined).catch(report);
@@ -177,7 +181,7 @@ function bannerContent() {
     const names = state.unpowered.filter((u) => u.volts).map((u) => netLabel(u.net));
     return { text: `${names.length ? `${names.slice(0, 4).join(', ')}${names.length > 4 ? ' and more' : ''}` : 'Some supply nets'} ${names.length === 1 ? 'has' : 'have'} no supply yet.`, button: [`Add ${state.suggested === 1 ? 'the supply' : `${state.suggested} supplies`}`, (b) => act(b, () => core.api('POST', '/api/supplies', {}))] };
   }
-  if (!state.bench.sources.some((s) => s.on)) return { text: 'Nothing powers this circuit. Select a net, then use Attach.' };
+  if (!state.bench.sources.some((s) => s.on) && !state.parts.some((p) => p.origin === 'kicad')) return { text: 'Nothing powers this circuit. Select a net, then use Attach.' };
   const bad = op?.preflight?.find((p) => p.level === 'error');
   if (bad) return { kind: 'error', text: bad.text, button: ['Show', () => openTab('checks')] };
   return null;

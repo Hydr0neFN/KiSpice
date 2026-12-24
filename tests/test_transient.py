@@ -7,6 +7,7 @@ from pathlib import Path
 from kispice import kicad
 from kispice.expr import Wave
 from kispice.kicad.spicefile import KicadPart
+from kispice.ltspice.translate import translate_lines
 from kispice.ngspice.deck import OPTIONS, TRAN_OPTIONS, options_line
 from kispice.ngspice.engine import Worker
 from kispice.parts.choose import _kicad_model
@@ -108,6 +109,52 @@ class TransientOptions(unittest.TestCase):
             self.assertNotRegex(" ".join(x for x in deck.lines if x.startswith(".options")), "shunt")
             self.assertEqual({x.split()[1] for x in deck.lines if x.startswith("R__")} - set(deck.loose.values()), nodes)
             self.assertEqual({x.split()[1] for x in deck.lines if x.startswith("C__")} - set(deck.loose.values()), wanted)
+            self.assertLessEqual({x.split()[3] for x in deck.lines if x.startswith("C__")}, {"1e-13"})
+
+    @staticmethod
+    def tran(stop, *lines, **more):
+        """Return the longest time step and the deck of the example with these lines in addition."""
+        project = Project(EXAMPLE)
+        comp = project.design.components["J1"]
+        model = _kicad_model(comp, KicadPart("J1", "VJ1", ["1", "2"], "DC 0"))
+        write = model.write
+        model.write = lambda w, m: (write(w, m), w.lines.extend(lines))
+        deck = project.deck(dict({"type": "tran", "stop": stop}, **more), models=dict(project.models, J1=model))
+        return float(deck.commands[0].split()[4]), deck
+
+    def test_the_time_step_shows_each_period_of_a_source(self):
+        # LTspice looks at the period of a source. ngspice does not: with 500 points for 10000 periods the trace shows a wave that does not exist.
+        tran = self.tran
+        self.assertAlmostEqual(tran("10m", "V9 a 0 SIN(0 1 100)")[0], 2e-5)
+        self.assertAlmostEqual(tran("10m", "V9 a 0 DC 0 AC 1 SIN(0 1 1Meg)")[0], 1e-6 / 16)
+        self.assertAlmostEqual(tran("10m", "V9 a 0 SIN(0 1 1Meg)", max_step="10n")[0], 1e-8)
+        step, deck = tran("1", "V9 a 0 SIN(0 1 1Meg)", "V9_beat1 9_beat1 0 PULSE(0 1 0 1n 1n 1u 2u)")
+        self.assertAlmostEqual(step, 1 / 1600)  # the generator of the example has 100 Hz
+        self.assertEqual([w for w in deck.warnings if "20000 periods" in w], deck.warnings[-1:])
+        self.assertIn("V9_beat1 9_beat1 0 0", deck.lines)
+        step, deck = tran("10m", "V9 a 0 EXP(0 1 1m 1u 5m 2u)")
+        self.assertEqual([x for x in deck.lines if x.startswith("V__points")], ["V__points _points 0 PWL(0 0 0.001 1 0.001001 0 0.005 1 0.005002 0)"])
+
+        self.assertAlmostEqual(tran("10m", "V9 a 0 SIN(0 1 1M)")[0], 2e-5)  # 1M is 1 mHz here
+
+    def test_a_long_run_replaces_a_short_delay(self):
+        # A lossless line needs a time step for each of its delays. LTspice has no such limit for delay().
+        lines = translate_lines(["V1 a 0 PULSE(0 1 100u 1u 1u 200u 400u)", "R1 a 0 1k", "B1 out 0 V=delay(V(a),1n)", "B2 o2 0 V=V(a)-0.5*delay(V(o2),2n)", "R2 out 0 1k", "R3 o2 0 1k"]).lines
+        _, deck = self.tran("10u", *lines)
+        self.assertEqual((sum("ltra(" in x for x in deck.lines), [w for w in deck.warnings if "delay" in w]), (2, []))
+        _, deck = self.tran("1m", *lines)
+        self.assertEqual((sum("ltra(" in x for x in deck.lines), sum("a delay of 1 ns" in w for w in deck.warnings)), (0, 1))
+        lines = [x for x in deck.lines[1:] if not x.startswith(".save")]
+        a, out, loop = (self.trace("normal", lines, deck.commands[0], node) for node in ("a", "out", "o2"))
+        self.assertLess(len(a.x), 5000)
+        self.assertLess(max(abs(p - q) for p, q in zip(a.y, out.y)), 2e-3)
+        self.assertAlmostEqual(next(y for x, y in zip(loop.x, loop.y) if x > 200e-6), 1 / 1.5, delta=1e-3)
+
+    def test_a_line_with_a_short_delay_has_a_warning(self):
+        lines = translate_lines(["V1 a 0 1", "T1 a 0 out 0 Td=1n Z0=50", "R1 out 0 50"]).lines
+        for stop, count in (("10u", 0), ("1m", 1)):
+            _, deck = self.tran(stop, *lines)
+            self.assertEqual((sum("ltra(" in x for x in deck.lines), sum("The line t1 has a delay of 1 ns" in w for w in deck.warnings)), (1, count))
 
     def test_a_net_on_a_voltage_source_of_the_schematic_has_no_capacitor(self):
         project = Project(EXAMPLE)

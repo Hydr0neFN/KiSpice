@@ -75,6 +75,7 @@ class Design:
     components: Dict[str, Component] = field(default_factory=dict)
     nets: Dict[str, List[Pin]] = field(default_factory=dict)
     ground: Optional[str] = None
+    earth: Optional[str] = None  # the net of the ground symbols. A label on this net gives it another name
     nodes: Dict[str, str] = field(default_factory=dict)
     source: str = "kicad"
 
@@ -144,6 +145,8 @@ def choose_ground(design: Design) -> Optional[str]:
     for exact in ("0", "GND", "/GND"):
         if exact in design.nets:
             return exact
+    if design.earth:
+        return design.earth
     found = design.grounds()
     if not found:
         return None

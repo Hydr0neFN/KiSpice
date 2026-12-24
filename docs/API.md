@@ -46,7 +46,7 @@ What a bench can hold, with the default values.
   "sources": {"psu": {"volts": 5.0, "limit": 1.0, "rout": 0.01, "ramp": 0.0}, "...": "2 more"},
   "loads": {"r": {"ohms": 100.0}, "...": "2 more"}, "instruments": {"dmm": "Multimeter, 10 Mohm", "...": "2 more"},
   "shapes": ["dc", "sine", "square", "triangle", "pwl", "csv"],
-  "analyses": {"tran": {"stop": 0.01, "step": null, "start": 0.0, "max_step": null, "uic": false}, "...": "3 more"},
+  "analyses": {"tran": {"stop": 0.01, "step": null, "start": 0.0, "max_step": null, "uic": false, "startup": false}, "...": "3 more"},
   "presets": ["fast", "normal", "precise"], "functions": ["abs", "at", "atan", "avg", "... 37 more"],
   "analysis_title": "Transient, 50 ms"
 }
@@ -78,7 +78,7 @@ The design, the bench and the models.
   "parts": [
     {
       "ref": "C1", "value": "47uF 25V", "part": "C_Polarized", "lib": "Device", "description": "Polarized capacitor",
-      "footprint": "Capacitor_SMD:CP_Elec_6.3x5.8", "sheet": "/", "kind": "C", "origin": "ideal", "title": "Capacitor 47uF 25V",
+      "footprint": "Capacitor_SMD:CP_Elec_6.3x5.8", "sheet": "/", "kind": "C", "element": "", "origin": "ideal", "title": "Capacitor 47uF 25V",
       "notes": [], "issue": "", "states": [], "state": "", "open": false, "limits": {"tolerance": 0.1, "volts": 25.0},
       "mapping": null, "two_pin": true, "first": "1", "entry": {}, "rule": false,
       "pins": [
@@ -192,7 +192,7 @@ The finished runs, newest last. A sweep and a Monte Carlo study have many `steps
 [
   {
     "id": 4, "kind": "run", "title": "Transient, 50 ms",
-    "analysis": {"type": "tran", "stop": "50m", "step": null, "start": 0.0, "max_step": null, "uic": false}, "circuit": 1,
+    "analysis": {"type": "tran", "stop": "50m", "step": null, "start": 0.0, "max_step": null, "uic": false, "startup": false}, "circuit": 1,
     "path": "", "log": false, "live": false, "pinned": false, "created": 1798100000.0, "stats": [], "attempt": "",
     "warnings": [], "seconds": 0.601, "steps": [{"label": "", "changes": {}, "ok": true, "error": "", "values": []}]
   }
@@ -315,7 +315,7 @@ The bench of the example:
     }
   ],
   "loads": [], "instruments": [], "parts": {}, "models": [], "vars": [],
-  "analysis": {"type": "tran", "stop": "50m", "step": null, "start": 0.0, "max_step": null, "uic": false},
+  "analysis": {"type": "tran", "stop": "50m", "step": null, "start": 0.0, "max_step": null, "uic": false, "startup": false},
   "probes": ["V(/SENSE_IN)", "V(/OUT)", "V(/VTH)", "I(D3)"],
   "checks": [
     {"name": "5 V rail", "expr": "V(+5V)", "min": 4.75, "max": 5.25, "analysis": {"type": "op"}},

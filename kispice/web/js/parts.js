@@ -32,6 +32,7 @@ const ORIGIN_LABELS = {
   generic: 'typical',
   vendor: 'schematic',
   schematic: 'schematic',
+  kicad: 'schematic',
   file: 'file',
   ltspice: 'LTspice',
   spice: 'own text',
@@ -50,6 +51,7 @@ const ORIGIN_BADGE = {
   user: 'good',
   vendor: 'good',
   schematic: 'good',
+  kicad: 'good',
 };
 
 function originLabel(origin) {
@@ -218,6 +220,7 @@ function presentModelSentence(part) {
     generic: 'Uses a typical model from KiSpice.',
     vendor: 'Uses the model attached in the schematic.',
     schematic: 'Uses the model attached in the schematic.',
+    kicad: 'Uses the SPICE values of the schematic.',
     file: 'Uses a model from a project file.',
     ltspice: 'Uses a model from the LTspice library.',
     spice: 'Uses custom SPICE text.',

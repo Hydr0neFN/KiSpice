@@ -765,7 +765,7 @@ class Session:
         entry = p.settings_of(p.bench, ref)
         given = entry.get("params") or {}
         return {
-            "ref": ref, "value": c.value, "part": c.part, "lib": c.lib, "description": c.description, "footprint": c.footprint, "sheet": c.sheet, "kind": m.kind, "origin": m.origin,
+            "ref": ref, "value": c.value, "part": c.part, "lib": c.lib, "description": c.description, "footprint": c.footprint, "sheet": c.sheet, "kind": m.kind, "element": m.element, "origin": m.origin,
             "title": m.title, "notes": m.notes, "issue": m.issue, "states": m.states, "state": m.state, "open": m.is_open, "limits": m.limits, "mapping": m.mapping,
             "two_pin": m.two_pin, "first": str(m.pins[0]) if m.pins else next(iter(c.pins), ""), "entry": entry, "rule": len(entry) > len(p.bench["parts"].get(ref, {})),
             "pins": [{"num": n, "name": q.name, "type": q.type, "net": q.net} for n, q in c.pins.items()],
@@ -921,9 +921,10 @@ class Session:
     def _design_changed(self, bench: Optional[Dict[str, Any]] = None) -> None:
         p = self.project
         with p.lock:
+            old = p.bench
             p.reload()
             p.apply_bench()
-            self._apply(bench or p.bench, save=bench is not None)
+            self._apply(bench or p.bench, save=bench is not None or p.bench is not old and not p.bench_is_new)
             self.circuit = self.rev
         self.emit("design", {"rev": self.rev})
         self.refresh()

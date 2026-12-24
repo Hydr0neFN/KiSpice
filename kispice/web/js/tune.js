@@ -41,7 +41,7 @@ function tunableLabel(item) {
   return key ? `${id} ${KEY_LABELS[key] || key}` : item.label || item.path;
 }
 
-const paramLabel = (part, param) => (param === part.params[0] ? part.ref : `${part.ref} ${param.label || param.name}`);
+const paramLabel = (part, param) => (param === part.params[0] && param.label !== param.name.toUpperCase() ? part.ref : `${part.ref} ${param.label || param.name}`);
 
 /** The values that a study can change, as entries for picker(). item has the unit and the range. */
 function choices() {
@@ -198,7 +198,7 @@ function fillForms() {
   if (!choice(sweep.path)) changeSweep(start);
   if (!choice(seek.path)) seek.path = start;
   if (!goal.expr) {
-    const nets = allNets();
+    const nets = allNets().filter((n) => n !== app.state.ground);
     const net = nets.find((n) => /(^|\/)v?out$/i.test(n)) || nets.find((n) => /out/i.test(n)) || app.sel?.net || nets[0];
     if (!net) return;
     goal.expr = `max(V(${net}))`;

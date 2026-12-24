@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import csv
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from .. import bench as benchmod
 from ..expr import ExprError, number
 from ..kicad.design import Component, Design
 from ..kicad.spicefile import KicadNetlist, spice_net_name
-from ..parts.model import Block, Model, Writer, num, sink, smooth_positive
+from ..ltspice.translate import number as spice_number
+from ..parts.model import Block, Model, Writer, num, rise, sink, smooth_positive
 from ..safety import check_deck, check_file, full_paths, join_lines
 from ..values import net_voltage, with_unit
 
@@ -40,11 +42,21 @@ POINT_OPTIONS = "pivrel=0.01"
 
 # Ohm and farad (in a transient) from each net to ground. A net without a DC path then has a voltage, and a net without any capacitance cannot jump:
 # ngspice stops there with "timestep too small". The options rshunt and cshunt would do the same, but they also act on the nodes inside a model.
-# There 0.1 pF makes the models of many op-amps and regulators wrong or stops them.
-LEAK, STRAY = "1e12", "1e-13"
+# There 0.1 pF makes the models of many op-amps and regulators wrong or stops them. LTspice adds nothing, and 0.1 pF already changes some of its
+# examples. An imported schematic gets less for this reason. For the others that is too little: circuits with fast switches take twice the time or stop.
+LEAK, STRAY, STRAY_IMPORTED = "1e12", "1e-13", "1e-15"
 _AC = re.compile(r"[VI]\S*\s.*\sAC[\s=]+(?![\s=]|0(\.0*)?(\s|$))", re.IGNORECASE)  # a source with an AC signal
 _SWITCH = re.compile(r"\.model\s+(\S+)\s+c?sw\b(.*)", re.IGNORECASE)
 _SETTING = re.compile(r"(\w+)\s*=\s*(\{[^{}]*\}|'[^']*'|[^\s,(){}]+)")
+_CLOCK = re.compile(r"(V\S*_beat\d+ \S+ 0) PULSE\(0 1 \S+ \S+ \S+ \S+ (\S+?)(?: (\S+))?\)")  # it only gives time points, see random() and source() of the translator
+_SINE = re.compile(r"[VI]\S*\s.*?\sSIN\s*\(\s*\S+\s+\S+\s+([^\s(){}]+)", re.IGNORECASE)
+_EXP = re.compile(r"[VI]\S*\s.*?\sEXP\s*\(([^(){}]*)\)", re.IGNORECASE)
+PERIODS = 20000  # the most periods of a source that get their own time points: 16 or more in each period
+
+# A lossless line takes a time step for each of its delays, see lossless() of the translator. LTspice has this limit for element T, but not for its
+# function delay(). A run that is much longer than the delay does not show it: four RC filters then have the same mean delay without the limit.
+_DELAY = re.compile(r"\.model (\S+)_(line|late) ltra\(g=0 r=0 l=(\S+) c=(\S+) len=1 ")
+DELAYS, MANY_DELAYS = 100000, 200000  # the delays in one run from which delay() gets the filters, and from which there is a warning for a line
 
 
 class DeckError(ValueError):
@@ -156,9 +168,11 @@ class Builder:
     """Builds one deck."""
 
     def __init__(self, design: Design, models: Dict[str, Model], bench: Dict[str, Any], netlist: Optional[KicadNetlist] = None,
-                 library: Iterable[str] = (), folder: Optional[Path] = None, lifted: Iterable[str] = (), bridges: Iterable[Tuple[str, str]] = ()):
+                 library: Iterable[str] = (), folder: Optional[Path] = None, lifted: Iterable[str] = (), bridges: Iterable[Tuple[str, str]] = (),
+                 texts: Optional[Callable[[Writer], None]] = None):
         self.design, self.models, self.bench, self.netlist = design, models, bench, netlist or KicadNetlist()
-        self.library, self.folder = list(library), folder
+        self.library, self.folder, self.texts = list(library), folder, texts
+        self.startup = False
         self.lifted, self.bridges = set(lifted), list(bridges)
         self.known = benchmod.values(bench)
         self.deck = Deck(design.name)
@@ -181,6 +195,16 @@ class Builder:
             self.deck.lines += block.renamed(name)
             self.blocks[block.key] = name
         return self.blocks[block.key]
+
+    def _writer(self, ref: str, tag: str, node: Callable[[str], str], lines: List[str]) -> Writer:
+        w = Writer(ref, tag, node, lines, self._use)
+        w.net, w.element, w.startup = self.design.nodes.__getitem__, self._element, self.startup
+        return w
+
+    def _element(self, ref: str, letter: str) -> str:
+        """Return the name of the element line of a part, or "" when the deck has no such line."""
+        model = self.models.get(ref)
+        return "%s_%s" % (letter, self.tags[ref]) if model is not None and model.write is not None and model.element == letter else ""
 
     def _part(self, comp: Component, model: Model, sense: Optional[Set[str]], tran: bool) -> None:
         tag = self.tags[comp.ref]
@@ -225,8 +249,10 @@ class Builder:
             return inner
 
         assert model.write is not None
-        model.write(Writer(comp.ref, tag, node, lines, self._use), model)
+        writer = self._writer(comp.ref, tag, node, lines)
+        model.write(writer, model)
         deck.lines += lines
+        deck.warnings += writer.warnings
         first_pin = next(iter(model.pins), "") if model.pins else (ends[0] if ends else "")
         if len(ends) == 2 or model.two_pin:
             deck.first[comp.ref] = "%s.%s" % (comp.ref, first_pin)
@@ -318,12 +344,13 @@ class Builder:
         rout = max(self.number(item["rout"], name + " rout"), 1e-6)
         if item["type"] == "generator":
             dc, wave = self._wave(item, self.number(analysis.get("stop") or 0.0, "analysis stop") if analysis["type"] == "tran" else 0.0)
+            wave = wave or (rise(num(dc)) if self.startup else "")
             deck.lines.append("V_%s %s %s DC %s%s%s" % (level, level, m, num(dc), ac, " " + wave if wave else ""))
             deck.lines.append("R_%s %s %s %s" % (tag, level, out, num(rout)))
         else:
             volts = self.number(item["volts"], name + " volts")
             ramp = self.number(item.get("ramp") or 0.0, name + " ramp")
-            wave = " PWL(0 0 %s %s)" % (num(ramp), num(volts)) if ramp > 0 else ""
+            wave = " PWL(0 0 %s %s)" % (num(ramp), num(volts)) if ramp > 0 else " " + rise(num(volts)) if self.startup else ""
             limit = item.get("limit")
             high, low = "%s_e" % tag, m
             if p == "0":  # the resistor and the meter stand at the net, not at ground
@@ -388,7 +415,13 @@ class Builder:
     # ---- text of the schematic -------------------------------------------------------------------------------------------------
 
     def _schematic_text(self) -> None:
-        """Add the parameters, initial conditions and couplings of the KiCad export with our node names."""
+        """Add the parameters, initial conditions and couplings of the schematic with our node names."""
+        if self.texts is not None:
+            lines: List[str] = []
+            w = self._writer("", make_tag("texts", self.used), lambda pin: "0", lines)
+            self.texts(w)
+            self.deck.lines += lines
+            self.deck.warnings += w.warnings
         n = self.netlist
         names = {spice_net_name(net).lower(): node for net, node in self.design.nodes.items()}
 
@@ -412,8 +445,7 @@ class Builder:
 
     def _held(self) -> Set[str]:
         """Return the nodes on an ideal voltage source of the schematic. ngspice stops at a jump of such a source when a capacitor is on it."""
-        sources = {ref: part for ref, part in self.netlist.parts.items() if part.element[:1].upper() == "V" and self.models[ref].kind == "kicad"}
-        nets = [self.design.components[ref].pins[number].net for ref, part in sources.items() for number in part.pins if number]
+        nets = [self.design.components[ref].pins[number].net for ref, m in self.models.items() if m.write is not None for number in m.stiff]
         return {self.design.nodes[net] for net in nets if net}
 
     # ---- analysis --------------------------------------------------------------------------------------------------------------
@@ -429,7 +461,8 @@ class Builder:
             if stop <= start or start < 0:
                 raise DeckError("The stop time must be more than the start time.")
             step = n("step") if analysis.get("step") else (stop - start) / 1000
-            top = n("max_step") if analysis.get("max_step") else max((stop - start) / 500, step)
+            top = self._pace(stop, n("max_step") if analysis.get("max_step") else max((stop - start) / 500, step))
+            self._delays(stop)
             deck.commands = ["tran %s %s %s %s%s" % (num(step), num(stop), num(start), num(top), " uic" if analysis.get("uic") else "")]
         elif kind == "ac":
             low, high, points = n("start"), n("stop"), int(n("points"))
@@ -450,6 +483,72 @@ class Builder:
             deck.commands = ["dc %s %s %s %s" % (name.lower(), num(low), num(high), num(step))]  # ngspice keeps the names in lower case
             deck.sweep = source
 
+    def _pace(self, stop: float, top: float) -> float:
+        """Return the longest time step that shows each period of the sources. LTspice looks at their periods, ngspice does not."""
+        def number(text: str) -> float:
+            value = spice_number(text)  # the text of an element has the numbers of SPICE: M is milli
+            if value is None:
+                raise ExprError("%r is not a number" % text)
+            return value
+
+        lines, missed, points = self.deck.lines, False, set()
+        for i, line in enumerate(lines):
+            clock, sine, curve = _CLOCK.match(line), _SINE.match(line), _EXP.match(line)
+            try:
+                if clock and min(stop / number(clock.group(2)), number(clock.group(3) or "1e99")) > PERIODS:
+                    missed, lines[i] = True, clock.group(1) + " 0"
+                elif sine and number(sine.group(1)) * stop > PERIODS:
+                    missed = True
+                elif sine and number(sine.group(1)) > 0:
+                    top = min(top, 1 / (16 * number(sine.group(1))))
+                elif curve:  # ngspice has no time point at the start of the two curves
+                    times = [number(t) for t in curve.group(1).replace(",", " ").split()[2:]]
+                    points |= {t for pair in zip(times[::2], times[1::2]) for t in (pair[0], sum(pair)) if 0 < t < stop}
+            except ExprError:
+                continue
+        if missed:
+            self.deck.warnings.append("A source has more than %d periods in this run. KiSpice does not show all of them. Choose a shorter stop time." % PERIODS)
+        if points:
+            spots: List[float] = []
+            for t in sorted(points):
+                if not spots or t - spots[-1] > 1e-9 * stop:
+                    spots.append(t)
+            lines.append("V__points _points 0 PWL(0 0 %s)" % " ".join("%s %d" % (num(t), 1 - k % 2) for k, t in enumerate(spots)))
+        return top
+
+    def _delays(self, stop: float) -> None:
+        """Replace the lines of the function delay() by RC filters in a run that is very long for them. Warn when another line needs very many time steps."""
+        lines: List[str] = []
+        soft, slow, load = [], [], None
+        for line in self.deck.lines:
+            if load and line.startswith(load):
+                continue
+            match = _DELAY.match(line)
+            sizes = [spice_number(text) for text in match.group(3, 4)] if match else []
+            if not match or None in sizes:  # the delay of a subcircuit can have a parameter
+                lines.append(line)
+                continue
+            name, delay = match.group(1), math.sqrt(sizes[0] * sizes[1])
+            if match.group(2) == "late" and stop > DELAYS * delay:
+                _, start, _, end = lines.pop().split()[:4]
+                nodes = [start] + ["%s_%d" % (name, k) for k in (1, 2, 3)] + [end]
+                for k, ohm in enumerate((1, 100, 1e4, 1e6)):
+                    lines += ["R%s_%d %s %s %s" % (name, k, nodes[k], nodes[k + 1], num(ohm)), "C%s_%d %s 0 %s" % (name, k, nodes[k + 1], num(delay / 4 / ohm))]
+                soft.append(delay)
+                load = "R%s " % name  # the resistor at the end of the line
+                continue
+            lines.append(line)
+            if stop > MANY_DELAYS * delay:
+                slow.append((delay, name))
+        self.deck.lines = lines
+        if soft:
+            self.deck.warnings.append("The stop time is more than %d times a delay of %s. KiSpice uses RC filters for this delay. Choose a shorter stop time to see it."
+                                      % (DELAYS, with_unit(min(soft), "s")))
+        if slow:
+            delay, name = min(slow)
+            self.deck.warnings.append("The line %s has a delay of %s. ngspice needs about %d time steps for this run. Choose a shorter stop time."
+                                      % (name, with_unit(delay, "s"), stop / delay))
+
     def _sweep_name(self, source: str) -> str:
         if source in ("temp", "temperature"):
             return "temp"
@@ -460,10 +559,10 @@ class Builder:
             if item["id"] == source and item["type"] == "cc" and item.get("on", True):
                 return "V_%s_set" % self.tags[source]
         model = self.models.get(source)
-        if model is not None and model.kind == "R" and model.write is not None:
-            return "R_%s" % self.tags[source]
-        if model is not None and model.origin == "kicad" and source[:1].upper() in "VIR":
-            return "%s_%s" % (source[0].upper(), self.tags[source])
+        if model is not None and model.write is not None and model.count == 1 and (model.kind == "R" or model.element in ("V", "I", "R")):
+            return "%s_%s" % (model.element or "R", self.tags[source])
+        if model is not None and model.count > 1:
+            raise DeckError("The DC sweep cannot change %s, because it stands for %d parallel parts." % (source, model.count))
         raise DeckError("The DC sweep needs a source, a constant current load, a resistor or temp. %r is none of these." % source)
 
     def build(self, analysis: Dict[str, Any], sense: Optional[Set[str]] = None, float_test: bool = False, options: str = "",
@@ -483,6 +582,7 @@ class Builder:
                 self.tags[item["id"]] = make_tag(item["id"], self.used)
         temperature = self.number(bench["temperature"], "temperature")
         preset = bench["options"]["preset"]
+        self.startup = analysis["type"] == "tran" and bool(analysis.get("startup"))
         special = TRAN_OPTIONS[preset] if analysis["type"] == "tran" else POINT_OPTIONS
         deck.lines.append(options_line("temp=" + num(temperature), OPTIONS[preset], special, options))
         self._schematic_text()
@@ -515,7 +615,7 @@ class Builder:
         for i, node in enumerate(sorted(set(deck.nodes.values()) - {"0"}) + sorted(deck.loose.values())):
             deck.lines.append("R__%d %s 0 %s" % (i, node, LEAK))  # no part has a tag that starts with "_"
             if analysis["type"] == "tran" and node not in held:
-                deck.lines.append("C__%d %s 0 %s" % (i, node, STRAY))
+                deck.lines.append("C__%d %s 0 %s" % (i, node, STRAY_IMPORTED if self.texts else STRAY))
         self._commands(analysis)
         if float_test:
             deck.lines.append("V_flt flt 0 DC 0 AC 1")

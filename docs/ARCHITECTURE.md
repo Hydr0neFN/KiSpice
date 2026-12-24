@@ -59,7 +59,7 @@ the Plugin and Content Manager.
 ## A run
 
 1. `choose.py` takes the model of the bench, the model of the schematic, or a generic model. An unknown IC stays open. KiSpice never invents one.
-2. `deck.py` writes the circuit. Each net gets 1 Tohm to ground, and in a transient 0.1 pF. A 0 V source at a pin measures its current.
+2. `deck.py` writes the circuit. Each net gets 1 Tohm to ground, and in a transient 0.1 pF (1 fF in a schematic of LTspice). A 0 V source at a pin measures its current.
 3. `safety.py` tests each line. ngspice gets only the lines that passed.
 4. A worker process runs the circuit. When it hangs or ends, only this process is lost.
 5. When ngspice stops, the run starts again with more robust settings: `LADDER` and `TRAN_LADDER` in `analysis.py`. A result that needs more capacitance

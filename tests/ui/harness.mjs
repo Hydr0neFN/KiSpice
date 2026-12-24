@@ -98,7 +98,7 @@ export async function bench(name, scenario, { theme = 'light', width = 1440, hei
         try {
           return await (await page.waitForSelector(selector, { visible: true, timeout: 10000 })).click(options);
         } catch (error) {
-          if (tries === 5 || !/detached/.test(error.message)) throw error;
+          if (tries === 5 || !/detached|not clickable/.test(error.message)) throw error;
         }
       }
     };

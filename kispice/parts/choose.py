@@ -10,8 +10,9 @@ from ..kicad.design import Component
 from ..kicad.spicefile import KicadPart
 from ..values import is_unfitted, parse_number, parse_part_value
 from . import discrete, ics
-from .model import Model, Param, Writer, first_pin, norm, num, open_model, part_names, terminals
+from .model import Model, Param, Writer, first_pin, norm, num, open_model, part_names, rise, terminals
 
+_LEVEL = re.compile(r"\s*(?:dc\s*=?\s*)?(\{[^{}]*\}|[-+.\d]\S*)(?!.*\b(?:pulse|sine?|exp|pwl|sffm|am|trnoise|trrandom|external)\b)", re.I)  # a source without a waveform
 _PLAIN_C = re.compile(r"[\d.]+(e[+-]?\d+)?[a-z]*( +(ic|m) *= *\S+)*", re.I)  # not a formula: ngspice makes other devices from it
 _NO_MODEL_LIBS = re.compile(r"^(Connector|Mechanical|Graphic|TestPoint|MountingHole|Auxiliary)", re.I)
 
@@ -23,18 +24,23 @@ class Context:
     kicad: Dict[str, KicadPart] = field(default_factory=dict)
     fit_dnp: bool = False
     bind: Optional[Callable[[Component, Dict[str, Any]], Model]] = None
+    imported: Optional[Callable[[Component, Dict[str, Any]], Optional[Model]]] = None  # the model of a part that KiCad imported from LTspice
 
 
 def _kicad_model(comp: Component, part: KicadPart) -> Model:
     m = Model(comp.ref, "kicad", "kicad", "SPICE model of the schematic: %s" % " ".join(part.tail.split())[:80], two_pin=len(part.pins) == 2)
     m.pins = tuple(part.pins)
-    if part.element[:1].upper() == "V":
-        m.outputs = tuple(p for p in part.pins if p)
-    m.capacitor = m.two_pin and part.element[:1].upper() == "C" and bool(_PLAIN_C.fullmatch(part.tail.strip()))
+    m.element = part.element[:1].upper()
+    if m.element == "V":
+        m.outputs = m.stiff = tuple(p for p in part.pins if p)
+    m.capacitor = m.two_pin and m.element == "C" and bool(_PLAIN_C.fullmatch(part.tail.strip()))
 
     def write(w: Writer, mm: Model) -> None:
-        letter = part.element[0].upper()
-        w.lines.append("%s_%s %s %s" % (letter, w.tag, " ".join(w.node(p) if p else "0" for p in part.pins), part.tail))
+        letter, tail = part.element[0].upper(), part.tail
+        level = _LEVEL.match(tail) if w.startup and letter in "VI" else None
+        if level:
+            tail += " " + rise(level.group(1))
+        w.lines.append("%s_%s %s %s" % (letter, w.tag, " ".join(w.node(p) if p else "0" for p in part.pins), tail))
 
     m.write = write
     return m
@@ -372,6 +378,9 @@ def _choose(comp: Component, override: Dict[str, Any], context: Context) -> Mode
         return generic(comp, override, spec.get("kind", ""))
     if comp.exclude_from_sim:
         return open_model(comp, "Excluded from simulation in the schematic.", "excluded", False, "Excluded")
+    found = context.imported(comp, override) if context.imported else None
+    if found is not None:
+        return found
     if comp.explicit_model():
         part = context.kicad.get(comp.ref)
         if part is not None and re.match(r"[A-Za-z]", part.element) and any(part.pins):
