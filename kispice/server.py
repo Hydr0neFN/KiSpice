@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import hashlib
 import hmac
+import http.client
 import json
 import math
 import mimetypes
@@ -22,7 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__
-from .kicad import writeback
+from .kicad import cache_dir, writeback
 from .session import USER_ERRORS, Conflict, Session, _text, to_json
 from .sim.analysis import NotMeasured, title
 
@@ -360,7 +363,7 @@ def _info(s: Session, m: Any, q: Query, b: Any) -> Any:
     from . import bench as benchmod
     from .expr import FUNCTIONS
 
-    return {"version": __version__, "sources": benchmod.SOURCES, "loads": benchmod.LOADS, "instruments": {k: v[0] for k, v in benchmod.INSTRUMENTS.items()}, "shapes": benchmod.SHAPES,
+    return {"version": __version__, "root": str(s.project.root), "sources": benchmod.SOURCES, "loads": benchmod.LOADS, "instruments": {k: v[0] for k, v in benchmod.INSTRUMENTS.items()}, "shapes": benchmod.SHAPES,
             "analyses": benchmod.ANALYSES, "presets": benchmod.PRESETS, "functions": sorted(FUNCTIONS), "analysis_title": title(s.project.bench["analysis"])}
 
 
@@ -590,6 +593,40 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self.server.touched = time.monotonic()
             session.forget(events)
+
+
+class OpenProject:
+    """The note that tells where a project is open. A second start then shows the same page, and two servers do not write one bench file."""
+
+    def __init__(self, root: Path):
+        self.root = str(Path(root).resolve())
+        self.file = cache_dir() / "open" / (hashlib.sha256(self.root.encode("utf-8", "surrogatepass")).hexdigest()[:16] + ".json")
+
+    def find(self) -> str:
+        """Return the address of a server that answers, or an empty text."""
+        try:
+            url = json.loads(self.file.read_text(encoding="utf-8"))["url"]
+            place = urlsplit(url)
+            conn = http.client.HTTPConnection("127.0.0.1", place.port or 0, timeout=3)
+            try:
+                conn.request("GET", "/api/info", headers={"X-KiSpice-Token": parse_qs(place.query)["token"][0]})
+                answer = conn.getresponse()
+                return url if answer.status == 200 and json.loads(answer.read())["root"] == self.root else ""
+            finally:
+                conn.close()
+        except (OSError, ValueError, LookupError, TypeError, http.client.HTTPException):
+            return ""
+
+    def note(self, url: str) -> None:
+        """Write the address. Only this user can read it, because it holds the token."""
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        self.forget()
+        with os.fdopen(os.open(str(self.file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as out:
+            json.dump({"url": url, "root": self.root}, out)
+
+    def forget(self) -> None:
+        with contextlib.suppress(OSError):
+            self.file.unlink()
 
 
 class Server(ThreadingHTTPServer):

@@ -414,16 +414,46 @@ class ServerAndSessionTests(unittest.TestCase):
             self.assertEqual(job.status, "stopped")
             self.assertEqual(list(session.folder.glob("run*")), [])
 
-    def _end_during_run(self, end: "Callable[[subprocess.Popen, str], None]") -> None:
-        """Start the program, start a run of many seconds, and end the program. Nothing may stay: no process and no folder."""
-        cache, folder = (Path(tempfile.mkdtemp(prefix="kispice-end-")) for _ in range(2))
-        for path in (cache, folder):
-            self.addCleanup(shutil.rmtree, str(path), True)
-        _copy_example(folder)
+    def _open(self, cache: Path, folder: Path) -> "tuple[subprocess.Popen, str]":
+        """Start the program. Return the process and the first line."""
         proc = subprocess.Popen([sys.executable, "-m", "kispice", "open", "--no-browser", "--no-link", str(folder)], cwd=str(EXAMPLE.parent.parent),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ, KISPICE_CACHE=str(cache)), text=True)
         self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.communicate()))
-        address = proc.stdout.readline().split()[-1]
+        return proc, proc.stdout.readline().strip()
+
+    def _folders(self) -> "list[Path]":
+        """Return a new cache and a copy of the example."""
+        cache, folder = (Path(tempfile.mkdtemp(prefix="kispice-end-")) for _ in range(2))
+        for path in (cache, folder):
+            self.addCleanup(shutil.rmtree, str(path), True)
+        return [cache, _copy_example(folder)]
+
+    def test_a_project_opens_once(self) -> None:
+        cache, folder = self._folders()
+        first, line = self._open(cache, folder)
+        address = line.split()[-1]
+        self.assertIn("KiSpice shows sensor-board at http://127.0.0.1:", line)
+        (note,) = (cache / "open").iterdir()
+        if os.name != "nt":
+            self.assertEqual(note.stat().st_mode & 0o777, 0o600)
+        second, line = self._open(cache, folder / "sensor-board.kicad_pcb")
+        self.assertEqual((line, second.wait(timeout=10.0)), ("KiSpice already shows sensor-board at " + address, 0))
+        old = note.read_text(encoding="utf-8")
+        _call(address, "/api/quit")
+        first.wait(timeout=5.0)
+        self.assertFalse(note.exists())
+        note.write_text(old, encoding="utf-8")  # the note of a program that did not end well
+        third, line = self._open(cache, folder)
+        self.assertIn("KiSpice shows sensor-board at ", line)
+        self.assertNotIn(address, line)
+        _call(line.split()[-1], "/api/quit")
+        third.wait(timeout=5.0)
+
+    def _end_during_run(self, end: "Callable[[subprocess.Popen, str], None]") -> None:
+        """Start the program, start a run of many seconds, and end the program. Nothing may stay: no process and no folder."""
+        cache, folder = self._folders()
+        proc, line = self._open(cache, folder)
+        address = line.split()[-1]
         self.assertTrue(address.startswith("http://127.0.0.1:"), address)
         self.assertEqual(len(list((cache / "runs").glob("session-*"))), 1)
         _call(address, "/api/run", {"analysis": {"type": "tran", "stop": "5", "step": "1u", "max_step": "1u"}})

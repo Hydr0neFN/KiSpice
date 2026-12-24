@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from xml.sax.saxutils import escape, quoteattr
 
 from . import __version__, bench, kicad
+from .kicad.schematic import find_root
 from .ngspice.engine import EngineError
 from .project import LTSPICE, Project
 from .session import USER_ERRORS, Session, _text
@@ -71,8 +72,15 @@ def _end(number: int, frame: Any) -> None:
 
 def open_page(args: argparse.Namespace) -> int:
     from .kicad.link import Link
-    from .server import Server
+    from .server import OpenProject, Server
 
+    place = OpenProject(find_root(Path(args.project)))
+    url = place.find()
+    if url:
+        print("KiSpice already shows %s at %s" % (Path(place.root).stem, url), flush=True)
+        if not args.no_browser:
+            webbrowser.open(url)
+        return 0
     for name in _ENDS:
         if signal.getsignal(getattr(signal, name)) != signal.SIG_IGN:  # nohup ignores SIGHUP
             signal.signal(getattr(signal, name), _end)
@@ -85,10 +93,14 @@ def open_page(args: argparse.Namespace) -> int:
         except OSError as exc:
             raise EngineError("KiSpice cannot use port %d: %s" % (args.port, exc.strerror or exc)) from exc
         session.refresh()
+        place.note(server.url)
         print("KiSpice shows %s at %s" % (session.project.name, server.url), flush=True)
         if not args.no_browser:
             webbrowser.open(server.url)
-        server.run()
+        try:
+            server.run()
+        finally:
+            place.forget()
     finally:
         session.close()
     return 0
@@ -252,7 +264,6 @@ def search(args: argparse.Namespace) -> int:
 
 
 def add(args: argparse.Namespace) -> int:
-    from .kicad.schematic import find_root
     from .ltspice.symgen import add_part
 
     folder = find_root(Path(args.project)).parent
