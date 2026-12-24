@@ -5,6 +5,7 @@ from __future__ import annotations
 import array
 import atexit
 import json
+import mmap
 import os
 import queue
 import shutil
@@ -14,7 +15,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set
 
 from . import kicad, safety
 
@@ -61,6 +62,19 @@ class Plot:
             self._cache[key] = [complex(data[i], data[i + 1]) for i in range(0, len(data), 2)] if is_complex else data
         return self._cache[key]
 
+    def sample(self, names: Iterable[str], most: int) -> Dict[str, List[Any]]:
+        """Return each vector with `most` to twice as many of its values, at equal distances. The rest of the data stays on the disk."""
+        out: Dict[str, List[Any]] = {}
+        entries = {name: self._vectors[name.lower()] for name in names}
+        if not entries:
+            return out
+        with open(str(self.path), "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m, memoryview(m) as raw, raw.cast("d") as data:
+            for name, (offset, length, is_complex) in entries.items():
+                first, width = offset // 8, 2 if is_complex else 1
+                parts = [data[first + i:first + width * length:width * max(1, length // most)].tolist() for i in range(width)]
+                out[name] = [complex(a, b) for a, b in zip(*parts)] if is_complex else parts[0]
+        return out
+
     def scalar(self, name: str) -> float:
         """Return the first value of a vector."""
         v = self.read(name)[0]
@@ -79,6 +93,11 @@ class Run:
         self.run_time: float = answer.get("run_time") or 0.0
         self.plots: List[Plot] = [Plot(folder / "data.bin", e) for e in answer.get("plots") or []]
         self._temporary = temporary
+        self._reason = ""
+
+    def refuse(self, reason: str) -> None:
+        """Make a run that ngspice reports as good a failed one."""
+        self.ok, self.error, self._reason = False, reason, reason
 
     def close(self) -> None:
         """Delete the files of a temporary run."""
@@ -97,8 +116,8 @@ class Run:
         self.close()
 
     def messages(self) -> List[str]:
-        """Return the errors and warnings of ngspice without the usual noise."""
-        out: List[str] = []
+        """Return the reason of refuse(), and the errors and warnings of ngspice without the usual noise."""
+        out: List[str] = [self._reason] if self._reason else []
         for line in self.log:
             text = line.split(" ", 1)[1].strip() if line.startswith(("stdout ", "stderr ")) and " " in line else line.strip()
             low = text.lower()

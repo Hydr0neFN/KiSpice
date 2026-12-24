@@ -56,7 +56,7 @@ class Deck:
     currents: Dict[str, Tuple[str, float]] = field(default_factory=dict)
     supplies: Dict[str, Tuple[str, str, str]] = field(default_factory=dict)
     first: Dict[str, str] = field(default_factory=dict)
-    meters: List[Tuple[str, str]] = field(default_factory=list)  # the two nodes of each 0 V source that measures a current
+    meters: Dict[str, Tuple[str, str]] = field(default_factory=dict)  # for a pin or a bench device: the two nodes of the 0 V source that measures its current
     tags: Dict[str, str] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
     left_out: List[str] = field(default_factory=list)  # bench devices that are not in the circuit
@@ -160,7 +160,7 @@ class Builder:
                 return base
             inner = "s_%s_%s" % (tag, index)
             deck.lines.append("V_s_%s_%s %s %s 0" % (tag, index, base, inner))
-            deck.meters.append((base, inner))
+            deck.meters[pin.id] = (base, inner)
             deck.currents[pin.id] = ("v_s_%s_%s#branch" % (tag, index), 1.0)
             sensed[pin_number] = inner
             return inner
@@ -255,6 +255,7 @@ class Builder:
         tag = self.tags[name]
         out, level = "%s_o" % tag, "%s_set" % tag
         ac = " AC 1" if analysis["type"] == "ac" and analysis.get("source") == name else ""
+        meter = out, p
         rout = max(self.number(item["rout"], name + " rout"), 1e-6)
         if item["type"] == "generator":
             dc, wave = self._wave(item, self.number(analysis.get("stop") or 0.0, "analysis stop") if analysis["type"] == "tran" else 0.0)
@@ -265,10 +266,12 @@ class Builder:
             ramp = self.number(item.get("ramp") or 0.0, name + " ramp")
             wave = " PWL(0 0 %s %s)" % (num(ramp), num(volts)) if ramp > 0 else ""
             limit = item.get("limit")
+            high, low = "%s_e" % tag, m
+            if p == "0":  # the resistor and the meter stand at the net, not at ground
+                high, low, meter = p, high, (m, out)
             deck.lines.append("V_%s %s 0 DC %s%s%s" % (level, level, num(volts), ac, wave))
             if limit in (None, "", 0):
-                deck.lines.append("E_%s %s_e %s %s 0 1" % (tag, tag, m, level))
-                deck.lines.append("R_%s %s_e %s %s" % (tag, tag, out, num(rout)))
+                deck.lines.append("E_%s %s %s %s 0 1" % (tag, high, low, level))
             else:
                 top = self.number(limit, name + " limit")
                 if top <= 0:
@@ -276,14 +279,14 @@ class Builder:
                 # Voltage as a function of the current. Above the limit the voltage falls, and the supply takes 1 mA at most.
                 s = "tanh(V(%s)/0.01)" % level
                 i, steep, sink = "(%s)*i(V_s_%s)" % (s, tag), 1e3 / top, min(1e-3, top)
-                deck.lines.append("B_%s %s_e %s V=V(%s)-(%s)*(%s*(%s)-%s*(%s))" % (tag, tag, m, level, s, num(steep), smooth_positive("%s-%s" % (i, num(top)), top * 1e-4),
-                                                                                  num(1e3 / sink), smooth_positive("-%s-%s" % (i, num(sink)), sink * 1e-3)))
-                deck.lines.append("R_%s %s_e %s %s" % (tag, tag, out, num(rout)))
+                deck.lines.append("B_%s %s %s V=V(%s)-(%s)*(%s*(%s)-%s*(%s))" % (tag, high, low, level, s, num(steep), smooth_positive("%s-%s" % (i, num(top)), top * 1e-4),
+                                                                               num(1e3 / sink), smooth_positive("-%s-%s" % (i, num(sink)), sink * 1e-3)))
+            deck.lines.append("R_%s %s_e %s %s" % (tag, tag, out, num(rout)))
             if m == "0" or p == "0":
-                # On the node of the resistor, not on the net: ngspice puts 1e10 S on this node at the first step, with the effect that PIVOT describes.
-                deck.lines.append(".nodeset v(%s)=%s" % (out if m == "0" else m, num(volts if m == "0" else -volts)))
-        deck.lines.append("V_s_%s %s %s 0" % (tag, out, p))
-        deck.meters.append((out, p))
+                # Not on the net: ngspice puts 1e10 S on this node at the first step, with the effect that PIVOT describes.
+                deck.lines.append(".nodeset v(%s)=%s" % (out, num(volts if m == "0" else -volts)))
+        deck.lines.append("V_s_%s %s %s 0" % ((tag,) + meter))
+        deck.meters[name] = meter
         deck.supplies[name] = ("v_s_%s#branch" % tag, plus, minus)
 
     def _load(self, item: Dict[str, Any]) -> None:
@@ -295,7 +298,7 @@ class Builder:
         tag = self.tags[name]
         i = "%s_i" % tag
         deck.lines.append("V_s_%s %s %s 0" % (tag, p, i))
-        deck.meters.append((p, i))
+        deck.meters[name] = (p, i)
         deck.supplies[name] = ("v_s_%s#branch" % tag, plus, minus)
         if item["type"] == "r":
             ohms = self.number(item["ohms"], name + " ohms")
@@ -426,10 +429,11 @@ class Builder:
             model = self.models[ref]
             if model.write is not None:
                 self._part(comp, model, sense)
-                net = comp.pins[model.outputs[0]].net if model.outputs and "Vout" in model.params else None
-                if net is not None and self.design.nodes[net] != "0":
-                    sign = -1 if (net_voltage(net) or 1) < 0 else 1
-                    deck.lines.append(".nodeset v(%s)=%s" % (self.design.nodes[net], num(sign * model.p("Vout"))))
+                pin = comp.pins[model.outputs[0]] if model.outputs and "Vout" in model.params else None
+                if pin is not None and pin.net is not None and self.design.nodes[pin.net] != "0":
+                    sign = -1 if (net_voltage(pin.net) or 1) < 0 else 1
+                    node = deck.meters.get(pin.id, ("", self.design.nodes[pin.net]))[1]  # not on the net, see _source()
+                    deck.lines.append(".nodeset v(%s)=%s" % (node, num(sign * model.p("Vout"))))
         for item in bench["sources"]:
             if item.get("on", True):
                 self._source(item, analysis)
@@ -460,7 +464,7 @@ class Builder:
                 deck.lines.append(".save v(%s)" % deck.nodes[net])
             deck.commands = ["dc v_flt 0 %d 1" % (len(probe) + 1)]
         elif analysis["type"] != "op":
-            nodes = sorted(set(deck.nodes.values()) - {"0"}) + sorted(deck.loose.values())
+            nodes = sorted((set(deck.nodes.values()) | set(deck.loose.values()) | {n for pair in deck.meters.values() for n in pair}) - {"0"})
             keep = ["v(%s)" % n for n in nodes] + ["i(%s)" % v[:-7] for v in sorted({c[0] for c in deck.currents.values()} | {s[0] for s in deck.supplies.values()})]
             for i in range(0, len(keep), 40):
                 deck.lines.append(".save " + " ".join(keep[i:i + 40]))

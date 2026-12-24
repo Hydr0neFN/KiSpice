@@ -6,6 +6,7 @@ import math
 import re
 import threading
 import time
+from itertools import repeat
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -37,6 +38,8 @@ TRAN_LADDER = (
     LADDER[-1],
 )
 OP_TIMEOUT = 20.0
+# The pivot rule of one more run when ngspice lost the digits of a net, see misfit(). A transient does not start with it, because more of them then stop.
+OTHER_PIVOT = {"tran": "pivrel=0.002", "ac": "pivrel=0.1", "dc": "pivrel=0.1"}
 
 
 class NotMeasured(ExprError):
@@ -51,6 +54,7 @@ class Result(Env):
         self.design, self.models, self.deck, self.run = design, models, deck, run
         self.plot = run.plots[plot] if run.plots else None
         self.attempt = ""
+        self.gap = ("", 0.0)  # a net whose voltage can be wrong, and by how many volts, see misfit()
         self.lost: Set[str] = set()  # nets without a defined voltage at the operating point
         self.unsure: Set[str] = set()  # pins, parts and supplies without a defined current at the operating point
         self.kind = deck.commands[0].split()[0]
@@ -248,18 +252,19 @@ class Simulator:
 
     def run(self, project: Project, analysis: Optional[Dict[str, Any]] = None, expressions: Sequence[str] = (), changes: Optional[Dict[str, Any]] = None,
             folder: Optional[Path] = None, timeout: float = 120.0, progress: Optional[Callable[[str], None]] = None,
-            cancel: Optional[threading.Event] = None, ladder: bool = True) -> Result:
+            cancel: Optional[threading.Event] = None) -> Result:
         """Run one analysis. When ngspice stops, try again with more robust settings."""
         worker = self.pool.take()
         try:
-            return self.run_on(worker, project, analysis, expressions, changes, folder, timeout, progress, cancel, ladder)
+            return self.run_on(worker, project, analysis, expressions, changes, folder, timeout, progress, cancel)
         finally:
             self.pool.give(worker)
 
     def run_on(self, worker: Worker, project: Project, analysis: Optional[Dict[str, Any]] = None, expressions: Sequence[str] = (),
                changes: Optional[Dict[str, Any]] = None, folder: Optional[Path] = None, timeout: float = 120.0,
-               progress: Optional[Callable[[str], None]] = None, cancel: Optional[threading.Event] = None, ladder: bool = True) -> Result:
-        """Run one analysis on a given worker."""
+               progress: Optional[Callable[[str], None]] = None, cancel: Optional[threading.Event] = None,
+               only: Optional[Tuple[str, str, str]] = None) -> Result:
+        """Run one analysis on a given worker. only: the name, the options and the start-up command of the one step to use instead of the ladder."""
         analysis = dict(analysis or project.bench["analysis"])
         with project.lock:
             bench = benchmod.with_values(project.bench, changes, project.models) if changes else project.bench
@@ -268,7 +273,7 @@ class Simulator:
             sense = sense_for(project, list(expressions) + list(bench["probes"])) if analysis["type"] != "op" else None
         best: Optional[Result] = None
         point = analysis["type"] == "op"
-        steps = (TRAN_LADDER if analysis["type"] == "tran" else LADDER)[:None if ladder else 1]
+        steps = (only,) if only else TRAN_LADDER if analysis["type"] == "tran" else LADDER
         end = time.monotonic() + min(timeout, OP_TIMEOUT)
         trouble: Optional[EngineError] = None
         for i, (name, options, start) in enumerate(steps):
@@ -278,6 +283,8 @@ class Simulator:
                 run = worker.run(deck.to_worker(), [start] + deck.commands, place, _share(end, len(steps) - i) if point else timeout, progress, cancel)
             except EngineError as exc:
                 if not point or isinstance(exc, Cancelled):
+                    if best is not None:
+                        best.run.close()
                     raise
                 trouble = exc
                 continue
@@ -287,16 +294,23 @@ class Simulator:
                 if analysis["type"] == "tran":
                     deck.warnings.append("ngspice found no operating point. The transient starts while the circuit still settles, so the first part of the curves can be wrong.")
                 else:
-                    run.ok, run.error = False, UNSETTLED
-            if run.ok and point and not exact(deck, run):
-                run.ok, run.error = False, INEXACT
+                    run.refuse(UNSETTLED)
+            if run.ok:
+                result.gap = misfit(deck, run)
+                if point and result.gap[0]:
+                    run.refuse(LOST % result.gap)
             if run.ok:
                 if point:
                     Point(result, Result(design, models, deck, run, values, 1))  # marks the signals of the result that have no defined value
                 if best is not None:
                     best.run.delete()
-                if "cshunt" in options and not point:
-                    deck.warnings.append("ngspice stopped with the normal settings. This result needs %s, so fast signals can be wrong." % name)
+                if result.gap[0] and not only:
+                    again = name, options + " " + OTHER_PIVOT[analysis["type"]], start
+                    result = _better(result, lambda: self.run_on(worker, project, analysis, expressions, changes, folder and folder / "again", timeout, progress, cancel, again))
+                    if result.gap[0]:
+                        result.deck.warnings.append(LOST % result.gap)
+                if "cshunt" in options and not point and not only:
+                    result.deck.warnings.append("ngspice stopped with the normal settings. This result needs %s, so fast signals can be wrong." % name)
                 return result
             if best is None or _length(result) >= _length(best):
                 if best is not None:
@@ -325,6 +339,21 @@ class Simulator:
             run.close()
 
 
+def _better(result: Result, again: Callable[[], Result]) -> Result:
+    """Run a circuit that lost digits again, and return the better one of the two results."""
+    try:
+        second = again()
+    except Cancelled:
+        result.run.close()
+        raise
+    except EngineError:
+        return result
+    if second.run.ok and second.gap[1] < result.gap[1]:
+        result, second = second, result
+    second.run.delete()
+    return result
+
+
 def _share(end: float, steps: int) -> float:
     """Return the time limit of a step: half of the time that is left, or all of it for the last step."""
     left = max(end - time.monotonic(), 0.5)
@@ -332,16 +361,27 @@ def _share(end: float, steps: int) -> float:
 
 
 UNSETTLED = "The circuit has no steady state, or it needs more time to settle. Use a transient analysis"
-INEXACT = "The voltages that ngspice gives do not fit together"
+LOST = "ngspice lost digits in its equations: the voltage of %s can be wrong by %.2g V"
 
 
-def exact(deck: Deck, run: Run) -> bool:
-    """Return False when a 0 V source that measures a current has a voltage. ngspice can lose the digits of a net and report no error."""
+def misfit(deck: Deck, run: Run) -> Tuple[str, float]:
+    """Return the net whose voltage can be wrong and by how many volts, or ("", 0.0).
+
+    ngspice can lose the digits of a net and report no error. A 0 V source that measures a current then has a voltage. A long run is tested at
+    200 points or more. A sweep and a transient may have 0.01 % and 0.1 mV, because their own tolerance is not smaller.
+    """
+    kind = deck.commands[0].split()[0]
+    relative, absolute = {"op": (1e-6, 1e-6), "ac": (1e-4, 1e-9)}.get(kind, (1e-4, 1e-4))
+    worst = "", 0.0
     for plot in run.plots:
-        volts = {n: float(plot.read(n)[0]) for pair in deck.meters for n in pair if n != "0"}
-        if any(not abs(volts.get(a, 0.0) - volts.get(b, 0.0)) <= 1e-6 + 1e-6 * abs(volts.get(a, 0.0)) for a, b in deck.meters):
-            return False
-    return True
+        volts = plot.sample(sorted({n for pair in deck.meters.values() for n in pair} - {"0"}), 200)
+        for a, b in deck.meters.values():
+            for u, v in zip(volts.get(a, repeat(0.0)), volts.get(b, repeat(0.0))):
+                gap = abs(u - v)
+                if not gap <= max(worst[1], absolute + relative * abs(u)):
+                    worst = a, gap if gap == gap else math.inf  # not a number: no digit is left
+    names = {node: net for net, node in deck.nodes.items()}
+    return names.get(worst[0], worst[0]), worst[1]
 
 
 def started_up(run: Run) -> bool:
@@ -480,9 +520,10 @@ def operating_point(sim: Simulator, project: Project, changes: Optional[Dict[str
                 continue
             first = Result(design, models, deck, run, values, 0) if run.ok else None
             if first is not None and started_up(run) and not settled(first, start):
-                run.ok, run.error = False, UNSETTLED
-            if run.ok and not exact(deck, run):
-                run.ok, run.error = False, INEXACT
+                run.refuse(UNSETTLED)
+            gap = misfit(deck, run) if run.ok else ("", 0.0)
+            if gap[0]:
+                run.refuse(LOST % gap)
             if run.ok and first is not None:
                 first.attempt = name
                 point = Point(first, Result(design, models, deck, run, values, 1))
