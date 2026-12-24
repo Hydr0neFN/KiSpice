@@ -1843,15 +1843,32 @@ class Translator:
                 self.emit("R%s_%s %s_%s %s %s" % (self.elem, tag, self.elem, tag, node, brace(self.option(keys, "rout", ONE))))
 
     def samplehold(self, nodes: List[str], keys: Dict[str, str]) -> None:
-        com = nodes[7]
-        if nodes[2] != com:
-            raise Unsupported("SAMPLEHOLD with an edge clock")
-        source, name = self.hoist(("v", nodes[0], nodes[1])), self.fresh("w")
-        self.emit("S%s %s %s %s %s %s_m" % (name, source, name, nodes[3], com, name), "C%s %s 0 1n ic=0" % (name, name),
-                  ".model %s_m sw(vt=%s vh=0 ron=1 roff=1e15)" % (name, brace(self.levels(keys)[2])))
+        """The output follows the input while S/H is high, or it takes the input at each rising edge of CLK."""
+        clock, follow, out, com = nodes[2], nodes[3], nodes[6], nodes[7]
+        edge = clock not in (com, "0")
+        if edge and follow not in (com, "0"):
+            raise Unsupported("SAMPLEHOLD with CLK and S/H")
+        level, start = self.option(keys, "ref", num(0.5)), self.option(keys, "ic", ZERO)
+
+        def keep(source: str, plus: str, minus: str, limit: Node) -> str:
+            """A capacitor that follows the source while V(plus,minus) is above the limit. It starts with the value ic."""
+            name = self.fresh("w")
+            self.emit("S%s %s %s %s %s %s_m" % (name, source, name, plus, minus, name), ".model %s_m sw(vt=%s vh=0 ron=1 roff=1e15)" % (name, brace(limit)),
+                      "C%s %s 0 100p" % (name, name), "B%s %s 0 I=(time<=0)?(1e-6*(v(%s)-%s)):0" % (name, name, name, self.write(start)))
+            return name
+
+        value = source = self.hoist(("v", nodes[0], nodes[1]))
+        if edge:
+            before = self.hoist(("v", keep(source, com, clock, mul(num(-1), level)), "0"))
+            state: Node = ("v", keep(before, clock, com, level), "0")
+        else:
+            state = iif(op2(">", ("v", follow, com), level), ("v", value, "0"), ("v", keep(source, follow, com, level), "0"))
+        inside = clamp(state, self.option(keys, "vlow", num(-10)), self.option(keys, "vhigh", num(10)))
         inner = self.elem + "_q"
-        self.behave(inner, com, "V", ("v", name, "0"), "_q")
-        self.emit("R%s %s %s %s" % (inner, inner, nodes[6], brace(self.option(keys, "rout", ONE))))
+        self.behave(inner, com, "V", add(inside, mul(num(1e-3), sub(state, inside))), "_q")
+        self.emit("R%s %s %s %s" % (inner, inner, out, brace(self.option(keys, "rout", num(1000)))))
+        if keys.get("cout"):
+            self.emit("C%s %s %s %s" % (inner, out, com, brace(self.option(keys, "cout", ZERO))))
 
     @staticmethod
     def pchannel(model: Model) -> bool:

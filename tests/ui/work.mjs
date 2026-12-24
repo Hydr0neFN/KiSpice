@@ -102,7 +102,7 @@ await bench('work', async ({ page, until, api, click, forgive }) => {
       const query = /models\/search\?q=(.*)/.exec(String(args[0]))?.[1];
       if (query === undefined) return real(...args);
       await new Promise((r) => setTimeout(r, query === 'AD' ? 1200 : 50));
-      return new Response(JSON.stringify([{ name: `FOUND-${query}`, description: '', pins: [], status: 'ok' }]), { headers: { 'Content-Type': 'application/json' } });
+      return new Response(JSON.stringify([{ name: `FOUND-${query}`, model: 'ADX', params: 'Vref=5', description: '', pins: [], status: 'ok' }]), { headers: { 'Content-Type': 'application/json' } });
     };
     c.app.state.ltspice = '/LTspice';
     c.openTab('parts', { ref: 'U1' });
@@ -115,7 +115,7 @@ await bench('work', async ({ page, until, api, click, forgive }) => {
   await until(() => /FOUND-AD86/.test(document.querySelector('#tab-parts .model-list').textContent));
   await pause(1200);
   const search = await page.$eval('#tab-parts input[type="search"]', (e) => [e.value, e === document.activeElement, document.querySelector('#tab-parts .model-list').textContent]);
-  assert(JSON.stringify(search) === '["AD86",true,"FOUND-AD86"]', `the search box or its list is wrong: ${JSON.stringify(search)}`);
+  assert(JSON.stringify(search) === '["AD86",true,"FOUND-AD86Model ADX with Vref=5"]', `the search box or its list is wrong: ${JSON.stringify(search)}`);
 
   // The list of the parts shows the value that the simulation uses. After a visit to a part, the list has its place and the focus again.
   await core((c) => c.setValue('R4', 75000));

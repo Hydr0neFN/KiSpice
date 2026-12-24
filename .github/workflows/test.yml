@@ -1,0 +1,88 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kicad:
+    name: KiCad ${{ matrix.kicad }} on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container:
+      image: kicad/kicad:${{ matrix.kicad }}
+      options: --user root
+    strategy:
+      fail-fast: false
+      matrix:
+        kicad: ["10.0", "9.0"]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Unit tests
+        run: |
+          chown -R kicad .
+          su kicad -c "python3 -m kispice doctor && python3 -m unittest discover -s tests"
+
+  page:
+    name: Page in Chromium
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: kicad/kicad:10.0
+      options: --user root
+    steps:
+      - name: Get Chromium and Node
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends chromium nodejs npm > /dev/null
+      - uses: actions/checkout@v7
+      - name: Page tests
+        run: |
+          npm install --no-save --silent puppeteer-core
+          chown -R kicad .
+          su kicad -c 'for f in example frame panels plot views work; do node tests/ui/$f.mjs || exit 1; done'
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: page
+          path: build/ui
+
+  python:
+    name: Python ${{ matrix.python }} on ${{ matrix.os }}, no KiCad
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: "3.9" }
+          - { os: macos-latest, python: "3.14" }
+          - { os: windows-latest, python: "3.14" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install --quiet .
+      - run: python -m unittest discover -s tests
+
+  # KiCad needs about 10 minutes to install: start this one by hand.
+  windows:
+    name: KiCad on Windows
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: choco install kicad --no-progress -y
+      - run: python -m kispice doctor
+      - run: python -m unittest discover -s tests
