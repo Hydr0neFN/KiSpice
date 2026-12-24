@@ -261,6 +261,8 @@ def parse_model(line: str) -> Tuple[str, str, Dict[str, str], List[str], str]:
             if ch == ")" and flags[index]:
                 body = body[:index] + " " + body[index + 1:]
                 break
+    while body.endswith(")") and body.count(")") > body.count("("):
+        body = body[:-1].rstrip()
     words, pairs = parse_fields(body.replace(",", " ") if "(" not in body and "{" not in body else body)
     return name, mtype.upper(), {k.lower(): v for k, v in pairs}, words, base
 

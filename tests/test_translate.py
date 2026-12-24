@@ -1,0 +1,232 @@
+"""Tests of translate.py. All circuits are synthetic. The simulated values are checked in ngspice."""
+import math
+import re
+import sys
+import unittest
+from pathlib import Path
+
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
+import ngrun
+from kispice.library import parse_text
+from kispice.translate import translate, translate_lines
+
+STEP = "PULSE(0 1 1u 1n 1n 1)"
+
+# name, netlist, time in seconds (None: operating point), {node: volts}, absolute tolerance
+CASES = [
+    ("unit signs", ["I1 0 out 10µ", "R1 out 0 1K"], None, {"out": 0.01}, 1e-6),
+    ("resistor temperature", ["I1 0 out 1m", "R1 out 0 1k tc=0.01 temp=37"], None, {"out": 1.1}, 1e-4),
+    ("resistor expression", ["I1 0 out 1m", "Vc c 0 1", "R1 out 0 R=1k*(1+V(c))"], None, {"out": 2}, 1e-4),
+    ("resistor noiseless", ["I1 0 out 1m", "R1 out 0 1k noiseless"], None, {"out": 1}, 1e-5),
+    ("capacitor Rpar", ["I1 0 out 1m", "C1 out 0 1n Rpar=2k"], None, {"out": 2}, 1e-4),
+    ("capacitor Rser", ["I1 0 out PWL(0 0 1n 10m)", "C1 out 0 1u Rser=10", "R1 out 0 1G"], 1e-4, {"out": 1.1}, 2e-3),
+    ("capacitor Rser and Rpar", ["I1 0 out PWL(0 0 1n 1m)", "C1 out 0 1n Rser=1k Rpar=1k"], 2e-5, {"out": 1.0}, 2e-3),
+    ("capacitor of an expression", ["I1 0 out PWL(0 0 1n 1m)", "R1 out 0 1G", "Vc c 0 1", "C1 out 0 {1n+1n}"], 1e-5, {"out": 5.0}, 0.02),
+    ("capacitor charge", ["V1 in 0 " + STEP, "R1 in out 1k", "C1 out 0 Q=1n*x"], 2e-6, {"out": 1 - math.exp(-1)}, 5e-3),
+    ("capacitor of a voltage", ["V1 in 0 " + STEP, "Vc c 0 1", "R1 in out 1k", "C1 out 0 {0.5n*(1+V(c))}"], 2e-6,
+     {"out": 1 - math.exp(-1)}, 5e-3),
+    ("capacitor ic", ["V1 in 0 5", "R1 in out 1k", "C1 out 0 1n ic=2"], None, {"out": 2}, 1e-4),
+    ("node ic", ["V1 in 0 5", "R1 in out 1k", "C1 out 0 1n", ".ic V(out)=1.5"], None, {"out": 1.5}, 1e-4),
+    ("inductor default Rser", ["I1 0 out 1", "L1 out 0 1u", "R1 out 0 1k"], None, {"out": 1e-3}, 1e-6),
+    ("inductor Rpar", ["I1 0 out PWL(0 0 1n 10m)", "L1 out 0 1 Rser=0 Rpar=100"], 1e-6, {"out": 1}, 3e-3),
+    ("voltage source Rser", ["V1 out 0 10 Rser=1k", "R1 out 0 1k"], None, {"out": 5}, 1e-5),
+    ("load current source", ["V1 in 0 0.25", "R1 in out 1", "I1 out 0 1m load"], None, {"out": 0.24925}, 1e-5),
+    ("current source table", ["V1 in 0 5", "R1 in out 1k", "I1 out 0 tbl=(0,0,1,1m,2,1m)"], None, {"out": 4}, 1e-3),
+    ("ideal diode forward", ["V1 in 0 5", "R1 in out 1k", "D1 out 0 DI", ".model DI D(Ron=100 Roff=1G Vfwd=1)"],
+     None, {"out": 1 + 400 / 1100}, 1e-3),
+    ("ideal diode reverse", ["V1 in 0 5", "R1 in out 1k", "D1 0 out DI", ".model DI D(Ron=1 Roff=1G Vfwd=1 Vrev=3 Rrev=10)"],
+     None, {"out": 3 + 20 / 1010}, 1e-3),
+    ("ideal diode current limit", ["V1 out 0 5", "Vs d 0 0", "D1 out d DI", "H1 i 0 Vs 1k", "R1 i 0 1k", ".model DI D(Ron=1 Ilimit=2m)"],
+     None, {"i": 2}, 0.01),
+    ("ideal diode epsilon", ["V1 in 0 1.1", "D1 in out DI", "R1 out 0 1", ".model DI D(Ron=1 Roff=1G Vfwd=1 epsilon=0.2)"],
+     None, {"out": 0.0171573}, 1e-4),
+    ("switch on resistance", ["V1 in 0 1", "Vc c 0 1", "S1 in out c 0 SX", "R1 out 0 1k", ".model SX SW(Ron=1k Roff=1G Vt=0.5)"],
+     None, {"out": 0.5}, 1e-3),
+    ("switch smooth", ["V1 in 0 1", "Vc c 0 0.5", "S1 in out c 0 SX", "R1 out 0 1k", ".model SX SW(Ron=1 Roff=1Meg Vt=0.5 Vh=-0.4)"],
+     None, {"out": 0.5}, 1e-3),
+    ("switch hysteresis", ["V1 in 0 1", "Vc c 0 PWL(0 0 1m 1 2m 0)", "S1 in out c 0 SX", "R1 out 0 1k",
+                           ".model SX SW(Ron=1 Roff=1G Vt=0.5 Vh=0.2)"], 1.6e-3, {"out": 0.999}, 2e-3),
+    ("VDMOS square law", ["V1 in 0 5", "Vg g 0 2", "R1 in out 1k", "M1 out g 0 0 MX", ".model MX VDMOS(Vto=1 Kp=4m)"],
+     None, {"out": 3}, 1e-3),
+    ("VDMOS body diode", ["I1 out 0 1m", "R1 out 0 1G", "M1 out 0 0 0 MX", ".model MX VDMOS(Vto=1 Kp=4m Is=1e-14)"],
+     None, {"out": -0.0258649 * math.log(1e-3 / 1e-14)}, 1e-3),
+    ("VDMOS subthreshold", ["V1 in 0 5", "Vg g 0 2", "R1 in out 1k", "M1 out g 0 0 MX", ".model MX VDMOS(Vto=1 Kp=4m Ksubthres=0.05)"],
+     None, {"out": 3}, 1e-2),
+    ("VDMOS without capacitance", ["I1 0 g PWL(0 0 1n 1u)", "C1 g 0 100p", "R2 g 0 1G", "M1 0 g 0 0 MX", ".model MX VDMOS(Vto=1 Kp=4m Ksubthres=0.05)"],
+     1e-4, {"g": 1.0}, 5e-3),
+    ("bipolar area", ["V1 in 0 5", "R1 in out 100k", "Q1 out out 0 0 QX 4", ".model QX NPN(Is=1e-15 Bf=1Meg)"],
+     None, {"out": 0.0258649 * math.log((5 - 0.5994) / 1e5 / 4e-15)}, 1e-3),
+    ("AKO model", ["V1 in 0 5", "R1 in out 1k", "D1 out 0 D2", ".model D1 D(Is=1e-14 N=1)", ".model D2 AKO:D1 D(N=2)"],
+     None, {"out": 1.37683}, 1e-4),
+    ("stray bracket in a model", ["I1 0 out 1m", "R1 out 0 1G", "D1 out 0 D1", ".model D1 D Is=1e-14 N=1)"],
+     None, {"out": 0.0258649 * math.log(1e11)}, 1e-3),
+    ("gate BUF", ["V1 in 0 3", "A1 in 0 0 0 0 inv out 0 BUF Vhigh=5", "R1 out 0 1k", "R2 inv 0 1k"], None, {"out": 5 / 1.001, "inv": 0}, 1e-3),
+    ("gate AND", ["V1 a 0 1", "V2 b 0 0", "A1 a b 0 0 0 inv out 0 AND", "R1 out 0 1G", "R2 inv 0 1G"], None, {"out": 0, "inv": 1}, 1e-3),
+    ("gate OR", ["V1 a 0 1", "V2 b 0 0", "A1 a b 0 0 0 inv out 0 OR", "R1 out 0 1G", "R2 inv 0 1G"], None, {"out": 1, "inv": 0}, 1e-3),
+    ("gate XOR", ["V1 a 0 1", "V2 b 0 1", "A1 a b 0 0 0 inv out 0 XOR", "R1 out 0 1G", "R2 inv 0 1G"], None, {"out": 0, "inv": 1}, 1e-3),
+    ("gate delay", ["V1 a 0 " + STEP, "A1 a 0 0 0 0 0 out 0 BUF Td=1u", "R1 out 0 1G"], 1.9e-6, {"out": 0}, 1e-3),
+    ("gate rise time", ["V1 a 0 " + STEP, "A1 a 0 0 0 0 0 out 0 BUF Trise=1u", "R1 out 0 1G"], 1.5e-6, {"out": 0.5}, 0.01),
+    ("gate threshold", ["V1 a 0 0.6", "A1 a 0 0 0 0 0 low 0 AND Vt=0.8", "A2 a 0 0 0 0 0 high 0 AND Ref=0.8", "R1 low 0 1G", "R2 high 0 1G"], None, {"low": 1, "high": 0}, 1e-3),
+    ("SCHMITT default threshold", ["V1 a 0 0.8", "A1 a 0 0 0 0 0 out 0 SCHMITT Vhigh=2 Vh=0.1", "R1 out 0 1G"], None, {"out": 0}, 1e-3),
+    ("floating node", ["V1 a 0 1", "X1 a out amp", "R1 out 0 1k", ".subckt amp in out", "G1 0 n in 0 1p", "C1 n 0 1p", "G2 0 out n 0 1m", ".ends"], None, {"out": 1}, 2e-3),
+    ("element with the name of a command", ["I1 0 out 1m", "R1 out 0 1k", "Cd out 0 1n"], None, {"out": 1}, 1e-4),
+    ("SCHMITT", ["V1 a 0 PWL(0 0 1m 1 2m 0)", "A1 a 0 0 0 0 0 out 0 SCHMITT Vt=0.5 Vh=0.2", "R1 out 0 1G"], 1.6e-3, {"out": 1}, 1e-3),
+    ("SRFLOP", ["V1 s 0 PULSE(0 1 1u 10n 10n 1u)", "A1 s 0 0 0 0 inv out 0 SRFLOP", "R1 out 0 1G", "R2 inv 0 1G"], 4e-6, {"out": 1, "inv": 0}, 1e-3),
+    ("DFLOP", ["V1 d 0 PWL(0 1 5u 1 5.01u 0)", "V2 c 0 PULSE(0 1 2u 10n 10n 1u 6u)", "A1 d 0 c 0 0 inv out 0 DFLOP",
+               "R1 out 0 1G", "R2 inv 0 1G"], 7e-6, {"out": 1, "inv": 0}, 1e-3),
+    ("OTA", ["V1 a 0 1m", "A1 0 a 0 0 0 0 out 0 OTA G=1m Iout=1m Asym", "R1 out 0 100k"], None, {"out": 0.1}, 1e-2),
+    ("VARISTOR", ["V1 in 0 5", "V2 c 0 2", "R1 in out 1k", "A1 c 0 0 0 0 0 out 0 VARISTOR Rclamp=1"], None, {"out": 2 + 3 / 1001}, 1e-3),
+    ("MODULATOR", ["V1 f 0 1", "A1 f 0 0 0 0 0 out 0 MODULATOR Mark=1k Space=0", "R1 out 0 1G"], 2.5e-4, {"out": 1}, 0.02),
+    ("SAMPLEHOLD", ["V1 a 0 PWL(0 0 1m 1)", "V2 s 0 PWL(0 1 0.4999m 1 0.5m 0)", "A1 a 0 0 s 0 0 out 0 SAMPLEHOLD", "R1 out 0 1G"],
+     9e-4, {"out": 0.5}, 0.01),
+    ("table of a voltage source", ["V1 a 0 1.5", "E1 out 0 a 0 table=(1,10,2,20)", "R1 out 0 1k"], None, {"out": 15}, 1e-3),
+    ("table limits", ["V1 a 0 9", "E1 out 0 TABLE {V(a)} = (1,10) (2,20)", "R1 out 0 1k"], None, {"out": 20}, 1e-3),
+    ("VALUE expression", ["V1 a 0 3", "E1 out 0 VALUE={V(a)**2}", "R1 out 0 1k"], None, {"out": 9}, 1e-3),
+    ("POLY", ["V1 a 0 3", "V2 b 0 2", "E1 out 0 POLY(2) (a,0) (b,0) 1 2 3 0 5", "R1 out 0 1k"], None, {"out": 43}, 1e-3),
+    ("LAPLACE", ["V1 a 0 " + STEP, "E1 out 0 a 0 Laplace=2/(1+1u*s)", "R1 out 0 1k"], 2e-6, {"out": 2 * (1 - math.exp(-1))}, 0.02),
+    ("G with Rpar", ["V1 a 0 1", "B1 0 out I=1m*V(a) Rpar=1k"], None, {"out": 1}, 1e-3),
+    ("integral", ["B1 out 0 V=idt(2k)", "R1 out 0 1k"], 1e-3, {"out": 2}, 5e-3),
+    ("integral start", ["B1 out 0 V=sdt(0,3)", "R1 out 0 1k"], None, {"out": 3}, 1e-3),
+    ("derivative", ["V1 a 0 PWL(0 0 1m 1)", "B1 out 0 V=ddt(V(a))*1m", "R1 out 0 1k"], 5e-4, {"out": 1}, 5e-3),
+    ("delay", ["V1 a 0 PWL(0 0 1m 1)", "B1 out 0 V=delay(V(a),0.2m)", "R1 out 0 1k"], 7e-4, {"out": 0.5}, 5e-3),
+    ("parameter order", [".param b={a*2}", ".param a=3", "V1 out 0 {b}", "R1 out 0 1k"], None, {"out": 6}, 1e-5),
+    ("function", [".func f(x,y) {x*y+1}", "V1 a 0 2", "B1 out 0 V=f(V(a),3)", "R1 out 0 1k"], None, {"out": 7}, 1e-4),
+    ("nested braces", [".param a=2", "V1 out 0 {a*{a+1}}", "R1 out 0 1k"], None, {"out": 6}, 1e-5),
+]
+
+# expression with x = 1 V from a source, value
+FUNCTIONS = [
+    ("limit(5*V(x),0,3)", 3), ("if(V(x)>2,3,4)", 4), ("if(V(x),3,4)", 3), ("buf(0.7*V(x))", 1), ("inv(0.7*V(x))", 0),
+    ("(V(x))^(V(x))", 0), ("(3*V(x))**2", 9), ("!(V(x))", 0), ("(V(x)>0)&(V(x)>2)", 0), ("(V(x)>0)|(V(x)>2)", 1),
+    ("table(1.5*V(x),1,10,2,20)", 15), ("table(9*V(x),1,10,2,20)", 20), ("round(2.5*V(x))", 3), ("int(-2.5*V(x))", -2),
+    ("floor(-2.5*V(x))", -3), ("ceil(2.1*V(x))", 3), ("sqrt(-1*V(x))", 0), ("pwr(-2*V(x),2)", 4), ("pwrs(-2*V(x),2)", -4),
+    ("uramp(-3*V(x))", 0), ("uramp(3*V(x))", 3), ("u(V(x))", 1), ("sgn(-4*V(x))", -1), ("hypot(3*V(x),4)", 5),
+    ("atan2(V(x),1)", math.pi / 4), ("max(2,min(5,3*V(x)))", 3), ("ln(V(x))", 0), ("log10(100*V(x))", 2), ("log(V(x)*10)", math.log(10)),
+    ("exp(V(x))", math.e), ("acos(3*V(x))", 0), ("asin(3*V(x))", 0), ("acos(-3*V(x))", 0), ("asin(0.5*V(x))", math.pi / 6), ("db(10*V(x))", 20), ("tanh(V(x))", math.tanh(1)),
+    ("uplim(9*V(x),3,0.1)", 3), ("dnlim(-9*V(x),-3,0.1)", -3), ("white(V(x)*0+1)*0", 0),
+]
+
+
+def deck(lines, time):
+    return ["* test"] + lines + [".op" if time is None else ".tran %g %g 0 %g" % (time / 200, time, time / 200), ".end", ""]
+
+
+def simulate(lines, time=None):
+    """Translate a netlist, run it, return the last value of each vector."""
+    out = translate_lines(lines)
+    vectors, log, good = ngrun.run("\n".join(deck(out.lines, time)))
+    return {k: v[-1] for k, v in vectors.items() if v}, log if not good else "", out
+
+
+@unittest.skipUnless(ngrun.available(), "libngspice not found")
+class RuleTest(unittest.TestCase):
+    """One simulated number for each translation rule."""
+
+    def check(self, lines, time, wanted, tolerance):
+        got, log, out = simulate(lines, time)
+        self.assertEqual(log, "")
+        self.assertEqual(out.unsupported, [])
+        for node, volts in wanted.items():
+            self.assertAlmostEqual(got[node], volts, delta=tolerance, msg="\n".join(out.lines))
+
+    def test_functions(self):
+        lines = ["Vx x 0 1"] + ["B%d f%d 0 V=%s" % (k, k, text) for k, (text, _) in enumerate(FUNCTIONS)]
+        got, log, out = simulate(lines)
+        self.assertEqual(log, "")
+        self.assertEqual(out.unsupported, [])
+        for k, (text, value) in enumerate(FUNCTIONS):
+            with self.subTest(text):
+                self.assertAlmostEqual(got["f%d" % k], value, delta=1e-3)
+
+    def library(self, text, call, bench=()):
+        lib = parse_text(text)
+        defs = [d for d in lib.defs.values()]
+        out = translate(defs, lib.globals, [call])
+        vectors, log, good = ngrun.run("\n".join(["* test"] + out.lines + translate_lines([call]).lines + list(bench) + [".op", ".end", ""]))
+        self.assertTrue(good, log[-1500:])
+        return {k: v[-1] for k, v in vectors.items()}, out
+
+    def test_subcircuit_parameters(self):
+        text = ".subckt div in out params: ratio=2\nR1 in out {1k*(ratio-1)}\nR2 out 0 1k\n.ends other\n"
+        got, _ = self.library(text, "X1 a out div ratio=4", ["V1 a 0 8"])
+        self.assertAlmostEqual(got["out"], 2, delta=1e-4)
+        got, _ = self.library(text, "X1 a out div", ["V1 a 0 8"])
+        self.assertAlmostEqual(got["out"], 4, delta=1e-4)
+
+    def test_undeclared_parameter_from_the_call(self):
+        text = ".subckt res a\n.param r=1k\nR1 a 0 {r}\n.ends\n"
+        got, _ = self.library(text, "X1 out res r=3k", ["I1 0 out 1m"])
+        self.assertAlmostEqual(got["out"], 3, delta=1e-4)
+
+    def test_name_with_a_dot(self):
+        got, out = self.library(".subckt ref-1.25 a\nV1 a 0 1.25\nR1 a 0 1k\n.ends\n", "X1 out ref-1.25")
+        self.assertAlmostEqual(got["out"], 1.25, delta=1e-5)
+        self.assertIn(".subckt ref-1_x2e25 a", out.lines)
+
+    def test_nested_definition_and_global(self):
+        text = ".param g=5\n.subckt top a\n.subckt in b\nR1 b 0 {g*1k}\n.ends in\nX1 a in\n.ends top\n"
+        got, _ = self.library(text, "X1 out top", ["I1 0 out 1m"])
+        self.assertAlmostEqual(got["out"], 5, delta=1e-3)
+
+
+def _add(name, lines, time, wanted, tolerance):
+    setattr(RuleTest, "test_" + re.sub(r"\W+", "_", name.lower()),
+            lambda self: self.check(lines, time, wanted, tolerance))
+
+
+for _case in CASES:
+    _add(*_case)
+
+
+class SecurityTest(unittest.TestCase):
+    """ngspice runs .control blocks and can start a shell. Nothing of that may pass."""
+
+    BAD = [".control", "shell touch /tmp/kispice_test", "write /tmp/kispice_test", ".endc", ".CONTROL", "!touch /tmp/kispice_test", ".ENDC",
+           ".shell touch x", ".exec x", ".system x", ".csparam a=1", ".include /etc/passwd", ".lib /etc/passwd",
+           ".save all", ".wave x.wav 16 44.1k V(a)", ".probe alli", ".print tran v(a)", ".meas tran x max v(a)", ".measure tran x max v(a)",
+           "V9 a 0 wavefile=/etc/passwd", "A9 [a] [b] mine", ".model mine d_source(input_file=\"/etc/passwd\")",
+           ".model tab table2d(file=\"/etc/passwd\")", ".hdl x.va", ".osdi x.osdi", ".pre_osdi x", "N1 a b x", "codemodel /tmp/x.cm",
+           "+ shell x", "R8 a 0 1k; shell x", "R7 a 0 {system(1)}", ".options acct logfile=/tmp/x", ".backanno", "* .control"]
+    WORDS = re.compile(r"(?i)control|endc|shell|/tmp|/etc|exec|system|touch|\.inc|\.lib|write|wave|probe|print|meas|osdi|hdl|codemodel|file|csparam|save")
+
+    def test_no_command_passes(self):
+        text = "\n".join([".subckt q a b"] + self.BAD + ["R1 a b 1k", ".ends"])
+        lib = parse_text(text)
+        out = translate(list(lib.defs.values()), lib.globals)
+        self.assertTrue(any(l.lower().startswith("r1 a b") for l in out.lines))
+        for line in out.lines + translate_lines(self.BAD + ["R1 a b 1k"]).lines:
+            self.assertIsNone(self.WORDS.search(line), line)
+
+    def test_no_line_break_in_a_field(self):
+        for line in translate_lines(["R1 a b 1k\n.control\nshell x\n.endc", "R2 a\r.control b 1k"]).lines:
+            self.assertNotIn("\n", line)
+            self.assertNotIn("\r", line)
+            self.assertFalse(line.lower().startswith((".control", "shell")), line)
+
+
+class ReportTest(unittest.TestCase):
+    """Every construct that has no translation is listed."""
+
+    def refused(self, *lines):
+        return " ".join(c.before + " " + c.after for c in translate_lines(lines).unsupported)
+
+    def test_unsupported_is_listed(self):
+        self.assertIn("L1", self.refused("L1 a 0 Hc=16 Bs=.44 Br=.10 A=0.0000251 Lm=0.0198 Lg=0.0006858 N=1000"))
+        self.assertIn("I(L1)", self.refused("L1 a 0 1u", ".ic I(L1)=1"))
+        self.assertIn("V1", self.refused("V1 a 0 wavefile=x.wav"))
+        self.assertIn("nothere", self.refused("R1 a 0 {nothere*2}"))
+        self.assertIn(".machine", self.refused(".machine"))
+
+    def test_levels(self):
+        out = translate_lines(["C1 a 0 1n Rpar=1k", "M1 a a 0 0 MX", ".model MX VDMOS(Vto=1 Kp=1 Cgdmax=1n Cgdmin=10p)"])
+        self.assertTrue({c.level for c in out.changes} <= {"exact", "approx", "dropped"})
+        self.assertTrue(any(c.level == "approx" for c in out.changes))
+
+    def test_high_current_diode_is_approximate(self):
+        for ikf, wanted in (("1m", True), ("0", False)):
+            out = translate_lines(["D1 a 0 MX", ".model MX D(Is=1e-14 N=2 Ikf=%s)" % ikf])
+            self.assertEqual(wanted, any(c.rule == "diode IKF" and c.level == "approx" for c in out.changes))
+
+
+if __name__ == "__main__":
+    unittest.main()
