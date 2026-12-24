@@ -268,7 +268,8 @@ function ltspiceItems(part) {
       h('span', { class: 'grow' }, h('strong', null, m.name), m.description && h('small', null, m.description),
         (m.model !== m.name || m.params) && h('small', null, `Model ${m.model}${m.params ? ` with ${m.params}` : ''}`),
         ['encrypted', 'binary'].includes(m.status) && h('small', { class: 'warn' }, 'only LTspice can run this file'),
-        m.status === 'missing' && h('small', { class: 'warn' }, 'LTspice has no model file for this symbol')),
+        m.status === 'missing' && h('small', { class: 'warn' }, 'LTspice has no model file for this symbol'),
+        m.status === 'text' && m.problem && h('small', { class: 'warn', title: m.problem }, 'KiSpice has no translation for this model')),
       m.pins?.length > 0 && h('span', { class: 'badge' }, `${m.pins.length} pins`));
   });
 }

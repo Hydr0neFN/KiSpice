@@ -108,15 +108,26 @@ class LtspiceLibrary:
         entry = index.get(name)
         if entry is None:
             raise LookupError("The LTspice library has no model %r." % name)
+        return self._read(entry, self.folder)
+
+    def problem(self, entry: library.Entry) -> str:
+        """Return why KiSpice cannot use a part that the search found, or an empty text."""
+        try:
+            return self._read(entry, self.folder).problem if self.folder else ""
+        except LookupError as exc:
+            return str(exc)
+
+    @staticmethod
+    def _read(entry: library.Entry, folder: Path) -> Found:
         if entry.status == "missing":
             raise LookupError("The LTspice library has a symbol for %s, but not its model %s." % (entry.name, entry.model))
         if entry.status == "encrypted":
-            raise LookupError("The model %s is encrypted by its owner. Only LTspice can run it. KiSpice does not decrypt it." % name)
+            raise LookupError("The model %s is encrypted by its owner. Only LTspice can run it. KiSpice does not decrypt it." % entry.name)
         if entry.status == "binary":
-            raise LookupError("The model %s is a compiled LTspice file. Only LTspice can run it." % name)
+            raise LookupError("The model %s is a compiled LTspice file. Only LTspice can run it." % entry.name)
         symbol = library.read_asy(entry.symbol) if entry.symbol else None
         part = Part(entry.name, symbol.pins, entry.params) if symbol else None
-        found = read_model(Path(entry.file), entry.model, [self.folder / "sub", self.folder / "cmp", self.folder], part)
+        found = read_model(Path(entry.file), entry.model, [folder / "sub", folder / "cmp", folder], part)
         own = re.split(r"[\\/]", library.symbol_call(symbol)[2])[-1] if symbol else ""
         if own and own.lower() != Path(entry.file).name.lower():
             found = replace(found, notes=found.notes + ["LTspice uses the file %s for this part. KiSpice cannot read it and uses %s." % (own, Path(entry.file).name)])

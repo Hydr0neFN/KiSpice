@@ -855,7 +855,7 @@ class Session:
         """Search the LTspice library of the user."""
         if LTSPICE.folder is None:
             raise LookupError("LTspice was not found on this computer. Install LTspice, or set KISPICE_LTSPICE to its lib folder.")
-        return [dict(e._asdict(), file=Path(e.file).name, symbol=bool(e.symbol)) for e in LTSPICE.search(text, limit)]
+        return [dict(e._asdict(), file=Path(e.file).name, symbol=bool(e.symbol), problem=LTSPICE.problem(e)) for e in LTSPICE.search(text, limit)]
 
     def model_files(self) -> List[Dict[str, Any]]:
         """Return the model files in the KiSpice folder of the project."""

@@ -113,6 +113,11 @@ class LibraryTest(unittest.TestCase):
         self.assertIn("LTspice uses the model reg with Vref=3.3 for this part.", found.notes)
         self.assertEqual(lib.find("REG-1M").pins, ["IN", "NC", "GND", "OUT"])
         self.assertEqual([e.status for e in lib.search("locked")], ["encrypted"])
+        self.assertIn("encrypted by its owner", lib.problem(lib.search("locked")[0]))
+        self.assertEqual([lib.problem(e) for e in lib.search("reg")], ["", "", ""])
+        (self.root / "sub" / "open.lib").write_text(".subckt filt a b\nR1 a b {R*H}\n.ends\n")
+        lib._index = library.LtIndex(self.root)
+        self.assertRegex(lib.problem(lib.search("filt")[0]), r"cannot translate 1 line.*missing")
         with self.assertRaisesRegex(LookupError, "encrypted by its owner"):
             lib.find("LOCKED")
 

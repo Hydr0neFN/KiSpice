@@ -254,11 +254,12 @@ def search(args: argparse.Namespace) -> int:
     if LTSPICE.folder is None:
         raise LookupError("LTspice was not found on this computer. Set KISPICE_LTSPICE to its lib folder.")
     rows = LTSPICE.search(args.text, args.limit)
+    problems = [LTSPICE.problem(r) for r in rows]
     if args.json:
-        _show([r._asdict() for r in rows])
+        _show([dict(r._asdict(), problem=text) for r, text in zip(rows, problems)])
     elif rows:
-        _table(["Name", "Type", "State", "Model", "Description"], [[r.name, r.mtype or r.kind, "usable" if r.status == "text" else r.status,
-               ("%s %s" % (r.model, r.params)).strip()[:40] if r.params or r.model != r.name else "", r.description[:70]] for r in rows])
+        _table(["Name", "Type", "State", "Model", "Description"], [[r.name, r.mtype or r.kind, r.status if r.status != "text" else "no translation" if text else "usable",
+               ("%s %s" % (r.model, r.params)).strip()[:40] if r.params or r.model != r.name else "", r.description[:70]] for r, text in zip(rows, problems)])
     else:
         print("The LTspice library has no model with %r." % args.text)
     return 0 if rows else 1

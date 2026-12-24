@@ -503,8 +503,9 @@ Compares `bench.readings` with all single faults. `next` tells where to measure 
 
 ## Model files
 
-- `GET /api/models/search?q=TEXT`: the parts of the LTspice library of the user. `status` is `text` (usable), `encrypted` or `binary` (only LTspice can run
-  it), or `missing`. `model` and `params` tell what the symbol of the part uses: ADP7102-3.3 is the model ADP7102 with `Vref=3.3`.
+- `GET /api/models/search?q=TEXT`: the parts of the LTspice library of the user. `status` is `text`, `encrypted` or `binary` (only LTspice can run it), or
+  `missing`. `problem` tells why KiSpice cannot use the part; it is empty for a usable part. `model` and `params` tell what the symbol of the part uses:
+  ADP7102-3.3 is the model ADP7102 with `Vref=3.3`.
 - `GET /api/models/files`: files that the user added: `[{"file", "path", "models": [{"name", "kind", "mtype", "pins"}]}]`.
 - `POST /api/upload {"name": "opa.lib", "data": BASE64}`: add a model file to the project. The answer is one entry of that list.
 - `POST /api/models/symbol {"name": "LT1001"}` or `{"file": PATH, "name": ""}`: make a KiCad symbol. Answer: `{"symbol": "KiSpice:LT1001", "pins", "files",
@@ -514,7 +515,7 @@ Compares `bench.readings` with all single faults. `next` tells where to measure 
 [
   {
     "name": "LT1001", "kind": "subckt", "mtype": "", "status": "text", "file": "LTC.lib", "symbol": true,
-    "pins": ["In+", "In-", "V+", "V-", "OUT"], "description": "Precision Operational Amplifier", "model": "LT1001", "params": ""
+    "pins": ["In+", "In-", "V+", "V-", "OUT"], "description": "Precision Operational Amplifier", "model": "LT1001", "params": "", "problem": ""
   },
   "... 5 more"
 ]
