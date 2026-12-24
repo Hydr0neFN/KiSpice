@@ -1,0 +1,15 @@
+{
+  "$schema": "https://go.kicad.org/pcm/schemas/v1",
+  "name": "KiSpice",
+  "description": "A virtual test bench for your project: give power, click a net, read what it does",
+  "description_full": "KiSpice simulates the schematic of your project with the ngspice library of KiCad and shows the result on the schematic and on the PCB.\n\n- Attach supplies, signals and loads to nets. The schematic does not change.\n- Click a net, a pin or a part to read voltage, current and power, or to plot them.\n- Move sliders to tune values. Sweep, goal seek, Monte Carlo and sensitivity.\n- Use models of your LTspice installation, also for ICs.\n- Debug a real board: type what your multimeter shows, and KiSpice names the faults that fit.\n\nKiSpice opens in your browser. It runs on your computer only. It needs KiCad 9.0.1 or later with the KiCad API switched on (Preferences > Plugins).",
+  "identifier": "com.github.hydr0nefn.kispice",
+  "type": "plugin",
+  "author": { "name": "Hydr0neFN", "contact": { "web": "https://github.com/Hydr0neFN" } },
+  "license": "MIT",
+  "resources": { "homepage": "https://github.com/Hydr0neFN/KiSpice", "issues": "https://github.com/Hydr0neFN/KiSpice/issues" },
+  "tags": ["simulation", "spice", "ngspice", "ltspice", "debug", "test"],
+  "versions": [
+    { "version": "VERSION", "status": "testing", "kicad_version": "9.0.1", "runtime": "ipc" }
+  ]
+}

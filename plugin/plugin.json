@@ -1,0 +1,19 @@
+{
+  "$schema": "https://go.kicad.org/api/schemas/v1",
+  "identifier": "com.github.hydr0nefn.kispice",
+  "name": "KiSpice",
+  "description": "A virtual test bench: give power, click a net, read what it does.",
+  "runtime": { "type": "python", "min_version": "3.9" },
+  "actions": [
+    {
+      "identifier": "open",
+      "name": "Open KiSpice",
+      "description": "Simulate this project: give power, click a net, read what it does",
+      "show-button": true,
+      "scopes": ["pcb", "schematic"],
+      "entrypoint": "open_kispice.py",
+      "icons-light": ["icons/kispice-24.png", "icons/kispice-48.png"],
+      "icons-dark": ["icons/kispice-24.png", "icons/kispice-48.png"]
+    }
+  ]
+}

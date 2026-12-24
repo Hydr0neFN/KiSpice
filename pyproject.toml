@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kispice"
+description = "A virtual test bench for KiCad projects: give power, click a net, read what it does."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "kispice/web/fonts/OFL.txt"]
+authors = [{ name = "Hydr0neFN" }]
+requires-python = ">=3.9"
+dynamic = ["version"]
+keywords = ["kicad", "spice", "ngspice", "ltspice", "simulation", "electronics", "pcb"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Web Environment",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+]
+
+[project.optional-dependencies]
+link = ["kicad-python>=0.4"]
+
+[project.scripts]
+kispice = "kispice.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/Hydr0neFN/KiSpice"
+Issues = "https://github.com/Hydr0neFN/KiSpice/issues"
+
+[tool.setuptools.dynamic]
+version = { attr = "kispice.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["kispice*"]
+
+[tool.setuptools.package-data]
+kispice = ["web/**/*"]
