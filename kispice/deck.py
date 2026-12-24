@@ -343,7 +343,7 @@ class Builder:
                 raise DeckError("The DC sweep has more than 20000 points.")
             step = step if high > low else -step
             name = self._sweep_name(source)
-            deck.commands = ["dc %s %s %s %s" % (name, num(low), num(high), num(step))]
+            deck.commands = ["dc %s %s %s %s" % (name.lower(), num(low), num(high), num(step))]  # ngspice keeps the names in lower case
             deck.sweep = source
 
     def _sweep_name(self, source: str) -> str:
