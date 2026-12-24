@@ -966,22 +966,26 @@ export function keepPlace(root, work) {
  */
 export function panel(root, render) {
   let wanted = false;
-  let pressed = false;
+  let presses = 0;
+  let held = 0; // the number of the press that holds the panel, or 0
   const draw = () => {
     wanted = false;
     keepPlace(root, () => root.replaceChildren(...[render()].flat(Infinity).filter(Boolean)));
   };
   const later = () => {
-    if (pressed || isEditing(root)) wanted = true;
+    if (held || isEditing(root)) wanted = true;
     else draw();
   };
   const check = () => setTimeout(() => wanted && later());
-  const release = () => setTimeout(() => {
-    pressed = false;
-    check();
-  });
+  const release = () => {
+    const ended = held;
+    setTimeout(() => {
+      if (held === ended) held = 0; // on a busy page the next press comes before this timer
+      check();
+    });
+  };
   root.addEventListener('pointerdown', () => {
-    pressed = true;
+    held = ++presses;
     for (const name of ['pointerup', 'pointercancel', 'dragend']) addEventListener(name, release, { once: true });
   });
   root.addEventListener('focusout', check);

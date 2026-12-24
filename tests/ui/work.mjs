@@ -34,6 +34,26 @@ await bench('work', async ({ page, until, api, click, forgive }) => {
   assert(await page.$eval('#tab-tune input[aria-label="Measurement for the tolerances"]', (e) => e.value === 'avg(V(/OUT))'), 'the two boxes of the measurement differ');
   assert(/V$/.test(await page.$eval('#tab-tune input[title="Target"]', (e) => e.value)), 'the target has no unit');
 
+  // On a busy page the next press comes before the timer of the last one. The panel must still wait for the end of that press.
+  const drawings = await page.evaluate(async () => {
+    const { h, panel } = await import('/js/core.js');
+    const wait = () => new Promise((r) => setTimeout(r, 20));
+    const root = document.body.appendChild(h('div'));
+    let count = 0;
+    const view = panel(root, () => h('button', null, `${++count}`));
+    const fire = (name) => root.firstChild.dispatchEvent(new PointerEvent(name, { bubbles: true }));
+    view.draw();
+    for (const name of ['pointerdown', 'pointerup', 'pointerdown']) fire(name);
+    await wait();
+    view.later();
+    const during = count;
+    fire('pointerup');
+    await wait();
+    root.remove();
+    return [during, count];
+  });
+  assert(drawings.join() === '1,2', `the panel was drawn while a button was down: ${drawings}`);
+
   // A study that runs does not take the focus or the text.
   await fill('#tab-tune input[title="Number of steps"]', '400');
   await page.keyboard.press('Enter');
