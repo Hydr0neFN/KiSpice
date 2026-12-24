@@ -11,10 +11,10 @@ import unittest
 from pathlib import Path
 
 from kispice import kicad, safety
-from kispice.analysis import Simulator
-from kispice.deck import Deck
-from kispice.engine import EngineError, Worker
+from kispice.ngspice.deck import Deck
+from kispice.ngspice.engine import EngineError, Worker
 from kispice.project import Project
+from kispice.sim.analysis import Simulator
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 

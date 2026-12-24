@@ -11,9 +11,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .project import Project
+from ..project import Project
+from ..values import format_eng, parse_part_value, restyle
 from .sexpr import Atom, parse_spans, quote
-from .values import format_eng, parse_part_value, restyle
 
 BACKUPS = "kispice-backups"
 

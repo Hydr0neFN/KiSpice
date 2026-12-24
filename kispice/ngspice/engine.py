@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set
 
-from . import kicad, safety
+from .. import kicad, safety
 
 
 class EngineError(RuntimeError):
@@ -174,7 +174,7 @@ class Worker:
             self._queue = queue.Queue()
             self._errors = []
             proc = subprocess.Popen(
-                [python, "-I", str(Path(__file__).resolve().with_name("ngworker.py"))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                [python, "-I", str(Path(__file__).resolve().with_name("worker.py"))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 env=env, cwd=str(empty), **flags)
             self._proc = proc
             q, errors = self._queue, self._errors

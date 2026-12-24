@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .design import Component, Pin
+from ..kicad.design import Component, Pin
 
 VT = 0.025852  # thermal voltage at 27 C
 

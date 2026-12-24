@@ -9,9 +9,9 @@ from pathlib import Path
 from unittest import mock
 
 from kispice import kicad
-from kispice.analysis import Simulator, misfit, operating_point
-from kispice.engine import Cancelled, EngineError
+from kispice.ngspice.engine import Cancelled, EngineError
 from kispice.project import Project
+from kispice.sim.analysis import Simulator, misfit, operating_point
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 GOOD, WRONG, WORSE = ("", 0.0), ("+5V", 0.05), ("+5V", 0.07)
@@ -67,7 +67,7 @@ class ExactTest(unittest.TestCase):
                 self.assertEqual(run.plots[0].sample([], 20), {})
 
     def test_a_wrong_operating_point_is_an_error(self):
-        with mock.patch("kispice.analysis.misfit", return_value=WRONG):
+        with mock.patch("kispice.sim.analysis.misfit", return_value=WRONG):
             with self.assertRaisesRegex(EngineError, r"the voltage of \+5V can be wrong by 0\.05 V"):
                 operating_point(self.sim, self.project)
             result = self.sim.run(self.project, {"type": "op"})
@@ -76,7 +76,7 @@ class ExactTest(unittest.TestCase):
 
     def test_a_wrong_transient_runs_again(self):
         for gaps, pivot, warned in (([GOOD], False, ""), ([WRONG, GOOD], True, ""), ([WRONG, WORSE], False, "0.05 V"), ([WORSE, WRONG], True, "0.05 V")):
-            with self.subTest(gaps=gaps), tempfile.TemporaryDirectory() as folder, mock.patch("kispice.analysis.misfit", side_effect=list(gaps)):
+            with self.subTest(gaps=gaps), tempfile.TemporaryDirectory() as folder, mock.patch("kispice.sim.analysis.misfit", side_effect=list(gaps)):
                 result = self.sim.run(self.project, TRAN, ["V(/OUT)"], folder=Path(folder))
                 self.assertTrue(result.ok)
                 self.assertEqual("pivrel=0.002" in result.deck.lines[0], pivot)
@@ -93,7 +93,7 @@ class ExactTest(unittest.TestCase):
                 raise EngineError("the run took more than 1 s and was stopped")
             return run_on(*args, **more)
 
-        with mock.patch("kispice.analysis.misfit", return_value=WRONG), mock.patch.object(self.sim, "run_on", second_fails):
+        with mock.patch("kispice.sim.analysis.misfit", return_value=WRONG), mock.patch.object(self.sim, "run_on", second_fails):
             result = self.sim.run(self.project, TRAN)
         self.assertEqual(len(calls), 2)
         self.assertTrue(result.ok)
@@ -108,7 +108,7 @@ class ExactTest(unittest.TestCase):
             cancel.set()
             return WRONG
 
-        with mock.patch("kispice.analysis.misfit", wrong), self.assertRaises(Cancelled):
+        with mock.patch("kispice.sim.analysis.misfit", wrong), self.assertRaises(Cancelled):
             self.sim.run(self.project, TRAN, cancel=cancel)
         self.assertEqual([f.exists() for f in folders], [False])
 

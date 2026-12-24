@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from kispice import library
+from kispice.ltspice import library
 
 TEXT = """* amplifier\n.param gain=5\n.subckt amp in+ in- out params: k=2\nR1 in+ in-\n+ 10k ; load\nX1 out stage\nD1 out 0 dd\n.ends amp
 .subckt stage a\nR1 a 0 1k\n.ends\n.model dd D(Is=1e-14\n+ N=1.5)\n"""

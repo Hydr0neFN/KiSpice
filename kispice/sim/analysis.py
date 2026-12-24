@@ -10,14 +10,14 @@ from itertools import repeat
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from . import bench as benchmod
+from .. import bench as benchmod
+from ..expr import Env, ExprError, Value, Wave, evaluate, parse, signals
+from ..kicad.design import Design
+from ..ngspice.deck import Deck, describe
+from ..ngspice.engine import Cancelled, EngineError, Pool, Run, Worker
+from ..parts.model import Model
+from ..project import Project
 from .checks import blockers
-from .deck import Deck, describe
-from .design import Design
-from .engine import Cancelled, EngineError, Pool, Run, Worker
-from .expr import Env, ExprError, Value, Wave, evaluate, parse, signals
-from .model import Model
-from .project import Project
 
 # Name, options and settings of the start-up run that ngspice uses when all other methods fail (optran: step, stop time and ramp in seconds).
 _START, _LONG, _MORE = "optran 1 1 1 1e-7 1e-5 0", "optran 1 1 1 2e-6 2e-2 0", "itl1=1000 itl2=500 itl4=200 "
@@ -198,7 +198,7 @@ class Result(Env):
 
 
 def _pair(f: Callable[[Any, Any], Any], a: Value, b: Value) -> Value:
-    from .expr import _map2
+    from ..expr import _map2
 
     return _map2(f, a, b)
 

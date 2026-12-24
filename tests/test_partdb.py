@@ -1,8 +1,8 @@
-"""Tests for the per-part data sheet corrections in kispice.partdb."""
+"""Tests for the per-part data sheet corrections in kispice.parts.partdb."""
 
 import unittest
 
-from kispice import partdb
+from kispice.parts import partdb
 
 # (function name, part name, field, expected value)
 CORRECTIONS = [

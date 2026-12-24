@@ -21,9 +21,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import __version__, writeback
-from .analysis import NotMeasured, title
+from . import __version__
+from .kicad import writeback
 from .session import USER_ERRORS, Conflict, Session, _text, to_json
+from .sim.analysis import NotMeasured, title
 
 WEB = Path(__file__).resolve().parent / "web"
 LARGEST = 64 * 1024 * 1024  # bytes in a request

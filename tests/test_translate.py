@@ -7,8 +7,8 @@ from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 import ngrun
-from kispice.library import parse_text
-from kispice.translate import translate, translate_lines
+from kispice.ltspice.library import parse_text
+from kispice.ltspice.translate import translate, translate_lines
 
 STEP = "PULSE(0 1 1u 1n 1n 1)"
 

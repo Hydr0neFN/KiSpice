@@ -7,14 +7,14 @@ import math
 from threading import Event
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from . import bench as benchmod
-from .deck import DeckError, describe
-from .design import is_ground_name
-from .engine import Cancelled, EngineError
-from .expr import ExprError, Value, Wave, number, parse, signals, unit_of
-from .model import first_pin
-from .project import Project
-from .values import with_unit
+from .. import bench as benchmod
+from ..expr import ExprError, Value, Wave, number, parse, signals, unit_of
+from ..kicad.design import is_ground_name
+from ..ngspice.deck import DeckError, describe
+from ..ngspice.engine import Cancelled, EngineError
+from ..parts.model import first_pin
+from ..project import Project
+from ..values import with_unit
 
 if TYPE_CHECKING:
     from .analysis import Point, Result, Simulator
@@ -333,7 +333,7 @@ def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> 
 
 
 def _amplifier(result: "Result", ref: str, m: Any, loose: Set[str]) -> List[Dict[str, Any]]:
-    from .ics import amplifiers, supply_pins
+    from ..parts.ics import amplifiers, supply_pins
 
     comp, out = result.design.components[ref], []
     vp, vn = supply_pins(comp)
@@ -443,7 +443,7 @@ def blockers(project: Project) -> str:
 
 def _reversed_supplies(project: Project, point: Optional["Point"]) -> List[Dict[str, Any]]:
     """Find op-amps and other parts with V+ below V-. Without an operating point the bench supplies give the voltages."""
-    from .ics import supply_pins
+    from ..parts.ics import supply_pins
 
     volts = point.voltages if point is not None else benchmod.supply_voltages(project.design, project.models, project.bench)
     out = []

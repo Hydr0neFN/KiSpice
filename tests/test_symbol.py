@@ -8,9 +8,9 @@ import unittest
 from pathlib import Path
 
 from kispice import kicad
+from kispice.kicad.sexpr import children, parse, value
+from kispice.ltspice.symgen import add_part
 from kispice.project import LTSPICE
-from kispice.sexpr import children, parse, value
-from kispice.symgen import add_part
 
 MODELS = """* two models
 .subckt MYAMP inp inn vcc vee out

@@ -14,17 +14,17 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from . import bench as benchmod
+from .. import bench as benchmod
+from ..expr import Env, ExprError, Value, evaluate, number, parse, signals
+from ..kicad.board import natural_key
+from ..kicad.design import Pin, is_ground_name
+from ..ngspice.deck import DeckError
+from ..ngspice.engine import Cancelled, EngineError, Worker
+from ..parts.model import Model, Writer, open_model, terminals
+from ..project import Project
+from ..values import with_unit
 from . import studies
 from .analysis import LADDER, Point, Simulator, operating_point
-from .board import natural_key
-from .deck import DeckError
-from .design import Pin, is_ground_name
-from .engine import Cancelled, EngineError, Worker
-from .expr import Env, ExprError, Value, evaluate, number, parse, signals
-from .model import Model, Writer, open_model, terminals
-from .project import Project
-from .values import with_unit
 
 _CONTACT = ("short", "fuse", "bead", "nettie", "jumper", "switch")
 _SERIES = _CONTACT + ("R", "L", "diode", "led", "zener", "thermistor", "pot")

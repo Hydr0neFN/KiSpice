@@ -10,11 +10,11 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
+from ..kicad.sexpr import children, parse, quote, value
+from ..kicad.writeback import write_file
+from ..parts.attach import Found, LtspiceLibrary, _role, read_model
+from ..safety import read_text
 from . import library
-from .attach import Found, LtspiceLibrary, _role, read_model
-from .safety import read_text
-from .sexpr import children, parse, quote, value
-from .writeback import write_file
 
 LIBRARY = "KiSpice"
 SYMBOLS = "kispice.kicad_sym"

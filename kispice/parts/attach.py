@@ -8,14 +8,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from . import ics, library
-from .design import Component
-from .kicad import cache_dir
+from ..kicad import cache_dir
+from ..kicad.design import Component
+from ..kicad.spicefile import KicadNetlist, KicadPart
+from ..ltspice import library
+from ..ltspice.translate import translate
+from ..safety import first_fault, full_paths, safe_lines
+from ..values import parse_number
+from . import ics
 from .model import Block, Model, Param, Writer, norm, num, open_model
-from .spicefile import KicadNetlist, KicadPart
-from .safety import first_fault, full_paths, safe_lines
-from .translate import translate
-from .values import parse_number
 
 _LETTER = {"d": "D", "npn": "Q", "pnp": "Q", "lpnp": "Q", "nmos": "M", "pmos": "M", "vdmos": "M", "njf": "J", "pjf": "J", "sw": "S", "csw": "W"}
 _MODEL_PINS = {"D": ["A", "K"], "Q": ["C", "B", "E"], "M": ["D", "G", "S"], "J": ["D", "G", "S"]}

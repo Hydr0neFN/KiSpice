@@ -24,22 +24,22 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from . import bench as benchmod
-from . import kicad, writeback
-from .analysis import Point, Result, Simulator, failure, operating_point, title
-from .attach import list_models
+from . import kicad
 from .bench import BenchError
-from .checks import assumptions, empty_row, influences_of, judge, preflight, run_checks, stress
-from .deck import DeckError
-from .engine import Cancelled, EngineError
 from .expr import FUNCTIONS, ExprError, Wave, _window, evaluate, number, parse, unit_of, unwrap_degrees
-from .faults import FaultFinder, bring_up
-from .kicad import KiCadError
-from .link import LinkError
+from .kicad import KiCadError, writeback
+from .kicad.link import LinkError
+from .kicad.schematic import page_svg
+from .kicad.writeback import WriteBackError
+from .ngspice.deck import DeckError
+from .ngspice.engine import Cancelled, EngineError
+from .parts.attach import list_models
 from .project import LTSPICE, Project
-from .schematic import page_svg
-from .studies import Step, batch, monte_carlo, points, sensitivity, solve
+from .sim.analysis import Point, Result, Simulator, failure, operating_point, title
+from .sim.checks import assumptions, empty_row, influences_of, judge, preflight, run_checks, stress
+from .sim.faults import FaultFinder, bring_up
+from .sim.studies import Step, batch, monte_carlo, points, sensitivity, solve
 from .values import format_eng
-from .writeback import WriteBackError
 
 KEEP_RUNS = 30
 KEEP_UNDO = 100
@@ -902,7 +902,7 @@ class Session:
 
     def make_symbol(self, name: str, file: str = "") -> Dict[str, Any]:
         """Put a model into the project as a KiCad symbol with simulation fields."""
-        from .symgen import add_part
+        from .ltspice.symgen import add_part
 
         return add_part(self.project.folder, LTSPICE, name, file)
 

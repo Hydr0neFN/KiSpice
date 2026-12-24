@@ -22,15 +22,18 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 from kispice import bench as benchmod
-from kispice import checks, kicad, library, writeback
-from kispice.deck import Builder, DeckError
-from kispice.engine import EngineError, Pool, Worker
+from kispice import kicad
 from kispice.expr import ExprError, parse
-from kispice.model import Model, Param
+from kispice.kicad import writeback
+from kispice.kicad.schematic import Page, PlacedSymbol
+from kispice.ltspice import library
+from kispice.ngspice.deck import Builder, DeckError
+from kispice.ngspice.engine import EngineError, Pool, Worker
+from kispice.parts.model import Model, Param
 from kispice.project import Project
-from kispice.schematic import Page, PlacedSymbol
 from kispice.server import Server
 from kispice.session import Session
+from kispice.sim import checks
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 LONG_DECK = [

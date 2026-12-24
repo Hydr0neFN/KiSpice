@@ -7,9 +7,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from ..ltspice.library import include_target
+from ..safety import fault, join_lines, split_options
 from .design import Component, Design
-from .library import include_target
-from .safety import fault, join_lines, split_options
 
 # Statements that hold other lines, and their last lines.
 _BLOCKS = {".control": ".endc", ".if": ".endif", ".subckt": ".ends"}

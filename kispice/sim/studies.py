@@ -8,15 +8,15 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import bench as benchmod
+from .. import bench as benchmod
+from ..expr import ExprError, number
+from ..ngspice.deck import DeckError
+from ..ngspice.engine import EngineError, Worker
+from ..parts.model import Model
+from ..project import Project
+from ..values import nearest
 from .analysis import Result, Simulator, failure
 from .checks import influences_of, one_number
-from .deck import DeckError
-from .engine import EngineError, Worker
-from .expr import ExprError, number
-from .model import Model
-from .project import Project
-from .values import nearest
 
 Progress = Callable[[int, int], None]
 
@@ -84,7 +84,7 @@ def points(low: float, high: float, count: int, log: bool = False, series: str =
     if series:
         if not 0 < low < high:
             raise DeckError("A sweep over standard values needs 0 < start < stop.")
-        from .values import series as decade
+        from ..values import series as decade
 
         first, last = math.floor(math.log10(low)), math.floor(math.log10(high))
         out = [float("%.6g" % (v * 10.0 ** d)) for d in range(first, last + 1) for v in decade(series)]

@@ -4,10 +4,10 @@ import unittest
 from pathlib import Path
 
 from kispice import kicad
-from kispice.analysis import Simulator, operating_point
-from kispice.checks import judge, preflight, run_checks
 from kispice.expr import ExprError
 from kispice.project import Project
+from kispice.sim.analysis import Simulator, operating_point
+from kispice.sim.checks import judge, preflight, run_checks
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 

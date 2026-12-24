@@ -14,9 +14,9 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-from .design import Design, is_ground_name
 from .expr import ExprError, number, parse, variables
-from .model import Model
+from .kicad.design import Design, is_ground_name
+from .parts.model import Model
 from .safety import read_text
 from .values import net_voltage
 

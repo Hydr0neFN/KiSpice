@@ -11,15 +11,15 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from . import bench as benchmod
 from . import kicad
-from .attach import LtspiceLibrary, bind, schematic_models
-from .board import Board
-from .deck import Builder, Deck
-from .design import Component, Design, load_xml
-from .model import Model
-from .models import Context, choose
+from .kicad.board import Board
+from .kicad.design import Component, Design, load_xml
+from .kicad.schematic import Schematic, find_root
+from .kicad.spicefile import KicadNetlist, read_netlist, spice_net_name
+from .ngspice.deck import Builder, Deck
+from .parts.attach import LtspiceLibrary, bind, schematic_models
+from .parts.choose import Context, choose
+from .parts.model import Model
 from .safety import read_text
-from .schematic import Schematic, find_root
-from .spicefile import KicadNetlist, read_netlist, spice_net_name
 
 
 LTSPICE = LtspiceLibrary()

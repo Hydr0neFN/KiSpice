@@ -13,11 +13,11 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from xml.sax.saxutils import escape, quoteattr
 
 from . import __version__, bench, kicad
-from .analysis import Simulator, operating_point
-from .checks import limits_text, preflight, run_checks
-from .engine import EngineError
+from .ngspice.engine import EngineError
 from .project import LTSPICE, Project
 from .session import USER_ERRORS, Session, _text
+from .sim.analysis import Simulator, operating_point
+from .sim.checks import limits_text, preflight, run_checks
 from .values import parse_number, with_unit
 
 PASS, FAIL, ERROR, UNVERIFIED = 0, 1, 2, 3  # exit codes of the command check
@@ -70,7 +70,7 @@ def _end(number: int, frame: Any) -> None:
 
 
 def open_page(args: argparse.Namespace) -> int:
-    from .link import Link
+    from .kicad.link import Link
     from .server import Server
 
     for name in _ENDS:
@@ -252,8 +252,8 @@ def search(args: argparse.Namespace) -> int:
 
 
 def add(args: argparse.Namespace) -> int:
-    from .schematic import find_root
-    from .symgen import add_part
+    from .kicad.schematic import find_root
+    from .ltspice.symgen import add_part
 
     folder = find_root(Path(args.project)).parent
     is_file = Path(args.model).suffix.lower() in (".lib", ".sub", ".mod", ".cir", ".sp", ".spi", ".spice", ".ckt", ".bjt", ".mos", ".jft", ".dio", ".txt")
@@ -269,7 +269,7 @@ def add(args: argparse.Namespace) -> int:
 
 def doctor(args: argparse.Namespace) -> int:
     """Test everything that KiSpice needs."""
-    from .link import NO_MODULE, installed
+    from .kicad.link import NO_MODULE, installed
 
     good = True
 
@@ -300,7 +300,7 @@ def doctor(args: argparse.Namespace) -> int:
 
 
 def _trial(info: kicad.KiCad) -> float:
-    from .engine import Worker
+    from .ngspice.engine import Worker
 
     worker = Worker(info)
     try:

@@ -11,12 +11,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from kispice import bench, checks, ics, studies, values
-from kispice.deck import Builder, Deck
-from kispice.design import Component, Design, Pin
+from kispice import bench, values
 from kispice.expr import ExprError, Wave, evaluate, parse
-from kispice.model import Model, Param, smooth_positive
+from kispice.kicad.design import Component, Design, Pin
+from kispice.ngspice.deck import Builder, Deck
+from kispice.parts import ics
+from kispice.parts.model import Model, Param, smooth_positive
 from kispice.project import Project
+from kispice.sim import checks, studies
 from tests import ngrun
 
 

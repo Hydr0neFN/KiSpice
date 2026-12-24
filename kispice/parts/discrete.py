@@ -6,10 +6,10 @@ import math
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from ..kicad.design import Component
+from ..values import normalize, parse_part_value, with_unit
 from . import partdb
-from .design import Component
 from .model import VT, Model, Param, Writer, devices, first_pin, norm, num, open_model, part_names, terminals
-from .values import normalize, parse_part_value, with_unit
 
 
 def diode_parameters(points: Sequence[Tuple[float, float]]) -> Tuple[float, float, float]:

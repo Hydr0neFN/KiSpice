@@ -8,13 +8,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-from . import bench as benchmod
-from .design import Component, Design
-from .expr import ExprError, number
-from .model import Block, Model, Writer, num, smooth_positive
-from .safety import check_deck, check_file, full_paths
-from .spicefile import KicadNetlist, spice_net_name
-from .values import net_voltage, with_unit
+from .. import bench as benchmod
+from ..expr import ExprError, number
+from ..kicad.design import Component, Design
+from ..kicad.spicefile import KicadNetlist, spice_net_name
+from ..parts.model import Block, Model, Writer, num, smooth_positive
+from ..safety import check_deck, check_file, full_paths
+from ..values import net_voltage, with_unit
 
 OPTIONS = {
     "fast": "reltol=3e-3 abstol=1e-10 vntol=1e-5",

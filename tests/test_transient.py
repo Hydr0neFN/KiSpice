@@ -5,13 +5,13 @@ import unittest
 from pathlib import Path
 
 from kispice import kicad
-from kispice.analysis import TRAN_LADDER, Simulator
-from kispice.deck import OPTIONS, TRAN_OPTIONS
-from kispice.engine import Worker
 from kispice.expr import Wave
-from kispice.models import _kicad_model
+from kispice.kicad.spicefile import KicadPart
+from kispice.ngspice.deck import OPTIONS, TRAN_OPTIONS
+from kispice.ngspice.engine import Worker
+from kispice.parts.choose import _kicad_model
 from kispice.project import Project
-from kispice.spicefile import KicadPart
+from kispice.sim.analysis import TRAN_LADDER, Simulator
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 

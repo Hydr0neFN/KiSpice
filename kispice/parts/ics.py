@@ -9,10 +9,10 @@ import math
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from ..kicad.design import Component, Pin
+from ..values import normalize
 from . import partdb
-from .design import Component, Pin
 from .model import VT, Model, Param, Writer, first_pin, norm, num, open_model, part_names, smooth_min, smooth_positive
-from .values import normalize
 
 _VPLUS = ("V+", "VCC", "VCC+", "VDD", "VS+", "+VS", "VS", "V_S+", "AVDD", "AVCC", "VP", "VDDA", "+V", "+VCC", "VIN")
 _VMINUS = ("V-", "VEE", "VSS", "VS-", "-VS", "VCC-", "GND", "VN", "AGND", "AVSS", "-V", "GNDA", "-VCC", "VDD-")

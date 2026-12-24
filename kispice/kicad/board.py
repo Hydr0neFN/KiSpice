@@ -7,8 +7,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from ..safety import read_text
 from . import sexpr
-from .safety import read_text
 from .sexpr import child, children, numbers, value
 
 Point = Tuple[float, float]

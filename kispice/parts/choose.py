@@ -6,11 +6,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
+from ..kicad.design import Component
+from ..kicad.spicefile import KicadPart
+from ..values import is_unfitted, parse_number, parse_part_value
 from . import discrete, ics
-from .design import Component
 from .model import Model, Param, Writer, first_pin, norm, num, open_model, part_names, terminals
-from .spicefile import KicadPart
-from .values import is_unfitted, parse_number, parse_part_value
 
 _PLAIN_C = re.compile(r"[\d.]+(e[+-]?\d+)?[a-z]*( +(ic|m) *= *\S+)*", re.I)  # not a formula: ngspice makes other devices from it
 _NO_MODEL_LIBS = re.compile(r"^(Connector|Mechanical|Graphic|TestPoint|MountingHole|Auxiliary)", re.I)
@@ -63,7 +63,7 @@ def _stub(comp: Component, amps: float) -> Model:
 
 def _user_text(comp: Component, text: str) -> Model:
     """SPICE lines of the user. {1} or {VCC} stands for a pin, other names in braces are internal nodes."""
-    from .safety import safe_lines
+    from ..safety import safe_lines
 
     m = Model(comp.ref, "spice", "user", "SPICE lines of the bench")
     lines, dropped = safe_lines(text)
