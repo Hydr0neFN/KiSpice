@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KiSpice</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="views.css">
+<link rel="stylesheet" href="plot.css">
+<link rel="stylesheet" href="panels.css">
+<script type="module" src="js/main.js"></script>
+</head>
+<body>
+<div id="app">
+  <header id="top"></header>
+  <main id="main">
+    <div id="meter"></div>
+    <div id="banner" role="status" hidden></div>
+    <div id="views">
+      <section id="sheet" aria-label="Schematic"></section>
+      <div class="splitter x" id="split-views" hidden></div>
+      <section id="board" aria-label="PCB" hidden></section>
+      <div id="progress" hidden></div>
+    </div>
+    <section id="plot" aria-label="Plot" hidden></section>
+  </main>
+  <aside id="side">
+    <div class="splitter x" id="split-side"></div>
+    <div id="tabs" role="tablist"></div>
+    <div class="panel" id="tab-power" role="tabpanel"></div>
+    <div class="panel" id="tab-tune" role="tabpanel" hidden></div>
+    <div class="panel" id="tab-parts" role="tabpanel" hidden></div>
+    <div class="panel" id="tab-debug" role="tabpanel" hidden></div>
+    <div class="panel" id="tab-checks" role="tabpanel" hidden></div>
+  </aside>
+</div>
+<noscript>KiSpice needs JavaScript.</noscript>
+</body>
+</html>

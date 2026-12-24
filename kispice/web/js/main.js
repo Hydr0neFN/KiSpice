@@ -1,0 +1,366 @@
+// The frame of the page: top bar, meter, banner, tabs, splitters and keys.
+
+import * as core from './core.js';
+import { act, app, currentRun, dialog, editBench, emit, fmt, fmtVolts, h, icon, netLabel, netMenu, numberBox, on, openTab, partOf, picker, pinsOfNet, reading, report, setLive, setMode, setTheme, setView, startRun, stopJob, toast } from './core.js';
+
+const $ = (id) => document.getElementById(id);
+const stored = (key, fallback) => localStorage.getItem(`kispice.${key}`) ?? fallback;
+const store = (key, value) => localStorage.setItem(`kispice.${key}`, value);
+
+// ---- top bar ------------------------------------------------------------------------------------------------------------------------
+
+const ANALYSES = [['op', 'Operating point'], ['tran', 'Transient'], ['ac', 'AC sweep'], ['dc', 'DC sweep']];
+const lastUsed = {}; // the settings of each analysis, so that a change of the type does not lose them
+
+const setAnalysis = (changes) => editBench((bench) => {
+  lastUsed[bench.analysis.type] = bench.analysis;
+  const type = changes.type || bench.analysis.type;
+  bench.analysis = { type, ...app.info.analyses[type], ...(type === bench.analysis.type ? bench.analysis : lastUsed[type]), ...changes };
+  if (type === 'ac' && !bench.analysis.source) bench.analysis.source = (bench.sources.find((s) => s.type === 'generator') || bench.sources[0])?.id || '';
+  if (type === 'dc' && !bench.analysis.source) {
+    const first = bench.sources[0];
+    if (first) Object.assign(bench.analysis, { source: first.id, stop: first.volts || 5 });
+  }
+}).catch(report);
+
+/** What an AC or a DC sweep can drive. */
+function sweepOptions(type) {
+  const { sources, loads } = app.state.bench;
+  const list = sources.map((s) => ({ value: s.id, label: s.id, hint: `${s.type} at ${netLabel(s.plus)}` }));
+  if (type === 'ac') return list;
+  return [...list, ...loads.filter((l) => l.type === 'cc').map((l) => ({ value: l.id, label: l.id, hint: `load at ${netLabel(l.plus)}` })), { value: 'temp', label: 'Temperature', hint: '°C' },
+    ...app.state.parts.filter((p) => p.kind === 'R' && !p.open).map((p) => ({ value: p.ref, label: p.ref, hint: p.value }))];
+}
+
+function analysisFields() {
+  const a = app.state.bench.analysis;
+  const number = (key, unit, title, min) => numberBox({ value: a[key], unit, title, min, onChange: (v) => setAnalysis({ [key]: v }) });
+  const source = (title) => picker({ value: a.source, options: () => sweepOptions(a.type), title, placeholder: 'choose', onChange: (v) => setAnalysis({ source: v }) });
+  if (a.type === 'tran') return [h('label', null, 'for', number('stop', 's', 'Length of the run', 1e-15))];
+  if (a.type === 'ac') return [h('label', null, 'of', source('The supply or generator that gives the AC signal')), h('label', null, 'from', number('start', 'Hz', 'Lowest frequency', 1e-6)), h('label', null, 'to', number('stop', 'Hz', 'Highest frequency', 1e-6))];
+  if (a.type === 'dc') {
+    const unit = a.source === 'temp' ? 'degC' : partOf(a.source) ? 'ohm' : app.state.bench.loads.some((l) => l.id === a.source) ? 'A' : 'V';
+    return [h('label', null, 'of', source('What the sweep changes')), h('label', null, 'from', number('start', unit, 'Start value')), h('label', null, 'to', number('stop', unit, 'Stop value')), h('label', null, 'step', number('step', unit, 'Step', 0))];
+  }
+  return [];
+}
+
+async function moreSettings() {
+  const { analysis: a, options } = app.state.bench;
+  const rows = [];
+  const row = (label, control) => rows.push(h('label', null, label), control);
+  if (a.type === 'tran') {
+    row('Save from', numberBox({ value: a.start, unit: 's', title: 'Save from', min: 0, onChange: (v) => setAnalysis({ start: v }) }));
+    row('Longest step', numberBox({ value: a.max_step, unit: 's', title: 'Longest step', empty: 'automatic', min: 1e-18, onChange: (v) => setAnalysis({ max_step: v }) }));
+    row('Start', h('label', { class: 'tick' }, h('input', { type: 'checkbox', checked: a.uic, onchange: (e) => setAnalysis({ uic: e.target.checked }) }), 'from 0 V, without the operating point'));
+  }
+  if (a.type === 'ac') row('Points per decade', numberBox({ value: a.points, title: 'Points per decade', min: 1, max: 1000, onChange: (v) => setAnalysis({ points: v }) }));
+  const setOption = (changes) => editBench((b) => Object.assign(b.options, changes) && undefined).catch(report);
+  row('Accuracy', h('select', { onchange: (e) => setOption({ preset: e.target.value }) }, app.info.presets.map((p) => h('option', { value: p, selected: p === options.preset }, { fast: 'Fast', normal: 'Normal', precise: 'Precise' }[p] || p))));
+  row('Parts marked DNP', h('label', { class: 'tick' }, h('input', { type: 'checkbox', checked: options.fit_dnp, onchange: (e) => setOption({ fit_dnp: e.target.checked }) }), 'simulate them too'));
+  await dialog({ title: 'Settings of the run', body: h('div', { class: 'fields' }, rows), buttons: [{ label: 'Done', value: true, kind: 'primary' }] });
+}
+
+function drawTop() {
+  const s = app.state;
+  const type = s.bench.analysis.type;
+  const running = [...app.jobs.values()].find((j) => j.kind !== 'op');
+  document.title = `${s.name} - KiSpice`;
+  const view = (id, label, title) => h('button', { 'aria-pressed': String(app.view === id), disabled: id !== 'schematic' && !s.board, title: s.board ? title : 'This project has no PCB file.', onclick: () => setView(id) }, label);
+  $('top').replaceChildren(...[
+    h('span', { class: 'brand' }, 'KiSpice'),
+    h('span', { class: 'project', title: s.file }, s.name),
+    s.pages.length > 1 && h('select', { title: 'Sheet', 'aria-label': 'Sheet', onchange: (e) => core.setSheet(Number(e.target.value)) },
+      s.pages.map((p) => h('option', { value: p.index, selected: p.index === app.sheet }, p.path === '/' || p.index === 0 ? `${p.name === '/' ? 'Root sheet' : p.name}` : p.name))),
+    h('div', { class: 'seg', role: 'group', 'aria-label': 'View' }, view('schematic', 'Schematic', 'Show the schematic'), view('pcb', 'PCB', 'Show the PCB'), view('both', 'Both', 'Schematic and PCB side by side')),
+    h('div', { id: 'analysis' },
+      h('select', { title: 'Analysis', 'aria-label': 'Analysis', onchange: (e) => setAnalysis({ type: e.target.value }) }, ANALYSES.map(([id, label]) => h('option', { value: id, selected: id === type }, label))),
+      ...analysisFields(),
+      h('button', { class: 'btn quiet icon-only', title: 'More settings of the run', onclick: moreSettings }, icon('more'))),
+    running
+      ? h('button', { class: 'btn primary', id: 'run', title: running.title, onclick: () => stopJob(running.id) }, icon('stop'), 'Stop')
+      : h('button', { class: 'btn primary', id: 'run', title: 'Run the analysis (Space)', onclick: run }, icon('run'), 'Run'),
+    h('button', { class: 'btn', 'aria-pressed': String(app.live), disabled: type === 'op', title: type === 'op' ? 'The operating point is always live.' : 'Run again after each change, also while a slider moves', onclick: () => setLive(!app.live) }, icon('live'), 'Live'),
+    h('span', { class: 'space' }),
+    h('button', { class: 'btn quiet icon-only', title: 'Undo (Ctrl+Z)', disabled: !s.undo, onclick: () => step('undo') }, icon('undo')),
+    h('button', { class: 'btn quiet icon-only', title: 'Redo (Ctrl+Shift+Z)', disabled: !s.redo, onclick: () => step('redo') }, icon('redo')),
+    app.link.status !== 'off' && h('span', { id: 'link', class: app.link.status, title: app.link.text || { on: 'The PCB editor and this page select together.', other: 'KiCad shows another board.', missing: 'KiSpice cannot reach the PCB editor.' }[app.link.status] }, h('span', null, 'KiCad')),
+    h('button', { class: 'btn quiet icon-only', title: 'Light or dark', onclick: () => { setTheme(app.theme === 'dark' ? 'light' : 'dark'); store('theme', app.theme); } }, icon('theme')),
+    h('button', { class: 'btn quiet icon-only', title: 'Help (?)', onclick: help }, icon('help')),
+  ].filter(Boolean));
+}
+
+const step = (name) => core.api('POST', `/api/${name}`, {}).catch(report);
+
+/** Draw the top bar again, but not while the user types in it. */
+function drawTopLater() {
+  const active = document.activeElement;
+  if ($('top').contains(active) && active.matches('input')) active.addEventListener('blur', () => setTimeout(drawTop), { once: true });
+  else drawTop();
+}
+
+/** Run the analysis. A failure shows the parts and the messages of the simulator. */
+export async function run() {
+  if ([...app.jobs.values()].some((j) => j.kind === 'run')) return;
+  try {
+    const job = await startRun();
+    if (job.result?.error) toast('warning', `The run stopped early. ${job.result.error}`);
+  } catch (error) {
+    if (!error.stopped) toast('error', error.message, error.log?.length ? { label: 'Details', action: () => showLog(error) } : null);
+  }
+}
+
+function showLog({ message, parts = [], log = [] }) {
+  dialog({
+    title: 'The simulator did not finish', wide: true,
+    body: h('div', null, h('p', null, message), parts.length > 0 && h('p', { style: { 'margin-top': '8px' } }, 'Parts that the simulator names: ', parts.map((ref) => [refButton(ref), ' '])), h('pre', { class: 'log' }, log.join('\n'))),
+  });
+}
+
+const refButton = (ref) => h('button', { class: 'ref', type: 'button', onclick: (e) => { e.target.closest('dialog')?.close(''); core.select({ kind: 'part', ref }, 'link'); openTab('parts', { ref }); } }, ref);
+
+function drawProgress() {
+  const job = [...app.jobs.values()].find((j) => j.kind !== 'op');
+  $('progress').hidden = !job;
+  if (job) $('progress').style.setProperty('--done', job.total ? Math.min(1, job.done / job.total) : 0.05);
+}
+
+// ---- meter ---------------------------------------------------------------------------------------------------------------------------------
+
+const MODES = [['V', 'V', 'Voltage of a net (V)'], ['dV', 'ΔV', 'Voltage between two nets (D)'], ['I', 'I', 'Current into a pin or through a part (I)'], ['P', 'P', 'Power of a part (P)']];
+const HINTS = { V: 'Point at a net.', dV: 'Click the net for the black lead.', I: 'Point at a pin or at a part.', P: 'Point at a part.' };
+
+function subject(item) {
+  if (item.kind === 'net') {
+    const pins = pinsOfNet(item.net);
+    return `${netLabel(item.net)}: ${pins.slice(0, 6).map((p) => `${p.ref}.${p.num}`).join(', ')}${pins.length > 6 ? ` and ${pins.length - 6} more` : ''}`;
+  }
+  const part = partOf(item.ref);
+  if (!part) return item.ref || '';
+  if (item.kind === 'pin') {
+    const pin = part.pins.find((p) => p.num === String(item.num));
+    return `${item.ref} pin ${item.num}${pin?.name && pin.name !== '~' ? ` (${pin.name})` : ''}, ${pin?.net ? netLabel(pin.net) : 'not connected'}`;
+  }
+  return `${part.ref}, ${part.title}`;
+}
+
+function buildMeter() {
+  const lead = h('button', { class: 'btn small', id: 'lead', hidden: true, title: 'Place the black lead again', onclick: core.liftMinus });
+  const attach = h('button', { class: 'btn', title: 'Supply, generator, load, check and more for the selected net', onclick: (e) => { const box = e.currentTarget.getBoundingClientRect(); netMenu(selectedNet(), box.left, box.bottom + 4); } }, icon('plus'), 'Attach');
+  $('meter').append(
+    h('div', { class: 'seg', role: 'group', 'aria-label': 'What a click measures' }, MODES.map(([id, label, title]) => h('button', { data: { mode: id }, title, onclick: () => setMode(id) }, label))),
+    h('output', { id: 'reading' }), h('div', { id: 'subject' }), lead, attach,
+    h('button', { class: 'btn', id: 'plot-toggle', title: 'Show or hide the plot', onclick: () => showPlot($('plot').hidden) }, 'Plot'));
+  const draw = () => {
+    for (const b of $('meter').querySelectorAll('[data-mode]')) b.setAttribute('aria-pressed', String(b.dataset.mode === app.mode));
+    lead.hidden = app.mode !== 'dV' || !app.minus;
+    if (app.minus) lead.replaceChildren(icon('close'), `Black lead: ${netLabel(app.minus)}`);
+    attach.disabled = !selectedNet();
+    const item = app.hover || app.sel;
+    const found = app.mode === 'dV' && !app.minus ? null : reading(item);
+    const box = $('reading');
+    box.classList.toggle('empty-reading', !found);
+    box.classList.toggle('floating', Boolean(found) && found.value === null);
+    box.textContent = !found ? HINTS[app.mode] : found.unit === 'V' ? fmtVolts(found.value, 5, true) : fmt(found.value, found.unit, 5, true);
+    $('subject').replaceChildren(...(item ? [found ? h('code', null, found.expr) : '', h('span', { class: 'hint' }, subject(item))] : []));
+  };
+  for (const name of ['mode', 'hover', 'select', 'op', 'state', 'theme']) on(name, draw);
+  draw();
+}
+
+function selectedNet() {
+  const s = app.sel;
+  return s ? s.net || (s.num ? core.netOfPin(s.ref, s.num) : '') : '';
+}
+
+// ---- banner -----------------------------------------------------------------------------------------------------------------------------------
+
+const dismissed = new Set();
+
+function bannerContent() {
+  const { op, state } = app;
+  if (!app.online) return { kind: 'error', text: 'The connection to KiSpice is lost. The page tries again.' };
+  if (op && !op.ok && op.error) return { kind: 'error', text: `No operating point. ${op.error}`, parts: op.parts, button: op.log?.length ? ['Details', () => showLog({ message: op.error, parts: op.parts, log: op.log })] : null };
+  if (state.suggested) {
+    const names = state.unpowered.filter((u) => u.volts).map((u) => netLabel(u.net));
+    return { text: `${names.length ? `${names.slice(0, 4).join(', ')}${names.length > 4 ? ' and more' : ''}` : 'Some supply nets'} ${names.length === 1 ? 'has' : 'have'} no supply yet.`, button: [`Add ${state.suggested === 1 ? 'the supply' : `${state.suggested} supplies`}`, (b) => act(b, () => core.api('POST', '/api/supplies', {}))] };
+  }
+  if (!state.bench.sources.some((s) => s.on)) return { text: 'Nothing powers this circuit. Select a net, then use Attach.' };
+  const bad = op?.preflight?.find((p) => p.level === 'error');
+  if (bad) return { kind: 'error', text: bad.text, button: ['Show', () => openTab('checks')] };
+  return null;
+}
+
+function drawBanner() {
+  const b = bannerContent();
+  const box = $('banner');
+  box.hidden = !b || dismissed.has(b.text);
+  if (box.hidden) return;
+  box.className = b.kind || '';
+  box.replaceChildren(icon('warn'), h('p', null, b.text, (b.parts || []).slice(0, 5).map((ref) => [' ', refButton(ref)])), b.button ? h('button', { class: 'btn small', onclick: (e) => b.button[1](e.currentTarget) }, b.button[0]) : '',
+    h('button', { class: 'btn quiet small icon-only', title: 'Hide', onclick: () => { dismissed.add(b.text); drawBanner(); } }, icon('close')));
+}
+
+// ---- tabs -------------------------------------------------------------------------------------------------------------------------------------------
+
+const TABS = [['power', 'Power'], ['tune', 'Tune'], ['parts', 'Parts'], ['debug', 'Debug'], ['checks', 'Checks']];
+
+function drawTabs() {
+  const { op, state } = app;
+  const failed = app.checks.filter((c) => c.status === 'fail' || c.status === 'error').length + (op?.preflight || []).filter((p) => p.level === 'error').length;
+  const warnings = (op?.preflight || []).filter((p) => p.level === 'warning').length + (op?.stress || []).length;
+  const issues = state.parts.filter((p) => p.issue).length;
+  const count = { checks: failed + warnings, parts: issues };
+  const had = $('tabs').contains(document.activeElement);
+  $('tabs').replaceChildren(...TABS.map(([id, label]) => h('button', { role: 'tab', id: `for-${id}`, 'aria-controls': `tab-${id}`, 'aria-selected': String(id === app.tab), tabindex: id === app.tab ? 0 : -1, onclick: () => openTab(id) },
+    label, count[id] > 0 && h('span', { class: ['count', id === 'checks' && failed > 0 && 'bad'] }, count[id]))));
+  for (const [id] of TABS) $(`tab-${id}`).hidden = id !== app.tab;
+  if (had) $(`for-${app.tab}`).focus();
+}
+
+function tabKeys(e) {
+  const at = TABS.findIndex(([id]) => id === app.tab);
+  const next = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: TABS.length - 1 }[e.key];
+  if (next === undefined) return;
+  e.preventDefault();
+  openTab(TABS.at(next % TABS.length)[0]);
+}
+
+// ---- views, plot and splitters -----------------------------------------------------------------------------------------------------------------------------
+
+function drawViews() {
+  const both = app.view === 'both';
+  $('sheet').hidden = app.view === 'pcb';
+  $('board').hidden = app.view === 'schematic';
+  $('split-views').hidden = !both;
+  $('views').classList.toggle('both', both);
+}
+
+function showPlot(open) {
+  $('plot').hidden = !open;
+  $('plot-toggle').setAttribute('aria-pressed', String(open));
+}
+
+/** Drag a splitter. set(pointer event) changes the size, key keeps it for the next time. */
+function splitter(el, set) {
+  el.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    el.setPointerCapture(e.pointerId);
+    el.classList.add('moving');
+    const end = () => {
+      el.classList.remove('moving');
+      el.removeEventListener('pointermove', set);
+    };
+    el.addEventListener('pointermove', set);
+    el.addEventListener('pointerup', end, { once: true });
+    el.addEventListener('pointercancel', end, { once: true });
+  });
+}
+
+function size(name, value, low, high) {
+  const px = `${Math.round(Math.max(low, Math.min(high, value)))}px`;
+  document.documentElement.style.setProperty(name, px);
+  store(name, px);
+}
+
+function buildSplitters() {
+  for (const name of ['--side', '--plot']) if (stored(name)) document.documentElement.style.setProperty(name, stored(name));
+  $('plot').prepend(h('div', { class: 'splitter y', id: 'split-plot' }));
+  splitter($('split-side'), (e) => size('--side', innerWidth - e.clientX, 300, 620));
+  splitter($('split-plot'), (e) => size('--plot', $('main').getBoundingClientRect().bottom - e.clientY, 140, innerHeight * 0.65));
+  splitter($('split-views'), (e) => {
+    const box = $('views').getBoundingClientRect();
+    const part = Math.max(0.2, Math.min(0.8, (e.clientX - box.left) / box.width));
+    $('views').style.setProperty('--split', `${(part / (1 - part)).toFixed(3)}fr`);
+  });
+}
+
+// ---- keys and help ------------------------------------------------------------------------------------------------------------------------------------------------
+
+const HELP = [
+  ['Point', 'The meter shows the net, the pin or the part under the pointer.'], ['Click', 'Select it, and move the free probe there.'], ['Shift + click', 'Add one more probe.'], ['Alt + click', 'Measure the power of a part.'],
+  ['Right click', 'Attach a supply, a generator or a load to a net.'], ['Double click', 'Show the part in the tab Parts.'], ['Wheel, drag', 'Zoom and move.'], ['V  D  I  P', 'Voltage, difference, current, power.'],
+  ['F', 'Show all.'], ['Space', 'Run the analysis.'], ['Esc', 'Clear the selection.'], ['Ctrl + Z', 'Undo. Ctrl + Shift + Z is redo.'], ['1 to 5', 'The tabs on the right.'],
+];
+
+const help = () => dialog({
+  title: 'How to use the bench',
+  body: h('div', null, h('div', { class: 'help' }, HELP.map(([key, text]) => [h('kbd', null, key), h('span', null, text)])),
+    h('p', { class: 'hint', style: { 'margin-top': '14px' } }, `KiSpice ${app.info.version}. KiCad ${app.state.kicad}. Numbers: 4.7k, 100n, 1M is mega, 1m is milli.`)),
+});
+
+function keys(e) {
+  if (document.querySelector('dialog[open], .menu') || e.target.closest?.('input:not([type=range]):not([type=checkbox]), textarea, select')) return;
+  const key = e.key.toLowerCase();
+  const command = e.ctrlKey || e.metaKey;
+  if (command && key === 'z') step(e.shiftKey ? 'redo' : 'undo');
+  else if (command && key === 'y') step('redo');
+  else if (command && key === 'enter') run();
+  else if (command || e.altKey) return;
+  else if (key === ' ' && !e.target.closest?.('button, [role=tab]')) run();
+  else if (key === 'v') setMode('V');
+  else if (key === 'd') setMode('dV');
+  else if (key === 'i') setMode('I');
+  else if (key === 'p') setMode('P');
+  else if (key === 'f') emit('fit');
+  else if (key === '?') help();
+  else if (key === 'escape') {
+    if (app.minus) core.liftMinus();
+    core.select(null);
+  } else if (key >= '1' && key <= '5') openTab(TABS[key - 1][0]);
+  else return;
+  e.preventDefault();
+}
+
+// ---- start --------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+async function load(name, root) {
+  try {
+    const module = await import(`./${name}.js`);
+    await module.init(root);
+  } catch (error) {
+    console.error(error);
+    root.append(h('p', { class: 'empty' }, `This part of the page did not start: ${error.message}`));
+  }
+}
+
+async function boot() {
+  const system = matchMedia('(prefers-color-scheme: dark)');
+  setTheme(stored('theme', system.matches ? 'dark' : 'light'));
+  system.addEventListener('change', () => stored('theme') || setTheme(system.matches ? 'dark' : 'light'));
+  const wait = h('p', { class: 'empty' }, 'KiSpice reads the project.');
+  $('sheet').append(wait);
+  try {
+    await core.start();
+  } catch (error) {
+    wait.replaceWith(h('div', { class: 'empty' }, h('p', null, error.message), h('button', { class: 'btn', onclick: () => location.reload() }, 'Try again')));
+    return;
+  }
+  wait.remove();
+  drawTop();
+  buildMeter();
+  buildSplitters();
+  drawTabs();
+  drawViews();
+  drawBanner();
+  showPlot(app.runs.length > 0);
+  $('tabs').addEventListener('keydown', tabKeys);
+  addEventListener('keydown', keys);
+  for (const name of ['state', 'sheet', 'view', 'live', 'link']) on(name, drawTopLater);
+  for (const name of ['state', 'op', 'online']) on(name, drawBanner);
+  for (const name of ['state', 'op', 'checks', 'tab']) on(name, drawTabs);
+  on('view', drawViews);
+  on('job', (job) => {
+    drawProgress();
+    const button = $('run');
+    if (job.kind !== 'op' && (job.status !== 'running' || button.textContent !== 'Stop')) drawTopLater();
+  });
+  on('runs', () => {
+    if (currentRun() && $('plot').hidden && currentRun().created * 1000 > Date.now() - 4000) showPlot(true);
+  });
+  on('closed', () => document.body.append(h('div', { id: 'ended' }, h('h2', null, 'KiSpice has ended'), h('p', { class: 'hint' }, 'Open it again from KiCad or from the terminal. You can close this page.'))));
+  await Promise.all([load('sheet', $('sheet')), load('board', $('board')), load('plot', $('plot')), load('power', $('tab-power')), load('tune', $('tab-tune')), load('parts', $('tab-parts')), load('debug', $('tab-debug')), load('checks', $('tab-checks'))]);
+  document.body.dataset.ready = 'true';
+}
+
+boot();

@@ -21,7 +21,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__, writeback
-from .analysis import title
+from .analysis import NotMeasured, title
 from .session import USER_ERRORS, Conflict, Session, _text, to_json
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -417,7 +417,7 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout)):
                 self.close_connection = True
                 return
-            self._fail(422, _text(exc), parts=list(getattr(exc, "parts", [])))
+            self._fail(422, _text(exc), parts=list(getattr(exc, "parts", [])), **({"rerun": True} if isinstance(exc, NotMeasured) else {}))
         except Exception as exc:
             traceback.print_exc()
             self._fail(500, "KiSpice has a fault (%s: %s). The terminal shows the details." % (type(exc).__name__, exc))

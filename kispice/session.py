@@ -254,7 +254,7 @@ class Session:
                 raise Conflict("The bench changed in another window.")
             before = copy.deepcopy(p.bench)
             self._apply(raw)
-            if before != p.bench:
+            if any(before[k] != p.bench[k] for k in before if k != "probes"):  # a new trace is not a step for undo
                 now = time.monotonic()
                 if not (key is not None and self._undo and self._undo[-1][0] == key and now - self._undo[-1][1] < 2.0):
                     self._undo.append((key, now, before))
@@ -597,17 +597,19 @@ class Session:
         run = self._run(run_id)
         parse(text)
         rows: List[Tuple[str, Optional[Wave], str]] = []
+        first: Optional[ExprError] = None
         for i, step in enumerate(run.steps):
             try:
                 rows.append((run.label(i), self._wave(run, i, text), step.error))
             except ExprError as exc:
+                first = first or exc
                 rows.append((run.label(i), None, str(exc)))
         if run.path and run.analysis["type"] == "op":
             good = [(s.changes[run.path], w.y[0]) for s, (_, w, _) in zip(run.steps, rows) if w is not None]
             bad = next((e for _, w, e in rows if w is None), "")
             rows = [("", Wave([g[0] for g in good], [g[1] for g in good], run.path) if good else None, bad)]
         if rows and all(w is None for _, w, _ in rows):
-            raise ExprError(rows[0][2])
+            raise first or ExprError(rows[0][2])
         return run, rows
 
     def trace(self, run_id: int, text: str, low: Optional[float] = None, high: Optional[float] = None, count: int = 1200) -> Dict[str, Any]:
@@ -720,7 +722,7 @@ class Session:
         return {
             "ref": ref, "value": c.value, "part": c.part, "lib": c.lib, "description": c.description, "footprint": c.footprint, "sheet": c.sheet, "kind": m.kind, "origin": m.origin,
             "title": m.title, "notes": m.notes, "issue": m.issue, "states": m.states, "state": m.state, "open": m.is_open, "limits": m.limits, "mapping": m.mapping,
-            "two_pin": m.two_pin, "entry": entry, "pins": [{"num": n, "name": q.name, "type": q.type, "net": q.net} for n, q in c.pins.items()],
+            "two_pin": m.two_pin, "first": str(m.pins[0]) if m.pins else next(iter(c.pins), ""), "entry": entry, "pins": [{"num": n, "name": q.name, "type": q.type, "net": q.net} for n, q in c.pins.items()],
             "params": [{"name": k, "path": "%s.%s" % (ref, k), "value": v.value, "unit": v.unit, "low": v.low, "high": v.high, "log": v.log, "label": v.label, "set": k in given}
                        for k, v in m.params.items()],
         }

@@ -25,6 +25,10 @@ LADDER = (
 OP_TIMEOUT = 20.0
 
 
+class NotMeasured(ExprError):
+    """The run did not save this current. A new run saves it when it is a probe of the bench."""
+
+
 class Result(Env):
     """The result of one run. It knows the KiCad names."""
 
@@ -104,7 +108,7 @@ class Result(Env):
             raise ExprError("no part or pin %r" % name)
         found = self.deck.currents.get(pin)
         if found is None:
-            raise ExprError("the current of %s was not measured in this run" % name)
+            raise NotMeasured("the current of %s was not measured in this run" % name)
         value = self._vector(found[0])
         return value if found[1] > 0 else _negate(value)
 
@@ -118,7 +122,9 @@ class Result(Env):
             raise ExprError("no part %r" % name)
         pins = [p.id for p in comp.pins.values() if p.id in self.deck.currents]
         if not pins:
-            raise ExprError("%s has no model, so it has no power" % name if self.models[name].write is None else "the currents of %s were not measured in this run" % name)
+            if self.models[name].write is None:
+                raise ExprError("%s has no model, so it has no power" % name)
+            raise NotMeasured("the currents of %s were not measured in this run" % name)
         total: Value = 0.0
         for pin in pins:
             total = _add(total, _multiply(self._voltage(pin), self._current(pin)))
