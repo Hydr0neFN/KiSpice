@@ -135,6 +135,7 @@ CASES = [
     ("table without a bracket", ["V1 a 0 0.5", "E1 out 0 TABLE {V(a)} (0 0 (1 10)", "E2 o2 0 TABLE = {V(a)} ((0 1) (1 2))", "B3 o3 0 V=table(V(a),0,{1+1} 1,4)", "R1 out 0 1k", "R2 o2 0 1k", "R3 o3 0 1k"],
      None, {"out": 5, "o2": 1.5, "o3": 3}, 1e-3),
     ("function with the name of a current", [".func Ig(x,y) {x*y+1}", ".func ib(z) {2*z}", ".param k=3", "V1 a 0 2", "B1 out 0 V=Ig(V(a),k-1)+ib(V(a))", "R1 out 0 1k"], None, {"out": 9}, 1e-3),
+    ("a part with a sign in its name", ["V1 a 0 3", "V_sense+ a b 0", "R2 b 0 1k", "G1 0 out VALUE={I(V_sense+)-I(V_sense+)/3}", "R1 out 0 1k"], None, {"out": 2}, 1e-3),
     ("braces for brackets", ["V1 a 0 2", "B1 out 0 V=limit{V(a),0,1}+M(-V(a))", "R1 out 0 1k"], None, {"out": 3}, 1e-3),
     ("HSPICE sources", ["V1 a 0 3", "E1 out 0 vol='V(a)*2'", "G1 0 o2 cur='V(a)*1m'", "R1 out 0 1k", "R2 o2 0 1k"], None, {"out": 6, "o2": 3}, 1e-3),
     ("initial condition without =", ["V1 in 0 5", "R1 in out 1k", "C1 out 0 1n", ".param half=1.5", ".IC V(out) {half}"], None, {"out": 1.5}, 1e-4),

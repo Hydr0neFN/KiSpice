@@ -195,7 +195,9 @@ class Parser:
         end = "}" if rest.startswith("{") else ")"  # IsSpice also writes limit{a,b,c}
         if end == ")" and not rest.lstrip().startswith("("):
             return ("id", name)
-        if name == "v" or re.fullmatch(r"i[a-z]{0,2}", name) and name not in ("if", "int", "inv", "idt") and re.match(r"\s*\(\s*[^\s(),*/+]+\s*\)", rest):
+        # The name of a part can hold + and /. For ib(a+b) and others, only a + at the end is sure to belong to a name.
+        part = r"\s*\(\s*%s\s*\)" % (r"[^\s(),]+" if name == "i" else r"[^\s(),*/+]+\+*")
+        if name == "v" or re.fullmatch(r"i[a-z]{0,2}", name) and name not in ("if", "int", "inv", "idt") and re.match(part, rest):
             self.pos += len(rest) - len(rest.lstrip()) + 1
             return self.probe(name)
         self.pos += len(rest) - len(rest.lstrip()) + 1
