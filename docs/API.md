@@ -8,6 +8,7 @@ example project `examples/sensor-board`. A text such as `"... 78 more"` marks a 
 - `GET /?token=TOKEN` sets the cookie `kispice_PORT` and goes to `/`. A script can send the header `X-KiSpice-Token` instead.
 - The server refuses other `Host` and `Origin` headers. `POST` and `PUT` need `Content-Type: application/json`.
 - An error is `{"error": "text for the user", "parts": ["U1"]}` with status 400, 401, 403, 404, 409, 413, 415, 422 or 500. `parts` holds the parts that ngspice names.
+  `"rerun": true` (422) tells that the run did not save this current: put the expression into `bench.probes` and run again.
 - Static files come from `kispice/web/`. The content policy permits scripts from the server only: no inline script, no `eval`, no other host.
 
 ## Words
@@ -40,6 +41,7 @@ suggested/unpowered [] 0
 - `tunables`: the values of the sliders for the temperature, the variables, the sources and the loads. `raw` is the text of the user, `value` the number.
 - `parts[].origin`: `ideal` (R, L, C), `generic` (typical numbers of KiSpice), `vendor`/`schematic` (model of the schematic), `file`, `ltspice`, `spice`, `open`, `stub`.
 - `parts[].issue`: a problem that the user must solve. `states`/`state`: for switches and jumpers. `params`: the values to tune, `set` is true when the bench holds an own value.
+  `first`: the pin where the current of `I(REF)` goes in.
 - `parts[].mapping`: only for model files: `{"pins": names of the model pins, "rows": [[KiCad pin numbers], ...] one row for each instance, "guess": true}`.
 
 ### GET /api/op
@@ -68,7 +70,7 @@ The PCB in mm (404 when the project has no board). `nets` is a list of names; th
 ### GET /api/runs
 Finished runs, newest last. A sweep and a Monte Carlo study have many `steps`.
 ```json
-[{"id": 5, "kind": "run", "title": "Transient, 50ms", "analysis": {"type": "tran", "stop": "50m", "step": null, "start": 0.0, "max_step": null, "uic": false}, "circuit": 2, "path": "", "log": false, "live": false, "pinned": false, "created": 1798076424.518206, "stats": [], "attempt": "", "warnings": [], "seconds": 0.232, "steps": [{"label": "", "changes": {}, "ok": true, "error": "", "values": []}]}]
+[{"id": 5, "kind": "run", "title": "Transient, 50 ms", "analysis": {"type": "tran", "stop": "50m", "step": null, "start": 0.0, "max_step": null, "uic": false}, "circuit": 2, "path": "", "log": false, "live": false, "pinned": false, "created": 1798076424.518206, "stats": [], "attempt": "", "warnings": [], "seconds": 0.232, "steps": [{"label": "", "changes": {}, "ok": true, "error": "", "values": []}]}]
 ```
 
 ### GET /api/trace?run=ID&expr=EXPR&from=X&to=X&n=POINTS
@@ -102,7 +104,8 @@ One number for each expression and step.
 
 - `PUT /api/bench {"rev": REV, "bench": {...}}` replaces the bench and returns the new state. 409: another change came first, so read the state again.
 - `POST /api/set {"changes": {"R4": "47k", "PSU1.volts": 9}}` sets values; `null` puts a part back to the value of the schematic. Returns `{"rev", "circuit"}`.
-- `POST /api/part {"ref": "U1", "changes": {...}, "everywhere": false}`: `changes` holds `model`, `state`, `params`, `tolerance` (`null` deletes). `everywhere` uses the
+- `POST /api/part {"ref": "U1", "changes": {...}, "everywhere": false}`: `changes` holds `model`, `state`, `params`, `tolerance` and `accept` (`null` deletes). `"accept": true` tells that the user trusts
+  the model: checks then pass with it. `everywhere` uses the
   model for all parts with the same value. A model is `{"type": "ltspice", "name": "LT1001"}`, `{"type": "file", "path": "...", "name": "..."}`,
   `{"type": "spice", "text": "..."}`, `{"type": "open"}`, `{"type": "short"}` or `{"type": "stub", "amps": 0.02}`; `pins` can hold the pin table (rows of KiCad pin numbers).
 - `POST /api/undo`, `POST /api/redo`, `POST /api/supplies` (add the suggested supplies).
@@ -122,36 +125,36 @@ Each request returns a job. The samples show `GET /api/jobs/ID` after the end.
 ### POST /api/op, POST /api/run {"analysis": {...}, "live": true}
 Without `analysis` the run uses the analysis of the bench. A live run replaces the live run before it: use it while a slider moves.
 ```json
-{"id": "run4", "kind": "run", "title": "Transient, 50ms", "status": "done", "done": 30.1, "total": 100.0, "text": "", "parts": [], "started": 1798076424.518145, "seconds": 0.236, "result": {"run": 5, "error": ""}, "log": []}
+{"id": "run4", "kind": "run", "title": "Transient, 50 ms", "status": "done", "done": 30.1, "total": 100.0, "text": "", "parts": [], "started": 1798076424.518145, "seconds": 0.236, "result": {"run": 5, "error": ""}, "log": []}
 ```
 
 ### POST /api/sweep {"path", "low", "high", "count", "log", "series": "E12|E24|E96"} or {"path", "values": [...]}
 ```json
-{"id": "study8", "kind": "study", "title": "Transient, 50ms, R4 = 10k to 100k", "status": "done", "done": 3, "total": 3, "text": "", "parts": [], "started": 1798076425.599843, "seconds": 0.29, "result": {"run": 9, "failed": 0}, "log": []}
+{"id": "study8", "kind": "study", "title": "Transient, 50 ms, R4 = 10k to 100k", "status": "done", "done": 3, "total": 3, "text": "", "parts": [], "started": 1798076425.599843, "seconds": 0.29, "result": {"run": 9, "failed": 0}, "log": []}
 ```
 
 ### POST /api/montecarlo {"exprs": [...], "count", "seed", "gauss"}
 The run in the result holds the value of each step: `steps[].values` in the order of `exprs`.
 ```json
-{"id": "study11", "kind": "study", "title": "Monte Carlo, 8 runs, Transient, 50ms", "status": "done", "done": 8, "total": 8, "text": "", "parts": [], "started": 1798076426.415387, "seconds": 0.206, "result": {"run": 12, "failed": 0, "stats": [{"count": 8, "mean": 1.384672840094364, "sigma": 0.024981215881888306, "low": 1.3458767646721308, "high": 1.4113987587247496, "p05": 1.3470565264985757, "p95": 1.4110042209140885, "expr": "max(V(/OUT))", "failed": 0, "problem": ""}], "varied": ["C1.C", "C2.C", "... 11 more"], "fixed": [], "seed": 1}, "log": []}
+{"id": "study11", "kind": "study", "title": "Monte Carlo, 8 runs, Transient, 50 ms", "status": "done", "done": 8, "total": 8, "text": "", "parts": [], "started": 1798076426.415387, "seconds": 0.206, "result": {"run": 12, "failed": 0, "stats": [{"count": 8, "mean": 1.384672840094364, "sigma": 0.024981215881888306, "low": 1.3458767646721308, "high": 1.4113987587247496, "p05": 1.3470565264985757, "p95": 1.4110042209140885, "expr": "max(V(/OUT))", "failed": 0, "problem": ""}], "varied": ["C1.C", "C2.C", "... 11 more"], "fixed": [], "seed": 1}, "log": []}
 ```
 
 ### POST /api/sensitivity {"expr"}
 The effect of each tolerance on a measurement, largest first.
 ```json
-{"id": "study10", "kind": "study", "title": "Sensitivity of max(V(/OUT))", "status": "done", "done": 14, "total": 14, "text": "", "parts": [], "started": 1798076425.945654, "seconds": 0.414, "result": {"expr": "max(V(/OUT))", "nominal": 1.3856289084569449, "rows": [{"path": "U2.Vos", "nominal": 0.0, "spread": 0.0045, "relative": false, "effect": 0.02980318058551923, "error": ""}, {"path": "R4.R", "nominal": 47000.0, "spread": 0.01, "relative": true, "effect": 0.011424841448688383, "error": ""}, "... 11 more"], "fixed": [], "rss": 0.03434685946347053, "linear": 0.05906939851413773, "worst": [1.3269730011154643, 1.4456695997708138], "unit": "V", "analysis": "Transient, 50ms"}, "log": []}
+{"id": "study10", "kind": "study", "title": "Sensitivity of max(V(/OUT))", "status": "done", "done": 14, "total": 14, "text": "", "parts": [], "started": 1798076425.945654, "seconds": 0.414, "result": {"expr": "max(V(/OUT))", "nominal": 1.3856289084569449, "rows": [{"path": "U2.Vos", "nominal": 0.0, "spread": 0.0045, "relative": false, "effect": 0.02980318058551923, "error": ""}, {"path": "R4.R", "nominal": 47000.0, "spread": 0.01, "relative": true, "effect": 0.011424841448688383, "error": ""}, "... 11 more"], "fixed": [], "rss": 0.03434685946347053, "linear": 0.05906939851413773, "worst": [1.3269730011154643, 1.4456695997708138], "unit": "V", "analysis": "Transient, 50 ms"}, "log": []}
 ```
 
 ### POST /api/solve {"path", "expr", "target", "low", "high"}
 Finds the value that gives a target, and the nearest standard values.
 ```json
-{"id": "study13", "kind": "study", "title": "R4 for max(V(/OUT)) = 2", "status": "done", "done": 0.0, "total": 0.0, "text": "", "parts": [], "started": 1798076426.652874, "seconds": 0.988, "result": {"path": "R4", "expr": "max(V(/OUT))", "target": 2.0, "value": 72275.72513073972, "result": 1.9999999776981774, "found": true, "range": [0.25452279207546596, 4.96466399770305], "standard": [{"series": "E12", "value": 68000.0, "result": 1.896076726711052}, {"series": "E24", "value": 75000.0, "result": 2.0662099236198097}, {"series": "E96", "value": 71500.0, "result": 1.9811467130374583}], "tried": [[470.0, 0.25452279207546596], [1012.5843, 0.2677106112804824], [2181.54675, 0.29612253981534514], "... 28 more"], "unit": "V", "analysis": "Transient, 50ms"}, "log": []}
+{"id": "study13", "kind": "study", "title": "R4 for max(V(/OUT)) = 2", "status": "done", "done": 0.0, "total": 0.0, "text": "", "parts": [], "started": 1798076426.652874, "seconds": 0.988, "result": {"path": "R4", "expr": "max(V(/OUT))", "target": 2.0, "value": 72275.72513073972, "result": 1.9999999776981774, "found": true, "range": [0.25452279207546596, 4.96466399770305], "standard": [{"series": "E12", "value": 68000.0, "result": 1.896076726711052}, {"series": "E24", "value": 75000.0, "result": 2.0662099236198097}, {"series": "E96", "value": 71500.0, "result": 1.9811467130374583}], "tried": [[470.0, 0.25452279207546596], [1012.5843, 0.2677106112804824], [2181.54675, 0.29612253981534514], "... 28 more"], "unit": "V", "analysis": "Transient, 50 ms"}, "log": []}
 ```
 
 ### POST /api/checks, GET /api/checks
 `status` is `pass`, `fail`, `unverified` (in range, but it depends on typical models), `error` or `new`. `stale` is true when the bench changed after the check.
 ```json
-[{"name": "5 V rail", "expr": "V(+5V)", "value": null, "min": 4.8, "max": 5.2, "status": "error", "text": "the expression gives a trace. Use max(), min(), avg(), at() or last() to get one number", "assumes": [], "analysis": "Transient, 50ms", "circuit": 2, "stale": false}, {"name": "Output swing", "expr": "pp(V(/OUT))", "value": 0.9392403367404947, "min": 0.8, "max": 1.2, "status": "unverified", "text": "in range, but it depends on D1 (typical numbers), U1 (typical numbers), U2 (typical numbers)", "assumes": [{"ref": "D1", "why": "typical numbers"}, {"ref": "U1", "why": "typical numbers"}, {"ref": "U2", "why": "typical numbers"}], "analysis": "Transient, 50ms", "circuit": 2, "stale": false}]
+[{"name": "5 V rail", "expr": "V(+5V)", "value": null, "min": 4.8, "max": 5.2, "status": "error", "text": "the expression gives a trace. Use max(), min(), avg(), at() or last() to get one number", "assumes": [], "analysis": "Transient, 50 ms", "circuit": 2, "stale": false}, {"name": "Output swing", "expr": "pp(V(/OUT))", "value": 0.9392403367404947, "min": 0.8, "max": 1.2, "status": "unverified", "text": "in range, but it depends on D1 (typical numbers), U1 (typical numbers), U2 (typical numbers)", "assumes": [{"ref": "D1", "why": "typical numbers"}, {"ref": "U1", "why": "typical numbers"}, {"ref": "U2", "why": "typical numbers"}], "analysis": "Transient, 50 ms", "circuit": 2, "stale": false}]
 ```
 
 ### GET /api/debug/bringup
@@ -164,7 +167,7 @@ The list for the first power-on: where to put the probe and what to expect.
 Compares `bench.readings` with all single faults. `next` tells where to measure next: `{"expr", "net", "pad", "pads", "gain", "splits": [{"low", "high", "count", "faults"}]}`.
 `status` is `empty`, `healthy`, `found` or `unexplained`.
 ```json
-{"id": "find14", "kind": "find", "title": "Fault finder", "status": "done", "done": 88, "total": 88, "text": "", "parts": [], "started": 1798076427.676745, "seconds": 1.379, "result": {"readings": [{"expr": "V(+5V)", "value": 5.0, "expected": 4.9998916056104035, "tolerance": 0.1500203124871395, "loading": 0.10002139643103547, "status": "ok", "text": ""}, {"expr": "V(/AMP_OUT)", "value": 0.2, "expected": 1.1400390626742951, "tolerance": 0.06506797741239921, "loading": 0.04506797741239921, "status": "off", "text": "200mV instead of 1.14V"}, "... 1 more"], "searched": 88, "total": 88, "failed": [], "groups": [{"text": "R3 is open", "causes": ["R3 is open, missing or has a bad solder joint", "R4 is shorted"], "faults": ["open R3", "short /AMP_OUT Net-(U2A--)"], "refs": ["R3", "R4"], "pads": ["R3.1", "R3.2", "... 2 more"], "nets": ["GND", "Net-(U2A--)", "... 1 more"], "misses": 0, "score": 0.0, "fits": true, "predicted": {"V(+5V)": 4.999892005502779, "V(/AMP_OUT)": 0.2000116685770938, "V(/OUT)": 0.20002323999571367}}], "next": [], "coverage": null, "status": "found", "text": "The fault is one of these. A DC measurement cannot tell them apart.", "floating": []}, "log": []}
+{"id": "find14", "kind": "find", "title": "Fault finder", "status": "done", "done": 88, "total": 88, "text": "", "parts": [], "started": 1798076427.676745, "seconds": 1.379, "result": {"readings": [{"expr": "V(+5V)", "value": 5.0, "expected": 4.9998916056104035, "tolerance": 0.1500203124871395, "loading": 0.10002139643103547, "status": "ok", "text": ""}, {"expr": "V(/AMP_OUT)", "value": 0.2, "expected": 1.1400390626742951, "tolerance": 0.06506797741239921, "loading": 0.04506797741239921, "status": "off", "text": "200 mV instead of 1.14 V"}, "... 1 more"], "searched": 88, "total": 88, "failed": [], "groups": [{"text": "R3 is open", "causes": ["R3 is open, missing or has a bad solder joint", "R4 is shorted"], "faults": ["open R3", "short /AMP_OUT Net-(U2A--)"], "refs": ["R3", "R4"], "pads": ["R3.1", "R3.2", "... 2 more"], "nets": ["GND", "Net-(U2A--)", "... 1 more"], "misses": 0, "score": 0.0, "fits": true, "predicted": {"V(+5V)": 4.999892005502779, "V(/AMP_OUT)": 0.2000116685770938, "V(/OUT)": 0.20002323999571367}}], "next": [], "coverage": null, "status": "found", "text": "The fault is one of these. A DC measurement cannot tell them apart.", "floating": []}, "log": []}
 ```
 
 ### Stop a job

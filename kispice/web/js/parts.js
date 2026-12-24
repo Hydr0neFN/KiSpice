@@ -1,2 +1,627 @@
-// Not written yet.
-export function init() {}
+// Parts tab: searchable part list, part detail with live pins, sliders, tolerance, and model chooser.
+
+import { act, api, app, currentOf, fmt, fmtVolts, h, icon, netLabel, numberBox, on, partOf, report, select, setPart, setValue, slider, toast, voltageOf } from './core.js';
+import { starred, toggleStar } from './tune.js';
+
+let rootEl = null;
+let pending = false;
+let detailRef = null;
+let searchText = '';
+let filterMode = 'all';
+
+// Model chooser UI state kept across state redraws.
+let modelMode = 'auto';
+let modelError = '';
+let everywhere = false;
+let ltspiceQuery = '';
+let ltspiceRows = null;
+let ltspiceLoading = false;
+let ltspiceTimer = null;
+let modelFiles = null;
+let modelFilesLoading = false;
+let spiceDraft = '';
+let stubAmps = 0.01;
+let lastModelRef = null;
+const pinLive = new Map();
+
+const ORIGIN_LABELS = {
+  ideal: 'ideal',
+  generic: 'typical',
+  vendor: 'schematic',
+  schematic: 'schematic',
+  file: 'file',
+  ltspice: 'LTspice',
+  spice: 'own text',
+  user: 'own text',
+  open: 'open',
+  stub: 'load only',
+};
+
+const ORIGIN_BADGE = {
+  generic: 'warn',
+  open: '',
+  stub: 'warn',
+  ltspice: 'good',
+  file: 'good',
+  spice: 'good',
+  user: 'good',
+  vendor: 'good',
+  schematic: 'good',
+};
+
+function isEditing() {
+  const el = document.activeElement;
+  return Boolean(rootEl && el && rootEl.contains(el) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
+}
+
+function scheduleDraw() {
+  if (isEditing()) {
+    pending = true;
+    return;
+  }
+  draw();
+}
+
+function originLabel(origin) {
+  return ORIGIN_LABELS[origin] || origin || 'no model';
+}
+
+function isChanged(part) {
+  return part.params.some((p) => p.set) || Object.keys(part.entry || {}).length > 0;
+}
+
+function matchesFilter(part) {
+  if (filterMode === 'problem') return Boolean(part.issue);
+  if (filterMode === 'generic') return part.origin === 'generic';
+  if (filterMode === 'nomodel') return !part.origin || part.origin === 'stub' || part.origin === 'none' || part.origin === 'missing';
+  if (filterMode === 'changed') return isChanged(part);
+  return true;
+}
+
+function filterParts() {
+  const q = searchText.trim().toLowerCase();
+  const words = q ? q.split(/\s+/) : [];
+  return (app.state?.parts || []).filter((p) => {
+    if (!matchesFilter(p)) return false;
+    if (!words.length) return true;
+    const hay = `${p.ref} ${p.value} ${p.part} ${p.title} ${p.description} ${p.origin} ${p.issue}`.toLowerCase();
+    return words.every((w) => hay.includes(w));
+  });
+}
+
+function renderListRows(tbody, moreEl) {
+  const matched = filterParts();
+  const shown = matched.slice(0, 300);
+  tbody.replaceChildren(...shown.map((p) => h('tr', {
+    class: ['link', app.sel?.ref === p.ref && 'marked'],
+    tabindex: '0',
+    onclick: () => openDetail(p.ref),
+    onkeydown: (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openDetail(p.ref);
+      }
+    },
+  },
+  h('td', { class: 'part-ref' }, p.ref),
+  h('td', { class: 'part-val', title: p.value }, p.value),
+  h('td', null, h('span', { class: ['badge', ORIGIN_BADGE[p.origin] || ''] }, originLabel(p.origin))),
+  h('td', { class: 'part-flag' }, p.issue ? h('span', { title: p.issue }, icon('warn')) : null))));
+
+  const extra = matched.length - shown.length;
+  moreEl.hidden = extra <= 0;
+  moreEl.textContent = extra > 0 ? `${extra} more: use the search.` : '';
+  if (!matched.length) {
+    tbody.append(h('tr', null, h('td', { colspan: 4, class: 'hint' }, 'No matching parts.')));
+  }
+}
+
+function renderList() {
+  const tbody = h('tbody');
+  const moreEl = h('p', { class: 'parts-more', hidden: true });
+  renderListRows(tbody, moreEl);
+
+  const search = h('input', {
+    type: 'search',
+    placeholder: 'Search parts',
+    'aria-label': 'Search parts',
+    value: searchText,
+    oninput: (e) => {
+      searchText = e.target.value;
+      renderListRows(tbody, moreEl);
+    },
+  });
+  const filter = h('select', {
+    'aria-label': 'Filter parts',
+    value: filterMode,
+    onchange: (e) => {
+      filterMode = e.target.value;
+      renderListRows(tbody, moreEl);
+    },
+  }, [
+    ['all', 'All'],
+    ['problem', 'With a problem'],
+    ['generic', 'Generic model'],
+    ['nomodel', 'No model'],
+    ['changed', 'Changed'],
+  ].map(([val, label]) => h('option', { value: val, selected: val === filterMode }, label)));
+
+  return h('div', { class: 'group' },
+    h('header', null, h('h3', null, 'Parts')),
+    h('div', { class: 'parts-bar' }, search, filter),
+    h('table', { class: 'parts-table' },
+      h('thead', null, h('tr', null, h('th', null, 'Part'), h('th', null, 'Value'), h('th', null, 'Model'), h('th', null, ''))),
+      tbody),
+    moreEl);
+}
+
+function syncModelState(part) {
+  if (lastModelRef === part.ref) return;
+  lastModelRef = part.ref;
+  modelError = '';
+  const m = part.entry?.model;
+  if (!m) modelMode = 'auto';
+  else if (m.type === 'ltspice') modelMode = 'ltspice';
+  else if (m.type === 'file') modelMode = 'file';
+  else if (m.type === 'spice') {
+    modelMode = 'spice';
+    spiceDraft = m.text || '';
+  } else if (m.type === 'open') modelMode = 'open';
+  else if (m.type === 'short') modelMode = 'short';
+  else if (m.type === 'stub') {
+    modelMode = 'stub';
+    stubAmps = typeof m.amps === 'number' ? m.amps : 0.01;
+  } else modelMode = 'auto';
+
+  if (part.origin === 'ltspice' || modelMode === 'ltspice') {
+    ltspiceQuery = part.value || '';
+  } else {
+    ltspiceQuery = '';
+  }
+  ltspiceRows = null;
+}
+
+function openDetail(ref) {
+  if (!partOf(ref)) return;
+  detailRef = ref;
+  modelError = '';
+  draw();
+}
+
+function paintPinLive(key) {
+  const rec = pinLive.get(key);
+  if (!rec) return;
+  const v = rec.net ? voltageOf(rec.net) : undefined;
+  const i = currentOf(`${rec.ref}.${rec.num}`);
+  rec.vEl.textContent = rec.net ? fmtVolts(v, 3) : '—';
+  rec.iEl.textContent = i === undefined ? 'no data' : fmt(i, 'A', 3);
+}
+
+function limitsText(limits) {
+  if (!limits) return '';
+  const parts = [];
+  if (typeof limits.volts === 'number') parts.push(fmt(limits.volts, 'V', 3));
+  if (typeof limits.watts === 'number') parts.push(fmt(limits.watts, 'W', 3));
+  if (typeof limits.amps === 'number') parts.push(fmt(limits.amps, 'A', 3));
+  return parts.join(', ');
+}
+
+function presentModelSentence(part) {
+  const m = part.entry?.model;
+  if (m?.type === 'ltspice') return `Uses LTspice model ${m.name}.`;
+  if (m?.type === 'file') return `Uses model ${m.name || 'from file'} from ${m.path}.`;
+  if (m?.type === 'spice') return 'Uses own SPICE text.';
+  if (m?.type === 'open') return 'Left open (not fitted).';
+  if (m?.type === 'short') return 'Replaced by a short.';
+  if (m?.type === 'stub') return `Modelled as a ${fmt(m.amps, 'A', 3)} load on the supply pins.`;
+  const map = {
+    ideal: 'Uses an ideal model.',
+    generic: 'Uses a typical model from KiSpice.',
+    vendor: 'Uses the model attached in the schematic.',
+    schematic: 'Uses the model attached in the schematic.',
+    file: 'Uses a model from a project file.',
+    ltspice: 'Uses a model from the LTspice library.',
+    spice: 'Uses custom SPICE text.',
+    open: 'Left open (not fitted).',
+    stub: 'Modelled as a load on the supply pins.',
+  };
+  return map[part.origin] || 'No simulation model is assigned.';
+}
+
+async function applyPartModel(part, model) {
+  modelError = '';
+  try {
+    await setPart(part.ref, { model }, everywhere);
+    lastModelRef = null;
+    draw();
+  } catch (err) {
+    modelError = err.message || String(err);
+    draw();
+  }
+}
+
+async function searchLtspice(query) {
+  ltspiceLoading = true;
+  draw();
+  try {
+    ltspiceRows = await api('GET', `/api/models/search?q=${encodeURIComponent(query)}`);
+  } catch (err) {
+    modelError = err.message || String(err);
+    ltspiceRows = [];
+  } finally {
+    ltspiceLoading = false;
+    draw();
+  }
+}
+
+async function loadModelFiles() {
+  modelFilesLoading = true;
+  try {
+    modelFiles = await api('GET', '/api/models/files');
+  } catch (err) {
+    modelError = err.message || String(err);
+    modelFiles = [];
+  } finally {
+    modelFilesLoading = false;
+    draw();
+  }
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Could not read the file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadModelFile(file) {
+  modelError = '';
+  try {
+    const data = await fileToBase64(file);
+    await api('POST', '/api/upload', { name: file.name, data });
+    toast('ok', `Added ${file.name}.`);
+    await loadModelFiles();
+  } catch (err) {
+    modelError = err.message || String(err);
+    draw();
+  }
+}
+
+function renderPinMapping(part) {
+  const map = part.mapping;
+  if (!map || !Array.isArray(map.pins) || !Array.isArray(map.rows) || !map.rows.length) return null;
+  const kicadPins = part.pins.map((p) => ({ num: p.num, label: p.name ? `${p.num} ${p.name}` : p.num }));
+
+  const updateCell = (rowIdx, colIdx, val) => {
+    const rows = map.rows.map((r) => [...r]);
+    rows[rowIdx][colIdx] = val;
+    const base = part.entry?.model || { type: part.origin === 'ltspice' ? 'ltspice' : part.origin === 'file' ? 'file' : 'spice' };
+    applyPartModel(part, { ...base, pins: rows });
+  };
+
+  return h('div', { class: 'pin-map' },
+    h('p', { class: 'hint', style: { 'margin-bottom': '4px' } }, 'Model pin → pin of the part'),
+    map.guess && h('div', { class: 'note warning', style: { 'margin-bottom': '6px' } }, icon('warn'), h('p', null, 'KiSpice guessed this table. Compare it with the data sheet.')),
+    h('table', null,
+      h('thead', null, h('tr', null, map.pins.map((name) => h('th', null, name)))),
+      h('tbody', null, map.rows.map((row, ri) => h('tr', null, row.map((num, ci) => h('td', null,
+        h('select', {
+          'aria-label': `Model pin ${map.pins[ci]} row ${ri + 1}`,
+          value: String(num),
+          onchange: (e) => updateCell(ri, ci, e.target.value),
+        }, kicadPins.map((kp) => h('option', { value: kp.num, selected: kp.num === String(num) }, kp.label))))))))));
+}
+
+function renderModelSection(part) {
+  syncModelState(part);
+  const modeSel = h('select', {
+    'aria-label': 'Model source',
+    value: modelMode,
+    onchange: (e) => {
+      modelMode = e.target.value;
+      modelError = '';
+      if (modelMode === 'ltspice' && app.state.ltspice && ltspiceRows === null && !ltspiceLoading) {
+        searchLtspice(ltspiceQuery);
+      } else if (modelMode === 'file' && modelFiles === null && !modelFilesLoading) {
+        loadModelFiles();
+      }
+      draw();
+    },
+  }, [
+    ['auto', 'Automatic'],
+    ['ltspice', 'From the LTspice library'],
+    ['file', 'From a file'],
+    ['spice', 'SPICE text'],
+    ['open', 'Open (not fitted)'],
+    ['short', 'Short'],
+    ['stub', 'Load on the supply pins'],
+  ].map(([val, label]) => h('option', { value: val, selected: val === modelMode }, label)));
+
+  const body = [];
+  if (modelMode === 'auto') {
+    body.push(h('div', { class: 'model-actions' },
+      h('button', { class: 'btn small', type: 'button', onclick: () => applyPartModel(part, null) }, 'Use automatic model')));
+  } else if (modelMode === 'ltspice') {
+    if (!app.state.ltspice) {
+      body.push(h('p', { class: 'hint' }, 'KiSpice did not find LTspice on this computer.'));
+    } else {
+      const qInput = h('input', {
+        type: 'search',
+        placeholder: 'Search LTspice library',
+        'aria-label': 'Search LTspice library',
+        value: ltspiceQuery,
+        oninput: (e) => {
+          ltspiceQuery = e.target.value;
+          clearTimeout(ltspiceTimer);
+          ltspiceTimer = setTimeout(() => searchLtspice(ltspiceQuery), 250);
+        },
+      });
+      body.push(h('div', { class: 'model-search' }, qInput));
+      if (ltspiceLoading) body.push(h('p', { class: 'hint' }, 'Searching...'));
+      else if (Array.isArray(ltspiceRows)) {
+        body.push(h('div', { class: 'model-list' }, ltspiceRows.length
+          ? ltspiceRows.slice(0, 60).map((m) => {
+            const blocked = m.status === 'encrypted' || m.status === 'binary';
+            return h('button', {
+              class: 'model-item',
+              type: 'button',
+              disabled: blocked,
+              onclick: () => applyPartModel(part, { type: 'ltspice', name: m.name }),
+            },
+            h('span', { class: 'grow' },
+              h('strong', null, m.name),
+              m.description && h('small', null, m.description),
+              blocked && h('small', { class: 'warn' }, 'only LTspice can run this file')),
+            m.pins?.length > 0 && h('span', { class: 'badge' }, `${m.pins.length} pins`));
+          })
+          : h('p', { class: 'hint', style: { padding: '6px 4px' } }, 'No models found.')));
+      }
+    }
+  } else if (modelMode === 'file') {
+    const fileInput = h('input', {
+      type: 'file',
+      accept: '.lib,.cir,.sub,.mod,.spi,.txt,.asc',
+      hidden: true,
+      onchange: (e) => {
+        const f = e.target.files?.[0];
+        if (f) uploadModelFile(f);
+      },
+    });
+    body.push(h('div', { class: 'model-actions' },
+      fileInput,
+      h('button', { class: 'btn small', type: 'button', onclick: () => fileInput.click() }, icon('upload'), 'Add a file'),
+      h('span', { class: 'hint' }, 'or drop a file here')));
+    if (modelFilesLoading) body.push(h('p', { class: 'hint' }, 'Loading files...'));
+    else if (Array.isArray(modelFiles)) {
+      const items = [];
+      for (const f of modelFiles) {
+        for (const m of f.models || []) {
+          items.push(h('button', {
+            class: 'model-item',
+            type: 'button',
+            onclick: () => applyPartModel(part, { type: 'file', path: f.path, name: m.name }),
+          },
+          h('span', { class: 'grow' }, h('strong', null, m.name), h('small', null, f.file)),
+          m.pins?.length > 0 && h('span', { class: 'badge' }, `${m.pins.length} pins`)));
+        }
+      }
+      body.push(h('div', { class: 'model-list' }, items.length ? items : h('p', { class: 'hint', style: { padding: '6px 4px' } }, 'No model files added yet.')));
+    }
+  } else if (modelMode === 'spice') {
+    const area = h('textarea', {
+      rows: 4,
+      placeholder: '.subckt x 1 2\nR1 1 2 2k\n.ends',
+      'aria-label': 'SPICE text',
+      value: spiceDraft,
+      oninput: (e) => { spiceDraft = e.target.value; },
+    });
+    body.push(area, h('div', { class: 'model-actions' },
+      h('button', { class: 'btn small primary', type: 'button', onclick: () => applyPartModel(part, { type: 'spice', text: spiceDraft }) }, 'Use this text')));
+  } else if (modelMode === 'open') {
+    body.push(h('div', { class: 'model-actions' },
+      h('button', { class: 'btn small primary', type: 'button', onclick: () => applyPartModel(part, { type: 'open' }) }, 'Set open')));
+  } else if (modelMode === 'short') {
+    body.push(h('div', { class: 'model-actions' },
+      h('button', { class: 'btn small primary', type: 'button', onclick: () => applyPartModel(part, { type: 'short' }) }, 'Set short')));
+  } else if (modelMode === 'stub') {
+    const ampsBox = numberBox({ value: stubAmps, unit: 'A', title: 'Supply load current', min: 0, onChange: (v) => { if (typeof v === 'number') stubAmps = v; } });
+    body.push(h('div', { class: 'model-actions' },
+      ampsBox,
+      h('button', { class: 'btn small primary', type: 'button', onclick: () => applyPartModel(part, { type: 'stub', amps: stubAmps }) }, 'Use load')));
+  }
+
+  const m = part.entry?.model;
+  const canMakeSymbol = m && (m.type === 'ltspice' || m.type === 'file');
+  const symbolBtn = canMakeSymbol && h('button', {
+    class: 'btn small',
+    type: 'button',
+    onclick: (e) => act(e.currentTarget, async () => {
+      const res = await api('POST', '/api/models/symbol', m.type === 'ltspice' ? { name: m.name } : { file: m.path, name: m.name || '' });
+      const note = res.notes?.length ? ` ${res.notes.join(' ')}` : '';
+      toast('ok', `Symbol ${res.symbol} created.${note}`);
+    }),
+  }, 'Make a KiCad symbol');
+
+  const group = h('div', { class: 'group model-drop' },
+    h('header', null, h('h3', null, 'Model'), symbolBtn),
+    h('div', { class: 'model-section' },
+      h('p', { class: 'hint' }, presentModelSentence(part)),
+      modeSel,
+      body,
+      (modelError || (part.entry?.model?.type === 'spice' && app.op && !app.op.ok && app.op.error)) &&
+        h('p', { class: 'error-inline' }, modelError || app.op.error),
+      h('label', { class: 'tick' },
+        h('input', { type: 'checkbox', checked: everywhere, onchange: (e) => { everywhere = e.target.checked; } }),
+        `Use it for all parts with the value ${part.value || part.part}`),
+      renderPinMapping(part)));
+
+  group.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    group.classList.add('dragging');
+  });
+  group.addEventListener('dragleave', () => group.classList.remove('dragging'));
+  group.addEventListener('drop', (e) => {
+    e.preventDefault();
+    group.classList.remove('dragging');
+    const file = e.dataTransfer?.files?.[0];
+    if (file) {
+      modelMode = 'file';
+      uploadModelFile(file);
+    }
+  });
+  return group;
+}
+
+function renderDetail(part) {
+  pinLive.clear();
+  const stars = new Set(starred());
+
+  const backBtn = h('button', {
+    class: 'btn quiet small',
+    type: 'button',
+    onclick: () => {
+      detailRef = null;
+      draw();
+    },
+  }, icon('left'), 'All parts');
+
+  const stateBtns = part.states?.length > 0 && h('div', { class: 'part-states' },
+    h('span', { class: 'hint' }, 'State'),
+    h('div', { class: 'seg' }, part.states.map((st) => h('button', {
+      type: 'button',
+      'aria-pressed': String(st === part.state),
+      onclick: () => setPart(part.ref, { state: st }).catch(report),
+    }, st))));
+
+  const head = h('div', { class: 'group' },
+    h('header', null, backBtn),
+    h('div', { class: 'part-head' },
+      h('strong', null, part.ref),
+      h('span', { class: 'part-value' }, part.value),
+      h('span', { class: ['badge', ORIGIN_BADGE[part.origin] || ''] }, originLabel(part.origin))),
+    part.title && h('p', { class: 'part-title' }, part.title),
+    part.description && part.description !== part.title && h('p', { class: 'hint' }, part.description),
+    part.issue && h('div', { class: 'note warning', style: { 'margin-top': '8px' } }, icon('warn'), h('p', null, part.issue)),
+    part.notes?.length > 0 && h('div', { class: 'part-notes' }, part.notes.map((n) => h('p', { class: 'hint' }, n))),
+    stateBtns);
+
+  const pinRows = part.pins.map((pin) => {
+    const vEl = h('td', { class: 'num' });
+    const iEl = h('td', { class: 'num' });
+    const key = `${part.ref}.${pin.num}`;
+    pinLive.set(key, { ref: part.ref, num: pin.num, net: pin.net, vEl, iEl });
+    paintPinLive(key);
+    return h('tr', null,
+      h('td', null, pin.num),
+      h('td', null, pin.name || '—'),
+      h('td', null, pin.net ? h('button', { class: 'ref', type: 'button', onclick: () => select({ kind: 'net', net: pin.net }, 'link') }, netLabel(pin.net)) : '—'),
+      vEl,
+      iEl);
+  });
+
+  const pinsGroup = h('div', { class: 'group' },
+    h('header', null, h('h3', null, 'Pins')),
+    h('table', null,
+      h('thead', null, h('tr', null, h('th', null, 'Pin'), h('th', null, 'Name'), h('th', null, 'Net'), h('th', { class: 'num' }, 'Voltage'), h('th', { class: 'num' }, 'Current'))),
+      h('tbody', null, pinRows)));
+
+  const tol = typeof part.limits?.tolerance === 'number' ? Number((part.limits.tolerance * 100).toPrecision(5)) : null;
+  const tolBox = numberBox({
+    value: tol,
+    unit: '%',
+    title: `${part.ref} tolerance`,
+    empty: 'default',
+    min: 0,
+    max: 100,
+    onChange: (v) => setPart(part.ref, { tolerance: typeof v === 'number' ? v / 100 : null }).catch(report),
+  });
+  const limText = limitsText(part.limits);
+
+  const valuesGroup = h('div', { class: 'group' },
+    h('header', null, h('h3', null, 'Values')),
+    part.params.length ? part.params.map((param) => {
+      const isStarred = stars.has(param.path);
+      return h('div', { class: 'part-param' },
+        slider(param, { onReset: param.set ? () => setValue(param.path, null) : null }),
+        h('button', {
+          class: 'btn quiet small icon-only star-btn',
+          type: 'button',
+          'aria-pressed': String(isStarred),
+          title: isStarred ? `Remove ${param.path} from Tune` : `Show ${param.path} in Tune`,
+          onclick: () => {
+            toggleStar(param.path);
+            draw();
+          },
+        }, icon(isStarred ? 'star-on' : 'star')));
+    }) : h('p', { class: 'panel-empty' }, 'No tunable values.'),
+    h('div', { class: 'part-tol' },
+      h('label', { class: 'hint' }, 'Tolerance'),
+      tolBox,
+      limText && h('span', { class: 'hint' }, `Limits: ${limText}`)));
+
+  return [head, pinsGroup, valuesGroup, renderModelSection(part)];
+}
+
+function draw() {
+  if (!rootEl || !app.state) return;
+  const scrollTop = rootEl.scrollTop;
+  pending = false;
+  if (detailRef) {
+    const part = partOf(detailRef);
+    if (part) {
+      rootEl.replaceChildren(...renderDetail(part));
+      rootEl.scrollTop = scrollTop;
+      return;
+    }
+    detailRef = null;
+  }
+  rootEl.replaceChildren(renderList());
+  rootEl.scrollTop = scrollTop;
+}
+
+export async function init(root) {
+  rootEl = root;
+  if (app.sel?.ref && (app.sel.kind === 'part' || app.sel.kind === 'pin')) {
+    detailRef = app.sel.ref;
+  }
+  root.addEventListener('focusout', () => {
+    setTimeout(() => {
+      if (pending && !isEditing()) draw();
+    }, 0);
+  });
+  draw();
+  on('state', scheduleDraw);
+  on('op', () => {
+    for (const key of pinLive.keys()) paintPinLive(key);
+    const part = detailRef ? partOf(detailRef) : null;
+    if (part?.entry?.model?.type === 'spice' && app.tab === 'parts') scheduleDraw();
+  });
+  on('select', ({ item }) => {
+    if (item && (item.kind === 'part' || item.kind === 'pin') && item.ref) {
+      if (detailRef !== item.ref) {
+        detailRef = item.ref;
+        modelError = '';
+        if (app.tab === 'parts') scheduleDraw();
+      }
+    }
+  });
+  on('tab', ({ name, detail }) => {
+    if (name !== 'parts') return;
+    if (detail?.ref) {
+      detailRef = detail.ref;
+      modelError = '';
+      draw();
+    } else if (app.sel?.ref && (app.sel.kind === 'part' || app.sel.kind === 'pin') && detailRef !== app.sel.ref) {
+      detailRef = app.sel.ref;
+      draw();
+    } else {
+      scheduleDraw();
+    }
+  });
+}

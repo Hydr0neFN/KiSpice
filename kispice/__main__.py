@@ -179,13 +179,24 @@ def check(args: argparse.Namespace) -> int:
         _show(rows)
     else:
         for r in rows:
-            print("%-10s  %s: %s (limit: %s)%s" % (r["status"].upper(), r["name"], _unit(r["value"], r["unit"]), limits_text(r), "  " + r["text"] if r["text"] else ""))
+            print(check_line(r))
     found = {r["status"] for r in rows}
     if "error" in found:
         return ERROR
     if "fail" in found:
         return FAIL
     return UNVERIFIED if "unverified" in found and not args.allow_generic else PASS
+
+
+def check_line(row: Dict[str, Any]) -> str:
+    """Return the result of a check as one line of text."""
+    if row["value"] is None:
+        text = row["text"]
+    else:
+        text = "%s (limit: %s)" % (_unit(row["value"], row["unit"]), limits_text(row))
+        if row["status"] == "unverified":
+            text += ", " + row["text"]
+    return "%-10s  %s: %s" % (row["status"].upper(), row["name"], text)
 
 
 def junit(name: str, rows: List[Dict[str, Any]], seconds: float, allow_generic: bool) -> str:
