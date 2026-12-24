@@ -58,6 +58,17 @@ class CursorValues(unittest.TestCase):
             self.assertAlmostEqual(row["steps"][0][key][1], ends[-1], delta=1e-3)
         self.assertAlmostEqual(row["steps"][0]["y"][0], 20.8, delta=0.3)  # a gain of 11
 
+    def test_an_ac_run_without_a_source_uses_the_generator(self):
+        run = self.finish(self.session.start_run({"type": "ac", "start": 10, "stop": "10k"}))
+        (row,) = self.session.at(run, ["V(/OUT)"], [10.0])
+        self.assertAlmostEqual(row["steps"][0]["y"][0], 20.8, delta=0.3)
+
+    def test_an_ac_run_with_a_wrong_source_stops(self):
+        job = self.session.start_run({"type": "ac", "source": "SIG9", "start": 10, "stop": "10k"})
+        self.assertTrue(job.finished.wait(120))
+        self.assertEqual(job.status, "failed")
+        self.assertIn("SIG9", job.text)
+
     def test_a_sweep_of_operating_points_is_a_trace_over_the_value(self):
         run = self.finish(self.session.start_sweep("R4", 10e3, 100e3, 4, analysis={"type": "op"}))
         (row,) = self.session.at(run, ["V(/OUT)"], [10e3, 25e3, 100e3])

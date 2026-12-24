@@ -38,6 +38,7 @@ PIVOT = "pivrel=0.01"
 # ngspice stops there with "timestep too small". The options rshunt and cshunt would do the same, but they also act on the nodes inside a model.
 # There 0.1 pF makes the models of many op-amps and regulators wrong or stops them.
 LEAK, STRAY = "1e12", "1e-13"
+_AC = re.compile(r"[VI]\S*\s.*\sAC[\s=]+(?![\s=]|0(\.0*)?(\s|$))", re.IGNORECASE)  # a source with an AC signal
 
 
 class DeckError(ValueError):
@@ -382,6 +383,9 @@ class Builder:
             low, high, points = n("start"), n("stop"), int(n("points"))
             if not 0 < low < high or points < 1:
                 raise DeckError("The AC analysis needs 0 < start < stop and 1 point or more per decade.")
+            if not any(map(_AC.match, deck.lines)):
+                name = analysis.get("source")
+                raise DeckError("The AC analysis needs the source %s, but it is off or not on the bench." % name if name else "The AC analysis needs a source. Add a generator or a supply to the bench.")
             deck.commands = ["ac dec %d %s %s" % (points, num(low), num(high))]
         elif kind == "dc":
             source, low, high, step = str(analysis.get("source") or ""), n("start"), n("stop"), abs(n("step"))
@@ -440,6 +444,10 @@ class Builder:
                     sign = -1 if (net_voltage(pin.net) or 1) < 0 else 1
                     node = deck.meters.get(pin.id, ("", self.design.nodes[pin.net]))[1]  # not on the net, see _source()
                     deck.lines.append(".nodeset v(%s)=%s" % (node, num(sign * model.p("Vout"))))
+        if analysis["type"] == "ac" and not analysis.get("source") and not any(map(_AC.match, deck.lines)):
+            on = [s for s in bench["sources"] if s.get("on", True)]
+            on.sort(key=lambda s: s["type"] != "generator")
+            analysis = dict(analysis, source=on[0]["id"] if on else "")  # the first generator, or the first supply
         for item in bench["sources"]:
             if item.get("on", True):
                 self._source(item, analysis)
