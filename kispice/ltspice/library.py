@@ -19,9 +19,14 @@ _CHARS = {
     0x2013: "-", 0x2212: "-", 0x2018: "'", 0x2019: "'", 0x201C: '"', 0x201D: '"',
 }
 _OPEN = {"(": ")", "{": "}", "[": "]"}
+_HSPICE = {"macro": ".subckt", "eom": ".ends"}
 _KEY = re.compile(r"([A-Za-z_][\w.\[\]]*)\s*=(?!=)")
 _EXPR_KEYS = {"v", "i", "r", "q", "flux", "value", "table", "tbl", "laplace", "freq", "g", "p"}
 _MODEL_PREFIX = "dqmjzsownau"
+# The digital parts of PSpice that ngspice can convert, as "U1 nand(2) DPWR DGND nodes timing-model io-model".
+LOGIC = re.compile(r"u\S*\s+((?:and|nand|or|nor|xor|nxor|buf|inv)(?:3a|3|a)?|aoi?|oai?|dff|jkff|srff|dltch|dlyline|pullup|pulldn|logicexp|pindly|constraint)"
+                   r"\s*(\([^)]*\))?\s+(\S+)\s+(\S+)\s+(.*)$", re.I | re.S)
+_OPTIONAL = re.compile(r"\boptional\s*:(.*?)(?=\bparams\s*:|\btext\s*:|$)", re.I)
 CACHE_VERSION = 4
 
 
@@ -151,7 +156,7 @@ def logical_lines(text: str) -> List[Tuple[int, str]]:
         if line[0] == "+" and out:
             out[-1] = (out[-1][0], out[-1][1] + " " + line[1:].strip())
         elif line[0] != "+":
-            out.append((number, line))
+            out.append((number, re.sub(r"(?i)^\.(macro|eom)\b", lambda m: _HSPICE[m.group(1).lower()], line)))
     return out
 
 
@@ -239,13 +244,34 @@ def _is_expression(parts: Sequence[str]) -> bool:
     return any(a[-1] in operators + "," or b[0] in operators + "(," for a, b in zip(parts, parts[1:]))
 
 
+def plain_call(line: str) -> str:
+    """Return an X or .subckt line without the word "params:", and without the braces that IsSpice writes around all parameters."""
+    line = re.sub(r"(?i)\bparams\s*:", " ", line)
+    return re.sub(r"(?<![=\s])\s*\{\s*([A-Za-z_]\w*\s*=(?!=)[^{}]*)\}\s*$", r" \1", line)
+
+
 def parse_subckt(line: str) -> Tuple[str, List[str], Dict[str, str]]:
-    """Return name, pins and default parameters of a .subckt line."""
-    body = re.sub(r"(?i)\bparams\s*:", " ", line.split(None, 1)[1] if " " in line or "\t" in line else "")
+    """Return name, pins and default parameters of a .subckt line. The optional nodes of PSpice are not among the pins."""
+    line = plain_call(_OPTIONAL.sub(" ", line))
+    body = line.split(None, 1)[1] if " " in line or "\t" in line else ""
     words, pairs = parse_fields(body)
     if not words:
         return "", [], {}
     return words[0], words[1:], {k: v for k, v in pairs}
+
+
+def optional_nodes(line: str) -> List[Tuple[str, str]]:
+    """Return the optional nodes of a .subckt line of PSpice, each with the node that it joins when a call does not give it."""
+    found = _OPTIONAL.search(line)
+    return parse_fields(found.group(1))[1] if found else []
+
+
+def split_logic(rest: str, kind: str) -> Tuple[List[str], List[str], str]:
+    """Split the end of a digital line into its nodes, its models and the text of its function, as "LOGIC: y = {~a}"."""
+    head = re.split(r"\b\w+\s*:", rest, maxsplit=1)[0]
+    words = parse_fields(head)[0]
+    count = 1 if kind.lower() in ("pullup", "pulldn", "pindly") else 2
+    return words[:-count], words[-count:], rest[len(head):]
 
 
 def parse_model(line: str) -> Tuple[str, str, Dict[str, str], List[str], str]:
@@ -628,9 +654,14 @@ def references(line: str) -> Tuple[str, List[str]]:
     """Return the kind and the candidate names one element line refers to."""
     prefix = line[0].lower()
     if prefix == "x":
-        words, _ = parse_fields(re.sub(r"(?i)\bparams\s*:", " ", line))
+        words, _ = parse_fields(plain_call(line))
         return "subckt", words[-1:] if len(words) > 1 else []
-    if prefix in _MODEL_PREFIX and prefix != "a":
+    logic = LOGIC.match(line) if prefix == "u" else None
+    if logic:
+        return "maybe", split_logic(logic.group(5), logic.group(1))[1][:1]
+    if prefix == "a":
+        return "maybe", parse_fields(line)[0][-1:]
+    if prefix in _MODEL_PREFIX:
         first = {"d": 3, "q": 4, "j": 4, "z": 4, "m": 4, "s": 5, "w": 4, "o": 5, "u": 4}.get(prefix, 3)
         words, _ = parse_fields(line)
         return "model", words[first:first + 3]

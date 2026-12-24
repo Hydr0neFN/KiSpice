@@ -4,7 +4,7 @@ import unittest
 from kispice import kicad
 from kispice.expr import Wave
 from kispice.kicad.design import Component, Pin
-from kispice.ngspice.deck import OPTIONS, TRAN_OPTIONS
+from kispice.ngspice.deck import OPTIONS, TRAN_OPTIONS, options_line
 from kispice.ngspice.engine import Worker
 from kispice.parts import ics
 from kispice.parts.model import Writer, sink
@@ -28,7 +28,7 @@ class Ics(unittest.TestCase):
         cls.worker.stop()
 
     def run_deck(self, lines, command):
-        run = self.worker.run(["* test", ".options temp=27 %s %s" % (OPTIONS["normal"], TRAN_OPTIONS["normal"])] + lines + [".end"], [command])
+        run = self.worker.run(["* test", options_line("temp=27", OPTIONS["normal"], TRAN_OPTIONS["normal"])] + lines + [".end"], [command])
         self.addCleanup(run.close)
         self.assertTrue(run.ok, run.messages())
         return run

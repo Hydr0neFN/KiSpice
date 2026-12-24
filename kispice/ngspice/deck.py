@@ -13,36 +13,88 @@ from ..expr import ExprError, number
 from ..kicad.design import Component, Design
 from ..kicad.spicefile import KicadNetlist, spice_net_name
 from ..parts.model import Block, Model, Writer, num, sink, smooth_positive
-from ..safety import check_deck, check_file, full_paths
+from ..safety import check_deck, check_file, full_paths, join_lines
 from ..values import net_voltage, with_unit
 
+# ngspice accepts a solution when the last step changed no voltage by more than reltol. With 1e-3 that is too early for some op-amp models: of 384
+# LTspice parts, 5 then had a wrong operating point, by up to 11 V. With 1e-4 it was 2, and no part got worse.
 OPTIONS = {
-    "fast": "reltol=3e-3 abstol=1e-10 vntol=1e-5",
-    "normal": "reltol=1e-3 abstol=1e-11 vntol=1e-6",
+    "fast": "reltol=1e-4 abstol=1e-10 vntol=1e-5",
+    "normal": "reltol=1e-4 abstol=1e-11 vntol=1e-6",
     "precise": "reltol=1e-4 abstol=1e-12 vntol=1e-7",
 }
 
-# These options come after OPTIONS in a transient. With the default trtol=7 the trapezoidal method rings after an edge, and a resonance grows
-# that has to decay. A current tolerance far below 1 nA stops ngspice at small time steps, because the rounding error of a capacitor current is larger.
+# These options replace those of OPTIONS in a transient. The time steps follow the product of reltol and trtol. With the 7e-3 of ngspice itself the
+# trapezoidal method rings after an edge, and a resonance grows that has to decay. A current tolerance far below 1 nA stops ngspice at small time
+# steps, because the rounding error of a capacitor current is larger.
 TRAN_OPTIONS = {
-    "fast": "abstol=1e-9 trtol=3 itl4=40",
-    "normal": "abstol=1e-9 trtol=1 itl4=40",
+    "fast": "abstol=1e-9 trtol=90 itl4=40",
+    "normal": "abstol=1e-9 trtol=10 itl4=40",
     "precise": "abstol=1e-9 vntol=1e-6 trtol=1 itl4=40",
 }
 
-# ngspice chooses the order of its equations at the first step and keeps it. At that step, the methods for the operating point put up to 10 mS on each net.
-# With the normal pivrel=1e-3 such a net can then come first. At the end it has only the 1 Tohm below, and its voltage is wrong without any error.
-PIVOT = "pivrel=0.01"
+# This option comes in addition in all other analyses. ngspice chooses the order of its equations at the first step and keeps it. At that step, the
+# methods for the operating point put up to 10 mS on each net. With the normal pivrel=1e-3 such a net can then come first. At the end it has only the
+# 1 Tohm below, and its voltage is wrong without any error.
+POINT_OPTIONS = "pivrel=0.01"
 
 # Ohm and farad (in a transient) from each net to ground. A net without a DC path then has a voltage, and a net without any capacitance cannot jump:
 # ngspice stops there with "timestep too small". The options rshunt and cshunt would do the same, but they also act on the nodes inside a model.
 # There 0.1 pF makes the models of many op-amps and regulators wrong or stops them.
 LEAK, STRAY = "1e12", "1e-13"
 _AC = re.compile(r"[VI]\S*\s.*\sAC[\s=]+(?![\s=]|0(\.0*)?(\s|$))", re.IGNORECASE)  # a source with an AC signal
+_SWITCH = re.compile(r"\.model\s+(\S+)\s+c?sw\b(.*)", re.IGNORECASE)
+_SETTING = re.compile(r"(\w+)\s*=\s*(\{[^{}]*\}|'[^']*'|[^\s,(){}]+)")
 
 
 class DeckError(ValueError):
     """The bench or the design does not give a circuit."""
+
+
+def options_line(*groups: str) -> str:
+    """Return the statement for groups of options. A value of a later group counts: ngspice takes the first one when an option stands twice in a line."""
+    values: Dict[str, str] = {}
+    for word in " ".join(groups).split():
+        values[word.split("=")[0].lower()] = word
+    return ".options " + " ".join(values.values())
+
+
+def fixed_switches(lines: Iterable[str]) -> List[str]:
+    """Return the lines for an AC analysis: a B source with the same law takes the place of each switch.
+
+    ngspice reads the state of a switch for this analysis from the last step of a transient. Without a transient every switch is open there, also a
+    switch that is closed at the operating point.
+    """
+    lines = join_lines("\n".join(lines))
+    laws: Dict[Tuple[Tuple[int, ...], str], Dict[str, str]] = {}
+    scopes: List[Tuple[int, ...]] = []
+    scope: Tuple[int, ...] = ()
+    for i, line in enumerate(lines):
+        word = line.split(None, 1)[0].lower()
+        if word == ".subckt":
+            scope += (i,)
+        scopes.append(scope)
+        if word == ".ends":
+            scope = scope[:-1]
+        found = _SWITCH.match(line)
+        if found:
+            laws[scope, found.group(1).lower()] = {k.lower(): v for k, v in _SETTING.findall(found.group(2))}
+
+    def fixed(line: str, scope: Tuple[int, ...]) -> str:
+        words = line.split()
+        at = {"s": 5, "w": 4}.get(line[0].lower(), len(words))
+        names = [(scope[:n], w.lower()) for w in words[at:at + 1] for n in range(len(scope), -1, -1)]
+        law = next((laws[name] for name in names if name in laws), None)
+        if law is None:
+            return line
+        control = "V(%s,%s)" % (words[3], words[4]) if at == 5 else "I(%s)" % words[3]
+        level, width = law.get("vt", law.get("it", "0")), law.get("vh", law.get("ih", "0"))
+        # Between its two levels a switch has the state of its start: open, or closed with the word ON.
+        level = ("(%s)-abs(%s)" if "on" in map(str.lower, words[at + 1:]) else "(%s)+(%s)") % (level, width)
+        text = "B_%s %s %s I=V(%s,%s)*((%s>%s)?(1/(%s)):(1/(%s)))" % (words[0], words[1], words[2], words[1], words[2], control, level, law.get("ron", "1"), law.get("roff", "1e12"))
+        return re.sub(r"'([^']*)'", r"{\1}", text)
+
+    return [fixed(line, scope) for line, scope in zip(lines, scopes)]
 
 
 @dataclass
@@ -68,8 +120,9 @@ class Deck:
         body = ["* " + " ".join(self.title.split())] + check_deck(self.to_worker())[1:-1]
         return "\n".join(body + ["." + c for c in self.commands if c.split()[0] in ("op", "tran", "ac", "dc")] + [".end", ""])
 
-    def to_worker(self) -> List[str]:
-        return ["* " + self.title] + self.lines + [".end"]
+    def to_worker(self, small_signal: bool = False) -> List[str]:
+        """Return the lines for ngspice. small_signal: an AC analysis follows on a deck for another analysis."""
+        return ["* " + self.title] + (fixed_switches(self.lines) if small_signal else self.lines) + [".end"]
 
     def blame(self, messages: Iterable[str]) -> List[str]:
         """Return the parts that the messages of ngspice name, in the order of the messages."""
@@ -289,7 +342,7 @@ class Builder:
                                                                                num(1e3 / sink), smooth_positive("-%s-%s" % (i, num(sink)), sink * 1e-3)))
             deck.lines.append("R_%s %s_e %s %s" % (tag, tag, out, num(rout)))
             if m == "0" or p == "0":
-                # Not on the net: ngspice puts 1e10 S on this node at the first step, with the effect that PIVOT describes.
+                # Not on the net: ngspice puts 1e10 S on this node at the first step, with the effect that POINT_OPTIONS describes.
                 deck.lines.append(".nodeset v(%s)=%s" % (out, num(volts if m == "0" else -volts)))
         deck.lines.append("V_s_%s %s %s 0" % ((tag,) + meter))
         deck.meters[name] = meter
@@ -429,9 +482,9 @@ class Builder:
             for item in bench[group]:
                 self.tags[item["id"]] = make_tag(item["id"], self.used)
         temperature = self.number(bench["temperature"], "temperature")
-        preset = OPTIONS[bench["options"]["preset"]]
-        preset += " " + (TRAN_OPTIONS[bench["options"]["preset"]] if analysis["type"] == "tran" else PIVOT)
-        deck.lines.append((".options temp=%s %s %s" % (num(temperature), preset, options)).strip())
+        preset = bench["options"]["preset"]
+        special = TRAN_OPTIONS[preset] if analysis["type"] == "tran" else POINT_OPTIONS
+        deck.lines.append(options_line("temp=" + num(temperature), OPTIONS[preset], special, options))
         self._schematic_text()
         deck.lines += self.library
         for ref, comp in self.design.components.items():
@@ -483,6 +536,8 @@ class Builder:
                 deck.lines.append(".save " + " ".join(keep[i:i + 40]))
         if self.folder is not None:
             deck.lines = [full_paths(line, self.folder) for line in deck.lines]
+        if analysis["type"] == "ac":
+            deck.lines = fixed_switches(deck.lines)
         return deck
 
 

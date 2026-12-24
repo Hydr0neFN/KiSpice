@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
+from contextvars import ContextVar
+from typing import Callable, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
 
-from .library import Definition, normalize, parse_fields, parse_model, parse_subckt, split_top
+from ..safety import CODE_MODELS
+from .library import LOGIC, Definition, normalize, optional_nodes, parse_fields, parse_model, parse_subckt, plain_call, split_logic, split_top
 
 Node = Tuple
 Maker = Callable[[str], str]
@@ -33,12 +35,17 @@ class Translation:
         self.lines: List[str] = []
         self.changes: List[Change] = []
         self.unsupported: List[Change] = []
+        self.digital = False
 
 
 class Unsupported(Exception):
     """An LTspice construct without a translation."""
 
 
+# ngspice joins digital nodes with analog nodes itself. An output is then 0 V or the value of this parameter, and an input switches at half of it.
+# ngspice finds the parameter only in the circuit, or in a subcircuit that the circuit calls itself.
+LOGIC_SUPPLY = "vcc"
+_LOGIC_MODELS = {"UGATE", "UTGATE", "UEFF", "UGFF", "UDLY", "UIO", "DINPUT", "DOUTPUT"}
 CONSTANTS = {"pi": math.pi, "boltz": 1.38065e-23, "planck": 6.6262e-34, "echarge": 1.602176e-19, "kelvin": -273.15}
 _SUFFIX = {"meg": 1e6, "mil": 25.4e-6, "t": 1e12, "g": 1e9, "k": 1e3, "m": 1e-3, "u": 1e-6, "n": 1e-9, "p": 1e-12, "f": 1e-15}
 _NUMBER = re.compile(r"(\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)(meg|mil|[tgkmunpf])?(\d+)?[a-z_]*", re.I)
@@ -52,6 +59,9 @@ _RESERVED = set("""and or not div mod if else end while macro funct defined incl
 exp ln log arctan abs pow pwr max min int log10 sinh cosh tanh ternary_fcn agauss gauss unif aunif limit ceil floor asin
 acos atan asinh acosh atanh tan sgn nint v i time temper hertz pi e c kelvin echarge boltz planck temp ddt pwl u stp uramp
 true false no yes vec const""".split())
+# ngspice looks for these words in the whole text of a line. It replaces a diode by its own ideal diode of 1 ohm when the model has one of the first nine,
+# also as a parameter in an expression, and it stops at the other two.
+_TRAPS = frozenset("ron roff rrev vfwd vrev revepsilon epsilon revilimit ilimit temper value".split())
 
 
 def number(text: str) -> Optional[float]:
@@ -181,16 +191,18 @@ class Parser:
         self.pos = match.end()
         name = match.group(2).lower()
         rest = self.text[self.pos:]
-        if not rest.lstrip().startswith("("):
+        end = "}" if rest.startswith("{") else ")"  # IsSpice also writes limit{a,b,c}
+        if end == ")" and not rest.lstrip().startswith("("):
             return ("id", name)
-        self.pos += len(rest) - len(rest.lstrip()) + 1
-        if name == "v" or re.fullmatch(r"i[a-z]{0,2}", name) and name not in ("if", "int", "inv", "idt"):
+        if name == "v" or re.fullmatch(r"i[a-z]{0,2}", name) and name not in ("if", "int", "inv", "idt") and re.match(r"\s*\(\s*[^\s(),*/+]+\s*\)", rest):
+            self.pos += len(rest) - len(rest.lstrip()) + 1
             return self.probe(name)
+        self.pos += len(rest) - len(rest.lstrip()) + 1
         args = []
-        while not self.take(")"):
+        while not self.take(end):
             args.append(self.ternary())
-            if not self.take(","):
-                self.expect(")")
+            if not self.take(",") and (name != "table" or self.peek() == end):  # LTspice also takes a space in a table
+                self.expect(end)
                 break
         return call(name, args)
 
@@ -341,7 +353,7 @@ def clamp(x: Node, low: Node, high: Node) -> Node:
     return fmin(fmax(x, low), high)
 
 
-_ALIAS = {"arctan": "atan", "arcsin": "asin", "arccos": "acos", "log": "ln", "fabs": "abs", "ceiling": "ceil"}
+_ALIAS = {"arctan": "atan", "arcsin": "asin", "arccos": "acos", "log": "ln", "fabs": "abs", "ceiling": "ceil", "m": "abs"}
 
 
 def call(name: str, args: List[Node]) -> Node:
@@ -509,15 +521,27 @@ def is_dynamic(node: Node) -> bool:
     return any(n[0] in ("v", "i") or n == ("id", "time") or n[0] == "f" and n[1] in _DYNAMIC for n in walk(node))
 
 
+def off(words: Sequence[str]) -> str:
+    """Return the flag of a device that starts switched off when the simulator looks for the operating point."""
+    return " off" if any(w.lower() == "off" for w in words) else ""
+
+
 def _plain(name: str) -> str:
     """Replace characters that ngspice reads as syntax by their code, so that two names stay different."""
-    return re.sub(r"[^\w.+\-]", lambda m: "_x%02x" % ord(m.group()), name.strip().lower(), flags=re.ASCII)
+    name = re.sub(r"[^\w.+\-]", lambda m: "_x%02x" % ord(m.group()), name.strip().lower(), flags=re.ASCII)
+    return name + "_" if name in _TRAPS else name
+
+
+# The names 0 and gnd that are pins of the subcircuit. There they are nodes like all others, and the other name is still the ground.
+_ground_pins: ContextVar[FrozenSet[str]] = ContextVar("ground_pins", default=frozenset())
 
 
 def node_name(name: str) -> str:
     """Return a node name that ngspice reads as one word."""
     name = _plain(name)
-    return "0" if name == "gnd" else name
+    if name in ("0", "gnd"):
+        return "pin_" + name if name in _ground_pins.get() else "0"
+    return name
 
 
 def safe_name(name: str) -> str:
@@ -531,7 +555,7 @@ def safe_name(name: str) -> str:
 def param_name(name: str) -> str:
     """Return a parameter name that is not an ngspice function or keyword."""
     name = re.sub(r"\W", "_", name.lower(), flags=re.ASCII)
-    return "p_" + name if name in _RESERVED else name
+    return "p_" + name if name in _RESERVED or name in _TRAPS else name
 
 
 class Scope:
@@ -547,6 +571,7 @@ class Scope:
         self.default: Dict[str, Node] = dict(parent.default) if parent else {}
         self.texts: Dict[str, str] = dict(parent.texts) if parent else {}
         self.formal: Dict[str, Set[str]] = parent.formal if parent else {}
+        self.short: Dict[str, int] = parent.short if parent else {}  # the number of pins of a subcircuit that also has optional nodes
         self.local: Set[str] = set()
 
     def model_name(self, letter: str, name: str) -> str:
@@ -660,26 +685,30 @@ def brace(node: Node) -> str:
 
 
 
-def _quadratic_knee(x: Node, g: Node, eps: Node, limit: Optional[Node]) -> Node:
+def _quadratic_knee(x: Node, g: Node, eps: Node, limit: Optional[Node], low: Node = ZERO) -> Node:
     """Current of one ideal-diode branch for the voltage x past its knee.
 
     Without epsilon: g*x, or limit*tanh(g*x/limit). With epsilon the current
     starts as a parabola and joins the straight line or the tanh smoothly.
+    The slope of the parabola starts at low, the conductance before the knee.
     """
     on = fmax(x, ZERO)
     if eps == ZERO:
         return mul(g, on) if limit is None else mul(limit, fn("tanh", div(mul(g, on), limit)))
     if eps[0] != "n":
         eps = fmax(eps, num(1e-12))
+    slope = g  # at the end of the parabola
+    past = mul(g, sub(x, eps))
+    knee = div(mul(add(g, low), eps), num(2))
     if limit is None:
-        return iif(op2("<", x, eps), div(mul(g, on, on), mul(num(2), eps)), mul(g, sub(x, div(eps, num(2)))))
-    start = div(mul(g, eps), num(2))
-    ratio = div(limit, start)
-    k = div(num(2), add(ONE, fn("sqrt", add(ONE, div(num(4), mul(ratio, ratio))))))
-    part = div(mul(k, start), limit)
-    shift = mul(num(0.5), fn("ln", div(add(ONE, part), sub(ONE, part))))
-    line = mul(limit, fn("tanh", add(shift, div(mul(g, sub(x, eps)), limit))))
-    return iif(op2("<", x, eps), div(mul(k, g, on, on), mul(num(2), eps)), line)
+        line = add(knee, past)
+    else:
+        root = fn("sqrt", add(mul(limit, limit), mul(num(2), g, eps, knee)))
+        part = div(mul(num(2), knee), add(limit, root))
+        slope = mul(g, sub(ONE, mul(part, part)))
+        shift = mul(num(0.5), fn("ln", div(add(ONE, part), sub(ONE, part))))
+        line = mul(limit, fn("tanh", add(shift, div(past, limit))))
+    return iif(op2("<", x, eps), add(mul(low, on), div(mul(sub(slope, low), on, on), mul(num(2), eps))), line)
 
 
 _IDEAL = {"ron", "roff", "vfwd", "vrev", "rrev", "ilimit", "revilimit", "epsilon", "revepsilon"}
@@ -880,7 +909,7 @@ class Translator:
                 return "pow(%s,min(%s,600))" % (fmt(math.e), self.write(a))
             return "%s(%s)" % (name, self.write(a))
         if name == "ddt" and len(args) == 1:
-            return "ddt(%s)" % self.write(args[0])
+            return self.write(mul(num(1e9), self.slope(self.fresh("c"), args[0], "1n")))
         if name in ("idt", "sdt") and 1 <= len(args) <= 2:
             return "v(%s)" % self.integral(args[0], args[1] if len(args) > 1 else ZERO)
         if name == "idtmod" and 2 <= len(args) <= 4:
@@ -1012,9 +1041,10 @@ class Translator:
     def do_r(self, text: str) -> None:
         words, keys = self.split(text)
         a, b = self.pins(words[0], words[1:3])
-        rest = words[3:]
-        value = keys.get("r") or (rest.pop(0) if rest else None)
+        rest, model, factor = self.modelled(words[3:], "r")
         noise = " noisy=0" if any(w.lower() == "noiseless" for w in rest) else ""
+        rest = [w for w in rest if w.lower() != "noiseless"]
+        value = keys.get("r") or (rest.pop(0) if rest else None)
         tail = ""
         if keys.get("tc"):
             for index, part in enumerate(split_top(keys["tc"], " ,")[:2], 1):
@@ -1022,29 +1052,35 @@ class Translator:
         for key in ("tc1", "tc2", "temp", "m", "l", "w"):
             if keys.get(key):
                 tail += " %s=%s" % (key, brace(self.expr(keys[key])))
-        named = value is not None and value.lower() in self.scope.models
-        self.extras(text, [w for w in rest[1 if named else 0:] if w.lower() not in self.scope.models], keys,
-                    ("r", "tc", "tc1", "tc2", "temp", "m", "l", "w", "rpar", "cpar"))
-        if value is None:
+        self.extras(text, rest, keys, ("r", "tc", "tc1", "tc2", "temp", "m", "l", "w", "rpar", "cpar"))
+        if value is None and not model:
             raise Unsupported("resistor without a value")
         self.across(a, b, keys)
-        model = value.lower() if value.lower() in self.scope.models else ""
-        if model:
-            size = " " + brace(self.expr(rest[0])) if rest and rest[0].lower() != "noiseless" else ""
-            self.emit("R%s %s %s%s %s%s%s" % (self.elem[1:], a, b, size, safe_name(model), tail, noise))
+        if value is None:
+            self.emit("R%s %s %s%s%s%s" % (self.elem[1:], a, b, model, tail, noise))
             return
-        node = self.expr(value)
+        node = mul(self.expr(value), factor)
         if is_dynamic(node):
             self.note("behavioural resistor", value, "B source")
             self.behave(a, b, "I", div(mul(("v", a, b), self.scale(keys)), node))
             return
-        names = [safe_name(w) for w in rest if w.lower() in self.scope.models]
-        self.emit(" ".join(["R%s %s %s %s" % (self.elem[1:], a, b, brace(node))] + names) + tail + noise)
+        self.emit("R%s %s %s%s %s%s%s" % (self.elem[1:], a, b, model, brace(node), tail, noise))
+
+    def modelled(self, words: List[str], key: str) -> Tuple[List[str], str, Node]:
+        """Split the words of a resistor, a capacitor or an inductor into the plain words and its model. The model can multiply the value, with R=2 for example.
+
+        Write the model before the value: with the value first, ngspice removes the model as not used.
+        """
+        name = next((w for w in words if w.lower() in self.scope.models), "")
+        if not name:
+            return words, "", ONE
+        factor = self.scope.models[name.lower()].params.get(key)
+        return [w for w in words if w != name], " " + safe_name(name), self.expr(factor) if factor else ONE
 
     def do_c(self, text: str) -> None:
         words, keys = self.split(text)
         a, b = self.pins(words[0], words[1:3])
-        rest = words[3:]
+        rest, model, factor = self.modelled(words[3:], "c")
         many = self.scale(keys)
         self.extras(text, rest[1:] if "c" not in keys and "q" not in keys else rest, keys,
                     ("c", "q", "m", "ic", "temp", "tc", "tc1", "tc2", "rser", "lser", "rpar", "cpar", "rlshunt", "irms", "v", "mfg", "pn", "type"))
@@ -1053,12 +1089,14 @@ class Translator:
             self.note("charge expression", "Q=" + keys["q"], "I=dQ/dt")
             self.displacement(a, b, mul(num(1e12), charge, many), "1p", ONE)
             return
-        value = keys.get("c") or rest[0]
+        value = keys.get("c") or (rest[0] if rest else None)
         self.across(a, b, keys, many)
-        if value.lower() in self.scope.models:
-            self.emit("C%s %s %s %s" % (self.elem[1:], a, b, safe_name(value)))
+        if value is None:
+            if not model:
+                raise Unsupported("capacitor without a value")
+            self.emit("C%s %s %s%s" % (self.elem[1:], a, b, model))
             return
-        node = self.expr(value)
+        node = mul(self.expr(value), factor)
         inner = self.series(a, self._over(self.opt(keys, "rser"), many), "R", "rser")
         coil = self._over(self.opt(keys, "lser"), many)
         before, inner = inner, self.series(inner, coil, "L", "lser")
@@ -1070,16 +1108,18 @@ class Translator:
             self.displacement(inner, b, ("v", inner, b), "1n", mul(num(1e9), node, many))
             return
         tail = " ic=%s" % brace(self.expr(keys["ic"])) if keys.get("ic") else ""
-        self.emit("C%s %s %s %s%s" % (self.elem[1:], inner, b, brace(mul(node, many)), tail))
+        self.emit("C%s %s %s%s %s%s" % (self.elem[1:], inner, b, model, brace(mul(node, many)), tail))
         if tail:
             self.hold(self.elem, inner, b, self.expr(keys["ic"]))
 
+    def slope(self, name: str, volts: Node, size: str) -> Node:
+        """Return the current of a capacitor over a copy of volts. The ddt() of ngspice lags by a time step, stops many transients and is 0 in an AC analysis."""
+        self.emit("B%s %s 0 V=%s" % (name, name, self.write(volts)), "C%s %s %s_s %s" % (name, name, name, size), "V%s %s_s 0 0" % (name, name))
+        return ("i", "i", "v" + name)
+
     def displacement(self, a: str, b: str, volts: Node, size: str, gain: Node) -> None:
-        """Drive gain times the current of a capacitor over a copy of volts. ddt() of a circuit node does not converge."""
-        name = self.elem + "_d"
-        self.behave(name, "0", "V", volts, "_d")
-        self.emit("C%s %s %s_s %s" % (name, name, name, size), "V%s %s_s 0 0" % (name, name),
-                  "B%s_i %s %s I=(%s)*i(V%s)" % (name, a, b, self.write(gain), name))
+        """Drive gain times the current of a capacitor over a copy of volts."""
+        self.behave(a, b, "I", mul(gain, self.slope(self.elem + "_d", volts, size)), "_d_i")
 
     def hold(self, name: str, a: str, b: str, volts: Node) -> None:
         """Fix a voltage in the operating point only. LTspice applies initial conditions there, ngspice does not.
@@ -1099,7 +1139,7 @@ class Translator:
     def do_l(self, text: str) -> None:
         words, keys = self.split(text)
         a, b = self.pins(words[0], words[1:3])
-        rest = words[3:]
+        rest, model, factor = self.modelled(words[3:], "l")
         if any(k in keys for k in ("hc", "bs", "br")):
             raise Unsupported("magnetic core inductor")
         many = self.scale(keys)
@@ -1120,7 +1160,7 @@ class Translator:
             self.behave(probe, b, "V", ("f", "ddt", (flux,)))
             return
         tail = " ic=%s" % brace(self.expr(keys["ic"])) if keys.get("ic") else ""
-        self.emit("%s %s %s %s%s" % (self.elem, inner, b, brace(div(self.expr(keys.get("l") or rest[0]), many)), tail))
+        self.emit("%s %s %s%s %s%s" % (self.elem, inner, b, model, brace(div(mul(self.expr(keys.get("l") or rest[0]), factor), many)), tail))
 
     def do_k(self, text: str) -> None:
         words = text.split(None, 1)[1]
@@ -1135,8 +1175,9 @@ class Translator:
                 self.emit("%s_%d_%d %s %s %s" % (self.elem, i, j, first, coils[j], value))
 
     def source_value(self, words: List[str], keys: Dict[str, str]) -> str:
-        """Write DC, AC and waveform parts of a V or I source."""
-        out: List[str] = []
+        """Write DC, AC and waveform parts of a V or I source. They can stand in any order."""
+        level = brace(self.expr(keys["dc"])) if keys.get("dc") else ""
+        first = small = wave = ""
         items = []
         for word in words:
             match = re.match(r"(?i)([a-z]+)\((.*)\)$", word, re.S)
@@ -1148,9 +1189,9 @@ class Translator:
         while index < len(items):
             low = items[index].lower()
             if low in _WAVES:
-                body = " ".join(items[index + 1:])
-                index = len(items)
-                match = re.match(r"\((.*?)\)\s*$", body.strip(), re.S)
+                end = next((k for k in range(index, len(items)) if items[k].lower() in ("ac", "dc")), len(items))
+                body, index = " ".join(items[index + 1:end]).strip(), end
+                match = re.match(r"\((.*?)\)$", body, re.S)
                 body = match.group(1) if match else body
                 if "=" in body or re.search(r"(?i)\b(repeat|file|trigger)\b", body):
                     raise Unsupported("waveform option")
@@ -1158,26 +1199,25 @@ class Translator:
                 if low in ("sine", "sin") and len(args) > 6:
                     self.note("sine cycles", body, "Ncycles removed", "approx")
                     args = args[:6]
-                if not out:
-                    out.append(args[1] if low == "pwl" else args[0])
-                out.append("%s(%s)" % (_WAVES[low], " ".join(args)))
-            elif low == "dc" and index + 1 < len(items):
-                out.append(brace(self.expr(items[index + 1])))
-                index += 2
+                first = args[1] if low == "pwl" else args[0]
+                wave = " %s(%s)" % (_WAVES[low], " ".join(args))
             elif low == "ac":
                 index += 1
-                out.append("AC")
+                small = " AC"
                 for item in items[index:index + 2]:
                     if number(item) is None and item[0] != "{":
                         break
-                    out.append(brace(self.expr(item)))
+                    small += " " + brace(self.expr(item))
                     index += 1
             else:
-                out.append(brace(self.expr(items[index])))
+                index += low == "dc" and index + 1 < len(items)
+                if level:
+                    raise Unsupported("second value of a source")
+                level = brace(self.expr(items[index]))
                 index += 1
         if keys.get("ac"):
-            out.append("AC " + brace(self.expr(split_top(keys["ac"], " ,")[0])))
-        return " ".join(out) if out else "0"
+            small = " AC " + " ".join(brace(self.expr(p)) for p in split_top(keys["ac"], " ,")[:2])
+        return (level or first or "0") + small + wave
 
     def do_v(self, text: str) -> None:
         words, keys = self.split(text)
@@ -1230,6 +1270,8 @@ class Translator:
                 else:
                     flat.append(self.expr(item))
 
+        if text.count("(") != text.count(")"):  # LTspice and PSpice take the numbers also when a bracket is missing
+            text = re.sub(r"[()]", " ", text)
         read(re.sub(r"([)}])\s*(?=[({])", r"\1 ", text))
         if len(flat) < 2 or len(flat) % 2:
             raise Unsupported("table points")
@@ -1258,7 +1300,7 @@ class Translator:
         by_current = letter in "fh"
         if kind == "I":
             self.across(a, b, keys)
-        formula = keys.get("value") or keys.get("v" if kind == "V" else "i")
+        formula = keys.get("value") or keys.get("v" if kind == "V" else "i") or keys.get("vol" if kind == "V" else "cur")
         match = re.match(r"(?i)value\s*([{'\"].*)$", rest, re.S)
         if match and formula is None:
             formula = split_top(match.group(1))[0]
@@ -1268,7 +1310,7 @@ class Translator:
                 node = self.laplace(node, keys["laplace"])
             self.behave(a, b, kind, node)
             return
-        match = re.match(r"(?i)(table|laplace|freq)\s*([{('\"v].*)$", rest, re.S)
+        match = re.match(r"(?i)(table|laplace|freq)\s*=?\s*([{('\"v].*)$", rest, re.S)
         if match:
             first, tail = _first_group(match.group(2))
             source = self.expr(first)
@@ -1350,27 +1392,48 @@ class Translator:
         return total
 
     def laplace(self, source: Node, text: str) -> Node:
-        """Build a transfer function from an s_xfer code model and a delay line."""
-        top, low, wait = _polynomials(self.scope.resolve(parse_expr(text)))
+        """Build a transfer function from equal low-pass sections, and a delay line.
+
+        The code model s_xfer of ngspice is not good here: its operating point is wrong, and its transient starts at zero. With the time constant T
+        and q = 1/(1+s*T), a polynomial of the degree n in s is a polynomial of the same degree in q, divided by q**n.
+        """
+        top, low, wait = _polynomials(self.scope.resolve(parse_expr(text.replace("^", "**"))))
         for part in (top, low):
             while len(part) > 1 and self.const(part[-1]) == 0:
                 part.pop()
-        level = "exact"
-        if len(top) > len(low):
-            level = "approx"
-            for _ in range(len(top) - len(low)):
-                low = _poly_mul(low, [ONE, num(1e-12)])
-        self.note("LAPLACE", text, "s_xfer" + (" with far poles" if level == "approx" else ""), level)
-        node = self.hoist(source)
-        if len(low) == 1:
-            result: Node = mul(div(top[0], low[0]), ("v", node, "0"))
-        else:
+        while len(top) > 1 and len(low) > 1 and self.const(top[0]) == self.const(low[0]) == 0:
+            top, low = top[1:], low[1:]
+        self.note("LAPLACE", text, "low-pass sections")
+        drive: Node = ("v", self.hoist(source), "0")
+        while len(low) > 1 and self.const(low[0]) == 0:  # 1/s is an integral that starts at zero
+            drive, low = ("v", self.integral(drive, ZERO), "0"), low[1:]
+        slopes: List[Node] = []  # the factors of the first, second, ... derivative of the input
+        while len(top) > len(low):
+            gap, factor = len(top) - len(low), div(top[-1], low[-1])
+            top = [sub(c, mul(factor, low[k - gap])) if k >= gap else c for k, c in enumerate(top[:-1])]
+            slopes.insert(0, factor)
+        result: Node = mul(div(top[0], low[0]), drive)
+        size = len(low) - 1
+        if size:
+            ratio = div(low[size], low[0])
+            value = self.const(ratio)
+            span = num(abs(value) ** (1 / size)) if value else op2("**", fn("abs", ratio), num(1 / size))
+
+            def in_q(part: List[Node]) -> List[Node]:
+                part = [div(c, op2("**", span, num(k))) for k, c in enumerate(part)] + [ZERO] * (size + 1 - len(part))
+                return [add(*[mul(num((-1) ** i * math.comb(i + size - k, i)), part[i + size - k]) for i in range(k + 1)]) for k in range(size + 1)]
+
+            up, down = in_q(top), in_q(low)
             name = self.fresh("s")
-            zeros = " ".join("0" for _ in low[1:])
-            self.emit("A%s %s %s %s_m" % (name, node, name, name),
-                      ".model %s_m s_xfer(in_offset=0 gain=1 num_coeff=[%s] den_coeff=[%s] int_ic=[%s])"
-                      % (name, " ".join(brace(c) for c in reversed(top)), " ".join(brace(c) for c in reversed(low)), zeros))
-            result = ("v", name, "0")
+            nodes = [name] + ["%s_%d" % (name, k) for k in range(1, size + 1)]
+            for left, right in zip(nodes, nodes[1:]):
+                self.emit("G%s 0 %s %s 0 1m" % (right, right, left), "R%s %s 0 1k noisy=0" % (right, right), "C%s %s 0 %s" % (right, right, brace(mul(num(1e-3), span))))
+            back = add(ZERO, *[mul(c, ("v", node, "0")) for c, node in zip(down[1:], nodes[1:])])
+            self.emit("B%s %s 0 V=%s" % (name, name, self.write(div(sub(drive, back), down[0]))))
+            result = add(ZERO, *[mul(c, ("v", node, "0")) for c, node in zip(up, nodes)])
+        for factor in slopes:
+            drive = mul(num(1e9), self.slope(self.fresh("c"), drive, "1n"))
+            result = add(result, mul(factor, drive))
         if wait != ZERO:
             result = ("v", self.delayed(self.hoist(result), wait), "0")
         return result
@@ -1428,7 +1491,7 @@ class Translator:
         if serial is None or serial != int(serial) or not 1 <= serial <= 200:
             raise Unsupported("diodes in series with n=")
         tail = " " + brace(self.expr(area)) if area else ""
-        tail += self.numbers(keys, ("m", "temp", "ic") if serial == 1 else ("m", "temp"))
+        tail += self.numbers(keys, ("m", "temp", "ic") if serial == 1 else ("m", "temp")) + off(rest)
         if serial > 1:
             self.note("diodes in series", text, "%d diodes" % serial)
         chain = [a] + ["%s_%d" % (self.elem, i) for i in range(1, int(serial))] + [k]
@@ -1458,20 +1521,17 @@ class Translator:
         volts: Node = ("v", a, k)
         if keys.get("n"):
             volts = div(volts, self.expr(keys["n"]))
-        ron, roff = get("ron", num(1e-3)), get("roff", num(1e12))
+        ron, off = get("ron", num(1e-3)), div(ONE, get("roff", num(1e12)))
         vfwd, vrev = get("vfwd", ZERO), get("vrev", None)
-        current = _quadratic_knee(sub(volts, vfwd), div(ONE, ron), get("epsilon", ZERO), self._limit(get("ilimit", None)))
+        current = _quadratic_knee(sub(volts, vfwd), div(ONE, ron), get("epsilon", ZERO), self._limit(get("ilimit", None)), off)
         leak = fmin(volts, vfwd)
-        if vrev is not None and self.const(vrev) != 0:
+        if vrev is not None:
+            if self.const(vrev) == 0:
+                vrev = ZERO
             leak = fmax(leak, neg(vrev))
-            back = _quadratic_knee(sub(neg(volts), vrev), div(ONE, get("rrev", ron)), get("revepsilon", ZERO),
-                                   self._limit(get("revilimit", None)))
+            back = _quadratic_knee(sub(neg(volts), vrev), div(ONE, get("rrev", ron)), get("revepsilon", ZERO), self._limit(get("revilimit", None)), off)
             current = sub(current, back)
-        elif vrev is not None:
-            leak = fmax(leak, ZERO)
-            back = _quadratic_knee(neg(volts), div(ONE, get("rrev", ron)), get("revepsilon", ZERO), self._limit(get("revilimit", None)))
-            current = sub(current, back)
-        current = add(current, div(leak, roff), mul(GMIN, volts))
+        current = add(current, mul(off, leak), mul(GMIN, volts))
         self.note("ideal diode", "D model %s" % model.name, "B source")
         self.behave(a, k, "I", mul(self.scale(keys), current))
 
@@ -1489,7 +1549,7 @@ class Translator:
         if area:
             many = mul(many, self.expr(area))
         tail = " m=%s" % brace(many) if many != ONE else ""
-        self.emit("%s %s %s%s%s" % (self.elem, " ".join(nodes), safe_name(name), tail, self.numbers(keys, ("temp",))))
+        self.emit("%s %s %s%s%s%s" % (self.elem, " ".join(nodes), safe_name(name), tail, self.numbers(keys, ("temp",)), off(rest)))
 
     def do_m(self, text: str) -> None:
         nodes, name, rest, keys = self.device(text, 4, 6)
@@ -1499,7 +1559,7 @@ class Translator:
                     ("l", "w", "ad", "as", "pd", "ps", "nrd", "nrs", "m", "temp", "ic", "nf", "sa", "sb"))
         if model and self.square_law(model):
             drain, gate, source = nodes[:3]
-            size, body = self.numbers(keys, ("m", "temp")), self.elem + "_body"
+            size, body = self.numbers(keys, ("m", "temp")) + off(rest), self.elem + "_body"
             if model.params.get("rg"):
                 gate = self.elem + "_g"
                 self.emit("R%s_g %s %s %s%s" % (self.elem, nodes[1], gate, brace(self.expr(model.params["rg"])), self.numbers(keys, ("m",))))
@@ -1510,27 +1570,28 @@ class Translator:
                       "D%s %s %s %s_body%s" % (body, ends[0], ends[1], safe_name(name), size))
             return
         if model and model.mtype == "VDMOS":
-            self.emit("%s %s %s%s" % (self.elem, " ".join(nodes[:3]), safe_name(name), self.numbers(keys, ("m", "temp"))))
+            self.emit("%s %s %s%s%s" % (self.elem, " ".join(nodes[:3]), safe_name(name), self.numbers(keys, ("m", "temp")), off(rest)))
             return
         if len(nodes) == 3:
             nodes.append(nodes[2])
         for key in ("l", "w"):
             if model and model.params.get(key) and not keys.get(key):
                 keys[key] = model.params[key]
-        self.emit("%s %s %s%s" % (self.elem, " ".join(nodes), safe_name(name),
-                                  self.numbers(keys, ("l", "w", "ad", "as", "pd", "ps", "nrd", "nrs", "m", "temp"))))
+        self.emit("%s %s %s%s%s" % (self.elem, " ".join(nodes), safe_name(name),
+                                    self.numbers(keys, ("l", "w", "ad", "as", "pd", "ps", "nrd", "nrs", "m", "temp")), off(rest)))
 
     def do_j(self, text: str) -> None:
         nodes, name, rest, keys = self.device(text, 4, 5)
         nodes = self.pins(text.split()[0], nodes)
         flags = [w for w in rest if w.lower() != "off"]
         area = " " + brace(self.expr(flags[0])) if flags else ""
-        self.emit("%s %s %s%s%s" % (self.elem, " ".join(nodes), safe_name(name), area, self.numbers(keys, ("area", "m", "temp"))))
+        self.emit("%s %s %s%s%s%s" % (self.elem, " ".join(nodes), safe_name(name), area, self.numbers(keys, ("area", "m", "temp")), off(rest)))
 
     do_z = do_j
 
     def do_t(self, text: str) -> None:
         words, keys = self.split(text)
+        keys.setdefault("z0", keys.get("zo", ""))  # some files write the letter O
         self.emit("%s %s%s" % (self.elem, " ".join(node_name(n) for n in words[1:5]),
                                self.numbers(keys, ("z0", "td", "f", "nl"))))
 
@@ -1539,15 +1600,56 @@ class Translator:
         self.emit("%s %s %s" % (self.elem, " ".join(node_name(n) for n in nodes), safe_name(name)))
 
     def do_u(self, text: str) -> None:
+        logic = LOGIC.match(text)
+        if logic:
+            self.logic(text, *logic.groups())
+            return
         nodes, name, _, keys = self.device(text, 4, 5)
         self.emit("%s %s %s%s" % (self.elem, " ".join(node_name(n) for n in nodes), safe_name(name), self.numbers(keys, ("l", "n"))))
 
+    def logic(self, text: str, kind: str, size: Optional[str], power: str, ground: str, rest: str) -> None:
+        """Give a digital part of PSpice to ngspice. ngspice converts it when its subcircuit holds nothing else."""
+        if kind.lower() == "constraint":
+            self.note("digital timing check", text, "")
+            return
+        nodes, models, function = split_logic(rest, kind)
+        lines = [" ".join(["U1", kind + (size or ""), power, ground] + nodes + models + [function]).strip()]
+        timing = self.scope.models.get(models[0].lower())
+        if timing is not None and timing.mtype in _LOGIC_MODELS:
+            lines.append(".model %s %s (%s)" % (models[0], timing.mtype, " ".join("%s=%s" % kv for kv in timing.params.items())))
+        self.note("digital part", text, "ngspice converts it")
+        self.digital({n: node_name(n) for n in nodes if not n.lower().startswith("$d_")}, lines)
+
+    def code_model(self, text: str, model: Model) -> None:
+        """Keep a line that uses a code model of ngspice."""
+        nodes: Dict[str, str] = {}
+
+        def name(match) -> str:
+            node = node_name(match.group())
+            if node not in ("null", "0"):
+                nodes[node] = node
+            return node
+
+        body = re.sub(r"(?<![%\w])[^\s\[\](),~%]+", name, text.split(None, 1)[1].rsplit(None, 1)[0])
+        params = " ".join("%s=%s" % (k, brace(self.expr(v)) if v[:1] in ("{", "'") else v) for k, v in model.params.items())
+        self.digital(nodes, ["A1 %s %s" % (body, safe_name(model.name)), ".model %s %s(%s)" % (safe_name(model.name), model.mtype.lower(), params)])
+
+    def digital(self, nodes: Dict[str, str], lines: List[str]) -> None:
+        """Write lines into a subcircuit of their own."""
+        name = self.elem + "_dig"
+        self.out.digital = True
+        self.emit("X%s %s %s" % (name, " ".join(nodes.values()), name), ".subckt %s %s" % (name, " ".join(nodes)), *lines, ".ends " + name)
+
     def do_w(self, text: str) -> None:
         nodes, name, _, _ = self.device(text, 4, 5)
+        model = self.model_of(name)
+        if model is not None and model.mtype == "ISWITCH":
+            self.switch(*self.pins(text.split()[0], nodes[:2]), ("i", "i", nodes[2].lower()), model, False)
+            return
         self.emit("%s %s %s %s %s" % (self.elem, node_name(nodes[0]), node_name(nodes[1]), self.control(nodes[2]), safe_name(name)))
 
     def do_x(self, text: str) -> None:
-        words, keys = self.split(re.sub(r"(?i)\bparams\s*:", " ", text))
+        words, keys = self.split(plain_call(text))
         nodes = [node_name(n) for n in words[1:-1]]
         name = words[-1]
         if name[0] in "{'":
@@ -1555,6 +1657,7 @@ class Translator:
             if not re.fullmatch(r"[\w.\-]+", name):
                 raise Unsupported("subcircuit name from a parameter")
             self.note("subcircuit name from a parameter", text, name, "approx")
+        nodes = nodes[:self.scope.short.get(name.lower(), len(nodes))]
         tail = ""
         for key, value in keys.items():
             tail += " %s=%s" % (param_name(key), brace(self.expr(value)))
@@ -1578,8 +1681,9 @@ class Translator:
         push = self.nonzero(get("vser", None))
         volts: Node = ("v", a, b)
         middle = mul(num(0.5), fn("ln", mul(ron, roff)))
-        if model.mtype == "VSWITCH":
-            von, voff = get("von", ONE), get("voff", ZERO)
+        smooth = model.mtype in ("VSWITCH", "ISWITCH")
+        if smooth:
+            von, voff = (get("von", ONE), get("voff", ZERO)) if model.mtype == "VSWITCH" else (get("ion", num(1e-3)), get("ioff", ZERO))
             centre, half = mul(num(0.5), add(von, voff)), mul(num(0.5), sub(von, voff))
         else:
             centre, half = get("vt", ZERO), get("vh", ZERO)
@@ -1590,7 +1694,7 @@ class Translator:
                 angle = fn("atan", div(sub(drive, centre), fn("abs", half)))
                 g = fn("exp", sub(mul(slope, angle), middle))
                 knee = self.nonzero(get("epsilon", None))
-                if push is None and knee is None:
+                if push is None and knee is None and "oneway" not in (f.lower() for f in model.flags):
                     current = mul(g, volts) if limit is None else mul(limit, fn("tanh", div(mul(g, volts), limit)))
                 else:
                     current = iif(op2("<", volts, ZERO),
@@ -1600,7 +1704,7 @@ class Translator:
                 self.behave(a, b, "I", current)
                 return
         size = self.guess(half)
-        if model.mtype != "VSWITCH" and (size is None or size >= 0):
+        if not smooth and (size is None or size >= 0):
             law = ".model %s_m sw(vt=%s vh=%s ron=%s roff=%s)"
             control = "%s %s" % (drive[1], drive[2])
             flag = " on" if start_on else ""
@@ -1614,7 +1718,7 @@ class Translator:
             current = mul(g, add(volts, push or ZERO))
         else:
             self.note("smooth switch", "%s model %s" % (model.mtype, model.name), "B source")
-            z = clamp(div(sub(drive, centre), half if model.mtype == "VSWITCH" else fn("abs", half)), num(-1), ONE)
+            z = clamp(div(sub(drive, centre), half if smooth else fn("abs", half)), num(-1), ONE)
             shape = sub(mul(num(0.75), z), mul(num(0.25), z, z, z))
             g = fn("exp", neg(add(middle, mul(fn("ln", div(ron, roff)), shape))))
             current = mul(g, volts)
@@ -1648,6 +1752,13 @@ class Translator:
         return result[1] if result[0] == "n" else None
 
     def do_a(self, text: str) -> None:
+        model = self.scope.models.get(text.split()[-1].lower())
+        if model is not None and model.mtype.lower() in CODE_MODELS:
+            self.code_model(text, model)
+            return
+        if model is not None and model.mtype == "VSWITCH":  # IsSpice writes an A before the name of such a switch
+            self.do_s(text)
+            return
         flags = r"(?i)(?<=\s)(linear|asym|noiseless)(?=\s|$)"
         words, keys = self.split(re.sub(flags, "", text))
         keys.update((w.lower(), "1") for w in re.findall(flags, text))
@@ -1839,8 +1950,7 @@ class Translator:
                     knee = _quadratic_knee(over, div(ONE, rclamp), eps, None)
                     total = sub(total, knee) if bound is high else add(total, knee)
             self.behave(com, node, "I", total, "_" + tag)
-            for key, letter in (("rout", "R"), ("cout", "C")):
-                part = self.opt(keys, key)
+            for letter, part in (("R", self.option(keys, "rout", num(1e12))), ("C", self.opt(keys, "cout"))):
                 if part is not None:
                     self.emit("%s%s_%s %s %s %s" % (letter, self.elem, tag, node, com, brace(part)))
         if any(k in keys for k in ("en", "enk", "in", "ink", "incm", "incmk")):
@@ -1932,10 +2042,8 @@ class Translator:
         kind = {"RES": "R", "CAP": "C", "IND": "L", "LPNP": "PNP"}.get(model.mtype, model.mtype)
         shown = ".model %s %s" % (model.name, model.mtype)
         params = dict(model.params)
-        if kind in ("SW", "VSWITCH") or kind == "D" and _IDEAL & set(params):
+        if kind in ("SW", "VSWITCH", "ISWITCH") or kind == "D" and _IDEAL & set(params):
             return
-        if kind == "ISWITCH":
-            raise Unsupported("ISWITCH model")
         if model.mtype == "LPNP":
             params.setdefault("subs", "-1")
         if self.square_law(model):
@@ -1953,7 +2061,7 @@ class Translator:
         allowed = _MODEL_KEYS.get(kind) or set(params)
         if level and kind in ("NMOS", "PMOS") and (number(level) or 0) > 6:
             allowed = set(params)
-        used = {"l", "w"} if kind in ("NMOS", "PMOS") else set()
+        used = {"NMOS": {"l", "w"}, "PMOS": {"l", "w"}, "C": {"c"}, "L": {"l"}}.get(kind, set())
         lost = sorted(k for k in params if k not in allowed and k not in _NOTES and k not in used)
         if lost:
             self.note("model parameter", shown + ": " + " ".join(lost), "", "approx")
@@ -2096,7 +2204,7 @@ def _calls(lines: Iterable[str], found: Dict[str, Set[str]]) -> None:
     """Record which parameters the X lines give to each subcircuit."""
     for line in lines:
         if line[:1] in "Xx":
-            words, pairs = parse_fields(re.sub(r"(?i)\bparams\s*:", " ", line))
+            words, pairs = parse_fields(plain_call(line))
             found.setdefault(words[-1].lower(), set()).update(k.lower() for k, _ in pairs)
 
 
@@ -2124,7 +2232,7 @@ def _directive(worker: Translator, line: str) -> None:
     if word in (".param", ".params", ".func", ".model"):
         return
     if word in (".ic", ".nodeset"):
-        pattern = r"(?i)\bv\(\s*([^\s(),]+)\s*\)\s*=\s*(\{[^}]*\}|[^\s,]+)[\s,]*"
+        pattern = r"(?i)\bv\(\s*([^\s(),]+)\s*\)\s*=?\s*(\{[^}]*\}|[^\s,]+)[\s,]*"
         for node, value in re.findall(pattern, line):
             name, volts = node_name(node), worker.expr(value)
             worker.emit("%s v(%s)=%s" % (word, name, brace(volts)))
@@ -2148,6 +2256,14 @@ def _used_words(lines: Iterable[str]) -> Set[str]:
 def _translate_level(result: Translation, scope: Scope, where: str, lines: Sequence[str], calls: Dict[str, Set[str]],
                      head: Optional[str]) -> List[str]:
     """Translate one subcircuit, or the top level when head is None."""
+    token = _ground_pins.set(frozenset(p.lower() for p in (parse_subckt(head)[1] if head else ())))
+    try:
+        return _translate_body(result, scope, where, lines, calls, head)
+    finally:
+        _ground_pins.reset(token)
+
+
+def _translate_body(result: Translation, scope: Scope, where: str, lines: Sequence[str], calls: Dict[str, Set[str]], head: Optional[str]) -> List[str]:
     scope = Scope(scope)
     body, blocks, removed = _split_blocks(lines)
     worker = Translator(result, scope, where, body)
@@ -2219,6 +2335,15 @@ def _translate_level(result: Translation, scope: Scope, where: str, lines: Seque
     text = first + worker.lines
     if head is None:
         return text
+    outside, _, _ = _split_blocks(text)
+    words = {w for line in outside for w in re.split(r"[\s(),]+", line.lower())}
+    for node, joined in optional_nodes(head):
+        if node.lower() in words:
+            high = re.fullmatch(r"(?i)\$g_\w*(pwr|vdd|vcc)", joined)
+            if not high and not re.fullmatch(r"(?i)0|gnd|\$g_\w*(gnd|vss)", joined):
+                worker.refuse("optional node", head, "KiSpice does not know the node %s" % joined)
+            result.digital |= bool(high)
+            text.append("V_opt_%s %s 0 %s" % (safe_name(node), node_name(node), "{%s}" % LOGIC_SUPPLY if high else "0"))
     loose = _floating(text, [node_name(p) for p in pins])
     if loose:
         worker.note("floating node", " ".join(loose), "1e12 ohm to ground")
@@ -2273,6 +2398,8 @@ def _floating(lines: Sequence[str], pins: Sequence[str]) -> List[str]:
 def _write_model(worker: Translator, model: Model) -> None:
     shown = ".model %s %s" % (model.name, model.mtype)
     worker.elem = safe_name(model.name)
+    if model.mtype in _LOGIC_MODELS or model.mtype.lower() in CODE_MODELS:
+        return  # the part that uses it has a copy
     try:
         if model.mtype not in _MODEL_TYPES:
             raise Unsupported("model type %s" % (model.mtype or "missing"))
@@ -2300,5 +2427,10 @@ def translate_lines(lines: Sequence[str], calls: Sequence[str] = ()) -> Translat
     lines = [line for line in lines if line and line[0] not in "*;"]
     found: Dict[str, Set[str]] = {}
     _calls(list(calls) + lines, found)
-    result.lines = _translate_level(result, Scope(), "", lines, found, None)
+    scope = Scope()
+    for line in lines:
+        if line[:7].lower() == ".subckt" and optional_nodes(line):
+            name, pins, _ = parse_subckt(line)
+            scope.short[name.lower()] = len(pins)
+    result.lines = _translate_level(result, scope, "", lines, found, None)
     return result

@@ -7,11 +7,11 @@ from pathlib import Path
 from kispice import kicad
 from kispice.expr import Wave
 from kispice.kicad.spicefile import KicadPart
-from kispice.ngspice.deck import OPTIONS, TRAN_OPTIONS
+from kispice.ngspice.deck import OPTIONS, TRAN_OPTIONS, options_line
 from kispice.ngspice.engine import Worker
 from kispice.parts.choose import _kicad_model
 from kispice.project import Project
-from kispice.sim.analysis import TRAN_LADDER, Simulator
+from kispice.sim.analysis import LADDER, TRAN_LADDER, Simulator
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 
@@ -32,8 +32,7 @@ class TransientOptions(unittest.TestCase):
         cls.worker.stop()
 
     def trace(self, preset, lines, command, node):
-        options = ".options temp=27 %s %s" % (OPTIONS[preset], TRAN_OPTIONS[preset])
-        run = self.worker.run(["* test", options] + lines + [".end"], [command])
+        run = self.worker.run(["* test", options_line("temp=27", OPTIONS[preset], TRAN_OPTIONS[preset])] + lines + [".end"], [command])
         self.addCleanup(run.close)
         self.assertTrue(run.ok, run.messages())
         return Wave(list(run.plots[0].read("time")), list(run.plots[0].read(node)), "time")
@@ -87,6 +86,18 @@ class TransientOptions(unittest.TestCase):
     def test_the_doubtful_steps_come_late(self):
         self.assertEqual([("cshunt" in options) for _, options, _ in TRAN_LADDER], [False, False, False, True, True, True])
         self.assertEqual([("gear" in options) for _, options, _ in TRAN_LADDER], [False, False, False, False, True, True])
+
+    def test_each_option_stands_once_with_its_last_value(self):
+        # ngspice takes the first value when an option stands twice in a line. The steps of the ladder would then have no effect.
+        self.assertEqual(options_line("temp=27 reltol=1e-3 klu", "", "RELTOL=5e-3 itl4=9"), ".options temp=27 RELTOL=5e-3 klu itl4=9")
+        project = Project(EXAMPLE)
+        for kind, ladder in (("tran", TRAN_LADDER), ("op", LADDER)):
+            for name, options, _ in ladder:
+                line, = [x for x in project.deck({"type": kind}, options=options).lines if x.startswith(".options")]
+                names = [word.split("=")[0] for word in line.split()[1:]]
+                self.assertEqual(len(names), len(set(names)), line)
+                for word in options.split():
+                    self.assertIn(word, line.split(), name)
 
     def test_only_the_nets_get_a_stray_capacitor(self):
         # The options rshunt and cshunt also act inside a model. 0.1 pF there makes many LTspice models wrong.

@@ -12,7 +12,7 @@ from ..kicad import cache_dir
 from ..kicad.design import Component
 from ..kicad.spicefile import KicadNetlist, KicadPart
 from ..ltspice import library
-from ..ltspice.translate import number, param_name, safe_name, translate
+from ..ltspice.translate import LOGIC_SUPPLY, number, param_name, safe_name, translate
 from ..safety import first_fault, full_paths, safe_lines
 from . import ics
 from .model import Block, Model, Param, Writer, norm, num, open_model
@@ -156,6 +156,12 @@ def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Option
     lines = [full_paths(ln, path.parent) for ln in done.lines]
     known = safe_name(main.name)
     found = Found(part.name if part else main.name, letter, pins, Block("|".join(key), known, _nest(lines, known)), dict(main.params), notes, path=str(path))
+    if letter == "X" and done.digital:
+        head = found.block.lines[0]
+        if not any(re.search(r"\b%s=" % LOGIC_SUPPLY, ln) for ln in found.block.lines if ln.startswith((head, ".param"))):
+            found.block.lines[0] = head + "%s %s=5" % ("" if " params: " in head else " params:", LOGIC_SUPPLY)
+            found.params[LOGIC_SUPPLY] = "5"
+        found.notes.append("Digital outputs are 0 V or %s, and digital inputs switch at half of it. Set this parameter to the supply voltage." % LOGIC_SUPPLY)
     if letter == "X" and not part and all(p.isdigit() for p in pins):
         named = _pin_comment(path, main.line, len(pins))
         found.order_is_guess = named is None

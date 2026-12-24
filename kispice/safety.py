@@ -27,14 +27,16 @@ OPTIONS = frozenset("""
     minbreak nodedamping noinit noopac noopalter noopiter numdgt oldlimit pivrel pivtol ramptime reldv reltol rshunt savecurrents scale seed sparse
     srcsteps temp tnom trtol trytocompact vntol xmu""".split())
 
-# The devices of ngspice, the types of PSpice that ngspice converts, and the code models that use no file.
-MODEL_TYPES = frozenset("""
-    r res c cap l ind d npn pnp lpnp njf pjf nmf pmf nhfet phfet nmos pmos nsoi psoi vdmos vdmosn vdmosp sw csw vswitch iswitch urc ltra txl cpl
-    ugate utgate ueff ugff udly uio
+# The code models that use no file. After them, the devices of ngspice and the types of PSpice that ngspice converts.
+CODE_MODELS = frozenset("""
     climit d_dt delay divide gain hyst ilimit int limit mult multi_input_pwl oneshot pwl pwlts s_xfer sine slew spice2poly square summer triangle
     adc_bridge bidi_bridge dac_bridge d_and d_buffer d_dff d_dlatch d_fdiv d_genlut d_inverter d_jkff d_lut d_nand d_nor d_open_c d_open_e d_or d_osc
     d_pulldown d_pullup d_pwm d_ram d_srff d_srlatch d_tff d_to_real d_tristate d_xnor d_xor real_delay real_gain real_to_v
     aswitch capacitoric cmeter core inductoric lcouple lmeter memristor potentiometer pswitch seegen sidiode zener cpline cpmlin mlin msopen tline
+    """.split())
+MODEL_TYPES = CODE_MODELS | frozenset("""
+    r res c cap l ind d npn pnp lpnp njf pjf nmf pmf nhfet phfet nmos pmos nsoi psoi vdmos vdmosn vdmosp sw csw vswitch iswitch urc ltra txl cpl
+    ugate utgate ueff ugff udly uio
     """.split())
 # These code models read a file. full_paths() gives its full name, and check_file() must permit it.
 FILE_TYPES = frozenset("filesource xfer d_source d_state table2d table3d".split())

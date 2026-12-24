@@ -24,7 +24,7 @@ _START, _LONG, _MORE = "optran 1 1 1 1e-7 1e-5 0", "optran 1 1 1 2e-6 2e-2 0", "
 LADDER = (
     ("", "", _START),
     ("more iterations", _MORE + "rshunt=1e12", _LONG),
-    ("a larger gmin and tolerance", "method=gear itl1=2000 itl2=1000 itl4=500 gmin=1e-10 reltol=5e-3 abstol=1e-9 vntol=1e-5 rshunt=1e12 cshunt=1e-12", _LONG),
+    ("a larger gmin and tolerance", "method=gear itl1=2000 itl2=1000 itl4=500 gmin=1e-10 reltol=5e-3 abstol=1e-9 vntol=1e-5 trtol=1 rshunt=1e12 cshunt=1e-12", _LONG),
 )
 # pivrel=0.1 let all of 108 variants of the example board run, the normal settings 94. It is not the first step, because the methods for the operating
 # point then fail more often. Two LTspice models that stop at the first step give the right result with trtol=7. A capacitor on each node inside the
@@ -32,7 +32,7 @@ LADDER = (
 TRAN_LADDER = (
     ("", "", _START),
     ("a stricter pivot rule", "pivrel=0.1", _START),
-    ("more iterations and looser time steps", _MORE + "trtol=7", _START),
+    ("more iterations and looser time steps", _MORE + "trtol=70", _START),
     ("0.1 pF on each node inside the models", _MORE + "rshunt=1e12 cshunt=1e-13", _START),
     ("Gear integration and 1 pF on each node inside the models", _MORE + "method=gear rshunt=1e12 cshunt=1e-12", _START),
     LADDER[-1],
@@ -491,7 +491,7 @@ def find_lost(result: Result, tested: Result, worker: Worker, start: str, timeou
     if point is not None and not point.lost:
         return point
     try:
-        with worker.run(result.deck.to_worker(), [start, "ac lin 1 1e-15 1e-15"], timeout=timeout, cancel=cancel) as run:
+        with worker.run(result.deck.to_worker(True), [start, "ac lin 1 1e-15 1e-15"], timeout=timeout, cancel=cancel) as run:
             held = run.ok and all(abs(run.plots[0].read(node)[0]) <= MOVED for node in set(result.deck.nodes.values()) - {"0"})
     except EngineError as exc:
         if isinstance(exc, Cancelled):

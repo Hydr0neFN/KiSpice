@@ -64,10 +64,17 @@ CASES = [
      None, {"i": 2}, 0.01),
     ("ideal diode epsilon", ["V1 in 0 1.1", "D1 in out DI", "R1 out 0 1", ".model DI D(Ron=1 Roff=1G Vfwd=1 epsilon=0.2)"],
      None, {"out": 0.0171573}, 1e-4),
+    # nA of three ideal diodes with a low off resistance, from LTspice 26
+    ("ideal diode knee", ["V1 a 0 0.1", "V2 b 0 0.2", "V3 c 0 0.05", "D1 a d DI", "D2 b e DI", "D3 c f DJ", "Vd d 0 0", "Ve e 0 0", "Vf f 0 0",
+                          "H1 o1 0 Vd 1g", "H2 o2 0 Ve 1g", "H3 o3 0 Vf 1g", "R1 o1 0 1k", "R2 o2 0 1k", "R3 o3 0 1k",
+                          ".model DI D(Ron=400Meg Roff=2G epsilon=100m ilimit=900p)", ".model DJ D(Ron=400Meg Roff=2G Vfwd=-50m epsilon=100m)"],
+     None, {"o1": 0.14668, "o2": 0.37394, "o3": 0.125}, 1e-3),
     ("switch on resistance", ["V1 in 0 1", "Vc c 0 1", "S1 in out c 0 SX", "R1 out 0 1k", ".model SX SW(Ron=1k Roff=1G Vt=0.5)"],
      None, {"out": 0.5}, 1e-3),
     ("switch smooth", ["V1 in 0 1", "Vc c 0 0.5", "S1 in out c 0 SX", "R1 out 0 1k", ".model SX SW(Ron=1 Roff=1Meg Vt=0.5 Vh=-0.4)"],
      None, {"out": 0.5}, 1e-3),
+    ("switch oneway", ["V1 in 0 1", "Vc c 0 1k", "S1 in out c 0 SX", "S2 o2 in c 0 SX", "R1 out 0 1k", "R2 o2 0 1k",
+                       ".model SX SW(level=2 Ron=1k Roff=1G Vt=0.5 Vh=-0.1 oneway)"], None, {"out": 0, "o2": 0.49989}, 1e-4),
     ("switch hysteresis", ["V1 in 0 1", "Vc c 0 PWL(0 0 1m 1 2m 0)", "S1 in out c 0 SX", "R1 out 0 1k",
                            ".model SX SW(Ron=1 Roff=1G Vt=0.5 Vh=0.2)"], 1.6e-3, {"out": 0.999}, 2e-3),
     ("VDMOS square law", ["V1 in 0 5", "Vg g 0 2", "R1 in out 1k", "M1 out g 0 0 MX", ".model MX VDMOS(Vto=1 Kp=4m)"],
@@ -99,6 +106,7 @@ CASES = [
     ("DFLOP", ["V1 d 0 PWL(0 1 5u 1 5.01u 0)", "V2 c 0 PULSE(0 1 2u 10n 10n 1u 6u)", "A1 d 0 c 0 0 inv out 0 DFLOP",
                "R1 out 0 1G", "R2 inv 0 1G"], 7e-6, {"out": 1, "inv": 0}, 1e-3),
     ("OTA", ["V1 a 0 1m", "A1 0 a 0 0 0 0 out 0 OTA G=1m Iout=1m Asym", "R1 out 0 100k"], None, {"out": 0.1}, 1e-2),
+    ("OTA default Rout", ["V1 a 0 5m", "A1 0 a 0 0 0 0 out 0 OTA G=1n linear Vlow=-1e308 Vhigh=1e308", "R1 out 0 1e11"], None, {"out": 0.45455}, 1e-4),
     ("VARISTOR", ["V1 in 0 5", "V2 c 0 2", "R1 in out 1k", "A1 c 0 0 0 0 0 out 0 VARISTOR Rclamp=1"], None, {"out": 2 + 3 / 1001}, 1e-3),
     ("MODULATOR", ["V1 f 0 1", "A1 f 0 0 0 0 0 out 0 MODULATOR Mark=1k Space=0", "R1 out 0 1G"], 2.5e-4, {"out": 1}, 0.02),
     ("SAMPLEHOLD", ["V1 a 0 PWL(0 0 1m 1)", "V2 s 0 PWL(0 1 0.4999m 1 0.5m 0)", "A1 a 0 0 s 0 0 out 0 SAMPLEHOLD", "R1 out 0 1G"],
@@ -108,6 +116,26 @@ CASES = [
     ("VALUE expression", ["V1 a 0 3", "E1 out 0 VALUE={V(a)**2}", "R1 out 0 1k"], None, {"out": 9}, 1e-3),
     ("POLY", ["V1 a 0 3", "V2 b 0 2", "E1 out 0 POLY(2) (a,0) (b,0) 1 2 3 0 5", "R1 out 0 1k"], None, {"out": 43}, 1e-3),
     ("LAPLACE", ["V1 a 0 " + STEP, "E1 out 0 a 0 Laplace=2/(1+1u*s)", "R1 out 0 1k"], 2e-6, {"out": 2 * (1 - math.exp(-1))}, 0.02),
+    ("LAPLACE operating point", ["V1 a 0 3", "E1 out 0 a 0 Laplace=2/(1+1u*s)", "E2 o2 0 LAPLACE {V(a)} = {1u*s/(1+1u*s)}", "E3 o3 0 LAPLACE {V(a)} {(4+3u*s+1e-12*s^2)/(1+1u*s+1e-12*s^2)}",
+                                 "B4 o4 0 V=V(a) Laplace=(1+1m*s)*5", "R1 out 0 1k", "R2 o2 0 1k", "R3 o3 0 1k", "R4 o4 0 1k"],
+     None, {"out": 6, "o2": 0, "o3": 12, "o4": 15}, 1e-3),
+    ("LAPLACE second order", ["V1 a 0 " + STEP, "E1 out 0 a 0 Laplace=1/((1+1u*s)*(1+0.25u*s))", "R1 out 0 1k"], 3e-6, {"out": 1 - (4 * math.exp(-2) - math.exp(-8)) / 3}, 5e-3),
+    ("LAPLACE of a ramp", ["V1 a 0 PWL(0 0 10u 10)", "E1 out 0 a 0 Laplace=1u*s", "E2 o2 0 a 0 Laplace=(1+3u*s+2e-12*s*s)/(1+1u*s)", "R1 out 0 1k", "R2 o2 0 1k"], 1e-5,
+     {"out": 1, "o2": 12}, 0.01),
+    ("LAPLACE integral", ["V1 a 0 2", "E1 out 0 a 0 Laplace=1k/s", "R1 out 0 1k"], 1e-3, {"out": 2}, 5e-3),
+    ("LAPLACE with parameters", [".param tau=2u k=3", "V1 a 0 2", "E1 out 0 a 0 Laplace={k}/(1+{tau}*s)", "R1 out 0 1k"], None, {"out": 6}, 1e-3),
+    ("LAPLACE in a loop", ["V1 a 0 3", "E1 out 0 x 0 Laplace=1000/(1+1m*s)", "B1 x 0 V=V(a)-V(out)", "R1 out 0 1k"], None, {"out": 3000 / 1001}, 1e-3),
+    # forms of PSpice, HSPICE and IsSpice
+    ("model multiplies the value", ["I1 0 out 1m", "R1 out 0 RX 1k", ".model RX RES(R=2 TC1=0)", "I2 0 o2 PWL(0 0 1n 1m)", "C1 o2 0 CX 1n", "R2 o2 0 1G", ".model CX CAP(C=2)"],
+     1e-6, {"out": 2, "o2": 0.49975}, 2e-3),
+    ("ISWITCH", ["V1 a 0 3", "V2 a b 0", "R2 b 0 1k", "W1 a out V2 WM", "R1 out 0 1k", "W2 a o2 V2 WN", "R3 o2 0 1k",
+                 ".model WM ISWITCH(Ron=1k Roff=1e9 Ion=2m Ioff=1m)", ".model WN ISWITCH(Ron=1 Roff=1e9 Ion=5m Ioff=4m)"], None, {"out": 1.5, "o2": 0}, 1e-3),
+    ("table without a bracket", ["V1 a 0 0.5", "E1 out 0 TABLE {V(a)} (0 0 (1 10)", "E2 o2 0 TABLE = {V(a)} ((0 1) (1 2))", "B3 o3 0 V=table(V(a),0,{1+1} 1,4)", "R1 out 0 1k", "R2 o2 0 1k", "R3 o3 0 1k"],
+     None, {"out": 5, "o2": 1.5, "o3": 3}, 1e-3),
+    ("function with the name of a current", [".func Ig(x,y) {x*y+1}", ".func ib(z) {2*z}", ".param k=3", "V1 a 0 2", "B1 out 0 V=Ig(V(a),k-1)+ib(V(a))", "R1 out 0 1k"], None, {"out": 9}, 1e-3),
+    ("braces for brackets", ["V1 a 0 2", "B1 out 0 V=limit{V(a),0,1}+M(-V(a))", "R1 out 0 1k"], None, {"out": 3}, 1e-3),
+    ("HSPICE sources", ["V1 a 0 3", "E1 out 0 vol='V(a)*2'", "G1 0 o2 cur='V(a)*1m'", "R1 out 0 1k", "R2 o2 0 1k"], None, {"out": 6, "o2": 3}, 1e-3),
+    ("initial condition without =", ["V1 in 0 5", "R1 in out 1k", "C1 out 0 1n", ".param half=1.5", ".IC V(out) {half}"], None, {"out": 1.5}, 1e-4),
     ("G with Rpar", ["V1 a 0 1", "B1 0 out I=1m*V(a) Rpar=1k"], None, {"out": 1}, 1e-3),
     ("integral", ["B1 out 0 V=idt(2k)", "R1 out 0 1k"], 1e-3, {"out": 2}, 5e-3),
     ("integral start", ["B1 out 0 V=sdt(0,3)", "R1 out 0 1k"], None, {"out": 3}, 1e-3),
@@ -170,6 +198,14 @@ class RuleTest(unittest.TestCase):
         self.assertTrue(good, log[-1500:])
         return {k: v[-1] for k, v in vectors.items()}, out
 
+    def test_the_derivative_of_a_node_is_a_capacitor(self):
+        lines = translate_lines(["I1 0 out PULSE(0 1u 1u 10n 10n 1 2) AC 1u", "C1 out 0 10p", "R1 out 0 1G", "B1 out 0 I=300p*ddt(V(out))"]).lines
+        for command, volts in ((".tran 50n 10u 0 50n", 1e-6 * 8.995e-6 / 310e-12), (".ac lin 1 1k 1k", 1e-6 / (2 * math.pi * 1e3 * 310e-12))):
+            vectors, log, good = ngrun.run("\n".join(["* test"] + lines + [command, ".end", ""]))
+            self.assertTrue(good, log[-1500:])
+            last = vectors["out"][-1]
+            self.assertAlmostEqual((math.hypot(*last) if isinstance(last, list) else last) / volts, 1, delta=0.02, msg=command)
+
     def test_an_initial_condition_does_not_hold_in_ac(self):
         for part in (["C1 out 0 159.155n ic=2"], ["C1 out 0 159.155n", ".ic V(out)=2"]):
             out = translate_lines(part)
@@ -186,6 +222,21 @@ class RuleTest(unittest.TestCase):
         self.assertAlmostEqual(got["out"], 2, delta=1e-4)
         got, _ = self.library(text, "X1 a out div", ["V1 a 0 8"])
         self.assertAlmostEqual(got["out"], 4, delta=1e-4)
+
+    def test_the_subcircuits_of_hspice_and_isspice(self):
+        got, _ = self.library(".macro amp i o gain=1\nE1 o 0 i 0 'gain*2'\n.eom\n", "X1 a out amp gain=2", ["V1 a 0 3"])
+        self.assertAlmostEqual(got["out"], 12, delta=1e-4)
+        text = ".subckt core a b {res=1k k=2}\nR1 a b {res*k}\n.ends\n.subckt two a\nX1 a 0 core {res=500}\n.ends\n"
+        got, _ = self.library(text, "X1 out two", ["I1 0 out 1m"])
+        self.assertAlmostEqual(got["out"], 1, delta=1e-4)
+
+    def test_laplace_in_ac(self):
+        lines = translate_lines(["V1 a 0 AC 1", "E1 out 0 a 0 Laplace=(1+1u*s)/(1+0.2u*s+1e-12*s^2)"]).lines
+        vectors, log, good = ngrun.run("\n".join(["* test"] + lines + [".ac dec 5 10k 1meg", ".end", ""]))
+        self.assertTrue(good, log[-1500:])
+        for f, out in zip(vectors["frequency"], vectors["out"]):
+            s = 2j * math.pi * (f[0] if isinstance(f, list) else abs(f))
+            self.assertAlmostEqual(abs(complex(*out) / ((1 + 1e-6 * s) / (1 + 0.2e-6 * s + 1e-12 * s * s)) - 1), 0, delta=1e-4)
 
     def test_undeclared_parameter_from_the_call(self):
         text = ".subckt res a\n.param r=1k\nR1 a 0 {r}\n.ends\n"
@@ -285,6 +336,44 @@ class ReportTest(unittest.TestCase):
         for ikf, wanted in (("1m", True), ("0", False)):
             out = translate_lines(["D1 a 0 MX", ".model MX D(Is=1e-14 N=2 Ikf=%s)" % ikf])
             self.assertEqual(wanted, any(c.rule == "diode IKF" and c.level == "approx" for c in out.changes))
+
+
+class Names(unittest.TestCase):
+    """Names, values and flags that ngspice reads in another way than LTspice."""
+
+    def volts(self, lines, node="out"):
+        got, log, out = simulate(lines)
+        self.assertEqual(out.unsupported, [], lines)
+        self.assertIn(node, got, log[-300:])
+        return got[node]
+
+    def test_a_pin_with_the_name_of_the_ground(self):
+        source = ["V1 s1 0 10", "R1 s1 out 1k", "V2 s2 0 4", "R2 s2 low 1k", "X1 out low s"]
+        for pin, lines, volts in (("0", ["R1 a 0 1k"], 8.0), ("GND", ["R1 a gnd 1k"], 8.0), ("GND", ["R1 a 0 1k", "R2 a GND 3k"], 4.8889),
+                                  ("0", ["R1 a gnd 1k", "R2 a 0 3k"], 4.8889)):  # the voltages are those of LTspice
+            with self.subTest(pin=pin, lines=lines):
+                self.assertAlmostEqual(self.volts(source + [".subckt s a " + pin] + lines + [".ends"]), volts, delta=1e-3)
+
+    def test_a_word_of_ngspice_as_a_name(self):
+        self.assertAlmostEqual(self.volts(["V1 temper 0 2", "E1 out 0 temper 0 1", "R1 out 0 1k"]), 2, delta=1e-3)
+        for word in ("ron", "vrev", "epsilon", "value", "plain"):
+            with self.subTest(word=word):
+                lines = ["V1 in 0 5", "R1 in WORD 1k", "X1 WORD x", "E1 out 0 WORD 0 1", "R2 out 0 1k", ".subckt x a params: WORD=2", "D1 a 0 WORD",
+                         ".model WORD D(is={WORD*5e-15} cjo={WORD*1p})", ".ends"]
+                self.assertAlmostEqual(self.volts([ln.replace("WORD", word) for ln in lines]), 0.6929, delta=2e-3)
+
+    def test_the_parts_of_a_source_in_any_order(self):
+        for line, volts in (("V1 out 0 DC=5", 5), ("I1 0 out DC = 2m", 2), ("V1 out 0 AC 1 DC 5", 5), ("V1 out 0 PULSE(1 5 0 1u 1u 1m 2m) DC 3", 3),
+                            ("V1 out 0 PULSE(1 5 0 1u 1u 1m 2m)", 1)):  # the voltages are those of LTspice
+            with self.subTest(line=line):
+                self.assertAlmostEqual(self.volts([line, "R1 out 0 1k"]), volts, delta=1e-3)
+        self.assertTrue(translate_lines(["V1 a 0 AC=2,90"]).lines[0].endswith("AC 2 90"))
+        self.assertIn("z0=50", " ".join(translate_lines(["T1 a 0 b 0 ZO=50 TD=1n"]).lines))
+
+    def test_the_flag_off(self):
+        for line, model in (("D1 a 0 m OFF", "D(is=1e-14)"), ("Q1 a b 0 m OFF", "NPN(bf=100)"), ("M1 a b 0 0 m OFF", "NMOS(level=1)"), ("J1 a b 0 m off", "NJF(vto=-1)")):
+            with self.subTest(line=line):
+                self.assertTrue(any(ln.endswith(" off") for ln in translate_lines([line, ".model m " + model]).lines))
 
 
 if __name__ == "__main__":
