@@ -28,7 +28,7 @@ OPTIONS = {
 # trapezoidal method rings after an edge, and a resonance grows that has to decay. A current tolerance far below 1 nA stops ngspice at small time
 # steps, because the rounding error of a capacitor current is larger.
 TRAN_OPTIONS = {
-    "fast": "abstol=1e-9 trtol=90 itl4=40",
+    "fast": "reltol=3e-4 abstol=1e-9 trtol=30 itl4=40",
     "normal": "abstol=1e-9 trtol=10 itl4=40",
     "precise": "abstol=1e-9 vntol=1e-6 trtol=1 itl4=40",
 }

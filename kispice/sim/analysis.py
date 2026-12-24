@@ -30,6 +30,7 @@ LADDER = (
 # pivrel=0.1 let all of 108 variants of the example board run, the normal settings 94. It is not the first step, because the methods for the operating
 # point then fail more often. Two LTspice models that stop at the first step give the right result with trtol=7. A capacitor on each node inside the
 # models lets more circuits run, but a model can then be wrong by 10 % or more. Gear integration damps a resonance too much, so it comes late.
+# With this list, 390 of 392 op-amps of LTspice run, 386 of them at the first step.
 TRAN_LADDER = (
     ("", "", _START),
     ("a stricter pivot rule", "pivrel=0.1", _START),

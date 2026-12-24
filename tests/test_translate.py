@@ -130,6 +130,8 @@ CASES = [
      1e-6, {"out": 2, "o2": 0.49975}, 2e-3),
     ("ISWITCH", ["V1 a 0 3", "V2 a b 0", "R2 b 0 1k", "W1 a out V2 WM", "R1 out 0 1k", "W2 a o2 V2 WN", "R3 o2 0 1k",
                  ".model WM ISWITCH(Ron=1k Roff=1e9 Ion=2m Ioff=1m)", ".model WN ISWITCH(Ron=1 Roff=1e9 Ion=5m Ioff=4m)"], None, {"out": 1.5, "o2": 0}, 1e-3),
+    ("VSWITCH with the letter A", ["V1 in 0 1", "Vc c 0 1", "A1 in out c 0 SX", "A2 in o2 0 c SX", "R1 out 0 1k", "R2 o2 0 1k", ".model SX VSWITCH(Ron=1k Roff=1G Von=1 Voff=0)"],
+     None, {"out": 0.5, "o2": 0}, 1e-3),
     ("table without a bracket", ["V1 a 0 0.5", "E1 out 0 TABLE {V(a)} (0 0 (1 10)", "E2 o2 0 TABLE = {V(a)} ((0 1) (1 2))", "B3 o3 0 V=table(V(a),0,{1+1} 1,4)", "R1 out 0 1k", "R2 o2 0 1k", "R3 o3 0 1k"],
      None, {"out": 5, "o2": 1.5, "o3": 3}, 1e-3),
     ("function with the name of a current", [".func Ig(x,y) {x*y+1}", ".func ib(z) {2*z}", ".param k=3", "V1 a 0 2", "B1 out 0 V=Ig(V(a),k-1)+ib(V(a))", "R1 out 0 1k"], None, {"out": 9}, 1e-3),
@@ -145,6 +147,16 @@ CASES = [
     ("function", [".func f(x,y) {x*y+1}", "V1 a 0 2", "B1 out 0 V=f(V(a),3)", "R1 out 0 1k"], None, {"out": 7}, 1e-4),
     ("nested braces", [".param a=2", "V1 out 0 {a*{a+1}}", "R1 out 0 1k"], None, {"out": 6}, 1e-5),
 ]
+
+# a digital part as the libraries of PSpice write it
+NAND = """.subckt nand2 a b y
++ optional: DPWR=$G_DPWR DGND=$G_DGND
++ params: MNTYMXDLY=0 IO_LEVEL=0
+U1 nand(2) DPWR DGND a b y D_00 IO_STD MNTYMXDLY={MNTYMXDLY} IO_LEVEL={IO_LEVEL}
+.model D_00 ugate (tplhty=11ns tphlty=7ns)
+.model IO_STD uio (drvh=96.4 drvl=104)
+.ends
+"""
 
 # expression with x = 1 V from a source, value
 FUNCTIONS = [
@@ -229,6 +241,41 @@ class RuleTest(unittest.TestCase):
         text = ".subckt core a b {res=1k k=2}\nR1 a b {res*k}\n.ends\n.subckt two a\nX1 a 0 core {res=500}\n.ends\n"
         got, _ = self.library(text, "X1 out two", ["I1 0 out 1m"])
         self.assertAlmostEqual(got["out"], 1, delta=1e-4)
+        for call in ("X1 a out div{ratio=4 r=2k}", "X1 a out div {ratio=4}", "X1 a out div params: ratio = 4"):
+            with self.subTest(call=call):
+                got, _ = self.library(".subckt div in out {ratio=2 r=1k}\nR1 in out {r*(ratio-1)}\nR2 out 0 {r}\n.ends\n", call, ["V1 a 0 8"])
+                self.assertAlmostEqual(got["out"], 2, delta=1e-4)
+
+    def test_a_digital_part_of_pspice(self):
+        for a, b, volts in ((5, 5, 0), (5, 0, 5), (0, 0, 5)):
+            got, out = self.library(NAND, "X1 a b out nand2", [".param vcc=5", "V1 a 0 %d" % a, "V2 b 0 %d" % b, "R1 out 0 1k"])
+            self.assertEqual((out.unsupported, out.digital), ([], True))
+            self.assertAlmostEqual(got["out"], volts, delta=1e-3)
+
+    def test_the_delay_of_a_digital_part(self):
+        lib = parse_text(NAND)
+        lines = translate(list(lib.defs.values()), lib.globals, ["X1 a a out nand2"]).lines
+        vec, log, ok = ngrun.run("\n".join(["* t"] + lines + ["X1 a a out nand2", ".param vcc=5", "V1 a 0 PULSE(0 5 100n 1n 1n 200n 1u)", "R1 out 0 1k",
+                                                              ".tran 0.2n 500n 0 0.2n", ".end", ""]))
+        self.assertTrue(ok, log[-1500:])
+        edges = [t for t, before, after in zip(vec["time"][1:], vec["out"], vec["out"][1:]) if t > 50e-9 and (before < 2.5) != (after < 2.5)]
+        self.assertEqual(len(edges), 2)
+        self.assertAlmostEqual(edges[0], 107.5e-9, delta=2.5e-9)
+        self.assertAlmostEqual(edges[1], 312.5e-9, delta=2.5e-9)
+
+    def test_the_optional_nodes_of_pspice(self):
+        text = ".subckt half out optional: VDD=$G_VDD GND=$G_GND\nR1 VDD out 1k\nR2 out GND 1k\n.ends\n"
+        got, out = self.library(text, "X1 out half", [".param vcc=5"])
+        self.assertAlmostEqual(got["out"], 2.5, delta=1e-4)
+        self.assertEqual((out.unsupported, out.digital), ([], True))
+        lib = parse_text(text.replace("$G_VDD", "MINE"))
+        self.assertEqual([c.rule for c in translate(list(lib.defs.values())).unsupported], ["optional node"])
+        for call, rules in (("X1 a P G half", []), ("X1 a $G_DPWR 0 half", []), ("X1 a S 0 half", ["optional node"])):
+            with self.subTest(call=call):  # a call inside another part can give the supply
+                lib = parse_text(text + ".subckt top a s optional: P=$G_DPWR G=$G_DGND\n%s\n.ends\n" % call)
+                out = translate(list(lib.defs.values()))
+                self.assertEqual([c.rule for c in out.changes if c.level != "exact"], rules)
+                self.assertIn("x1 a half", out.lines)
 
     def test_laplace_in_ac(self):
         lines = translate_lines(["V1 a 0 AC 1", "E1 out 0 a 0 Laplace=(1+1u*s)/(1+0.2u*s+1e-12*s^2)"]).lines

@@ -44,7 +44,7 @@ class TransientOptions(unittest.TestCase):
     def test_a_resonance_keeps_its_frequency_and_its_height(self):
         # 1 mH and 1 uF: 5032.9 Hz. The loss of 0.632 ohm gives Q = 50 and a decay time of 3.16 ms. 50 cycles.
         tank = ["L1 a b 1m IC=0", "R1 b 0 0.632", "C1 a 0 1u IC=1"]
-        for preset, shift, rise in (("normal", 0.012, 0.12), ("precise", 0.002, 0.04)):
+        for preset, shift, rise in (("fast", 0.04, 0.35), ("normal", 0.012, 0.12), ("precise", 0.002, 0.04)):
             wave = self.trace(preset, tank, "tran 10u 10m 0 20u uic", "a")
             times = self.rising(wave, 0.0)
             frequency = (len(times) - 1) / (times[-1] - times[0])

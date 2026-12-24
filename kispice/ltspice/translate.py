@@ -572,7 +572,7 @@ class Scope:
         self.default: Dict[str, Node] = dict(parent.default) if parent else {}
         self.texts: Dict[str, str] = dict(parent.texts) if parent else {}
         self.formal: Dict[str, Set[str]] = parent.formal if parent else {}
-        self.short: Dict[str, int] = parent.short if parent else {}  # the number of pins of a subcircuit that also has optional nodes
+        self.optional: Dict[str, Tuple[int, List[str]]] = parent.optional if parent else {}  # the number of pins and the usual supply of each optional node
         self.local: Set[str] = set()
 
     def model_name(self, letter: str, name: str) -> str:
@@ -826,6 +826,7 @@ class Translator:
                 if len(words) > 3 and words[3][0] not in "vV({":
                     self.sensed.setdefault(words[3].lower(), set()).add("")
         self.coupled = {w.lower() for line in body if line[:1] in "Kk" for w in line.split()[1:-1]}
+        self.joined: Dict[str, str] = {}  # the optional nodes of this subcircuit, each with the node that it usually joins
 
     def note(self, rule: str, before: str, after: str, level: str = "exact") -> None:
         self.out.changes.append(Change(self.where, rule, before[:200], after[:200], level))
@@ -997,7 +998,7 @@ class Translator:
             self.refuse("element " + letter.upper(), text, str(error))
         except (IndexError, ValueError, OverflowError, RecursionError) as error:
             del self.lines[mark:]
-            self.refuse("element " + letter.upper(), text, "cannot read the line (%s)" % error)
+            self.refuse("element " + letter.upper(), text, "the line is too short" if isinstance(error, IndexError) else "cannot read the line (%s)" % error)
 
     def split(self, text: str) -> Tuple[List[str], Dict[str, str]]:
         words, pairs = parse_fields(text)
@@ -1677,7 +1678,11 @@ class Translator:
             if not re.fullmatch(r"[\w.\-]+", name):
                 raise Unsupported("subcircuit name from a parameter")
             self.note("subcircuit name from a parameter", text, name, "approx")
-        nodes = nodes[:self.scope.short.get(name.lower(), len(nodes))]
+        if name.lower() in self.scope.optional:
+            count, usual = self.scope.optional[name.lower()]
+            if any(_supply(self.joined.get(n.lower(), n)) != supply for n, supply in zip(words[1 + count:-1], usual)):
+                self.note("optional node", text, "%s keeps its supply from the parameter %s to ground" % (name, LOGIC_SUPPLY), "approx")
+            nodes = nodes[:count]
         tail = ""
         for key, value in keys.items():
             tail += " %s=%s" % (param_name(key), brace(self.expr(value)))
@@ -2295,6 +2300,7 @@ def _translate_body(result: Translation, scope: Scope, where: str, lines: Sequen
     worker = Translator(result, scope, where, body)
     if removed:
         worker.note("security", ".control", "", "dropped")
+    worker.joined = {node.lower(): joined for node, joined in optional_nodes(head)} if head else {}
     texts = _read_params(body, scope)
     name, pins, defaults = parse_subckt(head) if head else ("", [], {})
     formal = {k.lower(): v for k, v in defaults.items()}
@@ -2367,11 +2373,11 @@ def _translate_body(result: Translation, scope: Scope, where: str, lines: Sequen
     words = {w for line in outside for w in re.split(r"[\s(),]+", line.lower())}
     for node, joined in optional_nodes(head):
         if node.lower() in words:
-            high = re.fullmatch(r"(?i)\$g_\w*(pwr|vdd|vcc)", joined)
-            if not high and not re.fullmatch(r"(?i)0|gnd|\$g_\w*(gnd|vss)", joined):
+            supply = _supply(joined)
+            if not supply:
                 worker.refuse("optional node", head, "KiSpice does not know the node %s" % joined)
-            result.digital |= bool(high)
-            text.append("V_opt_%s %s 0 %s" % (safe_name(node), node_name(node), "{%s}" % LOGIC_SUPPLY if high else "0"))
+            result.digital |= supply == LOGIC_SUPPLY
+            text.append("V_opt_%s %s 0 %s" % (safe_name(node), node_name(node), "{%s}" % supply if supply == LOGIC_SUPPLY else "0"))
     loose = _floating(text, [node_name(p) for p in pins])
     if loose:
         worker.note("floating node", " ".join(loose), "1e12 ohm to ground")
@@ -2383,6 +2389,13 @@ def _translate_body(result: Translation, scope: Scope, where: str, lines: Sequen
             nodes[i] = "%s_open%d" % (node, i + 1)
     top = ".subckt %s %s" % (safe_name(name), " ".join(nodes))
     return [top + (" params: " + " ".join(shown) if shown else "")] + text + [".ends " + safe_name(name)]
+
+
+def _supply(node: str) -> str:
+    """Return "0" or LOGIC_SUPPLY for a global node of the digital parts of PSpice, and "" for another node."""
+    if re.fullmatch(r"(?i)\$g_\w*(pwr|vdd|vcc)", node):
+        return LOGIC_SUPPLY
+    return "0" if re.fullmatch(r"(?i)0|gnd|\$g_\w*(gnd|vss)", node) else ""
 
 
 def _floating(lines: Sequence[str], pins: Sequence[str]) -> List[str]:
@@ -2464,6 +2477,6 @@ def translate_lines(lines: Sequence[str], calls: Sequence[str] = ()) -> Translat
     for line in lines:
         if line[:7].lower() == ".subckt" and optional_nodes(line):
             name, pins, _ = parse_subckt(line)
-            scope.short[name.lower()] = len(pins)
+            scope.optional[name.lower()] = len(pins), [_supply(joined) for _, joined in optional_nodes(line)]
     result.lines = _translate_level(result, scope, "", lines, found, None)
     return result
