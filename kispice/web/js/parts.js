@@ -1,11 +1,12 @@
 // Parts tab: searchable part list, part detail with live pins, sliders, tolerance, and model chooser.
 
-import { act, api, app, currentOf, fmt, fmtVolts, h, icon, netLabel, numberBox, on, partOf, report, select, setPart, setValue, slider, toast, voltageOf } from './core.js';
+import { act, api, app, currentOf, fmt, fmtVolts, h, icon, netLabel, numberBox, on, ownValue, panel, partOf, report, select, setPart, setValue, slider, toast, voltageOf } from './core.js';
 import { starred, toggleStar } from './tune.js';
 
 let rootEl = null;
-let pending = false;
-let detailRef = null;
+let view = null; // the drawing of this tab, see panel() in core.js
+let detailRef = null; // the part on show; null: the list
+let listTop = 0; // the place in the list, for the way back from a part
 let searchText = '';
 let filterMode = 'all';
 
@@ -14,9 +15,11 @@ let modelMode = 'auto';
 let modelError = '';
 let everywhere = false;
 let ltspiceQuery = '';
-let ltspiceRows = null;
-let ltspiceLoading = false;
+let ltspiceRows = null; // null: no answer yet
 let ltspiceTimer = null;
+let searches = 0; // the number of the newest search: the answer of an older one does not count
+let searching = false;
+let paintModels = () => {}; // draws the list of the models that the search found
 let modelFiles = null;
 let modelFilesLoading = false;
 let spiceDraft = '';
@@ -33,7 +36,7 @@ const ORIGIN_LABELS = {
   ltspice: 'LTspice',
   spice: 'own text',
   user: 'own text',
-  open: 'open',
+  open: 'left out',
   stub: 'load only',
 };
 
@@ -48,19 +51,6 @@ const ORIGIN_BADGE = {
   vendor: 'good',
   schematic: 'good',
 };
-
-function isEditing() {
-  const el = document.activeElement;
-  return Boolean(rootEl && el && rootEl.contains(el) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
-}
-
-function scheduleDraw() {
-  if (isEditing()) {
-    pending = true;
-    return;
-  }
-  draw();
-}
 
 function originLabel(origin) {
   return ORIGIN_LABELS[origin] || origin || 'no model';
@@ -89,11 +79,15 @@ function filterParts() {
   });
 }
 
+/** The value that the simulation uses. A value of the bench has the accent colour. */
+const valueText = (part) => (ownValue(part) ? h('span', { class: 'own-value' }, ownValue(part)) : part.value);
+
 function renderListRows(tbody, moreEl) {
   const matched = filterParts();
   const shown = matched.slice(0, 300);
   tbody.replaceChildren(...shown.map((p) => h('tr', {
     class: ['link', app.sel?.ref === p.ref && 'marked'],
+    data: { ref: p.ref },
     tabindex: '0',
     onclick: () => openDetail(p.ref),
     onkeydown: (e) => {
@@ -104,7 +98,7 @@ function renderListRows(tbody, moreEl) {
     },
   },
   h('td', { class: 'part-ref' }, p.ref),
-  h('td', { class: 'part-val', title: p.value }, p.value),
+  h('td', { class: 'part-val', title: ownValue(p) ? `The schematic has ${p.value}` : p.value }, valueText(p)),
   h('td', null, h('span', { class: ['badge', ORIGIN_BADGE[p.origin] || ''] }, originLabel(p.origin))),
   h('td', { class: 'part-flag' }, p.issue ? h('span', { title: p.issue }, icon('warn')) : null))));
 
@@ -159,6 +153,7 @@ function syncModelState(part) {
   if (lastModelRef === part.ref) return;
   lastModelRef = part.ref;
   modelError = '';
+  everywhere = part.rule;
   const m = part.entry?.model;
   if (!m) modelMode = 'auto';
   else if (m.type === 'ltspice') modelMode = 'ltspice';
@@ -173,19 +168,23 @@ function syncModelState(part) {
     stubAmps = typeof m.amps === 'number' ? m.amps : 0.01;
   } else modelMode = 'auto';
 
-  if (part.origin === 'ltspice' || modelMode === 'ltspice') {
-    ltspiceQuery = part.value || '';
-  } else {
-    ltspiceQuery = '';
-  }
+  ltspiceQuery = m?.type === 'ltspice' ? m.name || '' : ['R', 'C', 'L'].includes(part.kind) ? '' : part.value;
   ltspiceRows = null;
+  searching = false;
+  searches += 1;
 }
 
+/** Show a part, or the list (null). The list keeps its place, and the keyboard goes on where it was. */
 function openDetail(ref) {
-  if (!partOf(ref)) return;
-  detailRef = ref;
+  const from = detailRef;
+  if (!from) listTop = rootEl.scrollTop;
+  detailRef = ref && partOf(ref) ? ref : null;
   modelError = '';
-  draw();
+  view.draw();
+  if (detailRef === from) return;
+  rootEl.scrollTop = detailRef ? 0 : listTop;
+  const next = detailRef ? rootEl.querySelector('.part-back') : [...rootEl.querySelectorAll('tr[data-ref]')].find((row) => row.dataset.ref === from);
+  next?.focus({ preventScroll: true });
 }
 
 function paintPinLive(key) {
@@ -233,25 +232,39 @@ async function applyPartModel(part, model) {
   try {
     await setPart(part.ref, { model }, everywhere);
     lastModelRef = null;
-    draw();
   } catch (err) {
     modelError = err.message || String(err);
-    draw();
   }
+  view.draw();
 }
 
-async function searchLtspice(query) {
-  ltspiceLoading = true;
-  draw();
+/** Search the LTspice library. Only the list of the results changes, so that the user can go on typing. */
+async function searchLtspice() {
+  const mine = ++searches;
+  searching = true;
+  let rows;
   try {
-    ltspiceRows = await api('GET', `/api/models/search?q=${encodeURIComponent(query)}`);
+    rows = await api('GET', `/api/models/search?q=${encodeURIComponent(ltspiceQuery)}`);
   } catch (err) {
-    modelError = err.message || String(err);
-    ltspiceRows = [];
-  } finally {
-    ltspiceLoading = false;
-    draw();
+    rows = err;
   }
+  if (mine !== searches) return;
+  searching = false;
+  ltspiceRows = rows;
+  paintModels();
+}
+
+/** What the list of the LTspice models shows. */
+function ltspiceItems(part) {
+  if (ltspiceRows === null) return [h('p', { class: 'hint' }, 'Searching...')];
+  if (ltspiceRows instanceof Error) return [h('p', { class: 'error-inline' }, ltspiceRows.message)];
+  if (!ltspiceRows.length) return [h('p', { class: 'hint' }, 'No model has this name.')];
+  return ltspiceRows.slice(0, 60).map((m) => {
+    const blocked = m.status === 'encrypted' || m.status === 'binary';
+    return h('button', { class: 'model-item', type: 'button', disabled: blocked, onclick: () => applyPartModel(part, { type: 'ltspice', name: m.name }) },
+      h('span', { class: 'grow' }, h('strong', null, m.name), m.description && h('small', null, m.description), blocked && h('small', { class: 'warn' }, 'only LTspice can run this file')),
+      m.pins?.length > 0 && h('span', { class: 'badge' }, `${m.pins.length} pins`));
+  });
 }
 
 async function loadModelFiles() {
@@ -263,7 +276,7 @@ async function loadModelFiles() {
     modelFiles = [];
   } finally {
     modelFilesLoading = false;
-    draw();
+    view.later();
   }
 }
 
@@ -289,7 +302,7 @@ async function uploadModelFile(file) {
     await loadModelFiles();
   } catch (err) {
     modelError = err.message || String(err);
-    draw();
+    view.draw();
   }
 }
 
@@ -301,8 +314,7 @@ function renderPinMapping(part) {
   const updateCell = (rowIdx, colIdx, val) => {
     const rows = map.rows.map((r) => [...r]);
     rows[rowIdx][colIdx] = val;
-    const base = part.entry?.model || { type: part.origin === 'ltspice' ? 'ltspice' : part.origin === 'file' ? 'file' : 'spice' };
-    applyPartModel(part, { ...base, pins: rows });
+    applyPartModel(part, { ...part.entry.model, pins: rows });
   };
 
   return h('div', { class: 'pin-map' },
@@ -326,12 +338,7 @@ function renderModelSection(part) {
     onchange: (e) => {
       modelMode = e.target.value;
       modelError = '';
-      if (modelMode === 'ltspice' && app.state.ltspice && ltspiceRows === null && !ltspiceLoading) {
-        searchLtspice(ltspiceQuery);
-      } else if (modelMode === 'file' && modelFiles === null && !modelFilesLoading) {
-        loadModelFiles();
-      }
-      draw();
+      view.draw();
     },
   }, [
     ['auto', 'Automatic'],
@@ -359,29 +366,14 @@ function renderModelSection(part) {
         oninput: (e) => {
           ltspiceQuery = e.target.value;
           clearTimeout(ltspiceTimer);
-          ltspiceTimer = setTimeout(() => searchLtspice(ltspiceQuery), 250);
+          ltspiceTimer = setTimeout(searchLtspice, 250);
         },
       });
-      body.push(h('div', { class: 'model-search' }, qInput));
-      if (ltspiceLoading) body.push(h('p', { class: 'hint' }, 'Searching...'));
-      else if (Array.isArray(ltspiceRows)) {
-        body.push(h('div', { class: 'model-list' }, ltspiceRows.length
-          ? ltspiceRows.slice(0, 60).map((m) => {
-            const blocked = m.status === 'encrypted' || m.status === 'binary';
-            return h('button', {
-              class: 'model-item',
-              type: 'button',
-              disabled: blocked,
-              onclick: () => applyPartModel(part, { type: 'ltspice', name: m.name }),
-            },
-            h('span', { class: 'grow' },
-              h('strong', null, m.name),
-              m.description && h('small', null, m.description),
-              blocked && h('small', { class: 'warn' }, 'only LTspice can run this file')),
-            m.pins?.length > 0 && h('span', { class: 'badge' }, `${m.pins.length} pins`));
-          })
-          : h('p', { class: 'hint', style: { padding: '6px 4px' } }, 'No models found.')));
-      }
+      const list = h('div', { class: 'model-list' });
+      paintModels = () => list.replaceChildren(...ltspiceItems(part));
+      paintModels();
+      body.push(h('div', { class: 'model-search' }, qInput), list);
+      if (ltspiceRows === null && !searching) searchLtspice();
     }
   } else if (modelMode === 'file') {
     const fileInput = h('input', {
@@ -397,7 +389,8 @@ function renderModelSection(part) {
       fileInput,
       h('button', { class: 'btn small', type: 'button', onclick: () => fileInput.click() }, icon('upload'), 'Add a file'),
       h('span', { class: 'hint' }, 'or drop a file here')));
-    if (modelFilesLoading) body.push(h('p', { class: 'hint' }, 'Loading files...'));
+    if (modelFiles === null && !modelFilesLoading) loadModelFiles();
+    if (modelFilesLoading) body.push(h('p', { class: 'hint' }, 'KiSpice reads the files.'));
     else if (Array.isArray(modelFiles)) {
       const items = [];
       for (const f of modelFiles) {
@@ -411,7 +404,7 @@ function renderModelSection(part) {
           m.pins?.length > 0 && h('span', { class: 'badge' }, `${m.pins.length} pins`)));
         }
       }
-      body.push(h('div', { class: 'model-list' }, items.length ? items : h('p', { class: 'hint', style: { padding: '6px 4px' } }, 'No model files added yet.')));
+      body.push(h('div', { class: 'model-list' }, items.length ? items : h('p', { class: 'hint' }, 'No model files added yet.')));
     }
   } else if (modelMode === 'spice') {
     const area = h('textarea', {
@@ -490,14 +483,7 @@ function renderDetail(part) {
   pinLive.clear();
   const stars = new Set(starred());
 
-  const backBtn = h('button', {
-    class: 'btn quiet small',
-    type: 'button',
-    onclick: () => {
-      detailRef = null;
-      draw();
-    },
-  }, icon('left'), 'All parts');
+  const backBtn = h('button', { class: 'btn quiet small part-back', type: 'button', onclick: () => openDetail(null) }, icon('left'), 'All parts');
 
   const stateBtns = part.states?.length > 0 && h('div', { class: 'part-states' },
     h('span', { class: 'hint' }, 'State'),
@@ -511,7 +497,8 @@ function renderDetail(part) {
     h('header', null, backBtn),
     h('div', { class: 'part-head' },
       h('strong', null, part.ref),
-      h('span', { class: 'part-value' }, part.value),
+      h('span', { class: 'part-value' }, valueText(part)),
+      ownValue(part) && h('span', { class: 'hint' }, `schematic ${part.value}`),
       h('span', { class: ['badge', ORIGIN_BADGE[part.origin] || ''] }, originLabel(part.origin))),
     part.title && h('p', { class: 'part-title' }, part.title),
     part.description && part.description !== part.title && h('p', { class: 'hint' }, part.description),
@@ -565,7 +552,7 @@ function renderDetail(part) {
           title: isStarred ? `Remove ${param.path} from Tune` : `Show ${param.path} in Tune`,
           onclick: () => {
             toggleStar(param.path);
-            draw();
+            view.draw();
           },
         }, icon(isStarred ? 'star-on' : 'star')));
     }) : h('p', { class: 'panel-empty' }, 'No tunable values.'),
@@ -577,60 +564,32 @@ function renderDetail(part) {
   return [head, pinsGroup, valuesGroup, renderModelSection(part)];
 }
 
-function draw() {
-  if (!rootEl || !app.state) return;
-  const scrollTop = rootEl.scrollTop;
-  pending = false;
-  if (detailRef) {
-    const part = partOf(detailRef);
-    if (part) {
-      rootEl.replaceChildren(...renderDetail(part));
-      rootEl.scrollTop = scrollTop;
-      return;
-    }
-    detailRef = null;
-  }
-  rootEl.replaceChildren(renderList());
-  rootEl.scrollTop = scrollTop;
+function render() {
+  const part = detailRef && partOf(detailRef);
+  if (part) return renderDetail(part);
+  detailRef = null;
+  return renderList();
 }
 
 export async function init(root) {
   rootEl = root;
-  if (app.sel?.ref && (app.sel.kind === 'part' || app.sel.kind === 'pin')) {
-    detailRef = app.sel.ref;
-  }
-  root.addEventListener('focusout', () => {
-    setTimeout(() => {
-      if (pending && !isEditing()) draw();
-    }, 0);
-  });
-  draw();
-  on('state', scheduleDraw);
+  view = panel(root, render);
+  const chosen = () => (app.sel?.kind === 'part' || app.sel?.kind === 'pin' ? app.sel.ref : null);
+  const follow = (ref) => {
+    if (!ref || ref === detailRef) return view.later();
+    if (!detailRef) listTop = root.scrollTop;
+    detailRef = ref;
+    modelError = '';
+    view.draw();
+    root.scrollTop = 0;
+  };
+  detailRef = chosen();
+  view.draw();
+  on('state', view.later);
   on('op', () => {
     for (const key of pinLive.keys()) paintPinLive(key);
-    const part = detailRef ? partOf(detailRef) : null;
-    if (part?.entry?.model?.type === 'spice' && app.tab === 'parts') scheduleDraw();
+    if (partOf(detailRef)?.entry?.model?.type === 'spice') view.later();
   });
-  on('select', ({ item }) => {
-    if (item && (item.kind === 'part' || item.kind === 'pin') && item.ref) {
-      if (detailRef !== item.ref) {
-        detailRef = item.ref;
-        modelError = '';
-        if (app.tab === 'parts') scheduleDraw();
-      }
-    }
-  });
-  on('tab', ({ name, detail }) => {
-    if (name !== 'parts') return;
-    if (detail?.ref) {
-      detailRef = detail.ref;
-      modelError = '';
-      draw();
-    } else if (app.sel?.ref && (app.sel.kind === 'part' || app.sel.kind === 'pin') && detailRef !== app.sel.ref) {
-      detailRef = app.sel.ref;
-      draw();
-    } else {
-      scheduleDraw();
-    }
-  });
+  on('select', () => chosen() && follow(chosen()));
+  on('tab', ({ name, detail }) => name === 'parts' && follow(detail?.ref || chosen()));
 }

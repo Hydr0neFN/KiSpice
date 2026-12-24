@@ -78,6 +78,7 @@
 .parts-bar input[type="search"] { flex: 1; min-width: 0; }
 .parts-bar select { max-width: 136px; }
 .parts-table td.part-val { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.own-value { padding: 0 3px; border-radius: 3px; background: var(--marker-weak); }
 .parts-table td.part-ref { font-weight: 600; white-space: nowrap; }
 .parts-table td.part-flag { width: 22px; text-align: right; }
 .parts-table td.part-flag .icon { color: var(--warn); vertical-align: -3px; }
@@ -101,6 +102,7 @@
 .model-search { display: flex; gap: 6px; }
 .model-search input { flex: 1; min-width: 0; }
 .model-list { max-height: 220px; overflow: auto; border-top: 1px solid var(--line-weak); border-bottom: 1px solid var(--line-weak); }
+.model-list > p { padding: 6px 4px; }
 .model-item { display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 6px 4px; border: 0; border-top: 1px solid var(--line-weak); background: none; text-align: left; cursor: pointer; }
 .model-item:first-child { border-top: 0; }
 .model-item:hover:not(:disabled) { background: var(--raised); }

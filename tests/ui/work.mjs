@@ -75,6 +75,50 @@ await bench('work', async ({ page, until, api, click, forgive }) => {
   assert(renamed.sources[0].volts === '{12*GAIN}', `the formula kept the old name: ${renamed.sources[0].volts}`);
   assert(!(await page.$('#tab-tune .error-inline')), 'the new name gave an error');
 
+  // The search for an LTspice model keeps the typed text, and the answer of an older search does not count. (The answers are made here: CI has no LTspice.)
+  await core((c) => {
+    const real = window.fetch;
+    window.fetch = async (...args) => {
+      const query = /models\/search\?q=(.*)/.exec(String(args[0]))?.[1];
+      if (query === undefined) return real(...args);
+      await new Promise((r) => setTimeout(r, query === 'AD' ? 1200 : 50));
+      return new Response(JSON.stringify([{ name: `FOUND-${query}`, description: '', pins: [], status: 'ok' }]), { headers: { 'Content-Type': 'application/json' } });
+    };
+    c.app.state.ltspice = '/LTspice';
+    c.openTab('parts', { ref: 'U1' });
+  });
+  await page.select('#tab-parts select[aria-label="Model source"]', 'ltspice');
+  await until(() => /FOUND-/.test(document.querySelector('#tab-parts .model-list')?.textContent));
+  await fill('#tab-parts input[type="search"]', 'AD');
+  await pause(400);
+  await page.keyboard.type('86');
+  await until(() => /FOUND-AD86/.test(document.querySelector('#tab-parts .model-list').textContent));
+  await pause(1200);
+  const search = await page.$eval('#tab-parts input[type="search"]', (e) => [e.value, e === document.activeElement, document.querySelector('#tab-parts .model-list').textContent]);
+  assert(JSON.stringify(search) === '["AD86",true,"FOUND-AD86"]', `the search box or its list is wrong: ${JSON.stringify(search)}`);
+
+  // The list of the parts shows the value that the simulation uses. After a visit to a part, the list has its place and the focus again.
+  await core((c) => c.setValue('R4', 75000));
+  await click('#tab-parts .part-back');
+  await until(() => document.querySelector('#tab-parts tr[data-ref="R4"] .own-value')?.textContent === '75k');
+  const place = await page.$eval('#tab-parts', (e) => {
+    e.querySelector('tr[data-ref="R4"]').scrollIntoView({ block: 'center' });
+    return e.scrollTop;
+  });
+  await page.focus('#tab-parts tr[data-ref="R4"]');
+  await page.keyboard.press('Enter');
+  await until(() => document.activeElement.matches('.part-back'));
+  await page.keyboard.press('Enter');
+  await until(() => document.activeElement.dataset.ref === 'R4');
+  assert(place > 0 && Math.abs((await page.$eval('#tab-parts', (e) => e.scrollTop)) - place) < 2, 'the list lost its place');
+
+  // A slider that keeps the focus after a drag does not stop the drawing of the panel.
+  await page.keyboard.press('Enter');
+  await page.focus('#tab-parts .tune[data-path="R4.R"] input[type="range"]');
+  await page.keyboard.press('ArrowRight');
+  await until(() => document.querySelector('#tab-parts .part-head .own-value')?.textContent !== '75k');
+  await click('#for-tune');
+
   // An answer that comes late does not bring an old state back.
   const old = await core(async (c) => {
     const real = window.fetch;

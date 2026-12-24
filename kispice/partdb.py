@@ -76,20 +76,47 @@ _OPAMPS: List[Tuple[str, Tuple[float, ...]]] = [
     (r"TS91[24]", (1.4e6, 0.8, 1e-12, 0.4e-3, 0.05, 0.05, 0.0, 0.0, 60e-3, 10e-3, 2.7, 16)),
 ]
 
+# Per-part corrections over the _OPAMPS family rows. Sources: docs/PART-DATA.md
+_OPAMP_PARTS: List[Tuple[str, Dict[str, Any]]] = [
+    (r"OPA160[24]", {"ib": 20e-9}),
+    (r"OPA167[89]", {"vcmh": 2.0, "vcml": 0.5}),
+    (r"OPA[24]?19[16]", {"vs_min": 4.5}),
+    (r"OPA[24]?196", {"vos_max": 100e-6}),
+    (r"(?:RC|MC)4558", {"ib": 80e-9}),
+    (r"LM833", {"ib": 300e-9}),
+    (r"LM837", {"gbw": 25e6}),
+    (r"MC3317[124]", {"imax": 5e-3}),
+    (r"OPA[24]?134", {"vos_max": 3.5e-3}),
+    (r"LF355", {"gbw": 2.5e6, "sr": 5}),
+    (r"MCP623[1-4]", {"gbw": 300e3, "sr": 0.15, "iq": 20e-6}),
+    (r"LM321", {"ib": -45e-9}),
+]
+
 # name pattern: (output type, delay s, input bias A, supply current per comparator A, sink current A, headroom V+, input range below V+, input range above V-, worst offset V)
 _COMPARATORS: List[Tuple[str, Tuple[Any, ...]]] = [
-    (r"LM[123]93|LM2903|LM[123]39|LM2901|NCV2903", ("oc", 1.0e-6, -25e-9, 0.4e-3, 16e-3, 0.0, 1.5, 0.0, 5e-3)),
+    (r"LM[123]93|LM2903|LM[123]39|LM2901|NCV2903", ("oc", 1.0e-6, -25e-9, 0.2e-3, 16e-3, 0.0, 1.5, 0.0, 5e-3)),
     (r"LM[123]11", ("oc", 0.2e-6, 100e-9, 5e-3, 50e-3, 0.0, 1.0, 0.5, 7.5e-3)),
-    (r"LMV331|LMV393|LMV339|TS391|LMV762", ("oc", 0.4e-6, 25e-9, 0.06e-3, 20e-3, 0.0, 0.8, 0.0, 7e-3)),
+    (r"LMV331|LMV393|LMV339|TS391|LMV762", ("oc", 0.4e-6, 1e-9, 40e-6, 20e-3, 0.0, 0.8, 0.0, 7e-3)),
     (r"MCP654[1-9]", ("pp", 4e-6, 1e-12, 0.6e-6, 25e-3, 0.02, 0.0, 0.0, 7e-3)),
-    (r"MCP6546|MCP656[679]", ("oc", 50e-9, 1e-12, 0.1e-3, 25e-3, 0.0, 0.0, 0.0, 10e-3)),
+    (r"MCP656[679]", ("oc", 50e-9, 1e-12, 0.1e-3, 25e-3, 0.0, 0.0, 0.0, 10e-3)),
     (r"MCP656[1-5]", ("pp", 50e-9, 1e-12, 0.1e-3, 25e-3, 0.02, 0.0, 0.0, 10e-3)),
     (r"TLV320[12]", ("pp", 40e-9, 1e-12, 40e-6, 30e-3, 0.05, 0.0, 0.0, 5e-3)),
     (r"TLV350[12]", ("pp", 4.5e-9, 2e-12, 3.2e-3, 40e-3, 0.05, 0.0, 0.0, 6.5e-3)),
     (r"TLV701[12]|TLV704[12]", ("pp", 0.26e-6, 5e-12, 5e-6, 30e-3, 0.05, 0.0, 0.0, 5e-3)),
     (r"LMV7219|LMV7239|LMV7235", ("pp", 7e-9, 450e-9, 1.1e-3, 40e-3, 0.05, 1.0, 0.0, 6e-3)),
-    (r"MAX999|MAX996[1-9]", ("pp", 4.5e-9, 15e-6, 5e-3, 20e-3, 0.1, 0.0, 0.0, 3.5e-3)),
+    (r"MAX999|MAX96[1-4]", ("pp", 4.5e-9, 15e-6, 5e-3, 20e-3, 0.1, 0.0, 0.0, 3.5e-3)),
     (r"TLC372|TLC393|TLC374", ("oc", 0.65e-6, 5e-12, 0.075e-3, 16e-3, 0.0, 1.5, 0.0, 5e-3)),
+]
+
+# Per-part corrections over the _COMPARATORS family rows. Sources: docs/PART-DATA.md
+_COMPARATOR_PARTS: List[Tuple[str, Dict[str, Any]]] = [
+    (r"TS391", {"iq": 0.2e-3, "delay": 1.3e-6}),
+    (r"LMV762", {"out": "pp", "iq": 0.27e-3, "ib": 0.2e-12, "delay": 0.12e-6}),
+    (r"MCP654[6-9]", {"out": "oc"}),
+    (r"TLV704[12]", {"out": "oc", "delay": 3e-6, "iq": 0.315e-6}),
+    (r"LMV7239", {"delay": 96e-9, "ib": 30e-9, "iq": 65e-6}),
+    (r"LMV7235", {"out": "oc", "delay": 96e-9, "ib": 30e-9, "iq": 65e-6}),
+    (r"TLC393", {"iq": 11e-6, "delay": 1.1e-6}),
 ]
 
 # name pattern: (reference V, reference point, pin current A, dropout V, highest current A, supply current A). Reference point: out or gnd.
@@ -115,6 +142,27 @@ _ADJUSTABLE: List[Tuple[str, Tuple[Any, ...]]] = [
     (r"MIC5205.*|MIC5219.*|MIC5209.*", (1.242, "gnd", 0.0, 0.165, 0.15, 80e-6)),
 ]
 
+# Per-part corrections over the _ADJUSTABLE family rows. Sources: docs/PART-DATA.md
+_ADJUSTABLE_PARTS: List[Tuple[str, Dict[str, Any]]] = [
+    (r"LM317M", {"imax": 0.5}),
+    (r"LM317L", {"imax": 0.1}),
+    (r"TL317", {"imax": 0.1}),
+    (r"LD1117.*", {"imax": 0.8, "drop": 1.1}),
+    (r"LM350", {"imax": 3.0}),
+    (r"LM1117.*|TLV1117.*", {"imax": 0.8}),
+    (r"LM1086.*", {"imax": 1.5}),
+    (r"LM1084.*", {"imax": 5.0}),
+    (r"TPS7A30.*", {"drop": 0.325}),
+    (r"TPS7A02.*", {"imax": 0.2, "iq": 25e-9, "drop": 0.27}),
+    (r"TPS7A20.*", {"iq": 6.5e-6}),
+    (r"TPS795.*", {"drop": 0.11}),
+    (r"TPS796.*", {"imax": 1.0}),
+    (r"LT3045.*", {"imax": 0.5}),
+    (r"AP2127.*", {"imax": 0.3}),
+    (r"MIC29302.*", {"imax": 3.0}),
+    (r"MIC5219.*|MIC5209.*", {"imax": 0.5, "drop": 0.35}),
+]
+
 # name pattern: ((current A, forward V) three times, capacitance F, recovery s, reverse V)
 _DIODES: List[Tuple[str, Tuple[Any, ...]]] = [
     (r"1N4148.*|1N914.*|LL4148|BAS16.*|BAV9[09].*|BAV70.*|BAW56.*|1N4448.*|BAV19.*|BAV20.*|BAV21.*|1N4150.*|MMBD4148.*|MMSD4148.*|MMBD914.*|SMMBD7000.*",
@@ -122,11 +170,39 @@ _DIODES: List[Tuple[str, Tuple[Any, ...]]] = [
     (r"1N400[1-7].*|M[1-7]|S1[A-M]\b.*|S1[A-M]|1N4004GP|GF1[A-M]", (((10e-3, 0.67), (100e-3, 0.77), (1.0, 0.93)), 15e-12, 5e-6, 400.0)),
     (r"UF400[1-7]|US1[A-M]|ES1[A-M]|MUR1[0-9]+|RS1[A-M]|1N493[3-7]|FR10[1-7]", (((10e-3, 0.68), (100e-3, 0.80), (1.0, 1.00)), 15e-12, 75e-9, 400.0)),
     (r"1N540[0-8].*|S3[A-M]|ES3[A-M]|SK3[0-9]+G", (((0.1, 0.70), (1.0, 0.82), (3.0, 0.95)), 30e-12, 5e-6, 400.0)),
-    (r"1N581[789].*|SS1[2-9].*|SS1[12]0.*|SK1[2-9].*|B58[1][789]W.*|MBR[SAM]*1[2-9]0.*|MBR0[5]\d+.*|SR1[2-6]0.*|B1[2-6]0.*|PMEG\d+[AE][EHJ]0?1.*|STPS1.*",
+    (r"1N581[789].*|SS1[2-9].*|SS1[12]0.*|SK1[2-9].*|B58[1][789]W.*|MBR[SAM]*1[2-9]0.*|MBR0[5]\d+.*|SR1[2-6]0.*|B1[2-6]0.*|PMEG\d{2,3}(05|10).*|STPS1.*",
      (((10e-3, 0.23), (100e-3, 0.32), (1.0, 0.47)), 110e-12, 5e-9, 40.0)),
-    (r"1N582[0-2].*|SS3[2-9].*|SS5[2-9].*|SK3[2-9].*|B3[2-6]0.*|MBR[SAM]*3[2-6]0.*|SR[35][2-6]0.*|SB[35][2-6]0.*|STPS3.*|B5[2-6]0.*", (((0.1, 0.27), (1.0, 0.37), (3.0, 0.48)), 200e-12, 8e-9, 40.0)),
+    (r"1N582[0-2].*|SS3[2-9].*|SS5[2-9].*|SK3[2-9].*|B3[2-6]0.*|MBR[SAM]*3[2-6]0.*|SR[35][2-6]0.*|SB[35][2-6]0.*|STPS3.*|B5[2-6]0.*|PMEG\d{2,3}[2-5]0.*", (((0.1, 0.27), (1.0, 0.37), (3.0, 0.48)), 200e-12, 8e-9, 40.0)),
     (r"BAT54.*|BAT43.*|BAT42.*|BAT64.*|BAT46.*|BAT60.*|BAT20.*|BAT160.*", (((0.1e-3, 0.21), (1e-3, 0.28), (100e-3, 0.62)), 8e-12, 5e-9, 30.0)),
     (r"BAS40.*|BAS70.*|1N5711.*|1N6263.*|BAR42.*|BAR43.*|HSMS.*|RB751.*|SD103.*|BAT85.*|BAT8[1-6].*", (((0.1e-3, 0.27), (1e-3, 0.36), (15e-3, 0.68)), 2e-12, 1e-9, 40.0)),
+]
+
+# Per-part corrections over the _DIODES family rows. Sources: docs/PART-DATA.md
+_DIODE_PARTS: List[Tuple[str, Dict[str, Any]]] = [
+    (r"1N4150.*", {"bv": 50.0}),
+    (r"BAW56.*", {"bv": 70.0}),
+    (r"BAV19.*", {"bv": 120.0, "tt": 50e-9}),
+    (r"BAV20.*", {"bv": 200.0, "tt": 50e-9}),
+    (r"BAV21.*", {"bv": 250.0, "tt": 50e-9}),
+    (r"S1[A-M].*", {"tt": 1.8e-6}),
+    (r"ES1[A-D]", {"tt": 25e-9, "cj": 10e-12}),
+    (r"UF400[1-4]", {"tt": 50e-9}),
+    (r"RS1A", {"tt": 150e-9}),
+    (r"RS1J", {"tt": 250e-9}),
+    (r"RS1[KM]", {"tt": 500e-9}),
+    (r"1N5817.*", {"points": ((10e-3, 0.23), (100e-3, 0.32), (1.0, 0.45))}),
+    (r"MBR120VLSF.*", {"points": ((10e-3, 0.23), (100e-3, 0.32), (1.0, 0.34))}),
+    (r"BAT20J.*", {"points": ((0.1e-3, 0.13), (10e-3, 0.27), (100e-3, 0.35)), "bv": 23.0, "cj": 20e-12}),
+    (r"BAT46.*", {"bv": 100.0}),
+    (r"BAT85.*", {"bv": 30.0, "cj": 10e-12, "tt": 5e-9}),
+    (r"SD103[A-C].*", {"points": ((0.1e-3, 0.16), (1e-3, 0.24), (20e-3, 0.37)), "cj": 50e-12, "tt": 10e-9}),
+    (r"SD103B.*", {"bv": 30.0}),
+    (r"SD103C.*", {"bv": 20.0}),
+    (r"1N5711.*", {"bv": 70.0}),
+    (r"1N6263.*", {"bv": 60.0}),
+    (r"BAR4[23].*", {"bv": 30.0}),
+    (r"BAS70.*", {"bv": 70.0}),
+    (r"RB751.*", {"bv": 30.0}),
 ]
 
 LED_COLOURS: List[Tuple[str, str, float]] = [
@@ -158,6 +234,23 @@ _BJTS: List[Tuple[str, Tuple[float, ...]]] = [
     (r"2N3055.*|TIP3055.*|MJE3055.*|MJ2955.*|TIP2955.*", (50, 80, 0.56, 500e-12, 250e-12, 60e-9, 15.0)),
 ]
 
+# Per-part corrections over the _BJTS family rows. Sources: docs/PART-DATA.md
+_BJT_PARTS: List[Tuple[str, Dict[str, Any]]] = [
+    (r"MJE3[45]0.*", {"ic_max": 0.5}),
+    (r"BCP56.*", {"ic_max": 1.0}),
+    (r"BCP68.*", {"ic_max": 1.0}),
+    (r"BCX56.*", {"ic_max": 1.0}),
+    (r"BD243.*", {"ic_max": 6.0}),
+    (r"MJD243.*", {"ic_max": 4.0}),
+    (r"TIP31.*|MJD31.*", {"ic_max": 3.0}),
+    (r"MJD44H11.*", {"ic_max": 8.0}),
+    (r"D44H.*", {"ic_max": 10.0}),
+    (r"MJE3055.*", {"ic_max": 10.0}),
+    (r"S9012.*", {"ic_max": 0.5}),
+    (r"S9014.*", {"ic_max": 0.1}),
+    (r"BC327.*", {"ic_max": 0.8}),
+]
+
 # name pattern: (threshold V, on resistance ohm, gate voltage of that resistance, gate charge C, highest Vds)
 _MOSFETS: List[Tuple[str, Tuple[float, ...]]] = [
     (r"2N7002.*|BSS138.*|BS170.*|2N7000.*|DMN65.*|BSS123.*", (1.6, 1.8, 10.0, 0.9e-9, 60)),
@@ -175,6 +268,45 @@ _MOSFETS: List[Tuple[str, Tuple[float, ...]]] = [
     (r"IRF9530.*|IRF9520.*", (-3.0, 0.2, 10.0, 38e-9, 100)),
     (r"IRF4905.*", (-3.0, 0.02, 10.0, 180e-9, 55)),
     (r"IRF[678]40.*|IRF[68]30.*", (3.2, 0.7, 10.0, 60e-9, 400)),
+]
+
+# Per-part corrections over the _MOSFETS family rows. Sources: docs/PART-DATA.md
+_MOSFET_PARTS: List[Tuple[str, Dict[str, Any]]] = [
+    (r"BSS138.*", {"vds_max": 50, "ron": 0.7}),
+    (r"BSS123.*", {"vds_max": 100, "ron": 1.2}),
+    (r"BSS84.*", {"ron": 1.2}),
+    (r"BS250.*", {"vds_max": 45}),
+    (r"SI2302.*|DMG2302UK.*|IRLML2502.*|IRLML6244.*|DMN2041L.*", {"vds_max": 20}),
+    (r"AO3400.*", {"ron": 0.019}),
+    (r"FDN337N.*", {"ron": 0.054}),
+    (r"IRLML6244.*", {"ron": 0.016}),
+    (r"IRLML6344.*", {"ron": 0.022}),
+    (r"DMG2302UK.*", {"ron": 0.061}),
+    (r"DMN2041L.*", {"ron": 0.020}),
+    (r"SI2300.*", {"ron": 0.055}),
+    (r"IRLML0030.*|IRLML2030.*|SI2304.*", {"vds_max": 30}),
+    (r"AO3422.*", {"vds_max": 55, "ron": 0.125, "vgs": 4.5}),
+    (r"IRLML0030.*", {"ron": 0.022}),
+    (r"IRLML2030.*", {"ron": 0.08}),
+    (r"IRLML0060.*", {"ron": 0.092}),
+    (r"SI2308.*", {"ron": 0.125}),
+    (r"DMN6075S.*", {"ron": 0.069}),
+    (r"IRLML6401.*", {"vds_max": 12, "ron": 0.05}),
+    (r"SI2333.*", {"vds_max": 12, "ron": 0.0285}),
+    (r"SI2301.*", {"ron": 0.09}),
+    (r"DMG3415U.*", {"ron": 0.031}),
+    (r"DMP2035U.*", {"ron": 0.023}),
+    (r"AO3415.*", {"ron": 0.034}),
+    (r"AO3401A.*", {"vds_max": 30}),
+    (r"IRF520.*", {"ron": 0.27, "qg": 16e-9}),
+    (r"IRF540(?![NZ])", {"ron": 0.077}),
+    (r"IRF640.*", {"vds_max": 200, "ron": 0.18}),
+    (r"IRF830.*", {"ron": 1.5}),
+    (r"IRLZ34.*", {"ron": 0.05}),
+    (r"IRL540(?!N)", {"ron": 0.077}),
+    (r"IRL530.*", {"ron": 0.16, "qg": 28e-9}),
+    (r"IRF9540(?!N)", {"ron": 0.20}),
+    (r"IRF9520.*", {"ron": 0.6}),
 ]
 
 _ZENER_CODES = {
@@ -199,46 +331,113 @@ def _find(table: List[Tuple[str, Any]], names: List[str]) -> Optional[Tuple[str,
     return None
 
 
+def _corrected(row: Dict[str, Any], parts: List[Tuple[str, Dict[str, Any]]], name: str) -> Dict[str, Any]:
+    """Return a family row with the numbers of one part over it."""
+    out = dict(row)
+    for pattern, patch in parts:
+        if re.match(r"(?:%s)(?![0-9])" % pattern, name, re.I):
+            out.update(patch)
+    return out
+
+
+_RECT_BV = (50.0, 100.0, 200.0, 400.0, 600.0, 800.0, 1000.0)
+_LETTER_BV = {"A": 50.0, "B": 100.0, "D": 200.0, "G": 400.0, "J": 600.0, "K": 800.0, "M": 1000.0}
+_5400_BV = (50.0, 100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 800.0, 1000.0)
+
+
+def _reverse_volts(name: str) -> Optional[float]:
+    """Return the reverse voltage that the name of a rectifier or of a Schottky diode holds, for example 60 V for SS16."""
+    s = name.upper()
+    m = re.match(r"(?:1N|UF)400([1-7])", s) or re.match(r"FR10([1-7])", s) or re.match(r"M([1-7])(?![0-9])", s)
+    if m:
+        return _RECT_BV[int(m.group(1)) - 1]
+    m = re.match(r"1N493([3-7])", s)
+    if m:
+        return _RECT_BV[int(m.group(1)) - 3]
+    if re.match(r"ES[13]C(?![0-9])", s):
+        return 150.0
+    m = re.match(r"(?:(?:US|ES|RS|GF)1|ES3|S[13])([ABDGJKM])", s)
+    if m:
+        return _LETTER_BV[m.group(1)]
+    m = re.match(r"1N540([0-8])", s)
+    if m:
+        return _5400_BV[int(m.group(1))]
+    m = re.match(r"MUR1(?:[56]?(\d\d)|(100))(?!\d)", s)
+    if m:
+        return float(int(m.group(1) or m.group(2)) * 10)
+    m = re.match(r"1N581([789])|B581([789])W", s)
+    if m:
+        return (20.0, 30.0, 40.0)[int(m.group(1) or m.group(2)) - 7]
+    m = re.match(r"1N582([012])", s)
+    if m:
+        return (20.0, 30.0, 40.0)[int(m.group(1))]
+    m = re.match(r"MBR05(20|30|40)", s)
+    if m:
+        return float(m.group(1))
+    m = re.match(r"PMEG(\d{2,3})\d{2}(?!\d)", s)
+    if m:
+        return float(m.group(1))
+    m = re.match(r"(?:SS|SK)[135](\d{1,2})(?!\d)", s)
+    if m:
+        return float(int(m.group(1)) * 10)
+    m = re.match(r"(?:B|SR|SB|MBR[SAM]*)[135](\d{1,2})0(?!\d)", s)
+    if m:
+        return float(int(m.group(1)) * 10)
+    m = re.match(r"STPS\d[LH]?(\d{2,3})(?!\d)", s)
+    if m:
+        return float(m.group(1))
+    return None
+
+
 def opamp(names: List[str]) -> Optional[Dict[str, float]]:
     found = _find(_OPAMPS, names)
     if not found:
         return None
     keys = ("gbw", "sr", "ib", "iq", "voh", "vol", "vcmh", "vcml", "imax", "vos_max", "vs_min", "vs_max")
-    out = dict(zip(keys, found[1]))
-    return out
+    return _corrected(dict(zip(keys, found[1])), _OPAMP_PARTS, found[0])
 
 
 def comparator(names: List[str]) -> Optional[Dict[str, Any]]:
     found = _find(_COMPARATORS, names)
     if not found:
         return None
-    return dict(zip(("out", "delay", "ib", "iq", "imax", "voh", "vcmh", "vcml", "vos_max"), found[1]))
+    row = dict(zip(("out", "delay", "ib", "iq", "imax", "voh", "vcmh", "vcml", "vos_max"), found[1]))
+    return _corrected(row, _COMPARATOR_PARTS, found[0])
 
 
 def adjustable(names: List[str]) -> Optional[Dict[str, Any]]:
     found = _find(_ADJUSTABLE, names)
-    return dict(zip(("vref", "ref_to", "iadj", "drop", "imax", "iq"), found[1])) if found else None
+    if not found:
+        return None
+    row = dict(zip(("vref", "ref_to", "iadj", "drop", "imax", "iq"), found[1]))
+    return _corrected(row, _ADJUSTABLE_PARTS, found[0])
 
 
 def diode(names: List[str]) -> Optional[Dict[str, Any]]:
     found = _find(_DIODES, names)
     if not found:
         return None
-    out = dict(zip(("points", "cj", "tt", "bv"), found[1]))
-    m = re.match(r"(?:1N|UF)400([1-7])", found[0])
-    if m:
-        out["bv"] = (50.0, 100.0, 200.0, 400.0, 600.0, 800.0, 1000.0)[int(m.group(1)) - 1]
+    out = _corrected(dict(zip(("points", "cj", "tt", "bv"), found[1])), _DIODE_PARTS, found[0])
+    bv = _reverse_volts(found[0])
+    if bv is not None:
+        out["bv"] = bv
     return out
 
 
 def bjt(names: List[str]) -> Optional[Dict[str, float]]:
     found = _find(_BJTS, names)
-    return dict(zip(("bf", "vaf", "vbe", "cje", "cjc", "tf", "ic_max"), found[1])) if found else None
+    if not found:
+        return None
+    row = dict(zip(("bf", "vaf", "vbe", "cje", "cjc", "tf", "ic_max"), found[1]))
+    return _corrected(row, _BJT_PARTS, found[0])
 
 
 def mosfet(names: List[str]) -> Optional[Dict[str, float]]:
     found = _find(_MOSFETS, names)
-    return dict(zip(("vth", "ron", "vgs", "qg", "vds_max"), found[1])) if found else None
+    if not found:
+        return None
+    row = dict(zip(("vth", "ron", "vgs", "qg", "vds_max"), found[1]))
+    return _corrected(row, _MOSFET_PARTS, found[0])
 
 
 def zener_voltage(names: List[str]) -> Optional[float]:

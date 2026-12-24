@@ -716,12 +716,13 @@ class Session:
     def _part(self, ref: str) -> Dict[str, Any]:
         p = self.project
         c, m = p.design.components[ref], p.models[ref]
-        entry = p.bench["parts"].get(ref, {})
+        entry = p.settings_of(p.bench, ref)
         given = entry.get("params") or {}
         return {
             "ref": ref, "value": c.value, "part": c.part, "lib": c.lib, "description": c.description, "footprint": c.footprint, "sheet": c.sheet, "kind": m.kind, "origin": m.origin,
             "title": m.title, "notes": m.notes, "issue": m.issue, "states": m.states, "state": m.state, "open": m.is_open, "limits": m.limits, "mapping": m.mapping,
-            "two_pin": m.two_pin, "first": str(m.pins[0]) if m.pins else next(iter(c.pins), ""), "entry": entry, "pins": [{"num": n, "name": q.name, "type": q.type, "net": q.net} for n, q in c.pins.items()],
+            "two_pin": m.two_pin, "first": str(m.pins[0]) if m.pins else next(iter(c.pins), ""), "entry": entry, "rule": len(entry) > len(p.bench["parts"].get(ref, {})),
+            "pins": [{"num": n, "name": q.name, "type": q.type, "net": q.net} for n, q in c.pins.items()],
             "params": [{"name": k, "path": "%s.%s" % (ref, k), "raw": given.get(k, v.value), "value": v.value, "unit": v.unit, "low": v.low, "high": v.high, "log": v.log, "label": v.label, "set": k in given}
                        for k, v in m.params.items()],
         }

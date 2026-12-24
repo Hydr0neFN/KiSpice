@@ -25,7 +25,7 @@ const scenario = (theme) => async ({ page, shot, until, api, click, server, forg
 
   // ---- Power ----
   const psuText = await page.$eval('#tab-power .entry[data-id="PSU1"] .entry-read', (e) => e.textContent);
-  assert(/10\.\d+\s*mA/.test(psuText), `Expected PSU1 reading around 10 mA, got: ${psuText}`);
+  assert(/9\.6\d*\s*mA/.test(psuText), `Expected PSU1 reading around 9.6 mA, got: ${psuText}`);
 
   await core((c) => c.select({ kind: 'net', net: '/SENSE_IN' }));
   await click('#tab-power .group header button');

@@ -153,13 +153,17 @@ class Project:
     def context(self, bench: Dict[str, Any]) -> Context:
         return Context(self.netlist.parts, bool(bench["options"].get("fit_dnp")), lambda comp, spec: bind(comp, spec, self.folder, LTSPICE))
 
+    def settings_of(self, bench: Dict[str, Any], ref: str) -> Dict[str, Any]:
+        """Return the settings of a part in a bench: the settings of the rule for its value, and its own settings over them."""
+        return dict(_match(bench["models"], self.design.components[ref]), **bench["parts"].get(ref, {}))
+
     def choose_models(self, bench: Dict[str, Any]) -> Dict[str, Model]:
         """Return the model of each part for a bench."""
         known = benchmod.values(bench)
         context = self.context(bench)
         out: Dict[str, Model] = {}
         for ref, comp in self.design.components.items():
-            entry = dict(_match(bench["models"], comp), **bench["parts"].get(ref, {}))
+            entry = self.settings_of(bench, ref)
             params = entry.get("params")
             if params:
                 entry["params"] = {k: _resolve(v, known) for k, v in params.items()}
