@@ -107,7 +107,7 @@ const mainScenario = async ({ page, shot, until, api, click, forgive }) => {
 
   // Measurements column shows Frequency near 100 Hz for V(/OUT) (select V(/OUT) chip first)
   await page.evaluate(() => {
-    const chips = [...document.querySelectorAll('.plot-chip')];
+    const chips = [...document.querySelectorAll('.plot-chip-main')];
     chips.find((c) => c.title === 'V(/OUT)')?.click();
   });
   await until(() => {
@@ -159,6 +159,57 @@ const mainScenario = async ({ page, shot, until, api, click, forgive }) => {
   assert(colText.includes('B − A') && colText.includes('1 / Δt'), 'Expected cursor difference and 1 / Δt in column');
   await shot('plot-cursors');
 
+  // The cursors keep exact values when the zoom shows another part of the axis
+  const cursorRow = () => page.$$eval('.plot-col .plot-table:last-child tbody tr:first-child td.num', (cells) => cells.map((c) => c.title));
+  const { cursors } = await dbg();
+  const [exact] = await api('GET', `/api/at?run=${runId}&expr=${encodeURIComponent('V(/OUT)')}&x=${cursors.a}&x=${cursors.b}`);
+  const readsExact = (when) => until(async (want) => {
+    const { parseNumber } = await import('/js/core.js');
+    const cells = [...document.querySelectorAll('.plot-col .plot-table:last-child tbody tr:first-child td.num')].map((c) => parseNumber(c.title));
+    return cells.length === 3 && Math.abs(cells[0] - want[0]) < 1e-6 && Math.abs(cells[1] - want[1]) < 1e-6 && Math.abs(cells[2] - want[1] + want[0]) < 1e-6;
+  }, exact.steps[0].y).catch(async () => { throw new Error(`${when}: the cursors read ${await cursorRow()}, not ${exact.steps[0].y}`); });
+  await readsExact('full range');
+  await page.mouse.move(canvasBox.x + 66 + (canvasBox.w - 80) * 0.7, ptrY);
+  await page.mouse.down();
+  await page.mouse.move(canvasBox.x + 66 + (canvasBox.w - 80) * 0.8, ptrY, { steps: 4 });
+  await page.mouse.up();
+  await until(async (b) => (await import('/js/plot.js')).debugState().range[0] > b, cursors.b);
+  await new Promise((r) => setTimeout(r, 400));
+  await readsExact('zoomed');
+
+  // The arrow keys move the cursors. Many places do not fill the memory.
+  await page.focus('.plot-canvas');
+  for (let i = 0; i < 70; i++) await page.keyboard.press('ArrowRight');
+  const moved = await dbg();
+  assert(moved.cursors.a > cursors.a && moved.cursors.b === cursors.b, 'ArrowRight must move cursor A only');
+  assert(moved.held[0] <= 100 && moved.held[1] <= 50, `The caches hold ${moved.held}`);
+  await page.keyboard.press('Escape');
+  assert((await dbg()).cursors.a === null, 'Esc must clear the cursors');
+  await page.mouse.click(ptrX, ptrY, { count: 2 });
+  await until(async (span) => { const { range } = (await import('/js/plot.js')).debugState(); return Math.abs(range[1] - range[0] - span) < span * 0.01; }, fullSpan);
+
+  // The buttons work with the keyboard and keep the focus
+  await page.evaluate(() => [...document.querySelectorAll('.plot-head-actions .btn')].at(-1).focus());
+  await page.keyboard.press('Enter');
+  await until(() => document.querySelector('.plot-col').hidden && document.activeElement.textContent === 'Measure');
+  await page.keyboard.press('Enter');
+  await until(() => !document.querySelector('.plot-col').hidden && document.activeElement.textContent === 'Measure');
+  await page.evaluate(() => [...document.querySelectorAll('.plot-chip')].at(-1).querySelector('[title="Remove trace"]').focus());
+  await page.keyboard.press('Enter');
+  await until(() => document.querySelectorAll('.plot-chip').length === 2);
+  await page.evaluate(() => import('/js/core.js').then((c) => c.probe('I(R1)', { add: true })));
+  await until(async () => (await import('/js/plot.js')).debugState().curves === 3);
+
+  // A note on the run has words, and a click tells more
+  const noted = await page.$eval('.plot-run-notes', (el) => el.textContent).catch(() => '');
+  if (noted) {
+    assert(/^\d+ notes?$/.test(noted), `The button of the notes reads "${noted}"`);
+    await click('.plot-run-notes');
+    await until(() => document.querySelector('dialog[open] .body')?.textContent.length > 20);
+    await page.keyboard.press('Escape');
+    await until(() => !document.querySelector('dialog'));
+  }
+
   // Wrong expression V(/NOPE) shows error text and does not add trace
   const tracesBefore = await page.evaluate(() => import('/js/core.js').then((c) => c.app.traces.length));
   await page.type('.plot-add', 'V(/NOPE)');
@@ -185,6 +236,16 @@ const mainScenario = async ({ page, shot, until, api, click, forgive }) => {
     const p = await import('/js/plot.js');
     return p.debugState().curves === 15;
   });
+  // The shades have a key, the numbers name their step, and the name of the run is complete
+  const bigValue = () => page.$eval('.plot-meas-val', (el) => el.textContent);
+  await until(async () => (await import('/js/plot.js')).debugState().key.join() === 'R4 = 10k,R4 = 100k');
+  await until(() => document.querySelector('.plot-col-sub')?.textContent === 'V(OUT) at R4 = 10k' && document.querySelector('.plot-meas-range'));
+  const first = await bigValue();
+  await page.select('.plot-step select', '4');
+  await until(() => document.querySelector('.plot-col-sub').textContent === 'V(OUT) at R4 = 100k');
+  assert((await bigValue()) !== first, `The maximum stays ${first} for another step`);
+  const cut = await page.$eval('.plot-run-btn-text', (el) => el.scrollWidth - el.clientWidth);
+  assert(cut <= 1, `The name of the run is cut by ${cut} px`);
   await shot('plot-sweep');
 
   // AC run: dB and phase panes with log axis
@@ -199,6 +260,14 @@ const mainScenario = async ({ page, shot, until, api, click, forgive }) => {
     const u = st.panes.map((x) => x.unit);
     return u.includes('dB') && u.includes('deg') && st.full && st.full[0] <= 11 && st.full[1] >= 900000;
   });
+  // The table has the unit of the plot. The phase margin is only for a loop gain. A cursor reads dB and degrees.
+  await until(() => /^20\.\d+\sdB$/.test(document.querySelector('.plot-meas-val')?.textContent));
+  assert(await page.$$eval('.plot-meas-name', (all) => all.some((el) => el.textContent.includes('Phase margin') && el.textContent.includes('loop gain only'))), 'The phase margin has no note');
+  await page.mouse.click(ptrX, ptrY);
+  await until(() => {
+    const rows = [...document.querySelectorAll('.plot-col .plot-table:last-child tbody tr')].map((r) => r.textContent);
+    return rows.length === 6 && /dB/.test(rows[0]) && /^phase.*°/.test(rows[1]);
+  });
   await shot('plot-ac');
 
   // Overlay two runs (open runs popover, tick the previous sweep run while AC or tran is shown)
@@ -212,6 +281,7 @@ const mainScenario = async ({ page, shot, until, api, click, forgive }) => {
   await until(async () => (await import('/js/plot.js')).debugState().curves === 3);
   await click('.plot-run-btn');
   await until(() => document.querySelector('.plot-runs-pop'));
+  assert(await page.$eval('.plot-run-row.active', (el) => el.textContent.includes('shown') && !el.querySelector('input') && el.contains(document.activeElement)), 'The shown run needs a tag, no box, and the focus');
   const ovId = await page.evaluate(() => window.__ovRunId);
   await page.evaluate((id) => {
     const row = document.querySelector(`.plot-run-row[data-run-id="${id}"] input[type="checkbox"]`);
@@ -228,6 +298,7 @@ const mainScenario = async ({ page, shot, until, api, click, forgive }) => {
   }, ovId);
   await until((before) => import('/js/core.js').then((c) => c.app.runs.length === before - 1), runCountBefore);
   await page.keyboard.press('Escape');
+  await until(() => !document.querySelector('.plot-runs-pop') && document.activeElement.matches('.plot-run-btn'));
 
   // Changed value shows "old circuit"
   await api('POST', '/api/set', { changes: { R4: '47k' } });

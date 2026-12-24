@@ -32,22 +32,37 @@
 .plot-chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
   height: 24px;
-  padding: 0 4px 0 0;
+  padding-right: 3px;
   border: 1px solid var(--line);
   border-radius: 4px;
-  background: var(--raised);
+  background: linear-gradient(to right, var(--trace-color) 4px, transparent 4px) var(--raised);
   font-size: 12px;
-  cursor: pointer;
   flex: none;
+}
+
+.plot-chip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 100%;
+  padding: 0 4px 0 10px;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+/* The row of chips cuts what is outside: the ring of the focus is inside. */
+.plot-chip-main:focus-visible,
+.plot-canvas:focus-visible {
+  outline-offset: -2px;
 }
 
 .plot-chip.moving {
   border-style: dashed;
 }
 
-.plot-chip[aria-pressed="true"] {
+.plot-chip.on {
   border-color: var(--ink);
   box-shadow: inset 0 0 0 1px var(--ink);
 }
@@ -56,16 +71,7 @@
   border-color: var(--ink-2);
 }
 
-.plot-chip-bar {
-  width: 4px;
-  align-self: stretch;
-  border-radius: 3px 0 0 3px;
-  background: var(--trace-color, var(--ink));
-  flex: none;
-}
-
 .plot-chip-expr {
-  padding-left: 1px;
   font-weight: 500;
 }
 
@@ -162,28 +168,24 @@
   flex: none;
 }
 
-.plot-run-warn {
-  display: inline-flex;
-  align-items: center;
+.plot-run-notes.warn {
   color: var(--warn);
-}
-
-.plot-run-warn .icon {
-  width: 15px;
-  height: 15px;
 }
 
 .plot-head-actions {
   display: flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+}
+
+.plot-head-actions .btn {
   flex: none;
 }
 
-.plot-run-btn {
-  max-width: 240px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.plot-head-actions .plot-run-btn {
+  flex: 0 1 auto;
+  min-width: 90px;
   font-size: 12px;
 }
 
@@ -265,6 +267,30 @@
   color: var(--ink);
 }
 
+.plot-col p {
+  margin: 2px 0 0;
+  font-size: 12px;
+}
+
+.plot-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+
+.plot-step select {
+  flex: 1;
+  min-height: 24px;
+  padding: 1px 4px;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.plot-table + .plot-table {
+  margin-top: 6px;
+}
+
 .plot-col-sub {
   color: var(--ink-2);
   font-size: 11px;
@@ -319,15 +345,16 @@
   font-size: 11.5px;
 }
 
-.plot-meas-row.multi {
-  grid-template-columns: minmax(0, 1fr) auto 20px;
-}
-
 .plot-meas-name {
   color: var(--ink-2);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.plot-meas-name small {
+  display: block;
+  font-size: 11px;
 }
 
 .plot-meas-vals {
@@ -394,10 +421,8 @@
   box-shadow: 0 6px 22px var(--shadow);
 }
 
-.plot-runs-empty {
-  padding: 10px 12px;
-  color: var(--ink-2);
-  font-size: 13px;
+.plot-runs-pop .hint {
+  margin: 2px 6px 4px;
 }
 
 .plot-run-row {
@@ -407,6 +432,11 @@
   min-height: 30px;
   padding: 3px 5px;
   border-radius: 3px;
+}
+
+.plot-run-here {
+  display: inline-flex;
+  width: 15px;
 }
 
 .plot-run-row:hover {
@@ -443,18 +473,6 @@
   font-size: 11.5px;
   white-space: nowrap;
   flex: none;
-}
-
-.plot-run-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-}
-
-.plot-run-actions .btn.icon-only {
-  width: 24px;
-  min-height: 24px;
 }
 
 .chart-bar-row:focus-visible {

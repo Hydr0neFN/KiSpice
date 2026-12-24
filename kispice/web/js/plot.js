@@ -6,6 +6,7 @@ import {
   app,
   cssVar,
   currentRun,
+  dialog,
   editBench,
   fmt,
   h,
@@ -17,11 +18,14 @@ import {
   netLabel,
   on,
   openTab,
+  panel,
+  partOf,
   probe,
   readRuns,
   removeTrace,
   report,
   showRun,
+  single,
   startRun,
 } from './core.js';
 
@@ -45,6 +49,7 @@ const PREFIXES = [
   [1e12, 'T'], [1e9, 'G'], [1e6, 'M'], [1e3, 'k'], [1, ''],
   [1e-3, 'm'], [1e-6, 'µ'], [1e-9, 'n'], [1e-12, 'p'], [1e-15, 'f'],
 ];
+const DEGREE_STEPS = [1, 2, 5, 10, 15, 30, 45, 90, 180, 360];
 const PLAIN_UNITS = new Set(['dB', '°', 'deg', '%', '°C', 'degC']);
 const UNIT_ORDER = new Map([['V', 0], ['A', 1], ['W', 2], ['dB', 3], ['deg', 4]]);
 
@@ -68,10 +73,11 @@ const MEAS_NAMES = {
 const MEAS_HINTS = {
   bw: 'Width of the frequency range that is less than 3 dB below the maximum',
   unity: 'Frequency at which the gain falls below 1',
-  pm: '180° plus the phase at the unity gain frequency. It has a meaning only when the trace is a loop gain.',
+  pm: '180° plus the phase at the unity gain frequency',
   settle: 'Time until the trace stays near its last value: within 2 % of the whole change',
 };
 const PERCENT_MEAS = new Set(['duty', 'overshoot']);
+const IN_DB = new Set(['max', 'min']); // of an AC trace, as in the plot
 
 // ---- module state -------------------------------------------------------------------------------------------------------------
 
@@ -86,9 +92,16 @@ let actionsEl = null;
 let stageEl = null;
 let canvasEl = null;
 let emptyEl = null;
+let emptyKind = '';
 let colEl = null;
 let runsPopEl = null;
 let runsBtnEl = null;
+
+let chips = null; // the panels: see panel() in core.js
+let status = null;
+let actions = null;
+let column = null;
+let runRows = null;
 
 let colOpen = true;
 let selectedExpr = null;
@@ -97,7 +110,8 @@ let hoverChipNet = null;
 let pointerInside = false;
 let pointerPos = null; // { x, y } in canvas CSS pixels
 let hoveredX = null;
-let nearestStep = null; // { expr, index, label, x, y }
+let nearestStep = null; // { index, label } of the curve that is nearest to the pointer, in a run with many steps
+let pickedStep = null; // the step that the user picked
 
 let range = null; // [from, to] or null for full
 let fullRange = null; // [min, max]
@@ -110,25 +124,41 @@ let cursorA = null;
 let cursorB = null;
 let dragState = null; // { mode: 'zoom' | 'pan' | 'cursorA' | 'cursorB', startX, startRange, curX, moved }
 
+/** A map that forgets its oldest entries. Each zoom and each place of a cursor makes a new one. */
+class Recent extends Map {
+  constructor(limit) {
+    super();
+    this.limit = limit;
+  }
+
+  set(key, value) {
+    this.delete(key);
+    super.set(key, value);
+    if (this.size > this.limit) this.delete(this.keys().next().value);
+    return this;
+  }
+}
+
 const overlayIds = new Set();
-const traceCache = new Map(); // key -> { data, n }
+const traceCache = new Recent(100); // key -> { data, n }
 const displayed = new Map(); // expr -> { runId, data }
 const displayedOverlays = new Map(); // `${runId}\0${expr}` -> { runId, data }
 const traceErrors = new Map(); // `${runId}\0${expr}` -> { rerun, message }
-const measureCache = new Map(); // key -> result
+const measureCache = new Recent(50); // key -> result
 const rerunTried = new Set();
 
-let currentMeasure = null; // { runId, expr, key, data }
+let currentMeasure = null; // { key, expr, data, error }
+let exact = { key: '', run: null, places: [], steps: new Map() }; // the values at the cursors: expr -> steps
 let reqToken = 0;
 let zoomTimer = null;
-let measureTimer = null;
 let rafDraw = 0;
 
 let queue = [];
 let inFlight = 0;
 
-let lastPanes = []; // [{ unit, low, high, y0, h, unitLabel, ... }]
+let lastPanes = []; // [{ unit, low, high, y0, h }]
 let lastCurveCount = 0;
+let lastKey = [];
 let addOptions = [];
 let addHighlight = -1;
 
@@ -196,11 +226,9 @@ function inferAxisUnit(name, run) {
   if (name === 'time') return 's';
   if (name === 'frequency') return 'Hz';
   const path = run?.path || name || '';
-  if (path === 'temp' || path === 'temperature') return 'degC';
-  if (/^[RLC]\d/i.test(path)) return path[0].toUpperCase() === 'R' ? 'ohm' : path[0].toUpperCase() === 'C' ? 'F' : 'H';
-  if (app.state?.bench?.loads?.some((l) => l.id === path)) return 'A';
-  if (app.state?.bench?.sources?.some((s) => s.id === path)) return 'V';
-  return '';
+  const item = app.state.tunables.find((t) => t.path === path);
+  const params = partOf(path.split('.')[0])?.params || [];
+  return (item || params.find((p) => p.path === path) || params[0])?.unit || '';
 }
 
 function axisTitle(name, run) {
@@ -243,16 +271,16 @@ function niceStep(span, targetTicks) {
   return 10 * mag;
 }
 
-function niceTicks(low, high, target = 5) {
+function niceTicks(low, high, target = 5, unit = '') {
   const span = high - low;
   if (!Number.isFinite(span) || span <= 0) return [low];
-  const step = niceStep(span, target);
+  const step = (unit === 'deg' && DEGREE_STEPS.find((s) => span / s <= target + 1)) || niceStep(span, target);
   const first = Math.ceil((low - step * 1e-9) / step) * step;
   const ticks = [];
   for (let v = first; v <= high + step * 1e-9 && ticks.length < 12; v += step) {
     ticks.push(Math.abs(v) < step * 1e-9 ? 0 : Number(v.toPrecision(10)));
   }
-  if (ticks.length < 4 && target < 8) return niceTicks(low, high, target + 2);
+  if (ticks.length < 4 && target < 8) return niceTicks(low, high, target + 2, unit);
   return ticks;
 }
 
@@ -367,6 +395,25 @@ function stepOpacity(index, count, kind) {
   if (count <= 1) return 1;
   if (kind === 'montecarlo') return index === 0 ? 1 : 0.18;
   return 0.35 + 0.65 * (index / (count - 1));
+}
+
+/** The index of the step whose numbers the chips and the tables show. pointed: the step under the pointer comes first. */
+function shownStep(steps, pointed = false) {
+  const at = pointed && nearestStep ? nearestStep.index : pickedStep;
+  return at !== null && steps[at] && !steps[at].error ? at : steps.findIndex((s) => !s.error);
+}
+
+/** Text of a value. A hundredth of a dB or of a degree is enough. */
+const short = (value, unit, digits) => fmt(unit === 'dB' || unit === 'deg' ? Math.round(value * 100) / 100 : value, unit, digits);
+
+/** The steps of the curves on the plot. A sweep of operating points is one curve. */
+const stepsOnPlot = () => [...displayed.values()].find((d) => d.runId === app.run)?.data.steps || [];
+
+function pickStep(index) {
+  pickedStep = index;
+  column.draw();
+  updateChipValues();
+  scheduleDraw();
 }
 
 // ---- concurrency-limited fetching ---------------------------------------------------------------------------------------------
@@ -493,6 +540,8 @@ function requestAllTraces({ fullOnly = false } = {}) {
           axisUnit = inferAxisUnit(data.axis, run);
         }
         drawChips();
+        drawColumn();
+        readExact();
         scheduleDraw();
       },
     });
@@ -517,39 +566,50 @@ function scheduleFetchZoom() {
   zoomTimer = setTimeout(() => requestAllTraces(), ZOOM_DEBOUNCE_MS);
 }
 
-function requestMeasure() {
-  if (!isVisible()) return;
+/** The part of the axis that the measurements use: between the cursors, or [null, null] for all of it. */
+const measuredPart = () => (cursorA !== null && cursorB !== null && cursorA !== cursorB ? [Math.min(cursorA, cursorB), Math.max(cursorA, cursorB)] : [null, null]);
+
+const readMeasure = single(async () => {
   const run = currentRun();
   const expr = selectedExpr;
-  if (!colOpen || !run || !expr) {
-    currentMeasure = null;
-    drawColumn();
-    return;
-  }
-  const hasWindow = cursorA !== null && cursorB !== null && cursorA !== cursorB;
-  const [from, to] = hasWindow ? [Math.min(cursorA, cursorB), Math.max(cursorA, cursorB)] : [null, null];
+  if (!isVisible() || !colOpen || !run || !expr) return;
+  const [from, to] = measuredPart();
   const key = traceCacheKey(run.id, expr, from, to);
-  if (measureCache.has(key)) {
-    currentMeasure = { runId: run.id, expr, key, data: measureCache.get(key) };
-    drawColumn();
-    return;
-  }
-  clearTimeout(measureTimer);
-  measureTimer = setTimeout(async () => {
+  if (key === currentMeasure?.key) return;
+  let data = measureCache.get(key);
+  let error = '';
+  if (!data) {
     try {
-      const data = await api('GET', measureUrl(run.id, expr, from, to));
+      data = await api('GET', measureUrl(run.id, expr, from, to));
       measureCache.set(key, data);
-      if (app.run === run.id && selectedExpr === expr) {
-        currentMeasure = { runId: run.id, expr, key, data };
-        drawColumn();
-      }
-    } catch (error) {
-      if (app.run === run.id && selectedExpr === expr && !error?.rerun) {
-        currentMeasure = { runId: run.id, expr, key, error: error?.message || String(error) };
-        drawColumn();
-      }
+    } catch (e) {
+      error = e.rerun ? '' : e.message;
     }
-  }, 60);
+  }
+  currentMeasure = { key, expr, data, error };
+  drawColumn();
+});
+
+/** Read the values at the cursors. A curve on the screen has only the points that its pixels need, and only for the part in view. */
+const readExact = single(async () => {
+  const run = currentRun();
+  const places = [cursorA, cursorB].filter((x) => x !== null);
+  const exprs = app.traces.map((t) => t.expr).filter((expr) => displayed.get(expr)?.runId === run?.id);
+  if (!isVisible() || !colOpen || !places.length || !exprs.length) return;
+  const key = new URLSearchParams([['run', run.id], ...places.map((x) => ['x', x]), ...exprs.map((expr) => ['expr', expr])]).toString();
+  if (key === exact.key) return;
+  try {
+    const rows = await api('GET', `/api/at?${key}`);
+    exact = { key, run: run.id, places, steps: new Map(rows.map((r) => [r.expr, r.steps])) };
+  } catch {
+    exact = { key, run: null, places: [], steps: new Map() };
+  }
+  drawColumn();
+});
+
+function requestMeasure() {
+  readMeasure();
+  readExact();
 }
 
 // ---- zoom & pan ---------------------------------------------------------------------------------------------------------------
@@ -771,6 +831,7 @@ function render() {
 
   lastPanes = [];
   lastCurveCount = 0;
+  lastKey = [];
   nearestStep = null;
 
   if (!panes.length || !cur) return;
@@ -794,12 +855,27 @@ function render() {
   const xTicksLog = axisLog ? logTicks(cur[0], cur[1]) : null;
   const xPrefix = xTicksLin ? chooseAxisPrefix(xTicksLin, axisUnit) : null;
 
-  let bestDist = Infinity;
+  const curveOf = (item, step) => (item.isPhase ? [step.px, step.phase] : [step.x, step.y]);
+  panes.forEach((pane, i) => {
+    pane.y0 = MARGIN_TOP + i * (paneH + PANE_GAP);
+    pane.sy = (y) => pane.y0 + paneH - ((y - pane.low) / (pane.high - pane.low || 1)) * paneH;
+  });
+  const pointed = pointerPos && hoveredX !== null && panes.find((p) => pointerPos.y >= p.y0 && pointerPos.y <= p.y0 + paneH);
+  let nearest = Infinity;
+  for (const item of pointed ? pointed.list : []) {
+    if (item.overlay || item.data.steps.length < 2) continue;
+    item.data.steps.forEach((step, index) => {
+      const y = step.error ? null : interpolateAt(...curveOf(item, step), hoveredX, axisLog);
+      if (y === null || Math.abs(pointed.sy(y) - pointerPos.y) >= nearest) return;
+      nearest = Math.abs(pointed.sy(y) - pointerPos.y);
+      nearestStep = { index, label: step.label };
+    });
+  }
+  const strong = nearestStep ? nearestStep.index : pickedStep;
 
-  panes.forEach((pane, pIdx) => {
-    const y0 = MARGIN_TOP + pIdx * (paneH + PANE_GAP);
-    const sy = (y) => y0 + paneH - ((y - pane.low) / (pane.high - pane.low || 1)) * paneH;
-    const ticks = niceTicks(pane.low, pane.high, Math.min(6, Math.max(4, Math.floor(paneH / 28))));
+  panes.forEach((pane) => {
+    const { y0, sy } = pane;
+    const ticks = niceTicks(pane.low, pane.high, Math.min(6, Math.max(4, Math.floor(paneH / 28))), pane.unit);
     const tickStep = ticks.length > 1 ? Math.abs(ticks[1] - ticks[0]) : 0;
     const yPref = chooseAxisPrefix(ticks, pane.unit);
 
@@ -814,6 +890,7 @@ function render() {
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     ctx.lineWidth = 1;
+    let labels = 0;
     for (const t of ticks) {
       const py = Math.round(sy(t)) + 0.5;
       if (py < y0 || py > y0 + paneH) continue;
@@ -823,8 +900,23 @@ function render() {
       ctx.lineTo(plotX + plotW, py);
       ctx.stroke();
       ctx.fillStyle = cInk2;
-      ctx.fillText(formatScaledTick(t, yPref.scale, tickStep), plotX - 6, py);
+      const text = formatScaledTick(t, yPref.scale, tickStep);
+      labels = Math.max(labels, ctx.measureText(text).width);
+      ctx.fillText(text, plotX - 6, py);
     }
+
+    // The unit stands beside the labels, on end when there is no room.
+    const unitText = pane.unit === 'deg' ? 'deg' : yPref.label; // the sign ° alone is easy to miss
+    ctx.save();
+    ctx.font = fontBold;
+    ctx.fillStyle = cInk;
+    ctx.translate(plotX - 12 - labels, y0 + paneH / 2);
+    if (ctx.measureText(unitText).width > plotX - 14 - labels) {
+      ctx.rotate(-Math.PI / 2);
+      ctx.textAlign = 'center';
+    }
+    ctx.fillText(unitText, 0, 0);
+    ctx.restore();
 
     // Vertical grid lines
     if (axisLog) {
@@ -859,26 +951,6 @@ function render() {
     // Pane box
     ctx.strokeStyle = cLine;
     ctx.strokeRect(plotX + 0.5, y0 + 0.5, plotW - 1, paneH - 1);
-
-    // Find nearest step to pointer inside this pane
-    if (pointerPos && pointerPos.y >= y0 && pointerPos.y <= y0 + paneH && hoveredX !== null) {
-      for (const item of pane.list) {
-        if (item.overlay || item.data.steps.length <= 1) continue;
-        for (let i = 0; i < item.data.steps.length; i++) {
-          const step = item.data.steps[i];
-          if (step.error) continue;
-          const xs = item.isPhase ? step.px : step.x;
-          const ys = item.isPhase ? step.phase : step.y;
-          const yv = interpolateAt(xs, ys, hoveredX, axisLog);
-          if (yv === null) continue;
-          const dist = Math.abs(sy(yv) - pointerPos.y);
-          if (dist < bestDist) {
-            bestDist = dist;
-            nearestStep = { expr: item.trace.expr, index: i, label: step.label || `step ${i + 1}`, x: pointerPos.x, y: sy(yv) };
-          }
-        }
-      }
-    }
 
     // Curves clipped to pane
     ctx.save();
@@ -927,43 +999,20 @@ function render() {
         const step = steps[i];
         if (step.error) continue;
         lastCurveCount++;
-        const xs = item.isPhase ? step.px : step.x;
-        const ys = item.isPhase ? step.phase : step.y;
         const alpha = item.overlay ? 0.72 : stepOpacity(i, countSteps, item.run?.kind);
-        drawStepLine(xs, ys, color, width, alpha, item.overlay);
+        drawStepLine(...curveOf(item, step), color, width, alpha, item.overlay);
       }
     }
 
-    // Highlight nearest step thick on top
-    if (nearestStep) {
-      for (const item of pane.list) {
-        if (item.overlay || item.trace.expr !== nearestStep.expr) continue;
-        const step = item.data.steps[nearestStep.index];
-        if (!step || step.error) continue;
-        const xs = item.isPhase ? step.px : step.x;
-        const ys = item.isPhase ? step.phase : step.y;
-        drawStepLine(xs, ys, item.trace.color, 2.5, 1, false);
-      }
+    // The step under the pointer, or the picked one, on top of the others
+    for (const item of strong === null ? [] : pane.list) {
+      const step = item.overlay || item.data.steps.length < 2 ? null : item.data.steps[strong];
+      if (step && !step.error) drawStepLine(...curveOf(item, step), item.trace.color, 2.5, 1, false);
     }
 
     ctx.setLineDash([]);
     ctx.globalAlpha = 1;
     ctx.restore();
-
-    // Pane unit label at top left
-    ctx.font = fontBold;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'top';
-    const unitText = yPref.label || unitDisplay(pane.unit);
-    if (unitText) {
-      const tw = ctx.measureText(unitText).width;
-      ctx.fillStyle = cRaised;
-      ctx.globalAlpha = 0.94;
-      ctx.fillRect(plotX + 4, y0 + 4, tw + 8, 15);
-      ctx.globalAlpha = 1;
-      ctx.fillStyle = cInk;
-      ctx.fillText(unitText, plotX + 8, y0 + 6);
-    }
   });
 
   // X axis labels at bottom
@@ -997,6 +1046,7 @@ function render() {
   ctx.textAlign = 'right';
   ctx.fillStyle = cInk2;
   ctx.fillText(labelStr, plotX + plotW, lastY + 17);
+  drawKey(ctx, run, { x: plotX, y: lastY + 17, end: plotX + plotW - ctx.measureText(labelStr).width - 16 }, cInk, cInk2);
 
   // Zoom drag selection rectangle
   if (dragState && dragState.mode === 'zoom' && dragState.moved) {
@@ -1062,8 +1112,7 @@ function render() {
     ctx.textBaseline = 'middle';
     ctx.fillText(xText, bx + tw / 2, lastY + 9.5);
 
-    // Step label tooltip for multi-step runs
-    if (nearestStep && bestDist < 28) {
+    if (nearestStep) {
       const sText = nearestStep.label;
       ctx.font = font;
       const stw = ctx.measureText(sText).width + 10;
@@ -1082,124 +1131,122 @@ function render() {
   }
 }
 
+/** Write below the plot what the shades and the dashed lines are, as far as the room goes. */
+function drawKey(ctx, run, { x, y, end }, ink, soft) {
+  const steps = stepsOnPlot();
+  const items = [];
+  if (steps.length > 1 && run?.kind === 'montecarlo') {
+    items.push([[1], 'nominal', false], [[0.35], `${steps.length - 1} runs with tolerances`, false]);
+  } else if (steps.length > 1) {
+    const count = Math.min(steps.length, 6);
+    items.push([[], steps[0].label, false], [Array.from({ length: count }, (_, i) => stepOpacity(i, count)), steps.at(-1).label, false]);
+  }
+  for (const other of app.runs) if (overlayIds.has(other.id)) items.push([[0.72], runButtonTitle(other), true]);
+  ctx.save();
+  ctx.textAlign = 'left';
+  ctx.strokeStyle = ink;
+  ctx.fillStyle = soft;
+  ctx.lineWidth = 2;
+  for (const [shades, text, dashed] of items) {
+    const line = dashed ? 24 : 12;
+    if (x + shades.length * (line + 2) + 4 + ctx.measureText(text).width > end) break;
+    ctx.setLineDash(dashed ? [6, 4] : []);
+    for (const alpha of shades) {
+      ctx.globalAlpha = alpha;
+      ctx.beginPath();
+      ctx.moveTo(x, y + 6);
+      ctx.lineTo(x + line, y + 6);
+      ctx.stroke();
+      x += line + 2;
+    }
+    ctx.globalAlpha = 1;
+    ctx.fillText(text, x + (shades.length ? 4 : 0), y);
+    x += ctx.measureText(text).width + (shades.length > 1 || dashed || run?.kind === 'montecarlo' ? 20 : 8);
+    lastKey.push(text);
+  }
+  ctx.restore();
+}
+
 // ---- UI pieces ----------------------------------------------------------------------------------------------------------------
 
 function drawEmpty(run, hasData) {
-  if (!emptyEl) return;
-  if (!run && !hasData) {
-    const isOp = app.state?.bench?.analysis?.type === 'op';
-    emptyEl.hidden = false;
-    emptyEl.replaceChildren(
-      h('p', null, 'No curve yet.'),
-      isOp
-        ? h('button', {
-          class: 'btn primary',
-          onclick: async () => {
-            try {
-              await editBench((b) => { b.analysis = { ...app.info.analyses.tran, type: 'tran', stop: 0.01 }; });
-              await startRun();
-            } catch (error) {
-              report(error);
-            }
-          },
-        }, 'Run a transient of 10 ms')
-        : h('button', { class: 'btn primary', onclick: () => startRun().catch(report) }, 'Run'),
-    );
-    return;
+  const first = app.state.bench.analysis.type === 'op' ? 'op' : 'run';
+  const kind = !run && !hasData ? first : app.traces.length ? '' : 'trace';
+  if (kind === emptyKind) return;
+  emptyKind = kind;
+  emptyEl.hidden = !kind;
+  if (kind === 'trace') emptyEl.replaceChildren(h('p', null, 'Click a net in the schematic to see its curve.'));
+  else if (kind) {
+    emptyEl.replaceChildren(h('p', null, 'No curve yet.'), h('button', {
+      class: 'btn primary',
+      onclick: async () => {
+        try {
+          if (kind === 'op') await editBench((b) => { b.analysis = { ...app.info.analyses.tran, type: 'tran', stop: 0.01 }; });
+          await startRun();
+        } catch (error) {
+          report(error);
+        }
+      },
+    }, kind === 'op' ? 'Run a transient of 10 ms' : 'Run'));
   }
-  if (!app.traces.length) {
-    emptyEl.hidden = false;
-    emptyEl.replaceChildren(h('p', null, 'Click a net in the schematic to see its curve.'));
-    return;
-  }
-  emptyEl.hidden = true;
 }
 
 function pointerValueText(trace) {
-  if (hoveredX === null) return '';
-  const entry = displayed.get(trace.expr);
-  if (!entry?.data?.steps) return '';
-  const data = entry.data;
-  const idx = nearestStep && nearestStep.expr === trace.expr ? nearestStep.index : Math.max(0, data.steps.findIndex((s) => !s.error));
-  const step = data.steps[idx];
-  if (!step || step.error) return '';
-  if (data.complex) {
-    const db = interpolateAt(step.x, step.y, hoveredX, true);
-    return db === null ? '' : fmt(db, 'dB', 4);
-  }
-  const v = interpolateAt(step.x, step.y, hoveredX, Boolean(data.log));
-  return v === null ? '' : fmt(v, data.unit || '', 4);
+  const data = hoveredX === null ? null : displayed.get(trace.expr)?.data;
+  const step = data?.steps[shownStep(data.steps, true)];
+  if (!step) return '';
+  const y = interpolateAt(step.x, step.y, hoveredX, Boolean(data.log));
+  if (y === null) return '';
+  if (!data.complex) return fmt(y, data.unit || '', 4);
+  const phase = interpolateAt(step.px, step.phase, hoveredX, true);
+  return `${short(y, 'dB', 4)}${phase === null ? '' : `, ${short(phase, 'deg', 3)}`}`;
 }
 
-function drawChips() {
-  if (!chipsEl) return;
-  const run = currentRun();
-  chipsEl.replaceChildren(...app.traces.map((trace) => {
-    const entry = displayed.get(trace.expr);
-    const firstErr = entry?.data?.steps?.find((s) => s.error)?.error || '';
-    const fetchErr = run ? traceErrors.get(`${run.id}\0${trace.expr}`) : null;
-    const isSelected = selectedExpr === trace.expr;
-    const val = pointerValueText(trace);
+const drawChips = () => chips?.later();
 
-    const chip = h('div', {
-      class: ['plot-chip', trace.moving && 'moving'],
-      role: 'button',
-      tabindex: '0',
-      'aria-pressed': String(isSelected),
-      title: trace.expr,
+function chipParts() {
+  const run = currentRun();
+  return app.traces.map((trace) => {
+    const lost = run && traceErrors.get(`${run.id}\0${trace.expr}`);
+    const wrong = lost && !lost.rerun ? lost.message : displayed.get(trace.expr)?.data.steps.find((s) => s.error)?.error;
+    return h('div', {
+      class: ['plot-chip', trace.moving && 'moving', trace.expr === selectedExpr && 'on'],
       style: { '--trace-color': trace.color },
-      onclick: () => {
-        selectedExpr = trace.expr;
-        drawChips();
-        requestMeasure();
-      },
-      onkeydown: (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          selectedExpr = trace.expr;
-          drawChips();
-          requestMeasure();
-        }
-      },
       onpointerenter: () => {
         hoveredExpr = trace.expr;
-        const net = singleNetOfExpr(trace.expr);
-        if (net) {
-          hoverChipNet = net;
-          hover({ kind: 'net', net });
-        }
+        hoverChipNet = singleNetOfExpr(trace.expr);
+        if (hoverChipNet) hover({ kind: 'net', net: hoverChipNet });
         scheduleDraw();
       },
       onpointerleave: () => {
         if (hoveredExpr === trace.expr) hoveredExpr = null;
-        if (hoverChipNet) {
-          hoverChipNet = null;
-          hover(null);
-        }
+        if (hoverChipNet) hover(null);
+        hoverChipNet = null;
         scheduleDraw();
       },
     },
-    h('span', { class: 'plot-chip-bar' }),
-    h('span', { class: 'plot-chip-expr code' }, shortExpr(trace.expr)),
-    firstErr ? h('span', { class: 'plot-chip-warn', title: firstErr }, icon('warn')) : null,
-    fetchErr?.rerun ? h('span', { class: 'plot-chip-note', title: fetchErr.message }, 'run again') : null,
-    h('span', { class: 'plot-chip-val', data: { expr: trace.expr } }, val),
-    trace.moving ? h('button', {
-      class: 'plot-chip-btn',
-      title: 'Keep this trace. The next click on the circuit would replace it.',
-      onclick: (e) => { e.stopPropagation(); keepTrace(trace.expr); },
-    }, icon('pin')) : null,
     h('button', {
-      class: 'plot-chip-btn',
-      title: 'Remove trace',
-      onclick: (e) => { e.stopPropagation(); removeTrace(trace.expr); },
-    }, icon('close')));
-    return chip;
-  }));
+      class: 'plot-chip-main',
+      title: trace.expr,
+      data: { key: `show ${trace.expr}` },
+      'aria-pressed': String(trace.expr === selectedExpr),
+      onclick: () => {
+        selectedExpr = trace.expr;
+        chips.draw();
+        drawColumn();
+        requestMeasure();
+      },
+    },
+    h('span', { class: 'plot-chip-expr code' }, shortExpr(trace.expr)),
+    wrong && h('span', { class: 'plot-chip-warn', role: 'img', title: wrong, 'aria-label': wrong }, icon('warn')),
+    lost?.rerun && h('span', { class: 'plot-chip-note', title: lost.message }, 'run again'),
+    h('span', { class: 'plot-chip-val', data: { expr: trace.expr } }, pointerValueText(trace))),
+    trace.moving && h('button', { class: 'plot-chip-btn', title: 'Keep this trace. The next click on the circuit would replace it.', onclick: () => keepTrace(trace.expr) }, icon('pin')),
+    h('button', { class: 'plot-chip-btn', title: 'Remove trace', onclick: () => removeTrace(trace.expr) }, icon('close')));
+  });
 }
 
 function updateChipValues() {
-  if (!chipsEl) return;
   for (const el of chipsEl.querySelectorAll('.plot-chip-val')) {
     const trace = app.traces.find((t) => t.expr === el.dataset.expr);
     if (trace) el.textContent = pointerValueText(trace);
@@ -1207,44 +1254,40 @@ function updateChipValues() {
 }
 
 function drawStatusAndActions() {
-  if (!statusEl || !actionsEl) return;
-  const run = currentRun();
-  const statusItems = [];
-  if (run && isOld(run)) {
-    statusItems.push(
-      h('span', { class: 'badge warn' }, 'old circuit'),
-      h('button', { class: 'btn small', onclick: () => startRun().catch(report) }, 'Run'),
-    );
-  }
-  if (run && (run.attempt || (run.warnings && run.warnings.length))) {
-    const lines = [];
-    if (run.attempt) lines.push(`ngspice stopped with the normal settings. It ran with ${run.attempt}.`);
-    if (run.warnings?.length) lines.push(...run.warnings);
-    statusItems.push(h('span', { class: 'plot-run-warn', title: lines.join('\n') }, icon('warn')));
-  }
-  statusEl.replaceChildren(...statusItems);
+  status?.later();
+  actions?.later();
+}
 
+function statusParts() {
+  const run = currentRun();
+  if (!run) return [];
+  const notes = [...run.warnings, run.attempt && `ngspice stopped with the normal settings. It ran with ${run.attempt}.`].filter(Boolean);
+  return [
+    isOld(run) && h('span', { class: 'badge warn' }, 'old circuit'),
+    isOld(run) && h('button', { class: 'btn small', onclick: () => startRun().catch(report) }, 'Run'),
+    notes.length > 0 && h('button', {
+      class: ['btn small plot-run-notes', run.warnings.length > 0 && 'warn'],
+      data: { key: 'notes' },
+      onclick: () => dialog({ title: 'Notes on this run', body: notes.map((t) => h('p', null, t)) }),
+    }, icon(run.warnings.length ? 'warn' : 'info'), `${notes.length} note${notes.length > 1 ? 's' : ''}`),
+  ];
+}
+
+function actionParts() {
+  const run = currentRun();
   runsBtnEl = h('button', {
     class: 'btn small plot-run-btn',
     title: run ? runButtonTitle(run) : 'Select a run',
+    data: { key: 'runs' },
     'aria-expanded': String(Boolean(runsPopEl)),
-    onclick: (e) => {
-      e.stopPropagation();
-      toggleRunsPopover();
-    },
-  }, h('span', { class: 'plot-run-btn-text' }, runButtonTitle(run)), icon('down'));
-
-  actionsEl.replaceChildren(
+    onclick: toggleRunsPopover,
+  }, h('span', { class: 'plot-run-btn-text' }, run ? run.title : 'Runs'), run && h('span', { class: 'plot-run-time' }, formatClock(run.created)), icon('down'));
+  return [
     runsBtnEl,
     h('button', { class: 'btn small', title: 'Show full range (F)', disabled: !run, onclick: resetZoom }, icon('fit'), 'All'),
     h('button', { class: 'btn small', title: 'Download CSV', disabled: !run || !app.traces.length, onclick: downloadCsv }, icon('download'), 'CSV'),
-    h('button', {
-      class: 'btn small',
-      'aria-pressed': String(colOpen),
-      title: 'Show or hide cursors and measurements',
-      onclick: () => setColOpen(!colOpen),
-    }, 'Measure'),
-  );
+    h('button', { class: 'btn small', 'aria-pressed': String(colOpen), title: 'Show or hide cursors and measurements', onclick: () => setColOpen(!colOpen) }, 'Measure'),
+  ];
 }
 
 function downloadCsv() {
@@ -1260,130 +1303,104 @@ function downloadCsv() {
 function setColOpen(open) {
   colOpen = open;
   localStorage.setItem(COL_KEY, open ? '1' : '0');
-  if (colEl) colEl.hidden = !open;
+  colEl.hidden = !open;
   drawStatusAndActions();
-  if (open) {
-    drawColumn();
-    requestMeasure();
-  }
+  drawColumn();
+  requestMeasure();
   scheduleDraw();
 }
 
-function clearCursors() {
-  cursorA = null;
-  cursorB = null;
+function setCursors(a, b) {
+  cursorA = a;
+  cursorB = b;
   drawColumn();
   requestMeasure();
   scheduleDraw();
 }
 
 function drawColumn() {
-  if (!colEl) return;
-  colEl.hidden = !colOpen;
-  if (!colOpen) return;
+  if (colOpen) column?.later();
+}
 
-  const sections = [];
+function columnParts() {
+  const steps = stepsOnPlot();
+  const shown = shownStep(steps);
+  return [
+    steps.length > 1 && h('label', { class: 'plot-col-section plot-step' }, 'Step', h('select', { onchange: (e) => pickStep(Number(e.target.value)) },
+      steps.map((s, i) => h('option', { value: String(i), selected: i === shown, disabled: Boolean(s.error) }, s.label)))),
+    h('div', { class: 'plot-col-section' }, cursorParts()),
+    h('div', { class: 'plot-col-section' }, measureParts(steps[shown]?.label)),
+  ];
+}
 
-  // Cursors section
-  const cursorRows = [];
-  if (cursorA !== null || cursorB !== null) {
-    const dx = cursorA !== null && cursorB !== null ? cursorB - cursorA : null;
-    cursorRows.push(
-      h('tr', null, h('td', null, 'A'), h('td', { class: 'num' }, cursorA !== null ? fmt(cursorA, axisUnit, 4) : '—')),
-      h('tr', null, h('td', null, 'B'), h('td', { class: 'num' }, cursorB !== null ? fmt(cursorB, axisUnit, 4) : '—')),
-    );
-    if (dx !== null) {
-      cursorRows.push(h('tr', null, h('td', null, 'B − A'), h('td', { class: 'num' }, fmt(dx, axisUnit, 4))));
-      if (axisName === 'time' && dx !== 0) {
-        cursorRows.push(h('tr', null, h('td', null, '1 / Δt'), h('td', { class: 'num' }, fmt(Math.abs(1 / dx), 'Hz', 4))));
-      }
-    }
+const numberCell = (value, unit, digits = 3) => h('td', { class: 'num', title: value === null ? '' : fmt(value, unit, 7) }, value === null ? '—' : short(value, unit, digits));
 
-    const traceRows = [];
-    for (const trace of app.traces) {
-      const entry = displayed.get(trace.expr);
-      const data = entry?.data;
-      const step = data?.steps?.find((s) => !s.error);
-      if (!step) continue;
-      const label = shortExpr(trace.expr);
-      if (data.complex) {
-        const va = cursorA !== null ? interpolateAt(step.x, step.y, cursorA, true) : null;
-        const vb = cursorB !== null ? interpolateAt(step.x, step.y, cursorB, true) : null;
-        const diff = va !== null && vb !== null ? vb - va : null;
-        traceRows.push(h('tr', null,
-          h('td', { title: trace.expr }, h('span', { class: 'plot-swatch', style: { background: trace.color } }), label),
-          h('td', { class: 'num' }, va !== null ? fmt(va, 'dB', 3) : '—'),
-          h('td', { class: 'num' }, vb !== null ? fmt(vb, 'dB', 3) : '—'),
-          h('td', { class: 'num' }, diff !== null ? fmt(diff, 'dB', 3) : '—')));
-      } else {
-        const unit = data.unit || '';
-        const va = cursorA !== null ? interpolateAt(step.x, step.y, cursorA, Boolean(data.log)) : null;
-        const vb = cursorB !== null ? interpolateAt(step.x, step.y, cursorB, Boolean(data.log)) : null;
-        const diff = va !== null && vb !== null ? vb - va : null;
-        traceRows.push(h('tr', null,
-          h('td', { title: trace.expr }, h('span', { class: 'plot-swatch', style: { background: trace.color } }), label),
-          h('td', { class: 'num' }, va !== null ? fmt(va, unit, 3) : '—'),
-          h('td', { class: 'num' }, vb !== null ? fmt(vb, unit, 3) : '—'),
-          h('td', { class: 'num' }, diff !== null ? fmt(diff, unit, 3) : '—')));
-      }
-    }
+/** The value of a trace at a cursor. Until the exact one is there, it comes from the curve on the screen. */
+function valueAt(expr, x, part) {
+  const data = displayed.get(expr).data;
+  const i = shownStep(data.steps);
+  if (x === null || i < 0) return null;
+  const at = exact.run === app.run ? exact.places.indexOf(x) : -1;
+  if (at >= 0 && exact.steps.has(expr)) return exact.steps.get(expr)[i][part][at];
+  const step = data.steps[i];
+  return part === 'phase' ? interpolateAt(step.px, step.phase, x, true) : interpolateAt(step.x, step.y, x, Boolean(data.log));
+}
 
-    sections.push(h('div', { class: 'plot-col-section' },
-      h('div', { class: 'plot-col-head' },
-        h('span', null, 'Cursors'),
-        h('button', { class: 'plot-chip-btn', title: 'Clear cursors (Esc)', onclick: clearCursors }, icon('close'))),
-      h('table', { class: 'plot-table' }, h('tbody', null, cursorRows)),
-      traceRows.length ? h('table', { class: 'plot-table', style: { 'margin-top': '6px' } },
-        h('thead', null, h('tr', null, h('th', null, 'Trace'), h('th', { class: 'num' }, 'A'), h('th', { class: 'num' }, 'B'), h('th', { class: 'num' }, 'Δ'))),
-        h('tbody', null, traceRows)) : null));
-  } else {
-    sections.push(h('div', { class: 'plot-col-section' },
-      h('div', { class: 'plot-col-head' }, h('span', null, 'Cursors')),
-      h('p', { class: 'hint', style: { 'font-size': '11.5px' } }, 'Click for A, Shift + click for B.')));
+function cursorParts() {
+  if (cursorA === null && cursorB === null) {
+    return [h('div', { class: 'plot-col-head' }, 'Cursors'), h('p', { class: 'hint' }, 'Click for A, Shift + click for B. The arrow keys move them.')];
   }
-
-  // Measurements section
-  const measBody = [];
-  if (selectedExpr && currentMeasure?.expr === selectedExpr && currentMeasure.data) {
-    const mData = currentMeasure.data;
-    const rows = mData.rows || [];
-    const activeIdx = nearestStep && nearestStep.expr === selectedExpr ? Math.min(rows.length - 1, nearestStep.index) : 0;
-    const activeRow = rows[activeIdx] || rows[0];
-    const multi = rows.length > 1;
-    for (const name of mData.names || []) {
-      const val = activeRow?.values?.[name];
-      if (val === null || val === undefined || !Number.isFinite(val)) continue;
-      const isPct = PERCENT_MEAS.has(name);
-      const unit = isPct ? '%' : (mData.units?.[name] || '');
-      const scale = isPct ? 100 : 1;
-      let rangeText = '';
-      if (multi) {
-        const allVals = rows.map((r) => r?.values?.[name]).filter((v) => typeof v === 'number' && Number.isFinite(v));
-        if (allVals.length > 1) {
-          rangeText = `${fmt(Math.min(...allVals) * scale, unit, 3)} – ${fmt(Math.max(...allVals) * scale, unit, 3)}`;
-        }
-      }
-      measBody.push(h('div', { class: ['plot-meas-row', multi && 'multi'] },
-        h('span', { class: 'plot-meas-name', title: MEAS_HINTS[name] || MEAS_NAMES[name] || name }, MEAS_NAMES[name] || name),
-        h('span', { class: 'plot-meas-vals' },
-          h('span', { class: 'plot-meas-val' }, fmt(val * scale, unit, 4)),
-          rangeText ? h('span', { class: 'plot-meas-range' }, rangeText) : null),
-        h('button', {
-          class: 'plot-meas-check',
-          title: 'Add a check of this value',
-          onclick: () => openTab('checks', { expr: `${name}(${selectedExpr})` }),
-        }, icon('plus'))));
+  const both = cursorA !== null && cursorB !== null;
+  const places = [['A', cursorA, axisUnit], ['B', cursorB, axisUnit]];
+  if (both) places.push(['B − A', cursorB - cursorA, axisUnit]);
+  if (both && axisName === 'time' && cursorA !== cursorB) places.push(['1 / Δt', Math.abs(1 / (cursorB - cursorA)), 'Hz']);
+  const rows = [];
+  for (const { expr, color } of app.traces) {
+    const data = displayed.get(expr)?.data;
+    if (!data) continue;
+    for (const [part, unit] of data.complex ? [['y', 'dB'], ['phase', 'deg']] : [['y', data.unit || '']]) {
+      const [a, b] = [cursorA, cursorB].map((x) => valueAt(expr, x, part));
+      rows.push(h('tr', null,
+        part === 'phase' ? h('td', { class: 'hint' }, 'phase') : h('td', { title: expr }, h('span', { class: 'plot-swatch', style: { background: color } }), shortExpr(expr)),
+        numberCell(a, unit), numberCell(b, unit), numberCell(a === null || b === null ? null : b - a, unit)));
     }
-  } else if (currentMeasure?.error) {
-    measBody.push(h('p', { class: 'bad', style: { 'font-size': '11.5px' } }, currentMeasure.error));
   }
+  return [
+    h('div', { class: 'plot-col-head' }, 'Cursors', h('button', { class: 'plot-chip-btn', title: 'Clear cursors (Esc)', onclick: () => setCursors(null, null) }, icon('close'))),
+    h('table', { class: 'plot-table' }, h('tbody', null, places.map(([name, x, unit]) => h('tr', null, h('td', null, name), numberCell(x, unit, 4))))),
+    rows.length > 0 && h('table', { class: 'plot-table' },
+      h('thead', null, h('tr', null, h('th', null, 'Trace'), h('th', { class: 'num' }, 'A'), h('th', { class: 'num' }, 'B'), h('th', { class: 'num' }, 'Δ'))),
+      h('tbody', null, rows)),
+  ];
+}
 
-  sections.push(h('div', { class: 'plot-col-section' },
-    h('div', { class: 'plot-col-head' }, h('span', null, 'Measurements')),
-    selectedExpr ? h('div', { class: 'plot-col-sub code', title: selectedExpr }, shortExpr(selectedExpr)) : null,
-    measBody.length ? measBody : h('p', { class: 'hint', style: { 'font-size': '11.5px' } }, selectedExpr ? 'No measurements.' : 'Select a trace.')));
-
-  colEl.replaceChildren(...sections);
+function measureParts(step) {
+  const m = currentMeasure?.expr === selectedExpr ? currentMeasure : null;
+  const head = h('div', { class: 'plot-col-head' }, measuredPart()[0] === null ? 'Measurements' : 'Measurements from A to B');
+  if (!selectedExpr) return [head, h('p', { class: 'hint' }, 'Select a trace.')];
+  const name = shortExpr(selectedExpr) + (step ? ` at ${step}` : '');
+  const data = m?.data;
+  const many = data?.rows.length > 1;
+  const inDb = Boolean(displayed.get(selectedExpr)?.data.complex);
+  const rows = (data?.names || []).map((id) => {
+    const db = inDb && IN_DB.has(id);
+    const [scale, unit] = PERCENT_MEAS.has(id) ? [100, '%'] : [1, db ? 'dB' : data.units[id]];
+    const values = data.rows.map(({ values: v }) => (Number.isFinite(v[id]) && !(db && v[id] <= 0) ? (db ? 20 * Math.log10(v[id]) : v[id] * scale) : null));
+    const value = values[shownStep(data.rows)] ?? null;
+    if (value === null) return null;
+    const all = values.filter((v) => v !== null);
+    return h('div', { class: 'plot-meas-row' },
+      h('span', { class: 'plot-meas-name', title: MEAS_HINTS[id] || MEAS_NAMES[id] || id }, MEAS_NAMES[id] || id, id === 'pm' && h('small', null, 'for a loop gain only')),
+      h('span', { class: 'plot-meas-vals' }, h('span', { class: 'plot-meas-val' }, short(value, unit, 4)),
+        many && h('span', { class: 'plot-meas-range' }, `${short(Math.min(...all), unit, 3)} – ${short(Math.max(...all), unit, 3)}`)),
+      h('button', { class: 'plot-meas-check', title: 'Add a check of this value', onclick: () => openTab('checks', { expr: `${id}(${db ? `db(${selectedExpr})` : selectedExpr})` }) }, icon('plus')));
+  }).filter(Boolean);
+  return [
+    head,
+    h('div', { class: 'plot-col-sub code', title: name }, name),
+    m?.error ? h('p', { class: 'bad' }, m.error) : rows.length ? rows : m && h('p', { class: 'hint' }, 'No measurements.'),
+    many && rows.length > 0 && h('p', { class: 'hint' }, `Below each value: the range of all ${data.rows.length} steps.`),
+  ];
 }
 
 // ---- runs popover -------------------------------------------------------------------------------------------------------------
@@ -1392,7 +1409,8 @@ function closeRunsPopover() {
   if (!runsPopEl) return;
   runsPopEl.remove();
   runsPopEl = null;
-  runsBtnEl?.setAttribute('aria-expanded', 'false');
+  runRows = null;
+  runsBtnEl.setAttribute('aria-expanded', 'false');
   document.removeEventListener('pointerdown', onRunsOutside, true);
   document.removeEventListener('keydown', onRunsKey, true);
 }
@@ -1411,99 +1429,68 @@ function onRunsKey(e) {
   }
 }
 
-function buildRunsPopover() {
-  const newest = [...app.runs].reverse();
-  if (!newest.length) {
-    return h('div', { class: 'plot-runs-pop', role: 'dialog', 'aria-label': 'Runs' },
-      h('div', { class: 'plot-runs-empty' }, 'No runs yet.'));
+async function changeRun(method, id, body) {
+  try {
+    await api(method, `/api/runs/${id}`, body);
+    await readRuns();
+  } catch (error) {
+    report(error);
   }
-  return h('div', { class: 'plot-runs-pop', role: 'dialog', 'aria-label': 'Runs' },
-    newest.map((run) => {
-      const isCurrent = run.id === app.run;
-      const isOverlay = overlayIds.has(run.id);
-      const stepCount = run.steps?.length || 0;
-      return h('div', { class: ['plot-run-row', isCurrent && 'active'], data: { runId: run.id } },
-        h('input', {
-          type: 'checkbox',
-          checked: isCurrent || isOverlay,
-          disabled: isCurrent,
-          title: isCurrent ? 'Shown in plot' : 'Overlay this run',
-          'aria-label': isCurrent ? 'Shown in plot' : `Overlay ${run.title}`,
-          onchange: (e) => {
-            if (e.target.checked) overlayIds.add(run.id);
-            else overlayIds.delete(run.id);
-            pruneRuns();
-            requestAllTraces();
-            scheduleDraw();
-          },
-        }),
-        h('button', {
-          class: 'plot-run-main',
-          onclick: () => {
-            showRun(run.id);
-            closeRunsPopover();
-          },
-        },
-        h('span', { class: 'plot-run-title', title: run.title }, run.title),
-        h('span', { class: 'plot-run-time' }, formatClock(run.created)),
-        run.live ? h('span', { class: 'badge' }, 'live') : null,
-        stepCount > 1 ? h('span', { class: 'badge' }, `${stepCount} steps`) : null,
-        isOld(run) ? h('span', { class: 'badge warn' }, 'old circuit') : null),
-        h('div', { class: 'plot-run-actions' },
-          h('button', {
-            class: 'btn quiet icon-only',
-            title: run.pinned ? 'Do not keep this run any longer' : 'Keep this run: newer runs do not push it out',
-            'aria-pressed': String(Boolean(run.pinned)),
-            onclick: async (e) => {
-              e.stopPropagation();
-              try {
-                await api('POST', `/api/runs/${run.id}`, { pinned: !run.pinned });
-                await readRuns();
-                refreshRunsPopover();
-              } catch (error) {
-                report(error);
-              }
-            },
-          }, icon('pin')),
-          h('button', {
-            class: 'btn quiet icon-only',
-            title: 'Delete run',
-            onclick: async (e) => {
-              e.stopPropagation();
-              try {
-                await api('DELETE', `/api/runs/${run.id}`);
-                await readRuns();
-                refreshRunsPopover();
-              } catch (error) {
-                report(error);
-              }
-            },
-          }, icon('trash'))));
-    }));
 }
 
-function positionBelow(anchor, pop) {
-  const box = anchor.getBoundingClientRect();
-  pop.style.left = `${Math.max(4, Math.min(box.right - pop.offsetWidth, innerWidth - pop.offsetWidth - 6))}px`;
-  pop.style.top = box.bottom + pop.offsetHeight + 8 <= innerHeight
-    ? `${box.bottom + 4}px`
-    : `${Math.max(4, box.top - pop.offsetHeight - 4)}px`;
+function runRow(run) {
+  const here = run.id === app.run;
+  const count = run.steps.length;
+  return h('div', { class: ['plot-run-row', here && 'active'], data: { runId: run.id } },
+    here ? h('span', { class: 'plot-run-here' }, icon('right')) : h('input', {
+      type: 'checkbox',
+      checked: overlayIds.has(run.id),
+      title: 'Lay this run over the plot',
+      'aria-label': `Lay ${runButtonTitle(run)} over the plot`,
+      onchange: (e) => {
+        if (e.target.checked) overlayIds.add(run.id);
+        else overlayIds.delete(run.id);
+        pruneRuns();
+        requestAllTraces();
+        scheduleDraw();
+      },
+    }),
+    h('button', {
+      class: 'plot-run-main',
+      data: { key: `run ${run.id}` },
+      'aria-current': here && 'true',
+      onclick: () => {
+        showRun(run.id);
+        closeRunsPopover();
+        runsBtnEl.focus();
+      },
+    },
+    h('span', { class: 'plot-run-title', title: run.title }, run.title),
+    h('span', { class: 'plot-run-time' }, formatClock(run.created)),
+    here && h('span', { class: 'badge' }, 'shown'),
+    run.live && h('span', { class: 'badge' }, 'live'),
+    count > 1 && h('span', { class: 'badge' }, `${count} steps`),
+    isOld(run) && h('span', { class: 'badge warn' }, 'old circuit')),
+    h('button', {
+      class: 'btn quiet small icon-only',
+      title: run.pinned ? 'Do not keep this run any longer' : 'Keep this run: newer runs do not push it out',
+      data: { key: `keep ${run.id}` },
+      'aria-pressed': String(run.pinned),
+      onclick: () => changeRun('POST', run.id, { pinned: !run.pinned }),
+    }, icon('pin')),
+    h('button', { class: 'btn quiet small icon-only', title: 'Delete run', onclick: () => changeRun('DELETE', run.id) }, icon('trash')));
 }
 
-function positionErrorBelow(anchor, errEl) {
+/** Put a box below its control, or above it when there is no room. */
+function placeAt(anchor, el, alignRight = false) {
   const box = anchor.getBoundingClientRect();
-  errEl.style.left = `${Math.max(4, Math.min(box.left, innerWidth - errEl.offsetWidth - 6))}px`;
-  errEl.style.top = box.bottom + errEl.offsetHeight + 8 <= innerHeight
-    ? `${box.bottom + 4}px`
-    : `${Math.max(4, box.top - errEl.offsetHeight - 4)}px`;
+  const left = alignRight ? box.right - el.offsetWidth : box.left;
+  el.style.left = `${Math.max(4, Math.min(left, innerWidth - el.offsetWidth - 6))}px`;
+  el.style.top = `${box.bottom + el.offsetHeight + 8 <= innerHeight ? box.bottom + 4 : Math.max(4, box.top - el.offsetHeight - 4)}px`;
 }
 
 function refreshRunsPopover() {
-  if (!runsPopEl || !runsBtnEl) return;
-  const next = buildRunsPopover();
-  runsPopEl.replaceWith(next);
-  runsPopEl = next;
-  positionBelow(runsBtnEl, runsPopEl);
+  runRows?.later();
 }
 
 function toggleRunsPopover() {
@@ -1511,12 +1498,17 @@ function toggleRunsPopover() {
     closeRunsPopover();
     return;
   }
-  runsPopEl = buildRunsPopover();
+  runsPopEl = h('div', { class: 'plot-runs-pop', role: 'dialog', 'aria-label': 'Runs' });
   document.body.append(runsPopEl);
-  positionBelow(runsBtnEl, runsPopEl);
-  runsBtnEl?.setAttribute('aria-expanded', 'true');
+  runRows = panel(runsPopEl, () => (app.runs.length
+    ? [app.runs.length > 1 && h('p', { class: 'hint' }, 'Click a run to show it. Tick a run to lay it over the plot.'), [...app.runs].reverse().map(runRow)]
+    : h('p', { class: 'hint' }, 'No runs yet.')));
+  runRows.draw();
+  placeAt(runsBtnEl, runsPopEl, true);
+  runsBtnEl.setAttribute('aria-expanded', 'true');
   document.addEventListener('pointerdown', onRunsOutside, true);
   document.addEventListener('keydown', onRunsKey, true);
+  (runsPopEl.querySelector('.active .plot-run-main') || runsPopEl.querySelector('button'))?.focus();
 }
 
 // ---- "Add a trace" box --------------------------------------------------------------------------------------------------------
@@ -1571,7 +1563,7 @@ function showAddError(text) {
     document.body.append(addErrorEl);
   }
   addErrorEl.textContent = text;
-  positionErrorBelow(addInputEl, addErrorEl);
+  placeAt(addInputEl, addErrorEl);
 }
 
 function renderAddList(filter) {
@@ -1665,7 +1657,28 @@ function cursorHit(clientX) {
   return null;
 }
 
+/** With the keyboard: the arrow keys move cursor A, with Shift cursor B. + and - zoom. */
+function onCanvasKey(e) {
+  const cur = currentRange();
+  const way = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+  const zoom = { '+': 1 / WHEEL_FACTOR, '=': 1 / WHEEL_FACTOR, '-': WHEEL_FACTOR }[e.key];
+  if (!cur || !(way || zoom) || e.ctrlKey || e.metaKey || e.altKey) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const [a, b] = cur.map((x) => tx(x, axisLog));
+  if (zoom) {
+    const rect = canvasEl.getBoundingClientRect();
+    zoomAt(rect.left + MARGIN_LEFT + (rect.width - MARGIN_LEFT - MARGIN_RIGHT) / 2, zoom);
+    return;
+  }
+  const old = e.shiftKey ? cursorB : cursorA;
+  const next = invTx(Math.min(b, Math.max(a, (old === null ? (a + b) / 2 : tx(old, axisLog)) + (way * (b - a)) / 200)), axisLog);
+  if (e.shiftKey) setCursors(cursorA, next);
+  else setCursors(next, cursorB);
+}
+
 function bindCanvasEvents() {
+  canvasEl.addEventListener('keydown', onCanvasKey);
   canvasEl.addEventListener('pointerenter', () => { pointerInside = true; });
   canvasEl.addEventListener('pointerleave', () => {
     pointerInside = false;
@@ -1726,12 +1739,11 @@ function bindCanvasEvents() {
         if (full) {
           range = clampRange(invTx(a + span * dxFrac, axisLog), invTx(b + span * dxFrac, axisLog), full);
         }
-      } else if (dragState.mode === 'cursorA') {
-        cursorA = hoveredX;
+      } else if (dragState.mode === 'cursorA') cursorA = hoveredX;
+      else cursorB = hoveredX;
+      if (dragState.mode.startsWith('cursor')) {
         drawColumn();
-      } else if (dragState.mode === 'cursorB') {
-        cursorB = hoveredX;
-        drawColumn();
+        readExact();
       }
       scheduleDraw();
       return;
@@ -1769,12 +1781,10 @@ function bindCanvasEvents() {
       } else {
         const x = xFromClientX(e.clientX);
         if (x !== null) {
-          if (ds.shiftKey) cursorB = x;
-          else cursorA = x;
+          if (nearestStep) pickedStep = nearestStep.index;
           if (!colOpen) setColOpen(true);
-          else drawColumn();
-          requestMeasure();
-          scheduleDraw();
+          if (ds.shiftKey) setCursors(cursorA, x);
+          else setCursors(x, cursorB);
         }
       }
     }
@@ -1804,10 +1814,13 @@ function handleRunsUpdate() {
     cursorA = null;
     cursorB = null;
   }
-  lastPrimary = next ? { id: next.id, analysis: next.analysis, path: next.path } : null;
+  const labels = (next?.steps || []).map((s) => s.label).join();
+  if (labels !== lastPrimary?.labels) pickedStep = null;
+  lastPrimary = next ? { id: next.id, analysis: next.analysis, path: next.path, labels } : null;
   drawStatusAndActions();
   drawChips();
   refreshRunsPopover();
+  drawColumn();
   requestAllTraces();
   requestMeasure();
 }
@@ -1815,6 +1828,7 @@ function handleRunsUpdate() {
 function handleTracesUpdate() {
   syncDisplayedTraces();
   drawChips();
+  drawColumn();
   drawStatusAndActions();
   requestAllTraces();
   requestMeasure();
@@ -1831,6 +1845,9 @@ export function debugState() {
     range: cur ? [cur[0], cur[1]] : null,
     full: full ? [full[0], full[1]] : null,
     curves: lastCurveCount,
+    key: lastKey,
+    step: nearestStep ? nearestStep.index : pickedStep,
+    held: [traceCache.size, measureCache.size],
     cursors: { a: cursorA, b: cursorB },
   };
 }
@@ -1901,7 +1918,7 @@ export function init(root) {
     statusEl,
     actionsEl);
 
-  canvasEl = h('canvas', { class: 'plot-canvas', role: 'img', 'aria-label': 'Empty plot' });
+  canvasEl = h('canvas', { class: 'plot-canvas', role: 'application', tabindex: '0', 'aria-label': 'Empty plot' });
   emptyEl = h('div', { class: 'plot-empty', hidden: true });
   stageEl = h('div', { class: 'plot-stage' }, canvasEl, emptyEl);
   colEl = h('aside', { class: 'plot-col', 'aria-label': 'Cursors and measurements', hidden: !colOpen });
@@ -1910,6 +1927,10 @@ export function init(root) {
 
   // Keep the first child splitter (#split-plot) placed by main.js.
   root.append(head, body);
+  chips = panel(chipsEl, chipParts);
+  status = panel(statusEl, statusParts);
+  actions = panel(actionsEl, actionParts);
+  column = panel(colEl, columnParts);
 
   bindCanvasEvents();
 
@@ -1940,7 +1961,7 @@ export function init(root) {
     if ((pointerInside || root.contains(document.activeElement)) && (cursorA !== null || cursorB !== null)) {
       e.preventDefault();
       e.stopPropagation();
-      clearCursors();
+      setCursors(null, null);
     }
   }, true);
 
@@ -1956,7 +1977,7 @@ export function init(root) {
   });
 
   const run = currentRun();
-  lastPrimary = run ? { id: run.id, analysis: run.analysis, path: run.path } : null;
+  lastPrimary = run ? { id: run.id, analysis: run.analysis, path: run.path, labels: run.steps.map((s) => s.label).join() } : null;
   syncDisplayedTraces();
   drawStatusAndActions();
   drawChips();
