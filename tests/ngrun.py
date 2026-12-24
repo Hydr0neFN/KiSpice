@@ -49,6 +49,9 @@ def _child(path, mode, want):
         _fields_ = [("name", C.c_char_p), ("type", C.c_int), ("flags", C.c_short), ("real", C.POINTER(C.c_double)),
                     ("comp", C.POINTER(Cx)), ("length", C.c_int)]
 
+    from kispice.ngspice.worker import quiet_crash
+
+    quiet_crash()
     ng = C.CDLL(NGLIB)
     out = []
     state = {"exit": False}

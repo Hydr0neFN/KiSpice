@@ -734,9 +734,11 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
                 continue
             kind, names = references(line)
             found = [n for n in names if n.lower() in local or need(n.lower(), n, False)]
-            shown = next((n for n in reversed(names) if not _AFTER_MODEL.fullmatch(n)), "")  # the fourth node of a MOSFET can be in front of the model
-            if shown and not found and kind in ("subckt", "model") and shown not in result.missing:
-                result.missing.append(shown)
+            if names and not found and kind in ("subckt", "model"):
+                named = [n for n in names if kind == "subckt" or not _AFTER_MODEL.fullmatch(n)]  # the fourth node of a MOSFET can be in front of the model
+                shown = named[-1] if named else next((n for n in names if n[0] == "{"), names[0])
+                if shown not in result.missing:
+                    result.missing.append(shown)
 
     need(name.lower(), name, True)
     used = {d.path for d in result.defs}

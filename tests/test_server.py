@@ -500,9 +500,9 @@ class ServerAndSessionTests(unittest.TestCase):
             # Server must not stop for idle while the page stream is open.
             time.sleep(5.3)
             self.assertFalse(server._ending.is_set(), "idle ended server while a page was open")
-            # Overflow the listener queue while not reading the socket.
+            # Overflow the listener queue while not reading the socket. The events are longer than the buffers of the socket.
             for i in range(2100):
-                session.emit("note", {"i": i})
+                session.emit("note", {"i": i, "text": "x" * 10000})
             sock.settimeout(3.0)
             while sock.recv(65536):
                 pass

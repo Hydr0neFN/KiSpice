@@ -1,11 +1,18 @@
-"""A session: the values at the cursors of the plot."""
+"""A session: the values at the cursors of the plot, and a crash of ngspice."""
+import os
 import shutil
+import signal
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
 from kispice import kicad
 from kispice.expr import ExprError
+from kispice.ngspice.engine import EngineError, Worker
 from kispice.project import Project
 from kispice.session import Session
 
@@ -75,6 +82,40 @@ class CursorValues(unittest.TestCase):
         first, between, last = row["steps"][0]["y"]
         self.assertAlmostEqual(last / first, 11 / 2, delta=0.05)
         self.assertTrue(first < between < last)
+
+
+
+@unittest.skipIf(os.name == "nt", "Windows has no signals")
+class Crash(unittest.TestCase):
+    """A crash of ngspice must not open the crash window of the system: its process ends with a number, and not with the signal."""
+
+    def test_the_end_of_the_process(self):
+        folder = str(Path(kicad.__file__).resolve().parent.parent / "ngspice")
+        for crash, number in (("ctypes.string_at(8)", signal.SIGSEGV), ("ctypes.CDLL(None).abort()", signal.SIGABRT)):
+            with self.subTest(crash=crash):
+                code = "import ctypes, sys; sys.path.insert(0, %r); import worker; worker.quiet_crash(); %s" % (folder, crash)
+                self.assertEqual(subprocess.run([sys.executable, "-I", "-c", code], timeout=60).returncode, int(number))
+
+    @unittest.skipUnless(KICAD, "KiCad is not installed")
+    def test_the_next_run_works(self):
+        worker = Worker(KICAD)
+        self.addCleanup(worker.close)
+        deck = ["* t", "V1 a 0 SIN(0 1 1k)", "R1 a b 1k", "C1 b 0 1u", ".end"]
+        worker.run(deck, ["op"])
+        process, ended = worker._proc, []
+
+        def crash():
+            time.sleep(0.5)
+            process.send_signal(signal.SIGSEGV)
+            ended.append(process.wait(10))
+
+        thread = threading.Thread(target=crash)
+        thread.start()
+        with self.assertRaisesRegex(EngineError, "ngspice crashed during the run"):
+            worker.run(deck, ["tran 1u 10"])
+        thread.join()
+        self.assertEqual(ended, [int(signal.SIGSEGV)])
+        self.assertTrue(worker.run(deck, ["op"]).ok)
 
 
 if __name__ == "__main__":

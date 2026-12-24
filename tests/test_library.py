@@ -160,6 +160,15 @@ class LibraryTest(unittest.TestCase):
         self.lib.write_text(TEXT.replace("X1 out stage", "X1 out nothere"))
         self.assertEqual([m.lower() for m in library.extract("amp", [library.load(self.lib)], []).missing], ["nothere"])
 
+    def test_the_name_of_a_missing_model(self):
+        path = self.root / "names.lib"
+        cases = (("X1 a b {die} die={die}", "{die}"), ("X1 a b 741", "741"), ("D1 a b {dm}", "{dm}"), ("D1 a b {dm} {area}", "{dm}"), ("D1 a b dmod 2 off", "dmod"),
+                 ("Q1 a b 0 2222", "2222"), ("M1 a b 0 0 nch l=1u w=1u", "nch"), ("M1 a b 0 0 {mm}", "{mm}"), ("M1 a b 0 nch", "nch"))
+        for line, wanted in cases:
+            with self.subTest(line=line):
+                path.write_text(".subckt top a b die=1\n%s\n.ends\n" % line)
+                self.assertEqual(library.extract("top", [library.load(path)], []).missing, [wanted])
+
     def test_include_with_backslash_and_other_case(self):
         path = self.root / "sub" / "top.lib"
         path.write_text(".include MY\\AMP.LIB\n.subckt top a b c\nX1 a b c amp\n.ends\n")

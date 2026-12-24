@@ -232,7 +232,7 @@ class Worker:
                 continue
             if message is None:
                 self.stop()
-                raise EngineError("the ngspice process stopped during the run: %s" % (" ".join(errors[-3:]) or "no message"))
+                raise EngineError("ngspice crashed during the run. The next run starts it again." + "".join(" " + e for e in errors[-3:]))
             if "progress" in message:
                 if progress:
                     progress(message["progress"])

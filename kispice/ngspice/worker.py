@@ -5,11 +5,13 @@ This file uses no other module of the package, so each Python 3 interpreter can 
 """
 
 import ctypes as C
+import faulthandler
 import glob
 import json
 import os
 import queue
 import re
+import signal
 import sys
 import threading
 import time
@@ -160,7 +162,24 @@ def _no_programs():
         pass  # Windows
 
 
+def quiet_crash():
+    """End this process without the crash window of the system when ngspice crashes. The engine tells the user that the process stopped."""
+    try:
+        if os.name == "nt":
+            C.windll.kernel32.SetErrorMode(3)  # SEM_FAILCRITICALERRORS and SEM_NOGPFAULTERRORBOX
+            return
+        libc = C.CDLL(None)
+        libc.signal.argtypes, libc.signal.restype = [C.c_int, C.c_void_p], C.c_void_p
+        for name in ("SIGSEGV", "SIGBUS", "SIGILL", "SIGFPE", "SIGABRT", "SIGTRAP"):
+            libc.signal(int(getattr(signal, name)), C.cast(libc._exit, C.c_void_p))
+        # This handler runs before the one above and has its own stack, because some crashes of ngspice use up the normal stack.
+        faulthandler.enable(open(os.devnull, "w"), all_threads=False)
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        pass
+
+
 def main():
+    quiet_crash()
     out = os.fdopen(os.dup(1), "w", encoding="utf-8", newline="\n")
     os.dup2(2, 1)
 
