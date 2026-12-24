@@ -1218,7 +1218,7 @@ function drawStatusAndActions() {
   }
   if (run && (run.attempt || (run.warnings && run.warnings.length))) {
     const lines = [];
-    if (run.attempt) lines.push(`Solver attempt: ${run.attempt}`);
+    if (run.attempt) lines.push(`ngspice stopped with the normal settings. It ran with ${run.attempt}.`);
     if (run.warnings?.length) lines.push(...run.warnings);
     statusItems.push(h('span', { class: 'plot-run-warn', title: lines.join('\n') }, icon('warn')));
   }

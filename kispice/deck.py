@@ -29,8 +29,10 @@ TRAN_OPTIONS = {
     "precise": "abstol=1e-9 vntol=1e-6 trtol=1 itl4=40",
 }
 
-# Farad from each node to ground in a transient. A node without any capacitance can jump, and ngspice then stops with "timestep too small".
-STRAY = "1e-13"
+# Ohm and farad (in a transient) from each net to ground. A net without a DC path then has a voltage, and a net without any capacitance cannot jump:
+# ngspice stops there with "timestep too small". The options rshunt and cshunt would do the same, but they also act on the nodes inside a model.
+# There 0.1 pF makes the models of many op-amps and regulators wrong or stops them.
+LEAK, STRAY = "1e12", "1e-13"
 
 
 class DeckError(ValueError):
@@ -323,6 +325,12 @@ class Builder:
             words = line.split()
             self.deck.lines.append(" ".join([words[0]] + [names.get(w.lower(), w) for w in nodes(" ".join(words[1:])).split(" ")]))
 
+    def _held(self) -> Set[str]:
+        """Return the nodes on an ideal voltage source of the schematic. ngspice stops at a jump of such a source when a capacitor is on it."""
+        sources = {ref: part for ref, part in self.netlist.parts.items() if part.element[:1].upper() == "V" and self.models[ref].kind == "kicad"}
+        nets = [self.design.components[ref].pins[number].net for ref, part in sources.items() for number in part.pins if number]
+        return {self.design.nodes[net] for net in nets if net}
+
     # ---- analysis --------------------------------------------------------------------------------------------------------------
 
     def _commands(self, analysis: Dict[str, Any]) -> None:
@@ -384,8 +392,8 @@ class Builder:
         temperature = self.number(bench["temperature"], "temperature")
         preset = OPTIONS[bench["options"]["preset"]]
         if analysis["type"] == "tran":
-            preset += " cshunt=%s %s" % (STRAY, TRAN_OPTIONS[bench["options"]["preset"]])
-        deck.lines.append((".options rshunt=1e12 temp=%s %s %s" % (num(temperature), preset, options)).strip())
+            preset += " " + TRAN_OPTIONS[bench["options"]["preset"]]
+        deck.lines.append((".options temp=%s %s %s" % (num(temperature), preset, options)).strip())
         self._schematic_text()
         deck.lines += self.library
         for ref, comp in self.design.components.items():
@@ -407,6 +415,11 @@ class Builder:
                 self._instrument(item)
         for i, (a, b) in enumerate(self.bridges):
             deck.lines.append("R_bridge_%d %s %s 0.1" % (i, self.design.nodes[a], self.design.nodes[b]))
+        held = self._held()
+        for i, node in enumerate(sorted(set(deck.nodes.values()) - {"0"}) + sorted(deck.loose.values())):
+            deck.lines.append("R__%d %s 0 %s" % (i, node, LEAK))  # no part has a tag that starts with "_"
+            if analysis["type"] == "tran" and node not in held:
+                deck.lines.append("C__%d %s 0 %s" % (i, node, STRAY))
         self._commands(analysis)
         if float_test:
             deck.lines.append("V_flt flt 0 DC 0")

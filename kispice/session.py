@@ -779,6 +779,7 @@ class Session:
                 "wires": [[w.x1, w.y1, w.x2, w.y2, net(w.group)] for w in page.wires],
                 "labels": [{"kind": l.kind, "text": l.text, "x": l.x, "y": l.y, "net": net(l.group)} for l in page.labels],
                 "junctions": page.junctions,
+                "texts": _text_boxes(self.sheet_svg(index)),
             }
 
     def board(self) -> bytes:
@@ -973,6 +974,25 @@ def _view_box(svg: Path) -> List[float]:
         head = f.read(3000)
     found = re.search(r'viewBox="([-\d.eE]+)[ ,]+([-\d.eE]+)[ ,]+([-\d.eE]+)[ ,]+([-\d.eE]+)"', head)
     return [float(v) for v in found.groups()] if found else [0.0, 0.0, 297.0, 210.0]
+
+
+_TEXT = re.compile(r'(?:<g transform="rotate\(([-\d.]+) ([-\d.]+) ([-\d.]+)\)">\s*)?<text x="([-\d.]+)" y="([-\d.]+)"\s+textLength="([-\d.]+)" font-size="([-\d.]+)"[^>]*?text-anchor="(\w+)"')
+
+
+def _text_boxes(svg: Path) -> List[List[float]]:
+    """Return the boxes of all texts of a sheet in mm. KiCad writes each text as strokes and also as an invisible text element."""
+    out = []
+    for m in _TEXT.finditer(Path(svg).read_text(encoding="utf-8", errors="replace")):
+        x, y, length, size = (float(v) for v in m.group(4, 5, 6, 7))
+        left = x - {"middle": 0.5, "end": 1.0}.get(m.group(8), 0.0) * length
+        corners = [(left, y - 0.75 * size), (left + length, y + 0.15 * size)]
+        if m.group(1):
+            angle, cx, cy = (float(v) for v in m.group(1, 2, 3))
+            c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+            corners = [(cx + (a - cx) * c - (b - cy) * s, cy + (a - cx) * s + (b - cy) * c) for a, b in corners]
+        (x1, y1), (x2, y2) = corners
+        out.append([round(v, 2) for v in (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))])
+    return out
 
 
 def decimate(x: Sequence[float], y: Sequence[Any], low: Optional[float], high: Optional[float], count: int) -> Tuple[List[float], List[Optional[float]]]:

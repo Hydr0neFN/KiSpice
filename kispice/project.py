@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
@@ -17,7 +18,7 @@ from .design import Component, Design, load_xml
 from .model import Model
 from .models import Context, choose
 from .schematic import Schematic, find_root
-from .spicefile import KicadNetlist, read_netlist
+from .spicefile import KicadNetlist, read_netlist, spice_net_name
 
 
 LTSPICE = LtspiceLibrary()
@@ -119,14 +120,35 @@ class Project:
     # ---- bench ---------------------------------------------------------------------------------------------------------------
 
     def _first_bench(self) -> None:
-        """Fill a new bench: the analysis of the schematic, and a supply for each net with a voltage in its name."""
-        for line in self.netlist.analyses:
+        """Fill a new bench: the analysis and the traces of the KiCad simulator, and a supply for each net with a voltage in its name."""
+        lines, traces = self._workbook()
+        for line in self.netlist.analyses + lines:
             found = read_directive(line)
             if found:
                 self.bench["analysis"] = found
                 break
+        self.bench["probes"] += [t for t in traces if t not in self.bench["probes"]]
         self.bench["sources"] += benchmod.suggest_sources(self.design, self.models, self.bench)
         self.bench = benchmod.normalize(self.bench)
+
+    def _workbook(self) -> Tuple[List[str], List[str]]:
+        """Return the analysis lines and the traces in the first tab of the KiCad simulator (the .wbk file of the project)."""
+        try:
+            name = json.loads(self.root.with_suffix(".kicad_pro").read_text(encoding="utf-8"))["schematic"]["ngspice"]["workbook_filename"]
+            tab = json.loads((self.folder / name).read_text(encoding="utf-8"))["tabs"][0]
+            lines, signals = [str(c) for c in tab["commands"]], [str(t["signal"]) for t in tab.get("traces", [])]
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            return [], []
+        nets = {spice_net_name(n).lower(): n for n in self.design.nets}
+        refs = {r.lower(): r for r in self.design.components}
+        out: List[str] = []
+        for signal in signals:
+            m = re.match(r"([VIP])\(([^()]*)\)", signal, re.I)
+            found = (nets if m.group(1).upper() == "V" else refs).get(m.group(2).strip().lower()) if m else None
+            text = "%s(%s)" % (m.group(1).upper(), found) if m and found else ""
+            if text and text not in out:
+                out.append(text)
+        return lines, out
 
     def context(self, bench: Dict[str, Any]) -> Context:
         return Context(self.netlist.parts, bool(bench["options"].get("fit_dnp")), lambda comp, spec: bind(comp, spec, self.folder, LTSPICE))
@@ -235,4 +257,4 @@ def spice_number(text: str) -> float:
     if not m:
         raise ValueError("%r is not a number" % text)
     scale = {"t": 1e12, "g": 1e9, "meg": 1e6, "k": 1e3, "mil": 25.4e-6, "m": 1e-3, "u": 1e-6, "n": 1e-9, "p": 1e-12, "f": 1e-15, "a": 1e-18}
-    return float(m.group(1)) * scale.get((m.group(2) or "").lower(), 1.0)
+    return float("%.12g" % (float(m.group(1)) * scale.get((m.group(2) or "").lower(), 1.0)))

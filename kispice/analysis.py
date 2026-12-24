@@ -19,14 +19,21 @@ from .model import Model
 from .project import Project
 
 # Name, options and settings of the start-up run that ngspice uses when all other methods fail (optran: step, stop time and ramp).
-_START, _MORE = "optran 1 1 1 100n 10u 0", "itl1=1000 itl2=500 itl4=200 cshunt=1e-12"
+_START, _MORE = "optran 1 1 1 100n 10u 0", "itl1=1000 itl2=500 itl4=200 "
 LADDER = (
     ("", "", _START),
-    ("more iterations", _MORE, _START),
-    ("larger gmin and tolerance", "method=gear itl1=2000 itl2=1000 itl4=500 gmin=1e-10 reltol=5e-3 abstol=1e-9 vntol=1e-5 cshunt=1e-12", "optran 1 1 1 2u 20m 0"),
+    ("more iterations", _MORE + "rshunt=1e12", _START),
+    ("a larger gmin and tolerance", "method=gear itl1=2000 itl2=1000 itl4=500 gmin=1e-10 reltol=5e-3 abstol=1e-9 vntol=1e-5 rshunt=1e12 cshunt=1e-12", "optran 1 1 1 2u 20m 0"),
 )
-# Gear integration damps a resonance too much, so a transient tries it late.
-TRAN_LADDER = LADDER[:2] + (("Gear integration and more iterations", "method=gear " + _MORE, _START),) + LADDER[2:]
+# The LTspice models that need the second step of a transient give the right result there. A capacitor on each node inside the models lets more
+# circuits run, but a model can then be wrong by 10 % or more. Gear integration damps a resonance too much, so it comes late.
+TRAN_LADDER = (
+    ("", "", _START),
+    ("more iterations and looser time steps", _MORE + "trtol=7", _START),
+    ("0.1 pF on each node inside the models", _MORE + "rshunt=1e12 cshunt=1e-13", _START),
+    ("Gear integration and 1 pF on each node inside the models", _MORE + "method=gear rshunt=1e12 cshunt=1e-12", _START),
+    LADDER[-1],
+)
 OP_TIMEOUT = 20.0
 
 
@@ -260,6 +267,8 @@ class Simulator:
             if run.ok:
                 if best is not None:
                     best.run.delete()
+                if "cshunt" in options and not point:
+                    deck.warnings.append("ngspice stopped with the normal settings. This result needs %s, so fast signals can be wrong." % name)
                 return result
             if best is None or _length(result) >= _length(best):
                 if best is not None:

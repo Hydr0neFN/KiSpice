@@ -214,15 +214,21 @@
 }
 .tip.view-tip .tip-prob {
   margin-top: 2px;
-  padding-left: 6px;
-  border-left: 3px solid var(--line);
   font-size: 12px;
 }
-.tip.view-tip .tip-prob.error {
-  border-left-color: var(--bad);
+.tip.view-tip .tip-prob::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  background: var(--line);
 }
-.tip.view-tip .tip-prob.warning {
-  border-left-color: var(--warn);
+.tip.view-tip .tip-prob.error::before {
+  background: var(--bad);
+}
+.tip.view-tip .tip-prob.warning::before {
+  background: var(--warn);
 }
 
 /* ---- board empty state -------------------------------------------------------------------------------------------------------- */

@@ -660,13 +660,26 @@ export async function init(root) {
       placedChips.push({ el, x, y });
     };
 
-    const symRects = activeData.symbols.map((s) => {
-      const [x1, y1, x2, y2] = normBox(s.box);
+    const toRect = ([x1, y1, x2, y2]) => {
       const [sx1, sy1] = mmToLocal(x1, y1);
       const [sx2, sy2] = mmToLocal(x2, y2);
       return { x1: sx1, y1: sy1, x2: sx2, y2: sy2 };
-    });
+    };
+    const symRects = activeData.symbols.map((s) => toRect(normBox(s.box)));
+    const textRects = (activeData.texts || []).map(toRect);
     const placedRects = [];
+    // The first place that covers no chip and no symbol. A place on a text of the sheet is the second choice.
+    const freeSpot = (spots, w, ht, margin) => {
+      let onText = null;
+      for (const [x, y] of spots) {
+        const [sx, sy] = mmToLocal(x, y);
+        const rect = { x1: sx - w / 2, y1: sy - ht / 2, x2: sx + w / 2, y2: sy + ht / 2 };
+        if (placedRects.some((r) => rectsOverlap(rect, r, 2)) || symRects.some((r) => rectsOverlap(rect, r, margin))) continue;
+        if (!textRects.some((r) => rectsOverlap(rect, r))) return { x, y, rect };
+        onText ||= { x, y, rect };
+      }
+      return onText;
+    };
 
     // Voltage / dV chips
     if ((app.mode === 'V' || app.mode === 'dV') && cam.scale >= CHIP_MIN_SCALE) {
@@ -680,25 +693,11 @@ export async function init(root) {
         const v = displayVoltage(net);
         if (v === undefined || v === null) continue; // the dashed line says that a net is floating
         const text = fmtVolts(v, 3);
-        const w = text.length * 6.2 + 12;
-        const ht = 17;
-        let spot = null;
-        for (const [x1, y1, x2, y2] of segs) {
-          for (const t of [0.5, 0.35, 0.65, 0.2, 0.8]) {
-            const mx = x1 + (x2 - x1) * t;
-            const my = y1 + (y2 - y1) * t;
-            const [sx, sy] = mmToLocal(mx, my);
-            const rect = { x1: sx - w / 2, y1: sy - ht / 2, x2: sx + w / 2, y2: sy + ht / 2 };
-            if (placedRects.some((r) => rectsOverlap(rect, r, 2))) continue;
-            if (symRects.some((r) => rectsOverlap(rect, r, 1))) continue;
-            spot = { mx, my, rect };
-            break;
-          }
-          if (spot) break;
-        }
+        const spots = segs.slice(0, 12).flatMap(([x1, y1, x2, y2]) => [0.5, 0.35, 0.65, 0.2, 0.8].map((t) => [x1 + (x2 - x1) * t, y1 + (y2 - y1) * t]));
+        const spot = freeSpot(spots, text.length * 6.2 + 12, 17, 1);
         if (spot) {
           placedRects.push(spot.rect);
-          addChip(h('div', { class: 'view-chip volt', style: { '--chip-color': voltColor(v) } }, text), spot.mx, spot.my);
+          addChip(h('div', { class: 'view-chip volt', style: { '--chip-color': voltColor(v) } }, text), spot.x, spot.y);
         }
       }
     }
@@ -776,23 +775,10 @@ export async function init(root) {
         const n = pinUsed.get(entry.plus) || 0;
         pinUsed.set(entry.plus, n + 1);
         const info = benchChipInfo(entry);
-        const bw = (entry.id.length + info.value.length) * 6.2 + 28;
-        const bh = 18;
-        let cx = pin.x + n * 16;
-        let cy = pin.y - 10 - n * 6;
-        // Try a few offsets above/below the pin to avoid covering symbols or voltage chips.
-        for (const [ox, oy] of [[0, -10], [8, -10], [-8, -10], [0, -16], [10, 10], [-10, 10]]) {
-          const tx = pin.x + ox + n * 14;
-          const ty = pin.y + oy;
-          const [sx, sy] = mmToLocal(tx, ty);
-          const rect = { x1: sx - bw / 2, y1: sy - bh / 2, x2: sx + bw / 2, y2: sy + bh / 2 };
-          if (!placedRects.some((r) => rectsOverlap(rect, r, 2)) && !symRects.some((r) => rectsOverlap(rect, r, 2))) {
-            cx = tx;
-            cy = ty;
-            placedRects.push(rect);
-            break;
-          }
-        }
+        const offsets = [[0, -10], [8, -10], [-8, -10], [0, -16], [10, 10], [-10, 10], [0, 10], [0, -7], [0, 16], [16, -10], [-16, -10], [0, -22], [16, 10], [-16, 10]];
+        const spot = freeSpot(offsets.map(([ox, oy]) => [pin.x + ox + n * 14, pin.y + oy]), (entry.id.length + info.value.length) * 6.2 + 28, 18, 2);
+        const [cx, cy] = spot ? [spot.x, spot.y] : [pin.x + n * 16, pin.y - 10 - n * 6];
+        if (spot) placedRects.push(spot.rect);
         const dash = `${Math.max(0.6, 2 / cam.scale)} ${Math.max(0.5, 1.5 / cam.scale)}`;
         gBenchLines.append(h('svg:line', { x1: pin.x, y1: pin.y, x2: cx, y2: cy, stroke: ink2, 'stroke-width': Math.max(0.2, 1 / cam.scale), 'stroke-dasharray': dash }));
         const btn = h('button', {

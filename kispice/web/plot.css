@@ -417,10 +417,6 @@
   background: var(--marker-weak);
 }
 
-.plot-run-row.active input[type="checkbox"]:disabled {
-  opacity: 0.78;
-}
-
 .plot-run-main {
   display: flex;
   align-items: center;

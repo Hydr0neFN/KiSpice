@@ -102,7 +102,7 @@
 .model-item { display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 6px 4px; border: 0; border-top: 1px solid var(--line-weak); background: none; text-align: left; cursor: pointer; }
 .model-item:first-child { border-top: 0; }
 .model-item:hover:not(:disabled) { background: var(--raised); }
-.model-item:disabled { opacity: 0.52; cursor: default; }
+.model-item:disabled, .model-item:disabled small { background: none; color: var(--off-ink); cursor: default; }
 .model-item .grow { display: flex; flex-direction: column; gap: 1px; }
 .model-item strong { font-weight: 600; font-size: 13px; }
 .model-item small { color: var(--ink-2); font-size: 12px; }

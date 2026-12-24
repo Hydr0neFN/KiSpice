@@ -10,6 +10,7 @@ const scenario = (theme) => async ({ page, shot, until, click }) => {
   equal(await core((c) => c.app.state.bench.sources.map((s) => s.id).join()), 'PSU1,SIG1', 'sources');
   equal(await core((c) => c.app.traces.length), 4, 'traces');
   await click('#run');
+  await page.mouse.move(2, 2); // a hover on a button does not belong in the pictures
   await until(() => import('/js/core.js').then((c) => c.app.runs.length === 1));
   await shot(`example-${theme}`);
 
