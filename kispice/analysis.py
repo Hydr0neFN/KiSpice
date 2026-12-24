@@ -288,6 +288,8 @@ class Simulator:
                     deck.warnings.append("ngspice found no operating point. The transient starts while the circuit still settles, so the first part of the curves can be wrong.")
                 else:
                     run.ok, run.error = False, UNSETTLED
+            if run.ok and point and not exact(deck, run):
+                run.ok, run.error = False, INEXACT
             if run.ok:
                 if point:
                     Point(result, Result(design, models, deck, run, values, 1))  # marks the signals of the result that have no defined value
@@ -330,6 +332,16 @@ def _share(end: float, steps: int) -> float:
 
 
 UNSETTLED = "The circuit has no steady state, or it needs more time to settle. Use a transient analysis"
+INEXACT = "The voltages that ngspice gives do not fit together"
+
+
+def exact(deck: Deck, run: Run) -> bool:
+    """Return False when a 0 V source that measures a current has a voltage. ngspice can lose the digits of a net and report no error."""
+    for plot in run.plots:
+        volts = {n: float(plot.read(n)[0]) for pair in deck.meters for n in pair if n != "0"}
+        if any(not abs(volts.get(a, 0.0) - volts.get(b, 0.0)) <= 1e-6 + 1e-6 * abs(volts.get(a, 0.0)) for a, b in deck.meters):
+            return False
+    return True
 
 
 def started_up(run: Run) -> bool:
@@ -469,6 +481,8 @@ def operating_point(sim: Simulator, project: Project, changes: Optional[Dict[str
             first = Result(design, models, deck, run, values, 0) if run.ok else None
             if first is not None and started_up(run) and not settled(first, start):
                 run.ok, run.error = False, UNSETTLED
+            if run.ok and not exact(deck, run):
+                run.ok, run.error = False, INEXACT
             if run.ok and first is not None:
                 first.attempt = name
                 point = Point(first, Result(design, models, deck, run, values, 1))

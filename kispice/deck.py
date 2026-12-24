@@ -30,6 +30,10 @@ TRAN_OPTIONS = {
     "precise": "abstol=1e-9 vntol=1e-6 trtol=1 itl4=40",
 }
 
+# ngspice chooses the order of its equations at the first step and keeps it. At that step, the methods for the operating point put up to 10 mS on each net.
+# With the normal pivrel=1e-3 such a net can then come first. At the end it has only the 1 Tohm below, and its voltage is wrong without any error.
+PIVOT = "pivrel=0.01"
+
 # Ohm and farad (in a transient) from each net to ground. A net without a DC path then has a voltage, and a net without any capacitance cannot jump:
 # ngspice stops there with "timestep too small". The options rshunt and cshunt would do the same, but they also act on the nodes inside a model.
 # There 0.1 pF makes the models of many op-amps and regulators wrong or stops them.
@@ -52,6 +56,7 @@ class Deck:
     currents: Dict[str, Tuple[str, float]] = field(default_factory=dict)
     supplies: Dict[str, Tuple[str, str, str]] = field(default_factory=dict)
     first: Dict[str, str] = field(default_factory=dict)
+    meters: List[Tuple[str, str]] = field(default_factory=list)  # the two nodes of each 0 V source that measures a current
     tags: Dict[str, str] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
     left_out: List[str] = field(default_factory=list)  # bench devices that are not in the circuit
@@ -155,6 +160,7 @@ class Builder:
                 return base
             inner = "s_%s_%s" % (tag, index)
             deck.lines.append("V_s_%s_%s %s %s 0" % (tag, index, base, inner))
+            deck.meters.append((base, inner))
             deck.currents[pin.id] = ("v_s_%s_%s#branch" % (tag, index), 1.0)
             sensed[pin_number] = inner
             return inner
@@ -274,8 +280,10 @@ class Builder:
                                                                                   num(1e3 / sink), smooth_positive("-%s-%s" % (i, num(sink)), sink * 1e-3)))
                 deck.lines.append("R_%s %s_e %s %s" % (tag, tag, out, num(rout)))
             if m == "0" or p == "0":
-                deck.lines.append(".nodeset v(%s)=%s" % (p if m == "0" else m, num(volts if m == "0" else -volts)))
+                # On the node of the resistor, not on the net: ngspice puts 1e10 S on this node at the first step, with the effect that PIVOT describes.
+                deck.lines.append(".nodeset v(%s)=%s" % (out if m == "0" else m, num(volts if m == "0" else -volts)))
         deck.lines.append("V_s_%s %s %s 0" % (tag, out, p))
+        deck.meters.append((out, p))
         deck.supplies[name] = ("v_s_%s#branch" % tag, plus, minus)
 
     def _load(self, item: Dict[str, Any]) -> None:
@@ -287,6 +295,7 @@ class Builder:
         tag = self.tags[name]
         i = "%s_i" % tag
         deck.lines.append("V_s_%s %s %s 0" % (tag, p, i))
+        deck.meters.append((p, i))
         deck.supplies[name] = ("v_s_%s#branch" % tag, plus, minus)
         if item["type"] == "r":
             ohms = self.number(item["ohms"], name + " ohms")
@@ -409,8 +418,7 @@ class Builder:
                 self.tags[item["id"]] = make_tag(item["id"], self.used)
         temperature = self.number(bench["temperature"], "temperature")
         preset = OPTIONS[bench["options"]["preset"]]
-        if analysis["type"] == "tran":
-            preset += " " + TRAN_OPTIONS[bench["options"]["preset"]]
+        preset += " " + (TRAN_OPTIONS[bench["options"]["preset"]] if analysis["type"] == "tran" else PIVOT)
         deck.lines.append((".options temp=%s %s %s" % (num(temperature), preset, options)).strip())
         self._schematic_text()
         deck.lines += self.library
