@@ -364,7 +364,8 @@ class Names(unittest.TestCase):
 
     def test_the_parts_of_a_source_in_any_order(self):
         for line, volts in (("V1 out 0 DC=5", 5), ("I1 0 out DC = 2m", 2), ("V1 out 0 AC 1 DC 5", 5), ("V1 out 0 PULSE(1 5 0 1u 1u 1m 2m) DC 3", 3),
-                            ("V1 out 0 PULSE(1 5 0 1u 1u 1m 2m)", 1)):  # the voltages are those of LTspice
+                            ("V1 out 0 PULSE(1 5 0 1u 1u 1m 2m)", 1), ("V1 out 0 DC=5 AC=2 90", 5), ("V1 out 0 AC=2 90 DC 5", 5),
+                            ("I1 0 out DC=1m load", 0)):  # the voltages are those of LTspice
             with self.subTest(line=line):
                 self.assertAlmostEqual(self.volts([line, "R1 out 0 1k"]), volts, delta=1e-3)
         self.assertTrue(translate_lines(["V1 a 0 AC=2,90"]).lines[0].endswith("AC 2 90"))
@@ -374,6 +375,43 @@ class Names(unittest.TestCase):
         for line, model in (("D1 a 0 m OFF", "D(is=1e-14)"), ("Q1 a b 0 m OFF", "NPN(bf=100)"), ("M1 a b 0 0 m OFF", "NMOS(level=1)"), ("J1 a b 0 m off", "NJF(vto=-1)")):
             with self.subTest(line=line):
                 self.assertTrue(any(ln.endswith(" off") for ln in translate_lines([line, ".model m " + model]).lines))
+
+    def test_the_temperature_of_a_model(self):
+        """T_ABS is the temperature of the devices of a model, and T_MEASURED is TNOM. The voltages are those of LTspice."""
+        for line, model, volts in (("D1 out 0 m", "D(is=1e-14 T_ABS=-10)", 0.72014), ("D1 out 0 m", "D(is=1e-14 T_ABS=127)", 0.47382),
+                                   ("D1 out 0 m temp=57", "D(is=1e-14 T_ABS=127)", 0.60152), ("D1 out 0 m", "D(is=1e-14 T_MEASURED=127)", 0.95483),
+                                   ("Q1 out out 0 m", "NPN(is=1e-14 T_ABS=127)", 0.47348), ("M1 out out 0 0 m", "NMOS(kp=1m vto=1 T_ABS=127)", 2.65392),
+                                   ("J1 out 0 0 m", "NJF(beta=1m vto=-2 vtotc=-10m T_ABS=127)", 0.17157), ("R1 out 0 m 1k", "RES(R=1 TC1=0.01 T_ABS=127)", 2.0)):
+            with self.subTest(line=line, model=model):
+                self.assertAlmostEqual(self.volts(["I1 0 out 1m", line, ".model m " + model]), volts, delta=1e-3)
+        self.assertIn("noisy=0", " ".join(translate_lines(["R1 a 0 m 1k", ".model m RES(T_ABS=-273.15)"]).lines))
+
+    def test_the_drift_of_a_capacitor_and_an_inductor(self):
+        got = translate_lines(["C1 a 0 1u tc=0.01,0.0001 temp=127", "L1 a 0 1m tc1=0.02 temp=127"]).lines
+        self.assertTrue(any(ln.startswith("C1 ") and ln.endswith("tc1=0.01 tc2=0.0001 temp=127") for ln in got), got)
+        self.assertTrue(any(ln.endswith("tc1=0.02 temp=127") for ln in got), got)
+
+    def test_the_area_of_a_mesfet(self):
+        self.assertAlmostEqual(self.volts(["V1 in 0 5", "R1 in out 1k", "Z1 out 0 0 m 3", ".model m NMF(beta=1m vto=-1)"]), 2.6923, delta=1e-3)
+
+    def test_two_pins_with_the_same_name(self):
+        """LTspice connects the last one of them."""
+        lines = ["V1 a 0 1", "R1 a out 1k", "V2 b 0 5", "R2 b in 1k", "X1 out in x", ".subckt x p p", "R1 p 0 1k", ".ends"]
+        self.assertAlmostEqual(self.volts(lines), 1.0, delta=1e-3)
+        self.assertAlmostEqual(self.volts(lines, "in"), 2.5, delta=1e-3)
+        self.assertIn("two pins with the same name", [c.rule for c in translate_lines(lines).changes])
+
+    def test_an_option_without_effect_gets_a_note(self):
+        for line, model in (("J1 a b 0 m 1 foo=3", "NJF(vto=-1)"), ("T1 a 0 b 0 Z0=50 TD=1n foo=3", ""), ("S1 a 0 b 0 m foo=3", "SW(vt=1)"),
+                            ("W1 a 0 V1 m foo=3", "CSW(it=1)"), ("E1 a 0 value={V(b)} foo=3", ""), ("F1 a 0 V1 2 foo=3", "")):
+            with self.subTest(line=line):
+                out = translate_lines([line, "V1 b 0 1"] + ([".model m " + model] if model else []))
+                self.assertIn("ignored option", [c.rule for c in out.changes])
+        self.assertTrue(translate_lines([".param temper=5", "R1 a 0 {temper}"]).unsupported)
+
+    def test_the_version_of_bsim3(self):
+        lines = translate_lines(["M1 d g 0 0 m L=1u W=1u", ".model m NMOS(level=49 version=3.1 tox=4e-8)"]).lines
+        self.assertTrue(any("version=3.3" in ln for ln in lines), lines)
 
 
 if __name__ == "__main__":

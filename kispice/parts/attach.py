@@ -133,6 +133,8 @@ def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Option
         raise LookupError("The model file %s is %s." % (path.name, lib.status))
     if not name:
         subs = [d for d in lib.defs.values() if d.kind == "subckt"] or list(lib.defs.values())
+        if not subs:
+            raise LookupError("The file %s holds no model." % path.name)
         if len(subs) != 1:
             raise LookupError("The file %s holds %d models. Choose one of them." % (path.name, len(subs)))
         name = subs[0].name

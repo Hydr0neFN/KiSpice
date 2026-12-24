@@ -39,6 +39,28 @@ class Settled(unittest.TestCase):
         self.assertTrue(self.state("L", 0.1, 1.2e-4, 0.12))
 
 
+class Steady(unittest.TestCase):
+    """A second start-up run, ten times as long, shows what still settles."""
+
+    def check(self, first, second, lines=("R1 a 0 1k",)):
+        volts = iter([first, second])
+
+        def run(*args, **more):
+            got = next(volts)
+            return SimpleNamespace(ok=True, plots=[SimpleNamespace(names=list(got), read=lambda name: [got[name]])], close=lambda: None)
+
+        project = SimpleNamespace(design=None, deck=lambda *args, **more: SimpleNamespace(to_worker=lambda: list(lines), commands=["op"]))
+        with mock.patch.multiple(analysis, settled=lambda result, start: True, Result=lambda *args: None):
+            return analysis.steady(SimpleNamespace(run=run), project, {"models": {}}, "", SHORT, 1.0, None)
+
+    def test_a_node_inside_a_model(self):
+        self.assertTrue(self.check({"out": 5.0, "x1.t": 25.0}, {"out": 5.0, "x1.t": 25.1}))
+        self.assertFalse(self.check({"out": 5.0, "x1.t": 2.5e-4}, {"out": 5.0, "x1.t": 2.5e-3}))  # 25 V, but only after 1 s
+
+    def test_a_capacitor_with_an_initial_voltage(self):
+        self.assertFalse(self.check({"out": 5.0}, {"out": 5.0}, ["Bc1_ich 0 c1_ich I=0"]))
+
+
 @unittest.skipUnless(KICAD, "KiCad is not installed")
 class StartUp(unittest.TestCase):
     @classmethod

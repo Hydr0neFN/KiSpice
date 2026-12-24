@@ -21,10 +21,11 @@ from .checks import blockers
 
 # Name, options and settings of the start-up run that ngspice uses when all other methods fail (optran: step, stop time and ramp in seconds).
 _START, _LONG, _MORE = "optran 1 1 1 1e-7 1e-5 0", "optran 1 1 1 2e-6 2e-2 0", "itl1=1000 itl2=500 itl4=200 "
+# With gmin=1e-10 the last step does not find the operating point of some varistor models.
 LADDER = (
     ("", "", _START),
     ("more iterations", _MORE + "rshunt=1e12", _LONG),
-    ("a larger gmin and tolerance", "method=gear itl1=2000 itl2=1000 itl4=500 gmin=1e-10 reltol=5e-3 abstol=1e-9 vntol=1e-5 trtol=1 rshunt=1e12 cshunt=1e-12", _LONG),
+    ("a larger gmin and tolerance", "method=gear itl1=2000 itl2=1000 itl4=500 gmin=1e-9 reltol=5e-3 abstol=1e-9 vntol=1e-5 trtol=1 rshunt=1e12 cshunt=1e-12", _LONG),
 )
 # pivrel=0.1 let all of 108 variants of the example board run, the normal settings 94. It is not the first step, because the methods for the operating
 # point then fail more often. Two LTspice models that stop at the first step give the right result with trtol=7. A capacitor on each node inside the
@@ -290,7 +291,8 @@ class Simulator:
                 continue
             result = Result(design, models, deck, run, values)
             result.attempt = name
-            if run.ok and started_up(run) and not (settled(result, start) if point else self._settles(worker, project, bench, models, options, start, timeout, cancel)):
+            if run.ok and started_up(run) and not steady(worker, project, {"bench": bench, "models": models}, options, start,
+                                                         _share(end, len(steps) - i) if point else timeout, cancel):
                 if analysis["type"] == "tran":
                     deck.warnings.append("ngspice found no operating point. The transient starts while the circuit still settles, so the first part of the curves can be wrong.")
                 else:
@@ -322,22 +324,6 @@ class Simulator:
         if best is None:
             raise trouble or EngineError("ngspice gave no result")
         return best
-
-    @staticmethod
-    def _settles(worker: Worker, project: Project, bench: Dict[str, Any], models: Dict[str, Model], options: str, start: str, timeout: float,
-                 cancel: Optional[threading.Event]) -> bool:
-        """Return True when the circuit is settled at the end of the start-up run. The data of a sweep or a transient does not show it."""
-        deck = project.deck({"type": "op"}, None, options=options, bench=bench, models=models)
-        try:
-            run = worker.run(deck.to_worker(), [start.replace("1 1 1", "0 0 0", 1)] + deck.commands, timeout=timeout, cancel=cancel)
-        except Cancelled:
-            raise
-        except EngineError:
-            return False
-        try:
-            return run.ok and settled(Result(project.design, models, deck, run, {}), start)
-        finally:
-            run.close()
 
 
 def _better(result: Result, again: Callable[[], Result]) -> Result:
@@ -408,6 +394,35 @@ def settled(result: Result, start: str) -> bool:
         if m.kind == "L" and volts - amps * m.p("DCR") > 1e-5 and (volts - amps * m.p("DCR")) * seconds > (1e-3 * amps + 1e-6) * m.p("L"):
             return False
     return all(abs(float(result._vector(node))) < 1e6 for node in result.deck.nodes.values() if node != "0")  # type: ignore[arg-type]
+
+
+def steady(worker: Worker, project: Project, board: Dict[str, Any], options: str, start: str, timeout: float, cancel: Optional[threading.Event]) -> bool:
+    """Return True when the circuit is settled at the end of the start-up run.
+
+    A second run is ten times as long. A voltage that changes by more than 5 % in it still settles, also when it is inside a model. The start-up run
+    does not hold the capacitor of an LTspice model at its IC= voltage, so its result is wrong for such a model.
+    """
+    words = start.replace("1 1 1", "0 0 0", 1).split()
+    volts: List[Dict[str, float]] = []
+    for times in (1, 10):
+        command = " ".join(words[:4] + ["%g" % (times * float(w)) for w in words[4:6]] + words[6:])
+        deck = project.deck({"type": "op"}, None, options=options, **board)
+        lines = deck.to_worker()
+        if any("_ich " in line for line in lines):
+            return False
+        try:
+            run = worker.run(lines, [command] + deck.commands, timeout=timeout, cancel=cancel)
+        except Cancelled:
+            raise
+        except EngineError:
+            return False
+        try:
+            if not run.ok or times == 1 and not settled(Result(project.design, board["models"], deck, run, {}), command):
+                return False
+            volts.append({name: run.plots[0].read(name)[0] for name in run.plots[0].names if "#" not in name})
+        finally:
+            run.close()
+    return all(abs(a - b) <= 0.05 * max(abs(a), abs(b)) + 1e-5 for a, b in ((v, volts[1].get(k, v)) for k, v in volts[0].items()))
 
 
 def failure(text: str, project: Project, deck: Deck, run: Run) -> EngineError:
@@ -541,7 +556,7 @@ def operating_point(sim: Simulator, project: Project, changes: Optional[Dict[str
                 trouble = exc
                 continue
             first = Result(design, models, deck, run, values, 0) if run.ok else None
-            if first is not None and started_up(run) and not settled(first, start):
+            if first is not None and started_up(run) and not steady(own, project, board, options, start, _share(end, len(LADDER) - i), cancel):
                 run.refuse(UNSETTLED)
             gap = misfit(deck, run) if run.ok else ("", 0.0)
             if gap[0]:

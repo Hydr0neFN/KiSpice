@@ -154,5 +154,15 @@ class LibraryTest(unittest.TestCase):
         self.assertEqual((got.defs[-1].name.lower(), len(got.defs), got.missing), ("top", 4, []))
 
 
+class EmptyFile(unittest.TestCase):
+    def test_a_file_without_a_model(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "empty.lib"
+            for text in ("", "* only a comment\n"):
+                path.write_text(text)
+                with self.subTest(text=text), self.assertRaisesRegex(LookupError, "holds no model"):
+                    read_model(path, "")
+
+
 if __name__ == "__main__":
     unittest.main()
