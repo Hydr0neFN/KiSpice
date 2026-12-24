@@ -49,6 +49,7 @@ class Model:
     states: List[str] = field(default_factory=list)
     state: str = ""
     two_pin: bool = False
+    capacitor: bool = False  # the whole current of the part flows through the capacitor C_<tag>
     pins: Tuple[str, ...] = ()
     outputs: Tuple[str, ...] = ()
     write: Optional[Callable[["Writer", "Model"], None]] = field(default=None, repr=False)

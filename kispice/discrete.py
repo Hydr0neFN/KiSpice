@@ -81,7 +81,7 @@ def passive(comp: Component, kind: str, override: Dict[str, Any]) -> Model:
         m.write = _write_r
     elif kind == "C":
         m.params["ESR"] = Param(0.0, "ohm", 0.0, 1.0, False, "Series resistance")
-        m.write = _write_c
+        m.write, m.capacitor = _write_c, True
     else:
         m.params["DCR"] = Param(1e-3, "ohm", 0.0, 1.0, False, "Winding resistance")
         if value.amps:

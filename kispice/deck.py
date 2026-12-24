@@ -23,7 +23,7 @@ OPTIONS = {
 }
 
 # These options come after OPTIONS in a transient. With the default trtol=7 the trapezoidal method rings after an edge, and a resonance grows
-# that has to decay. A current tolerance far below 1 nA stops ngspice at small time steps: the rounding error of a capacitor current is larger.
+# that has to decay. A current tolerance far below 1 nA stops ngspice at small time steps, because the rounding error of a capacitor current is larger.
 TRAN_OPTIONS = {
     "fast": "abstol=1e-9 trtol=3 itl4=40",
     "normal": "abstol=1e-9 trtol=1 itl4=40",
@@ -129,7 +129,7 @@ class Builder:
             self.blocks[block.key] = name
         return self.blocks[block.key]
 
-    def _part(self, comp: Component, model: Model, sense: Optional[Set[str]]) -> None:
+    def _part(self, comp: Component, model: Model, sense: Optional[Set[str]], tran: bool) -> None:
         tag = self.tags[comp.ref]
         deck, design = self.deck, self.design
         lines: List[str] = []
@@ -156,6 +156,12 @@ class Builder:
                     deck.currents[pin.id] = (first[0], -first[1])
                 return base
             if not wanted:
+                sensed[pin_number] = base
+                return base
+            if tran and model.capacitor:
+                # A 0 V source in series with a capacitor stops many transients. ngspice compares the current of the source from step to step, and the
+                # rounding error of a capacitor current grows when the time step gets shorter.
+                deck.currents[pin.id] = ("@c_%s[i]" % tag, 1.0)
                 sensed[pin_number] = base
                 return base
             inner = "s_%s_%s" % (tag, index)
@@ -428,7 +434,7 @@ class Builder:
         for ref, comp in self.design.components.items():
             model = self.models[ref]
             if model.write is not None:
-                self._part(comp, model, sense)
+                self._part(comp, model, sense, analysis["type"] == "tran")
                 pin = comp.pins[model.outputs[0]] if model.outputs and "Vout" in model.params else None
                 if pin is not None and pin.net is not None and self.design.nodes[pin.net] != "0":
                     sign = -1 if (net_voltage(pin.net) or 1) < 0 else 1
@@ -465,7 +471,7 @@ class Builder:
             deck.commands = ["dc v_flt 0 %d 1" % (len(probe) + 1)]
         elif analysis["type"] != "op":
             nodes = sorted((set(deck.nodes.values()) | set(deck.loose.values()) | {n for pair in deck.meters.values() for n in pair}) - {"0"})
-            keep = ["v(%s)" % n for n in nodes] + ["i(%s)" % v[:-7] for v in sorted({c[0] for c in deck.currents.values()} | {s[0] for s in deck.supplies.values()})]
+            keep = ["v(%s)" % n for n in nodes] + [v if v[0] == "@" else "i(%s)" % v[:-7] for v in sorted({c[0] for c in deck.currents.values()} | {s[0] for s in deck.supplies.values()})]
             for i in range(0, len(keep), 40):
                 deck.lines.append(".save " + " ".join(keep[i:i + 40]))
         if self.folder is not None:

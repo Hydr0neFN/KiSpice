@@ -60,6 +60,29 @@ class TransientOptions(unittest.TestCase):
         self.assertTrue(result.ok, result.run.messages())
         self.assertAlmostEqual(result.value("freq(V(/ALARM))"), 100.0, delta=1.5)
         self.assertLess(result.value("max(V(/ALARM))"), 2.3)
+        self.assertEqual((result.attempt, result.deck.warnings), ("", []))  # the first settings are good enough
+        result.run.close()
+
+    def test_a_capacitor_gives_its_own_current(self):
+        # A 0 V source in series with a capacitor stopped 4 of 81 variants of the example.
+        project, sim = Project(EXAMPLE), Simulator()
+        self.addCleanup(sim.close)
+        result = sim.run(project, {"type": "tran", "stop": "50m"})
+        self.addCleanup(result.run.close)
+        caps = [ref for ref, m in project.models.items() if m.kind == "C"]
+        self.assertGreater(len(caps), 5)
+        self.assertFalse([pin for pin in result.deck.meters if pin.split(".")[0] in caps])
+        for net in ("+12V", "+5V", "/SENSE_F"):  # the currents of the pins of a net sum to zero, or to the current of its supply
+            waves = [result.value("I(%s)" % pin.id).y for pin in project.design.nets[net] if pin.id in result.deck.currents]
+            waves += [[-i for i in result.value("I(%s)" % name).y] for name, (_, plus, _) in result.deck.supplies.items() if plus == net]
+            self.assertTrue(any(pin.ref in caps for pin in project.design.nets[net]), net)
+            worst = max(abs(sum(row)) - 1e-3 * sum(map(abs, row)) for row in zip(*waves))
+            self.assertLess(worst, 1e-7, net)
+
+    def test_a_capacitor_of_the_schematic_with_a_formula_keeps_its_source(self):
+        comp = Project(EXAMPLE).design.components["C1"]
+        for tail, plain in (("100u", True), ("4.7n ic=2 m=2", True), ("1e-6", True), ("C='1u*V(a)'", False), ("{cap}", False), ("cmod l=1u", False)):
+            self.assertEqual(_kicad_model(comp, KicadPart("C1", "CC1", ["1", "2"], tail)).capacitor, plain, tail)
 
     def test_the_doubtful_steps_come_late(self):
         self.assertEqual([("cshunt" in options) for _, options, _ in TRAN_LADDER], [False, False, False, True, True, True])

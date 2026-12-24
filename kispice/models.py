@@ -12,6 +12,7 @@ from .model import Model, Param, Writer, first_pin, norm, num, open_model, part_
 from .spicefile import KicadPart
 from .values import is_unfitted, parse_number, parse_part_value
 
+_PLAIN_C = re.compile(r"[\d.]+(e[+-]?\d+)?[a-z]*( +(ic|m) *= *\S+)*", re.I)  # not a formula: ngspice makes other devices from it
 _NO_MODEL_LIBS = re.compile(r"^(Connector|Mechanical|Graphic|TestPoint|MountingHole|Auxiliary)", re.I)
 
 
@@ -29,6 +30,7 @@ def _kicad_model(comp: Component, part: KicadPart) -> Model:
     m.pins = tuple(part.pins)
     if part.element[:1].upper() == "V":
         m.outputs = tuple(p for p in part.pins if p)
+    m.capacitor = m.two_pin and part.element[:1].upper() == "C" and bool(_PLAIN_C.fullmatch(part.tail.strip()))
 
     def write(w: Writer, mm: Model) -> None:
         letter = part.element[0].upper()
