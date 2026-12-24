@@ -63,3 +63,4 @@ Density 8, variance 3, motion 2 (only state changes, 120 ms, opacity and transfo
 - An error says what is wrong and what to do next, next to the control that caused it.
 - Keyboard: every control can be reached, visible focus ring (2 px, ink colour, 2 px offset).
 - Colour literals only in the token block of style.css. Canvas code reads them with cssVar().
+- Gaps are small, mostly 4 to 8 px. This is a tool, not a page to read: the circuit, the plot and a table must fit on one screen. A linter for web pages reports this scale as too tight.
