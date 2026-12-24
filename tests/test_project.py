@@ -1,5 +1,6 @@
 """What a project takes from KiCad: the analysis and the traces of the KiCad simulator, numbers in SPICE style, and the places of the texts."""
 import json
+import re
 import shutil
 import tempfile
 import unittest
@@ -21,6 +22,14 @@ class Numbers(unittest.TestCase):
     def test_spice_numbers(self):
         for text, value in (("10u", 1e-5), ("150n", 1.5e-7), ("1meg", 1e6), ("5m", 5e-3), ("5M", 5e-3), ("2.2k", 2200.0), ("3", 3.0), ("1e-3", 1e-3), ("4mil", 101.6e-6)):
             self.assertEqual(spice_number(text), value, text)
+
+
+class ExampleFiles(unittest.TestCase):
+    def test_kicad_9_can_open_the_example(self):
+        # KiCad 10 saves in a newer format, and KiCad 9 refuses it.
+        for name, newest in (("sensor-board.kicad_sch", 20250114), ("sensor-board.kicad_pcb", 20241229)):
+            head = (EXAMPLE / name).read_text(encoding="utf-8")[:200]
+            self.assertLessEqual(int(re.search(r"\(version (\d+)\)", head).group(1)), newest, name)
 
 
 class SheetTexts(unittest.TestCase):
