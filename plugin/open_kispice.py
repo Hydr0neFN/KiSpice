@@ -8,6 +8,7 @@ import html
 import os
 import subprocess
 import sys
+import sysconfig
 import time
 import webbrowser
 from pathlib import Path
@@ -16,8 +17,17 @@ HERE = Path(__file__).resolve().parent
 WAIT = 120.0  # seconds. The first start reads the schematic with kicad-cli
 
 
+def own_packages() -> None:
+    """Put the packages of this plugin before all others.
+
+    On Linux and macOS KiCad gives a plugin the PYTHONPATH of its own scripts. An old package there hides the package that KiCad installed for this plugin.
+    """
+    os.environ.pop("PYTHONPATH", None)  # also for the process that start() makes
+    sys.path[:0] = [str(HERE), sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]
+
+
 def open_file() -> Path:
-    """Return the board or the project that is open in KiCad."""
+    """Return the board or the schematic that is open in KiCad."""
     from kipy import KiCad
     from kipy.proto.common.types import DocumentType
 
@@ -29,12 +39,12 @@ def open_file() -> Path:
         except Exception:  # this editor is not open, or this KiCad has no API for it
             continue
         for doc in documents:
-            folder = Path(doc.project.path) if doc.project.path else None
-            name = doc.board_filename if kind == DocumentType.DOCTYPE_PCB else doc.project.name + ".kicad_pro"
-            if folder and (folder / name).is_file():
-                return folder / name
+            folder = doc.project.path or os.environ.get("KIPRJMOD", "")  # the schematic editor does not name its project
+            path = Path(folder, doc.board_filename)
+            if folder and path.is_file():
+                return path
             unsaved = True
-    raise RuntimeError("Save the project first." if unsaved else "KiCad does not tell which project is open. Open the board of the project, then try again.")
+    raise RuntimeError("Save the project first." if unsaved else "KiCad does not tell which project is open. Open its board or its schematic, then try again.")
 
 
 def start(path: Path, log: Path) -> None:
@@ -64,7 +74,7 @@ def show(problem: BaseException, folder: Path) -> None:
 
 
 def main() -> int:
-    sys.path.insert(0, str(HERE))
+    own_packages()
     from kispice.kicad import cache_dir
 
     folder = cache_dir()

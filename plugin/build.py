@@ -3,9 +3,9 @@
 The same files always give the same package: the entries are in order and have no time.
 """
 
+import argparse
 import json
 import re
-import sys
 import zipfile
 from pathlib import Path
 
@@ -28,8 +28,10 @@ def files():
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Make the package for the Plugin and Content Manager of KiCad.")
+    parser.add_argument("folder", nargs="?", type=Path, default=ROOT / "dist", help="where to write the package (default: dist)")
+    folder = parser.parse_args().folder
     version, content = files()
-    folder = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "dist"
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / ("KiSpice-%s-kicad.zip" % version)
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as out:

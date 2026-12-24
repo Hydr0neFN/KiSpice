@@ -141,7 +141,8 @@ class Link:
                 try:
                     kicad = KiCad(socket_path=address, client_name="kispice-%d" % os.getpid(), kicad_token=token, timeout_ms=1500)
                     version = kicad.get_version()
-                except Exception:
+                except Exception as exc:
+                    alive = alive or "no handler" in str(exc)  # the answer of a schematic editor without a PCB editor
                     continue
                 alive = True
                 try:
