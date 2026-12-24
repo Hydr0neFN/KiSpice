@@ -13,7 +13,7 @@ from . import bench as benchmod
 from . import kicad
 from .kicad.board import Board
 from .kicad.design import Component, Design, load_xml
-from .kicad.schematic import Schematic, find_root
+from .kicad.schematic import Schematic, find_root, project_settings
 from .kicad.spicefile import KicadNetlist, read_netlist, spice_net_name
 from .ngspice.deck import Builder, Deck
 from .parts.attach import LtspiceLibrary, bind, schematic_models
@@ -65,16 +65,20 @@ class Project:
     def board_path(self) -> Path:
         return self.root.with_suffix(".kicad_pcb")
 
+    def mark(self) -> str:
+        """Return a text that changes with the files of the schematic and with the settings of the project."""
+        return kicad.fingerprint(self.schematic.files, json.dumps(project_settings(self.root), sort_keys=True))
+
     def reload(self) -> bool:
         """Read the schematic again when a file changed. Return True when it did."""
         with self.lock:
-            files = getattr(self, "schematic", None) and self.schematic.files or [self.root]
-            mark = kicad.fingerprint(files)
-            if mark == self._mark:
+            if self._mark and not self.changed():
                 return False
-            schematic = Schematic(self.root)
-            read_mark = kicad.fingerprint(schematic.files, marks=schematic.marks)
-            exports = kicad.Exports(self.root, schematic.files, self.info, marks=schematic.marks)
+            settings = project_settings(self.root)  # before the sheets are read, so a save during the reload is noticed
+            schematic = Schematic(self.root, settings)
+            text = json.dumps(settings, sort_keys=True)
+            read_mark = kicad.fingerprint(schematic.files, text, schematic.marks)
+            exports = kicad.Exports(self.root, schematic.files, self.info, schematic.marks, text)
             design = load_xml(exports.netlist(), self.root.stem)
             schematic.attach(design)
             self.schematic, self.exports, self.design = schematic, exports, design
@@ -90,8 +94,8 @@ class Project:
             return True
 
     def changed(self) -> bool:
-        """Return True when a schematic file is not the one that KiSpice read."""
-        return kicad.fingerprint(self.schematic.files) != self._mark
+        """Return True when a schematic file or the settings of the project are not the ones that KiSpice read."""
+        return self.mark() != self._mark
 
     def _check_library(self) -> None:
         """Read the model files of the schematic. Parts without a model text fall back to the models of KiSpice."""

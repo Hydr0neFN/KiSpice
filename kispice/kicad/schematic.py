@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
@@ -15,6 +16,7 @@ from .design import Design
 from .sexpr import child, children, flag, numbers, unescape, value
 
 Point = Tuple[float, float]
+_NO_UUID = "00000000-0000-0000-0000-000000000000"
 _UNIT = re.compile(r".*_(\d+)_(\d+)$", re.S)
 
 
@@ -101,6 +103,7 @@ class Page:
     path: str
     file: Path
     number: str = ""
+    picture: str = ""  # the name that kicad-cli gives the SVG of this sheet
     symbols: List[PlacedSymbol] = field(default_factory=list)
     pins: List[PlacedPin] = field(default_factory=list)
     wires: List[Wire] = field(default_factory=list)
@@ -171,9 +174,9 @@ def _box(points: Iterable[Point], pad: float = 0.0) -> Tuple[float, float, float
 
 
 class Schematic:
-    """All pages of a schematic."""
+    """All pages of a schematic. settings is what project_settings() returned."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, settings: Optional[Dict[str, Any]] = None):
         self.root = Path(root).resolve()
         self.pages: List[Page] = []
         self.files: List[Path] = []
@@ -187,11 +190,17 @@ class Schematic:
             p[1]: (value(p, "reference", "?"), int(value(p, "unit", "1")))
             for p in children(child(tree, "symbol_instances") or [], "path")
         }
-        root_uuid = value(tree, "uuid", "")
-        numbers_ = {p[1]: value(p, "page", "") for p in children(child(tree, "sheet_instances") or [], "path")}
-        self._load(self.root, "/" + root_uuid, "/", numbers_.get("/", "1"), 0)
+        for i, (file, name, uuid) in enumerate(self._tops(project_settings(self.root) if settings is None else settings)):
+            tree = self._tree(file)
+            numbers_ = {p[1]: value(p, "page", "") for p in children(child(tree, "sheet_instances") or [], "path")}
+            self._load(file, "/" + (uuid or value(tree, "uuid", "")), "/%s/" % name if name else "/", numbers_.get("/", str(i + 1)), 0, file.stem)
         for page in self.pages:
             _group_wires(page)
+
+    def _tops(self, settings: Dict[str, Any]) -> List[Tuple[Path, str, str]]:
+        """Return the file, the name and the uuid of each top-level sheet. Only a schematic with more than one uses the names, as KiCad does."""
+        tops = top_sheets(self.root.parent, settings)
+        return tops if len(tops) > 1 and any(t[0] == self.root for t in tops) else [(self.root, "", "")]
 
     def _tree(self, path: Path) -> List[Any]:
         if path not in self._trees:
@@ -212,9 +221,9 @@ class Schematic:
                     return value(p, "reference", "?"), int(value(p, "unit", "1"))
         return self._old_instances.get("/" + "/".join((path + "/" + value(sym, "uuid", "")).split("/")[2:]))
 
-    def _load(self, file: Path, path: str, name: str, number: str, depth: int) -> None:
+    def _load(self, file: Path, path: str, name: str, number: str, depth: int, picture: str) -> None:
         tree, libs = self._tree(file), self._libs[file]
-        page = Page(name, path, file, number)
+        page = Page(name, path, file, number, picture)
         self.pages.append(page)
         for s in children(tree, "symbol"):
             lib = value(s, "lib_name") or value(s, "lib_id", "")
@@ -266,7 +275,7 @@ class Schematic:
                 for p in children(project, "path"):
                     if p[1] == path:
                         sub_number = value(p, "page", "")
-            self._load(target, sub_path, name + title + "/", sub_number, depth + 1)
+            self._load(target, sub_path, name + title + "/", sub_number, depth + 1, "%s-%s" % (picture, title))
 
     def attach(self, design: Design) -> None:
         """Give each pin and each wire group its net."""
@@ -384,38 +393,67 @@ def _name_groups(pages: List[Page], design: Design) -> None:
                     page.group_nets[l.group] = full
 
 
-def page_svg(svg_dir: Path, root: Path, page: Page) -> Optional[Path]:
+def page_svg(svg_dir: Path, page: Page) -> Optional[Path]:
     """Return the SVG that kicad-cli made for a page."""
-    parts = [root.stem] + [p for p in page.name.strip("/").split("/") if p]
-    direct = svg_dir / ("-".join(parts) + ".svg")
+    direct = svg_dir / (page.picture.replace("/", "_") + ".svg")
     if direct.exists():
         return direct
     clean = lambda s: re.sub(r"[^a-z0-9]+", "", s.lower())
-    wanted = clean("".join(parts))
+    wanted = clean(page.picture)
     for f in sorted(svg_dir.glob("*.svg")):
         if clean(f.stem) == wanted:
             return f
     return None
 
 
+def project_settings(root: Path) -> Dict[str, Any]:
+    """Return the settings in the project file that change what kicad-cli writes for a schematic."""
+    try:
+        data = json.loads(read_text(root.with_suffix(".kicad_pro")))
+        return {key: data[key] for key in ("schematic", "text_variables") if key in data}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def top_sheets(folder: Path, settings: Dict[str, Any]) -> List[Tuple[Path, str, str]]:
+    """Return the file, the name and the uuid of each top-level sheet in the project settings. KiCad 10 can have more than one."""
+    try:
+        sheets = [((folder / s["filename"]).resolve(), unescape(s.get("name", "")), s.get("uuid", "").replace(_NO_UUID, "")) for s in settings["schematic"]["top_level_sheets"]]
+    except (KeyError, TypeError, AttributeError):
+        return []
+    return [s for s in sheets if s[0].exists()]
+
+
+def _files(folder: Path, pattern: str) -> List[Path]:
+    """Return the files of a folder. macOS puts a "._" file beside each file on a disk with another file system."""
+    return sorted(f for f in folder.glob(pattern) if not f.name.startswith("._"))
+
+
 def find_root(path: Path) -> Path:
     """Return the root schematic for a project folder, a .kicad_pro, a .kicad_pcb or a .kicad_sch file."""
     p = Path(path).expanduser().resolve()
     if p.is_dir():
-        def files(pattern: str) -> List[Path]:  # macOS puts a "._" file beside each file on a disk with another file system
-            return sorted(f for f in p.glob(pattern) if not f.name.startswith("._"))
-
-        projects = files("*.kicad_pro")
+        projects = _files(p, "*.kicad_pro")
         if len(projects) == 1:
             p = projects[0]
         else:
-            sheets = files("*.kicad_sch")
+            sheets = _files(p, "*.kicad_sch")
             if len(sheets) == 1:
                 return sheets[0]
             names = ", ".join(f.name for f in (projects or sheets)[:8])
             raise ValueError("%s has %s. Give the file." % (p.name, "more than one project: " + names if names else "no KiCad project"))
+    if p.suffix == ".kicad_sch" and not p.with_suffix(".kicad_pro").exists():  # perhaps a top-level sheet of a project with another name
+        for project in _files(p.parent, "*.kicad_pro"):
+            if any(t[0] == p for t in top_sheets(p.parent, project_settings(project))):
+                p = project
+                break
     if p.suffix in (".kicad_pro", ".kicad_pcb"):
         p = p.with_suffix(".kicad_sch")
+        tops = [] if p.exists() else top_sheets(p.parent, project_settings(p))
+        if len(tops) > 1:
+            raise ValueError("%s does not exist. The project has %d top-level sheets, and kicad-cli reads them together only when one has the name of the project." % (p, len(tops)))
+        if tops:
+            p = tops[0][0]
     if not p.exists():
         raise ValueError("%s does not exist" % p)
     if p.suffix != ".kicad_sch":

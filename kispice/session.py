@@ -806,7 +806,7 @@ class Session:
         pages = p.schematic.pages
         if not 0 <= index < len(pages):
             raise LookupError("no sheet has the number %d" % index)
-        found = page_svg(p.exports.svg_dir(), p.root, pages[index])
+        found = page_svg(p.exports.svg_dir(), pages[index])
         if found is None:
             raise LookupError("KiCad made no picture of the sheet %s." % pages[index].name)
         return found
@@ -949,7 +949,7 @@ class Session:
         """Read the schematic, the PCB or the bench again when another program changed it."""
         p = self.project
         if p.changed():
-            mark = kicad.fingerprint(p.schematic.files)
+            mark = p.mark()
             if mark != self._bad and self._settled("schematic", mark):
                 try:
                     self._design_changed()

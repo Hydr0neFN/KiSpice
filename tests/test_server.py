@@ -307,7 +307,7 @@ class ServerAndSessionTests(unittest.TestCase):
 
         project.schematic.pages.append(Page("/sub/", "/sub", sub_sch, "2", symbols=[PlacedSymbol("R99", 1, sub_uid, "Device:R", "1k", 0, 0, (0, 0, 1, 1))]))
         project.schematic.files.append(sub_sch)
-        project._mark = kicad.fingerprint(project.schematic.files)
+        project._mark = project.mark()
         project.design.components["R99"] = SimpleNamespace(ref="R99", value="1k")  # type: ignore[assignment]
         project.models["R4"].params["R"].value = 220000.0
         project.models["R99"] = Model("R99", "R", "resistor", "test", params={"R": Param(2200.0, "ohm")})

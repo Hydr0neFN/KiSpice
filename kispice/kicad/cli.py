@@ -165,12 +165,12 @@ def fingerprint(files: Sequence[Path], extra: str = "", marks: Optional[Dict[Pat
 class Exports:
     """Netlists and pictures of one schematic, made by kicad-cli and cached on disk."""
 
-    def __init__(self, root: Path, files: Sequence[Path], kicad: Optional[KiCad] = None, marks: Optional[Dict[Path, Optional[Tuple[int, int]]]] = None):
+    def __init__(self, root: Path, files: Sequence[Path], kicad: Optional[KiCad] = None, marks: Optional[Dict[Path, Optional[Tuple[int, int]]]] = None, settings: str = ""):
         self.kicad = kicad or find()
         self.root = Path(root).resolve()
         project = hashlib.sha256(str(self.root).encode()).hexdigest()[:12]
         self.base = cache_dir() / "exports" / ("%s-%s" % (re.sub(r"\W+", "_", self.root.stem)[:40], project))
-        self.dir = self.base / fingerprint(files, self.kicad.version, marks)
+        self.dir = self.base / fingerprint(files, self.kicad.version + settings, marks)
 
     def _make(self, name: str, args: Sequence[str], is_dir: bool = False) -> Path:
         target = self.dir / name

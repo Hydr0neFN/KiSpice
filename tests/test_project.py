@@ -8,7 +8,7 @@ from pathlib import Path
 
 from kispice import kicad
 from kispice.kicad.design import load_xml
-from kispice.kicad.schematic import find_root
+from kispice.kicad.schematic import Schematic, find_root, page_svg
 from kispice.project import Project, spice_number
 from kispice.session import _text_boxes
 
@@ -40,6 +40,70 @@ class FindRoot(unittest.TestCase):
             for name in ("._board.kicad_pro", "board.kicad_pro", "board.kicad_sch"):
                 (Path(folder) / name).write_text("")
             self.assertEqual(find_root(Path(folder)).name, "board.kicad_sch")
+
+
+SHEET = """(kicad_sch (version 20250114) (generator "eeschema") (uuid "%(uuid)s") (paper "A4")
+  (lib_symbols (symbol "R" (symbol "R_1_1"
+    (pin passive line (at 0 3.81 270) (length 1.27) (name "") (number "1")) (pin passive line (at 0 -3.81 90) (length 1.27) (name "") (number "2")))))
+  (wire (pts (xy 50 53.81) (xy 50 60)) (uuid "%(uuid)s1"))
+  (label "NODE" (at 50 60 0) (uuid "%(uuid)s2"))
+  (global_label "SHARED" (at 50 46.19 0) (uuid "%(uuid)s3"))
+  (symbol (lib_id "R") (at 50 50 0) (unit 1) (uuid "%(uuid)s4") (property "Reference" "R?") (property "Value" "1k")
+    (instances (project "flat" (path "/%(top)s" (reference "%(ref)s") (unit 1)))))
+  (sheet_instances (path "/" (page "%(page)s"))))
+"""
+
+
+class TopLevelSheets(unittest.TestCase):
+    """KiCad 10 can have more than one top-level sheet. The project file lists them."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="kispice-test-")
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name).resolve()
+        first, second = ("%d%d%d%d%d%d%d%d-0000-4000-8000-00000000000%d" % ((n,) * 9) for n in (1, 2))
+        self.sheets = [{"filename": "flat.kicad_sch", "name": "Supply", "uuid": first}, {"filename": "more.kicad_sch", "name": "Load side", "uuid": second}]
+        self.write_project(self.sheets)
+        # The uuid in the project file is the one that counts for a symbol. The file of the sheet can have another.
+        (self.folder / "flat.kicad_sch").write_text(SHEET % {"uuid": first, "top": first, "ref": "R1", "page": 1})
+        (self.folder / "more.kicad_sch").write_text(SHEET % {"uuid": second.replace("2", "7"), "top": second, "ref": "R2", "page": 2})
+
+    def write_project(self, sheets):
+        (self.folder / "flat.kicad_pro").write_text(json.dumps({"schematic": {"top_level_sheets": sheets}, "meta": {"filename": "flat.kicad_pro", "version": 3}}))
+
+    def pages(self):
+        return [(p.name, p.number, p.picture, [s.ref for s in p.symbols]) for p in Schematic(self.folder / "flat.kicad_sch").pages]
+
+    def test_all_are_read(self):
+        self.assertEqual(self.pages(), [("/Supply/", "1", "flat", ["R1"]), ("/Load side/", "2", "more", ["R2"])])
+        self.assertEqual(find_root(self.folder / "more.kicad_sch").name, "flat.kicad_sch")
+
+    def test_one_top_level_sheet_has_no_name(self):
+        for sheets in (self.sheets[:1], [], None, [{"filename": "gone.kicad_sch"}, self.sheets[0]]):
+            self.write_project(sheets)
+            self.assertEqual(self.pages(), [("/", "1", "flat", ["R1"])], sheets)
+
+    def test_no_sheet_has_the_name_of_the_project(self):
+        (self.folder / "flat.kicad_sch").rename(self.folder / "main.kicad_sch")
+        self.write_project([dict(self.sheets[0], filename="main.kicad_sch"), self.sheets[1]])
+        for name in ("", "flat.kicad_pro", "flat.kicad_pcb", "more.kicad_sch"):
+            with self.assertRaisesRegex(ValueError, "2 top-level sheets"):
+                find_root(self.folder / name)
+        self.write_project([dict(self.sheets[0], filename="main.kicad_sch")])
+        for name in ("flat.kicad_pro", "flat.kicad_pcb", "main.kicad_sch"):
+            self.assertEqual(find_root(self.folder / name).name, "main.kicad_sch")
+
+    @unittest.skipUnless(KICAD and int(KICAD.version.split(".")[0] or 0) >= 10, "KiCad 10 is not installed")
+    def test_names_and_pictures_are_those_of_kicad(self):
+        project = Project(self.folder)
+        self.assertEqual({n: sorted(p.ref for p in pins) for n, pins in project.design.nets.items()}, {"/Supply/NODE": ["R1"], "/Load side/NODE": ["R2"], "SHARED": ["R1", "R2"]})
+        self.assertEqual([p.group_nets for p in project.schematic.pages], [["/Supply/NODE"], ["/Load side/NODE"]])
+        self.assertEqual([page_svg(project.exports.svg_dir(), p).name for p in project.schematic.pages], ["flat.svg", "more.svg"])
+        # A new name changes only the project file.
+        self.write_project([self.sheets[0], dict(self.sheets[1], name="Output")])
+        self.assertTrue(project.changed())
+        self.assertTrue(project.reload())
+        self.assertIn("/Output/NODE", project.design.nets)
 
 
 @unittest.skipUnless(KICAD, "KiCad is not installed")
