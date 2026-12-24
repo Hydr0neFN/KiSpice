@@ -92,8 +92,16 @@ export async function bench(name, scenario, { theme = 'light', width = 1440, hei
     };
     /** Call the server from the page: api('GET', '/api/op'). */
     const api = (method, path, body) => page.evaluate(async (m, p, b) => (await import('/js/core.js')).api(m, p, b), method, path, body);
-    /** Click an element, also one that is under a scroll bar of a panel. */
-    const click = async (selector, options) => (await page.waitForSelector(selector, { visible: true, timeout: 10000 })).click(options);
+    /** Click an element, also one that is under a scroll bar of a panel. When a new drawing replaces it before the click, the new one counts. */
+    const click = async (selector, options) => {
+      for (let tries = 0; ; tries++) {
+        try {
+          return await (await page.waitForSelector(selector, { visible: true, timeout: 10000 })).click(options);
+        } catch (error) {
+          if (tries === 5 || !/detached/.test(error.message)) throw error;
+        }
+      }
+    };
     /** Forget the errors that a scenario makes on purpose. */
     const forgive = () => errors.splice(0);
     await scenario({ page, shot, until, api, click, server, forgive });

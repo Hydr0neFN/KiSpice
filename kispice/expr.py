@@ -231,9 +231,12 @@ def evaluate(tree: Union[Node, str], env: Env) -> Value:
 
 
 def number(text: Any, values: Optional[Dict[str, float]] = None) -> float:
-    """Return a real number from a number, a text such as 4.7k, or an expression with variables."""
+    """Return a real number from a number, a text such as 4.7k, or an expression with variables: 2*K or, as in SPICE, {2*K}."""
     if isinstance(text, (int, float)) and not isinstance(text, bool):
         return float(text)
+    text = str(text).strip()
+    if text.startswith("{") and text.endswith("}"):
+        text = text[1:-1].strip()
     try:
         return parse_number(text)
     except ValueError:

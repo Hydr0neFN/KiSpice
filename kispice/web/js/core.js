@@ -205,15 +205,18 @@ const waiting = new Map();
 let sending = null;
 
 /** Set one value, for sliders: one request at a time, and the last value wins. null gives the value of the schematic back. */
-export function setValue(path, value) {
-  waiting.set(path, value);
+export const setValue = (path, value) => setValues({ [path]: value });
+
+/** Set some values in one step: {path: value}. */
+export function setValues(changes) {
+  for (const [path, value] of Object.entries(changes)) waiting.set(path, value);
   if (!sending) {
     sending = (async () => {
       try {
         while (waiting.size) {
-          const changes = Object.fromEntries(waiting);
+          const next = Object.fromEntries(waiting);
           waiting.clear();
-          await api('POST', '/api/set', { changes });
+          await api('POST', '/api/set', { changes: next });
         }
       } catch (error) {
         report(error);
@@ -948,19 +951,29 @@ export function keepPlace(root, work) {
 
 /**
  * The drawing of a panel. render() returns its content.
- * draw() draws now. later() waits while the user types in the panel. A button that changes its name needs data-key.
+ * draw() draws now. later() waits while the user types in the panel or holds a mouse button on it: a click needs the same button at both ends.
+ * A button that changes its name needs data-key.
  */
 export function panel(root, render) {
   let wanted = false;
+  let pressed = false;
   const draw = () => {
     wanted = false;
     keepPlace(root, () => root.replaceChildren(...[render()].flat(Infinity).filter(Boolean)));
   };
   const later = () => {
-    if (isEditing(root)) wanted = true;
+    if (pressed || isEditing(root)) wanted = true;
     else draw();
   };
   const check = () => setTimeout(() => wanted && later());
+  const release = () => setTimeout(() => {
+    pressed = false;
+    check();
+  });
+  root.addEventListener('pointerdown', () => {
+    pressed = true;
+    for (const name of ['pointerup', 'pointercancel', 'dragend']) addEventListener(name, release, { once: true });
+  });
   root.addEventListener('focusout', check);
   root.addEventListener('change', check);
   root.addEventListener('keydown', (e) => e.key === 'Enter' && check());

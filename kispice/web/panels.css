@@ -62,7 +62,9 @@
 .progress-row span { flex: 1; min-width: 0; }
 .study-result { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line-weak); }
 .study-result p + p, .study-result p + table, .study-result p + .chart-box { margin-top: 6px; }
-.chart-box { margin-top: 8px; overflow-x: auto; }
+.panel-run + .hint { margin-top: 6px; }
+.study-result p.chart-name { margin-top: 8px; color: var(--ink-2); font-size: 13px; }
+.chart-box { margin-top: 4px; overflow-x: auto; }
 .chart-box svg.chart { width: 100%; height: auto; }
 .wb-row { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: start; gap: 4px 8px; padding: 5px 0; border-top: 1px solid var(--line-weak); }
 .wb-row:first-of-type { border-top: 0; }

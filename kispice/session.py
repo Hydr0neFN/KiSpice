@@ -484,11 +484,11 @@ class Session:
             run = self._new_run("montecarlo", text, what)
             # Many long transients need much disk space, so only the first 100 runs keep their traces.
             found = monte_carlo(self.sim, self.project, expressions, count, seed, gauss, what, lambda i: self._place(run, i) if i < 100 else None, job.cancel, job.progress)
-            run.steps, run.stats = found["steps"], found["stats"]
+            run.steps, run.stats = found["steps"], [dict(s, unit=unit_of(s["expr"], what["type"] == "ac")) for s in found["stats"]]
             for s in run.steps[100:]:
                 s.result = None
             out = self._finish(run)
-            out.update({k: found[k] for k in ("stats", "varied", "fixed", "seed")})
+            out.update({k: found[k] for k in ("varied", "fixed", "seed")}, stats=run.stats)
             return out
 
         return self.start("study", text, work)
@@ -722,7 +722,7 @@ class Session:
             "ref": ref, "value": c.value, "part": c.part, "lib": c.lib, "description": c.description, "footprint": c.footprint, "sheet": c.sheet, "kind": m.kind, "origin": m.origin,
             "title": m.title, "notes": m.notes, "issue": m.issue, "states": m.states, "state": m.state, "open": m.is_open, "limits": m.limits, "mapping": m.mapping,
             "two_pin": m.two_pin, "first": str(m.pins[0]) if m.pins else next(iter(c.pins), ""), "entry": entry, "pins": [{"num": n, "name": q.name, "type": q.type, "net": q.net} for n, q in c.pins.items()],
-            "params": [{"name": k, "path": "%s.%s" % (ref, k), "value": v.value, "unit": v.unit, "low": v.low, "high": v.high, "log": v.log, "label": v.label, "set": k in given}
+            "params": [{"name": k, "path": "%s.%s" % (ref, k), "raw": given.get(k, v.value), "value": v.value, "unit": v.unit, "low": v.low, "high": v.high, "log": v.log, "label": v.label, "set": k in given}
                        for k, v in m.params.items()],
         }
 
@@ -795,11 +795,12 @@ class Session:
             return self._board_text[1]
 
     def explain(self, text: str) -> Dict[str, Any]:
-        """Return the parts that have an effect on a measurement, and those that are not verified models."""
+        """Return the unit of a measurement, the parts that have an effect on it, and those that are not verified models."""
         p = self.project
+        parse(text)
         with p.lock:
             refs = sorted(influences_of(p, text))
-            return {"expr": text, "refs": refs, "assumes": assumptions(p, refs)}
+            return {"expr": text, "unit": unit_of(text, p.bench["analysis"]["type"] == "ac"), "refs": refs, "assumes": assumptions(p, refs)}
 
     # ---- model files ---------------------------------------------------------------------------------------------------------
 

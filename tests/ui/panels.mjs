@@ -102,7 +102,7 @@ const scenario = (theme) => async ({ page, shot, until, api, click, server, forg
   await until(() => import('/js/core.js').then((c) => Math.abs(c.app.state.bench.sources.find((s) => s.id === 'PSU1').volts - 12) < 0.01));
 
   // Sweep with 5 steps.
-  await setInputValue(page, '#tab-tune input[title="Step count"]', '5');
+  await setInputValue(page, '#tab-tune input[title="Number of steps"]', '5');
   await page.evaluate(() => [...document.querySelectorAll('#tab-tune button')].find((b) => b.textContent === 'Run the sweep').click());
   await until(() => import('/js/core.js').then((c) => c.app.runs.some((r) => r.kind === 'sweep' || r.steps.length === 5)));
   await until(() => [...document.querySelectorAll('#tab-tune button')].find((b) => b.textContent === 'Run the sweep')?.disabled === false);
@@ -111,18 +111,18 @@ const scenario = (theme) => async ({ page, shot, until, api, click, server, forg
   const solvePicker = await page.waitForSelector('#tab-tune input[title="Value to find"]');
   await solvePicker.click();
   await solvePicker.evaluate((n) => n.select());
-  await solvePicker.type('R4 ');
-  await until(() => [...document.querySelectorAll('.picker-list [role="option"]')].some((o) => o.textContent.startsWith('R4 ')));
-  await page.evaluate(() => [...document.querySelectorAll('.picker-list [role="option"]')].find((o) => o.textContent.startsWith('R4 ')).dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })));
-  await setInputValue(page, '#tab-tune input[aria-label="Measurement expression"]', 'max(V(/OUT))');
-  await setInputValue(page, '#tab-tune input[title="Target value"]', '2');
+  await solvePicker.type('R4');
+  await until(() => [...document.querySelectorAll('.picker-list [role="option"] span')].some((o) => o.textContent === 'R4'));
+  await page.evaluate(() => [...document.querySelectorAll('.picker-list [role="option"]')].find((o) => o.querySelector('span').textContent === 'R4').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })));
+  await setInputValue(page, '#tab-tune input[aria-label="Measurement to reach"]', 'max(V(/OUT))');
+  await setInputValue(page, '#tab-tune input[title="Target"]', '2');
   await page.evaluate(() => [...document.querySelectorAll('#tab-tune button')].find((b) => b.textContent === 'Find it').click());
   await until(() => /gives/.test(document.querySelector('#tab-tune')?.textContent || ''));
 
   // Monte Carlo with 10 runs.
-  await setInputValue(page, '#tab-tune input[title="Monte Carlo runs"]', '10');
+  await setInputValue(page, '#tab-tune input[title="Number of Monte Carlo runs"]', '10');
   await page.evaluate(() => [...document.querySelectorAll('#tab-tune button')].find((b) => b.textContent === 'Monte Carlo').click());
-  await until(() => /Mean/.test(document.querySelector('#tab-tune')?.textContent || ''));
+  await until(() => /Mean [\d.]+\s*V/.test(document.querySelector('#tab-tune')?.textContent || ''));
 
   // Set R4 to 75k so writeback appears, then write it to the schematic file.
   await core((c) => c.setValue('R4', 75000));
