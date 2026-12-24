@@ -14,7 +14,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 
 class KiCadError(RuntimeError):
@@ -141,27 +141,36 @@ def find() -> KiCad:
     return _found["kicad"]
 
 
-def fingerprint(files: Sequence[Path], extra: str = "") -> str:
-    """Return a hash of the paths, sizes and times of files."""
+def file_stat(path: Path) -> Optional[Tuple[int, int]]:
+    """Return (size, mtime_ns) of a file, or None when it cannot be read."""
+    try:
+        st = os.stat(str(path))
+        return (st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def fingerprint(files: Sequence[Path], extra: str = "", marks: Optional[Dict[Path, Optional[Tuple[int, int]]]] = None) -> str:
+    """Return a hash of the paths, sizes and times of files. marks supplies stats taken before the files were read."""
     h = hashlib.sha256(extra.encode())
-    for f in sorted(str(p) for p in files):
-        try:
-            st = os.stat(f)
-            h.update(("%s|%d|%d;" % (f, st.st_size, st.st_mtime_ns)).encode())
-        except OSError:
-            h.update((f + "|missing;").encode())
+    for p in sorted(files, key=str):
+        st = marks[p] if marks is not None and p in marks else file_stat(p)
+        if st is not None:
+            h.update(("%s|%d|%d;" % (p, st[0], st[1])).encode())
+        else:
+            h.update((str(p) + "|missing;").encode())
     return h.hexdigest()[:20]
 
 
 class Exports:
     """Netlists and pictures of one schematic, made by kicad-cli and cached on disk."""
 
-    def __init__(self, root: Path, files: Sequence[Path], kicad: Optional[KiCad] = None):
+    def __init__(self, root: Path, files: Sequence[Path], kicad: Optional[KiCad] = None, marks: Optional[Dict[Path, Optional[Tuple[int, int]]]] = None):
         self.kicad = kicad or find()
         self.root = Path(root).resolve()
         project = hashlib.sha256(str(self.root).encode()).hexdigest()[:12]
         self.base = cache_dir() / "exports" / ("%s-%s" % (re.sub(r"\W+", "_", self.root.stem)[:40], project))
-        self.dir = self.base / fingerprint(files, self.kicad.version)
+        self.dir = self.base / fingerprint(files, self.kicad.version, marks)
 
     def _make(self, name: str, args: Sequence[str], is_dir: bool = False) -> Path:
         target = self.dir / name

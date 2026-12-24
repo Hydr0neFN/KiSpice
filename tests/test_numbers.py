@@ -434,7 +434,7 @@ class StressAndChecksTest(unittest.TestCase):
         }
         project = _fake_project(design, {"R1": _resistor_model("R1", 1000.0)}, b)
 
-        def fake_run(proj, analysis, exprs, changes=None):
+        def fake_run(proj, analysis, exprs, changes=None, cancel=None):
             if analysis.get("type") == "trans":
                 raise bench.BenchError("analysis: the type must be one of op, tran, ac, dc")
             return SimpleNamespace(

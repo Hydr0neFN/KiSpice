@@ -72,11 +72,12 @@ class Project:
             if mark == self._mark:
                 return False
             schematic = Schematic(self.root)
-            exports = kicad.Exports(self.root, schematic.files, self.info)
+            read_mark = kicad.fingerprint(schematic.files, marks=schematic.marks)
+            exports = kicad.Exports(self.root, schematic.files, self.info, marks=schematic.marks)
             design = load_xml(exports.netlist(), self.root.stem)
             schematic.attach(design)
             self.schematic, self.exports, self.design = schematic, exports, design
-            self._mark = kicad.fingerprint(schematic.files)
+            self._mark = read_mark
             self.notes = list(schematic.warnings)
             self.netlist, self.library = KicadNetlist(), []
             if any(c.explicit_model() for c in design.components.values()) or self._has_directives():
@@ -185,16 +186,23 @@ class Project:
         new = benchmod.normalize(raw)
         with self.lock:
             old = self.bench
+            old_is_new = self.bench_is_new
+            old_models = self.models
+            old_ground = self.design.ground
+            old_notes = list(self.notes)
             self.bench = new
             try:
                 self.apply_bench()
+                if save:
+                    benchmod.save(self.bench_path, new)
+                    self.bench_is_new = False
             except Exception:
                 self.bench = old
-                self.apply_bench()
+                self.bench_is_new = old_is_new
+                self.models = old_models
+                self.design.set_ground(old_ground)
+                self.notes = old_notes
                 raise
-            if save:
-                benchmod.save(self.bench_path, new)
-                self.bench_is_new = False
 
     # ---- deck ----------------------------------------------------------------------------------------------------------------
 

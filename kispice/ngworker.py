@@ -8,7 +8,9 @@ import ctypes as C
 import glob
 import json
 import os
+import queue
 import sys
+import threading
 import time
 
 
@@ -143,11 +145,22 @@ def main():
         out.write(json.dumps(message) + "\n")
         out.flush()
 
+    commands = queue.Queue()
+
+    def read_stdin():
+        try:
+            while True:
+                line = sys.stdin.readline()
+                if not line:
+                    break
+                commands.put(line)
+        finally:
+            os._exit(0)
+
+    threading.Thread(target=read_stdin, daemon=True).start()
     spice = None
     while True:
-        line = sys.stdin.readline()
-        if not line:
-            break
+        line = commands.get()
         request = json.loads(line)
         try:
             if request["do"] == "init":

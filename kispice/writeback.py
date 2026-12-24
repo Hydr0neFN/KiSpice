@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import tempfile
@@ -127,9 +128,31 @@ def apply(project: Project, refs: Sequence[str]) -> Dict[str, Any]:
         for c in changes:
             files.setdefault(Path(c["file"]), []).extend((u, c["new"]) for u in c["uuids"])
         texts = {path: _patch(path, dict(new)) for path, new in files.items()}
-        backup = _backup(project, list(files))
-        for path, text in texts.items():
-            _write(path, text)
+        backup, saved = _backup(project, list(files))
+        temps: List[Tuple[Path, str]] = []
+        replaced: List[Path] = []
+        try:
+            for path, text in texts.items():
+                temps.append((path, _write_temp(path, text)))
+            for path, temp in temps:
+                os.replace(temp, str(path))
+                replaced.append(path)
+        except OSError as exc:
+            problems: List[str] = []
+            for path in reversed(replaced):
+                try:
+                    shutil.copy2(str(saved[path]), str(path))
+                except OSError as undo:
+                    problems.append("%s: %s" % (path.name, undo))
+            for _, temp in temps:
+                try:
+                    if os.path.exists(temp):
+                        os.unlink(temp)
+                except OSError:
+                    pass
+            if problems:
+                raise WriteBackError("Writing the schematic failed (%s). KiSpice could not restore %s from %s." % (exc, "; ".join(problems), backup)) from exc
+            raise WriteBackError("Writing the schematic failed (%s). Nothing changed; the backup is in %s." % (exc, backup)) from exc
         bench = dict(project.bench, parts={ref: dict(entry) for ref, entry in project.bench["parts"].items()})
         for c in changes:
             entry = bench["parts"][c["ref"]]
@@ -156,24 +179,40 @@ def _patch(path: Path, new: Dict[str, str]) -> str:
     return out
 
 
-def _backup(project: Project, files: Sequence[Path]) -> Path:
+def _backup(project: Project, files: Sequence[Path]) -> Tuple[Path, Dict[Path, Path]]:
     folder = project.folder / BACKUPS / time.strftime("%Y%m%d-%H%M%S")
     number = 1
     while folder.exists():
         number += 1
         folder = folder.with_name("%s-%d" % (time.strftime("%Y%m%d-%H%M%S"), number))
+    saved: Dict[Path, Path] = {}
+    root = project.folder.resolve()
     for f in files:
+        resolved = f.resolve()
         try:
-            target = folder / f.resolve().relative_to(project.folder.resolve())
+            target = folder / resolved.relative_to(root)
         except ValueError:
-            target = folder / f.name
+            # Files outside the project may share a name, so keep them under a hash of their path.
+            digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:12]
+            target = folder / "_outside" / ("%s-%s" % (digest, f.name))
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(str(f), str(target))
-    return folder
+        saved[f] = target
+    return folder, saved
 
 
-def _write(path: Path, text: str) -> None:
+def write_file(path: Path, text: str) -> None:
     """Replace a file in one step. A crash cannot leave half a file."""
+    name = _write_temp(path, text)
+    try:
+        os.replace(name, str(path))
+    except OSError:
+        os.unlink(name)
+        raise
+
+
+def _write_temp(path: Path, text: str) -> str:
+    """Write text to a temporary file next to path, fsync it and copy the mode of path."""
     handle, name = tempfile.mkstemp(prefix=".kispice-", dir=str(path.parent))
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="") as f:
@@ -184,10 +223,13 @@ def _write(path: Path, text: str) -> None:
             shutil.copymode(str(path), name)
         else:
             os.chmod(name, 0o644)
-        os.replace(name, str(path))
+        return name
     except BaseException:
-        if os.path.exists(name):
-            os.unlink(name)
+        try:
+            if os.path.exists(name):
+                os.unlink(name)
+        except OSError:
+            pass
         raise
 
 

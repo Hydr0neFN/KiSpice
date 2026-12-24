@@ -13,7 +13,7 @@ from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tu
 from . import library
 from .attach import Found, LtspiceLibrary, _role, read_model
 from .sexpr import children, parse, quote, value
-from .writeback import _write
+from .writeback import write_file
 
 LIBRARY = "KiSpice"
 SYMBOLS = "kispice.kicad_sym"
@@ -61,7 +61,7 @@ def add_part(folder: Path, ltspice: LtspiceLibrary, name: str = "", file: str = 
     model = models / (safe + ".lib")
     source = Path(found.path).name
     head = ["* %s for ngspice, translated by KiSpice from %s." % (found.name, source), "* The license of the original model applies to this file."]
-    _write(model, "\n".join(head + ["* " + n for n in found.notes] + list(found.block.lines)) + "\n")
+    write_file(model, "\n".join(head + ["* " + n for n in found.notes] + list(found.block.lines)) + "\n")
     fields = dict({"Sim.Library": "${KIPRJMOD}/%s/%s" % (MODELS, model.name), "Sim.Name": found.block.name}, **fields)
     text = draw(safe, shape, legs, fields, entry.description if entry else "Model from %s" % source)
     _put_symbol(folder / SYMBOLS, safe, text)
@@ -241,18 +241,18 @@ def _lists(text: str) -> Iterator[Tuple[int, int]]:
 def _put_symbol(path: Path, name: str, text: str) -> None:
     """Add the symbol to the library file, or replace the symbol with the same name."""
     if not path.exists():
-        _write(path, '(kicad_symbol_lib\n\t(version 20241209)\n\t(generator "kispice")\n\t(generator_version "9.0")\n%s\n)\n' % text)
+        write_file(path, '(kicad_symbol_lib\n\t(version 20241209)\n\t(generator "kispice")\n\t(generator_version "9.0")\n%s\n)\n' % text)
         return
     old = path.read_text(encoding="utf-8")
     head = "(symbol %s" % quote(name)
     for start, end in _lists(old):
         if old.startswith(head, start) and old[start + len(head)] in " \t\r\n)":
-            _write(path, old[:start] + text.lstrip("\t") + old[end:])
+            write_file(path, old[:start] + text.lstrip("\t") + old[end:])
             return
     place = old.rstrip().rfind(")")
     if place < 0:
         raise SymbolProblem("%s is not a symbol library." % path.name)
-    _write(path, old[:place].rstrip() + "\n" + text + "\n)\n")
+    write_file(path, old[:place].rstrip() + "\n" + text + "\n)\n")
 
 
 def _put_table(path: Path) -> Tuple[str, bool]:
@@ -269,7 +269,7 @@ def _put_table(path: Path) -> Tuple[str, bool]:
     line = '  (lib (name "%s")(type "KiCad")(uri "%s")(options "")(descr "Parts with simulation models, made by KiSpice"))' % (nickname, uri)
     if old.strip():
         place = old.rstrip().rfind(")")
-        _write(path, old[:place].rstrip() + "\n" + line + "\n)\n")
+        write_file(path, old[:place].rstrip() + "\n" + line + "\n)\n")
     else:
-        _write(path, "(sym_lib_table\n  (version 7)\n%s\n)\n" % line)
+        write_file(path, "(sym_lib_table\n  (version 7)\n%s\n)\n" % line)
     return nickname, True

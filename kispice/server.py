@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+import math
 import mimetypes
 import os
 import queue
@@ -56,9 +57,12 @@ def _number(query: Query, name: str) -> Optional[float]:
     if text in (None, ""):
         return None
     try:
-        return float(text)
+        value = float(text)
     except ValueError:
         raise Problem(400, "%s must be a number" % name) from None
+    if not math.isfinite(value):
+        raise Problem(400, "%s must be a finite number" % name)
+    return value
 
 
 def _need(body: Any, *names: str) -> List[Any]:
@@ -69,6 +73,43 @@ def _need(body: Any, *names: str) -> List[Any]:
     if missing:
         raise Problem(400, "the request has no %s" % ", ".join(missing))
     return [body[n] for n in names]
+
+
+def _dict_arg(body: Any) -> Dict[str, Any]:
+    if body is None:
+        return {}
+    if not isinstance(body, dict):
+        raise Problem(400, "the request needs a JSON object")
+    return body
+
+
+def _list_arg(value: Any, name: str) -> List[Any]:
+    if not isinstance(value, list):
+        raise Problem(400, "%s must be a list" % name)
+    return value
+
+
+def _analysis_arg(body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    value = body.get("analysis")
+    if value is not None and not isinstance(value, dict):
+        raise Problem(400, "analysis must be an object")
+    return value
+
+
+def _int(body: Dict[str, Any], name: str, default: int) -> int:
+    value = body.get(name)
+    if value in (None, ""):
+        return default
+    try:
+        if isinstance(value, bool):
+            raise ValueError()
+        return int(value)
+    except (ValueError, TypeError, OverflowError):
+        raise Problem(400, "%s must be an integer" % name) from None
+
+
+def _reject_constant(text: str) -> Any:
+    raise ValueError("%s is not allowed in JSON" % text)
 
 
 def _float(body: Dict[str, Any], name: str, default: Optional[float] = None) -> Optional[float]:
@@ -117,6 +158,8 @@ def _set(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 def _part(s: Session, m: Any, q: Query, b: Any) -> Any:
     ref, changes = _need(b, "ref", "changes")
+    if not isinstance(changes, dict):
+        raise Problem(400, "changes must be an object")
     s.set_part(str(ref), changes, bool(b.get("everywhere")))
     return s.state()
 
@@ -130,29 +173,33 @@ def _supplies(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 
 def _run(s: Session, m: Any, q: Query, b: Any) -> Any:
-    b = b or {}
-    return s.start_run(b.get("analysis"), bool(b.get("live"))).view()
+    b = _dict_arg(b)
+    return s.start_run(_analysis_arg(b), bool(b.get("live"))).view()
 
 
 def _sweep(s: Session, m: Any, q: Query, b: Any) -> Any:
     (path,) = _need(b, "path")
-    if b.get("values"):
+    analysis = _analysis_arg(b)
+    if b.get("values") is not None:
         from .expr import number
 
-        steps = [number(v) for v in b["values"]]
-        return s.start_sweep(str(path), 0.0, 0.0, values=steps, analysis=b.get("analysis")).view()
+        values = _list_arg(b["values"], "values")
+        if values:
+            steps = [number(v) for v in values]
+            return s.start_sweep(str(path), 0.0, 0.0, values=steps, analysis=analysis).view()
     low, high = _need(b, "low", "high")
-    return s.start_sweep(str(path), _float(b, "low") or 0.0, _float(b, "high") or 0.0, int(b.get("count") or 10), bool(b.get("log")), str(b.get("series") or ""), (), b.get("analysis")).view()
+    return s.start_sweep(str(path), _float(b, "low") or 0.0, _float(b, "high") or 0.0, _int(b, "count", 10), bool(b.get("log")), str(b.get("series") or ""), (), analysis).view()
 
 
 def _monte_carlo(s: Session, m: Any, q: Query, b: Any) -> Any:
-    b = b or {}
-    return s.start_monte_carlo([str(e) for e in b.get("exprs") or []], int(b.get("count") or 100), int(b.get("seed") or 1), bool(b.get("gauss")), b.get("analysis")).view()
+    b = _dict_arg(b)
+    exprs = [] if b.get("exprs") is None else _list_arg(b["exprs"], "exprs")
+    return s.start_monte_carlo([str(e) for e in exprs], _int(b, "count", 100), _int(b, "seed", 1), bool(b.get("gauss")), _analysis_arg(b)).view()
 
 
 def _sensitivity(s: Session, m: Any, q: Query, b: Any) -> Any:
     (expr,) = _need(b, "expr")
-    return s.start_sensitivity(str(expr), b.get("analysis")).view()
+    return s.start_sensitivity(str(expr), _analysis_arg(b)).view()
 
 
 def _solve(s: Session, m: Any, q: Query, b: Any) -> Any:
@@ -160,7 +207,7 @@ def _solve(s: Session, m: Any, q: Query, b: Any) -> Any:
     target = _float(b, "target")
     if target is None:
         raise Problem(400, "the target is empty")
-    return s.start_solve(str(path), str(expr), target, _float(b, "low"), _float(b, "high"), b.get("analysis")).view()
+    return s.start_solve(str(path), str(expr), target, _float(b, "low"), _float(b, "high"), _analysis_arg(b)).view()
 
 
 def _checks(s: Session, m: Any, q: Query, b: Any) -> Any:
@@ -172,7 +219,7 @@ def _get_checks(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 
 def _find(s: Session, m: Any, q: Query, b: Any) -> Any:
-    return s.start_find(float((b or {}).get("seconds") or 60.0)).view()
+    return s.start_find(_float(_dict_arg(b), "seconds") or 60.0).view()
 
 
 def _bring_up(s: Session, m: Any, q: Query, b: Any) -> Any:
@@ -207,7 +254,8 @@ def _delete_run(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 
 def _pin_run(s: Session, m: Any, q: Query, b: Any) -> Any:
-    s.pin_run(int(m.group(1)), bool((b or {}).get("pinned", True)), str((b or {}).get("title") or ""))
+    b = _dict_arg(b)
+    s.pin_run(int(m.group(1)), bool(b.get("pinned", True)), str(b.get("title") or ""))
     return {"ok": True}
 
 
@@ -234,12 +282,21 @@ def _at(s: Session, m: Any, q: Query, b: Any) -> Any:
         places = [float(x) for x in q.get("x", [])]
     except ValueError:
         raise Problem(400, "x must be a number") from None
+    if not all(math.isfinite(x) for x in places):
+        raise Problem(400, "x must be a finite number")
     return s.at(run, q["expr"], places)
 
 
 def _values(s: Session, m: Any, q: Query, b: Any) -> Any:
     run, exprs = _need(b, "run", "exprs")
-    return s.values(int(run), [str(e) for e in exprs])
+    exprs = _list_arg(exprs, "exprs")
+    try:
+        if isinstance(run, bool):
+            raise ValueError()
+        run_id = int(run)
+    except (ValueError, TypeError, OverflowError):
+        raise Problem(400, "run must be an integer") from None
+    return s.values(run_id, [str(e) for e in exprs])
 
 
 def _csv(s: Session, m: Any, q: Query, b: Any) -> Any:
@@ -265,6 +322,8 @@ def _files(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 def _upload(s: Session, m: Any, q: Query, b: Any) -> Any:
     name, data = _need(b, "name", "data")
+    if not isinstance(data, str):
+        raise Problem(400, "data must be base64 text")
     try:
         raw = base64.b64decode(data, validate=True)
     except (ValueError, TypeError):
@@ -273,7 +332,7 @@ def _upload(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 
 def _symbol(s: Session, m: Any, q: Query, b: Any) -> Any:
-    b = b or {}
+    b = _dict_arg(b)
     return s.make_symbol(str(b.get("name") or ""), str(b.get("file") or ""))
 
 
@@ -283,13 +342,18 @@ def _plan(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 def _write_back(s: Session, m: Any, q: Query, b: Any) -> Any:
     (refs,) = _need(b, "refs")
+    refs = _list_arg(refs, "refs")
     return s.write_back([str(r) for r in refs])
 
 
 def _select(s: Session, m: Any, q: Query, b: Any) -> Any:
     if s.link is None:
         raise Problem(422, "KiSpice has no connection to the KiCad PCB editor.")
-    return {"count": s.link.select([str(x) for x in (b or {}).get("refs") or []], [str(x) for x in (b or {}).get("nets") or []], [str(x) for x in (b or {}).get("pads") or []])}
+    b = _dict_arg(b)
+    refs = [] if b.get("refs") is None else _list_arg(b["refs"], "refs")
+    nets = [] if b.get("nets") is None else _list_arg(b["nets"], "nets")
+    pads = [] if b.get("pads") is None else _list_arg(b["pads"], "pads")
+    return {"count": s.link.select([str(x) for x in refs], [str(x) for x in nets], [str(x) for x in pads])}
 
 
 def _info(s: Session, m: Any, q: Query, b: Any) -> Any:
@@ -394,11 +458,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle(self, method: str) -> None:
         self.server.touched = time.monotonic()
+        # An answer before the body was read ends the connection. The server would take the body for the next request.
+        last, self.close_connection = self.close_connection, True
         try:
             url = urlsplit(self.path)
             path, query = unquote(url.path), parse_qs(url.query, keep_blank_values=True)
             self._allowed(method)
             body = self._body(method)
+            self.close_connection = last
             if method == "GET" and path == "/" and query.get("token"):
                 return self._enter(query["token"][0])
             if not self._known():
@@ -434,11 +501,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self, method: str) -> Any:
         length = self.headers.get("Content-Length") or "0"
-        if self.headers.get("Transfer-Encoding") or not length.isdigit():
-            self.close_connection = True
+        if self.headers.get("Transfer-Encoding") or not re.fullmatch(r"[0-9]{1,12}", length):
             raise Problem(400, "the request needs a Content-Length")
         if int(length) > LARGEST:
-            self.close_connection = True
             raise Problem(413, "the file is too large")
         data = self.rfile.read(int(length)) if int(length) else b""
         if method not in ("POST", "PUT") or not data:
@@ -447,8 +512,8 @@ class Handler(BaseHTTPRequestHandler):
         if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
             raise Problem(415, "the request must be JSON")
         try:
-            return json.loads(data.decode("utf-8"))
-        except ValueError:
+            return json.loads(data.decode("utf-8"), parse_constant=_reject_constant)
+        except (ValueError, RecursionError):
             raise Problem(400, "the request is not correct JSON") from None
 
     def _head(self, status: int, kind: str, length: Optional[int]) -> None:
@@ -456,6 +521,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", kind)
         if length is not None:
             self.send_header("Content-Length", str(length))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
@@ -502,7 +569,6 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         try:
             self._head(200, "text/event-stream", None)
-            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(b"retry: 1000\n\nevent: hello\ndata: %s\n\n" % to_json({"rev": session.rev, "version": __version__}))
             self.wfile.flush()
@@ -513,6 +579,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
                     continue
+                if name == "lost":  # the page connects again and reads everything
+                    return
                 self.wfile.write(b"event: %s\ndata: %s\n\n" % (name.encode("ascii"), to_json(data)))
                 self.wfile.flush()
                 if name == "closed":
@@ -520,8 +588,8 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
         finally:
-            session.forget(events)
             self.server.touched = time.monotonic()
+            session.forget(events)
 
 
 class Server(ThreadingHTTPServer):

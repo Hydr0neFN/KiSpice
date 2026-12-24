@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
@@ -330,15 +331,26 @@ def _status(data: bytes) -> str:
     return "text"
 
 
+_MAX_FILE = 64 * 1024 * 1024
+
+
 def load(path) -> LibFile:
     """Read one file. The result is cached by path, time and size."""
     path = str(path)
+    target = Path(path)
     try:
-        stat = os.stat(path)
-        key = (path, stat.st_mtime_ns, stat.st_size)
-        if key in _loaded:
-            return _loaded[key]
-        data = Path(path).read_bytes()
+        info = os.stat(path)
+    except OSError:
+        return LibFile(path, "missing")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("%s is not a file." % target.name)
+    if info.st_size > _MAX_FILE:
+        raise ValueError("%s is larger than 64 MB." % target.name)
+    key = (path, info.st_mtime_ns, info.st_size)
+    if key in _loaded:
+        return _loaded[key]
+    try:
+        data = target.read_bytes()
     except OSError:
         return LibFile(path, "missing")
     status = _status(data)
@@ -542,6 +554,9 @@ class LtIndex:
     def _peek(path: str) -> LibFile:
         """Classify by the first bytes, then parse only text."""
         try:
+            info = os.stat(path)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_FILE:
+                return LibFile(path, "missing")
             with open(path, "rb") as handle:
                 status = _status(handle.read(200))
         except OSError:

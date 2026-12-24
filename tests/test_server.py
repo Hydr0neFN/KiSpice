@@ -1,0 +1,506 @@
+"""Tests for server, session, engine, write-back and input checks."""
+
+from __future__ import annotations
+
+import copy
+import http.client
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Callable
+from unittest import mock
+from urllib.parse import parse_qs, urlsplit
+
+from kispice import bench as benchmod
+from kispice import checks, kicad, library, writeback
+from kispice.deck import Builder, DeckError
+from kispice.engine import EngineError, Pool, Worker
+from kispice.expr import ExprError, parse
+from kispice.model import Model, Param
+from kispice.project import Project
+from kispice.schematic import Page, PlacedSymbol
+from kispice.server import Server
+from kispice.session import Session
+
+EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
+LONG_DECK = [
+    "* long transient",
+    "V1 a 0 PULSE(0 5 0 1n 1n 1u 2u)",
+    "R1 a b 1k",
+    "C1 b 0 1n",
+    ".end",
+]
+LONG_CMD = ["tran 1n 2"]
+
+try:
+    KICAD = kicad.find()
+except kicad.KiCadError:
+    KICAD = None
+
+
+def _copy_example(dest: Path) -> Path:
+    for f in EXAMPLE.glob("*.kicad_*"):
+        shutil.copy(str(f), str(dest))
+    return dest
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _wait_dead(pid: int, timeout: float = 3.0) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _pid_alive(pid)
+
+
+def _request(server: Server, method: str, path: str, body: object = None, token: bool = True, raw_body: bytes = b"") -> tuple:
+    headers = {"Host": "127.0.0.1:%d" % server.port}
+    if token:
+        headers["X-KiSpice-Token"] = server.token
+    data = None
+    if raw_body:
+        data = raw_body
+        headers["Content-Type"] = "application/json"
+    elif body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+    try:
+        conn.request(method, path, body=data, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+    finally:
+        conn.close()
+
+
+def _call(address: str, path: str, body: object = None) -> None:
+    """Send a POST to the program that printed the address."""
+    url = urlsplit(address)
+    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
+    try:
+        conn.request("POST", path, json.dumps(body or {}), {"Content-Type": "application/json", "X-KiSpice-Token": parse_qs(url.query)["token"][0]})
+        answer = conn.getresponse()
+        text = answer.read()
+        assert answer.status == 200, text
+    finally:
+        conn.close()
+
+
+class EngineAndWorkerTests(unittest.TestCase):
+    @unittest.skipUnless(KICAD and KICAD.ngspice, "ngspice is not installed")
+    def test_m1_pool_close_kills_busy_worker_and_stdin_eof_exits(self) -> None:
+        folder = tempfile.TemporaryDirectory(prefix="kispice-worker-")
+        self.addCleanup(folder.cleanup)
+        data = os.path.join(folder.name, "data.bin")
+        pool = Pool(size=1, info=KICAD)
+        worker = pool.take()
+        started = threading.Event()
+        result: list = []
+
+        def run_long() -> None:
+            try:
+                worker._start()
+                started.set()
+                worker._ask({"do": "run", "deck": LONG_DECK, "commands": LONG_CMD, "path": data}, 60.0, None, None)
+            except BaseException as exc:
+                result.append(exc)
+
+        t = threading.Thread(target=run_long, daemon=True)
+        t.start()
+        self.assertTrue(started.wait(5.0))
+        proc = worker._proc
+        self.assertIsNotNone(proc)
+        pid = proc.pid
+        time.sleep(0.1)
+        t0 = time.monotonic()
+        pool.close()
+        t.join(3.0)
+        self.assertFalse(t.is_alive())
+        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertTrue(_wait_dead(pid, 3.0), "busy worker stayed alive after pool.close()")
+        self.assertEqual(len(result), 1)
+        self.assertIsInstance(result[0], EngineError)
+        with self.assertRaisesRegex(EngineError, "KiSpice is closing"):
+            pool.take()
+        extra = Worker(KICAD)
+        extra._start()
+        extra_pid = extra._proc.pid
+        pool.give(extra)
+        self.assertTrue(_wait_dead(extra_pid, 3.0), "give() after close did not stop worker")
+
+        # Closing stdin while ngspice runs must also terminate the worker.
+        w2 = Worker(KICAD)
+        w2._start()
+        self.addCleanup(w2.stop)
+        p2 = w2._proc
+        self.assertIsNotNone(p2)
+        p2.stdin.write((json.dumps({"do": "run", "deck": LONG_DECK, "commands": LONG_CMD, "path": data}) + "\n").encode("utf-8"))
+        p2.stdin.flush()
+        time.sleep(0.1)
+        p2.stdin.close()
+        code = p2.wait(timeout=3.0)
+        self.assertEqual(code, 0)
+
+
+class FileSafetyTests(unittest.TestCase):
+    def test_l1_special_and_large_files_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fifo = folder / "pipe.lib"
+            csv_fifo = folder / "pipe.csv"
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(str(fifo))
+                os.mkfifo(str(csv_fifo))
+                with self.assertRaisesRegex(ValueError, r"pipe\.lib is not a file\."):
+                    library.load(fifo)
+                builder = Builder.__new__(Builder)
+                builder.folder = folder
+                with self.assertRaisesRegex(DeckError, r"pipe\.csv is not a file\."):
+                    builder._points({"id": "SIG1", "shape": "csv", "file": "pipe.csv"})
+
+            big_lib = folder / "huge.lib"
+            big_lib.write_text("* dummy\n")
+            big_csv = folder / "huge.csv"
+            big_csv.write_text("0,0\n1,1\n")
+            real_stat = os.stat
+            big_size = 64 * 1024 * 1024 + 1
+
+            def fake_stat(p, *args, **kwargs):
+                st = real_stat(p, *args, **kwargs)
+                if str(p).endswith(("huge.lib", "huge.csv")):
+                    return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, big_size, st.st_atime, st.st_mtime, st.st_ctime))
+                return st
+
+            with mock.patch("os.stat", side_effect=fake_stat):
+                with self.assertRaisesRegex(ValueError, r"huge\.lib is larger than 64 MB\."):
+                    library.load(big_lib)
+                builder = Builder.__new__(Builder)
+                builder.folder = folder
+                with self.assertRaisesRegex(DeckError, r"huge\.csv is larger than 64 MB\."):
+                    builder._points({"id": "SIG1", "shape": "csv", "file": "huge.csv"})
+
+    def test_l7_expr_bracket_depth_limit(self) -> None:
+        self.assertEqual(parse("(" * 100 + "1" + ")" * 100)[0], "num")
+        for text in ("(" * 101 + "1" + ")" * 101, "(" * 3000):
+            with self.assertRaisesRegex(ExprError, "too many brackets"):
+                parse(text)
+
+    def test_s2_backup_keeps_same_name_files_outside_project(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "proj"
+            proj_dir.mkdir()
+            d1 = root / "a"
+            d2 = root / "b"
+            d1.mkdir()
+            d2.mkdir()
+            f1 = d1 / "sheet.kicad_sch"
+            f2 = d2 / "sheet.kicad_sch"
+            f1.write_text("one")
+            f2.write_text("two")
+            project = SimpleNamespace(folder=proj_dir)
+            folder, saved = writeback._backup(project, [f1, f2])  # type: ignore[arg-type]
+            self.assertNotEqual(saved[f1], saved[f2])
+            self.assertEqual(saved[f1].read_text(), "one")
+            self.assertEqual(saved[f2].read_text(), "two")
+            self.assertTrue(folder.is_dir())
+
+
+@unittest.skipUnless(KICAD, "KiCad is not installed")
+class ServerAndSessionTests(unittest.TestCase):
+    def _make_session(self) -> tuple:
+        folder = Path(tempfile.mkdtemp(prefix="kispice-srvtest-"))
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        _copy_example(folder)
+        session = Session(Project(folder), watch=False)
+        self.addCleanup(session.close)
+        return folder, session
+
+    def _start_server(self, session: Session, idle: float = 0.0) -> Server:
+        server = Server(session, port=0, verbose=False, idle=idle)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.quit(), thread.join(5.0)))
+        return server
+
+    def test_m2_checks_stop_when_cancelled(self) -> None:
+        _, session = self._make_session()
+        bench = copy.deepcopy(session.project.bench)
+        bench["checks"] = [
+            {"name": "Slow", "expr": "V(/OUT)", "min": 0, "analysis": {"type": "tran", "stop": "5", "step": "1u", "max_step": "1u"}},
+            {"name": "Fast", "expr": "V(+5V)", "min": 4, "analysis": {"type": "op"}},
+        ]
+        session.set_bench(bench, session.rev)
+        job = session.start_checks()
+        time.sleep(0.3)
+        session.stop(job.id)
+        self.assertTrue(job.finished.wait(5.0))
+        self.assertEqual(job.status, "stopped")
+
+        # Also check run_checks skips remaining groups once cancel is set.
+        calls: list = []
+        cancel = threading.Event()
+        cancel.set()
+
+        def fake_run(*args, **kwargs):
+            calls.append(args)
+            raise AssertionError("should not run")
+
+        with self.assertRaises(EngineError):
+            checks.run_checks(SimpleNamespace(run=fake_run), session.project, cancel=cancel)  # type: ignore[arg-type]
+        self.assertEqual(calls, [])
+
+    def test_m3_save_during_reload_marks_changed(self) -> None:
+        folder = Path(tempfile.mkdtemp(prefix="kispice-m3-"))
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        _copy_example(folder)
+        sch = folder / "sensor-board.kicad_sch"
+        original_netlist = kicad.Exports.netlist
+        calls = [0]
+
+        def wrapped_netlist(self_exp):
+            out = original_netlist(self_exp)
+            calls[0] += 1
+            text = sch.read_text(encoding="utf-8")
+            updated = text.replace('"100k"', '"220k"', 1)
+            self.assertNotEqual(text, updated)
+            sch.write_text(updated, encoding="utf-8")
+            st = os.stat(str(sch))
+            os.utime(str(sch), ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+            return out
+
+        with mock.patch.object(kicad.Exports, "netlist", wrapped_netlist):
+            project = Project(folder)
+        self.assertEqual(calls[0], 1)
+        self.assertTrue(project.changed(), "save during reload was not noticed")
+
+    def test_m4_writeback_rolls_back_on_second_replace_failure(self) -> None:
+        folder, session = self._make_session()
+        project = session.project
+        main_sch = project.root
+        sub_sch = folder / "sub.kicad_sch"
+        sub_uid = "11111111-2222-3333-4444-555555555555"
+        sub_text = '(kicad_sch (version 20231120) (symbol (uuid "%s") (property "Value" "1k")))\n' % sub_uid
+        sub_sch.write_text(sub_text, encoding="utf-8")
+        main_before = main_sch.read_text(encoding="utf-8")
+
+        project.schematic.pages.append(Page("/sub/", "/sub", sub_sch, "2", symbols=[PlacedSymbol("R99", 1, sub_uid, "Device:R", "1k", 0, 0, (0, 0, 1, 1))]))
+        project.schematic.files.append(sub_sch)
+        project._mark = kicad.fingerprint(project.schematic.files)
+        project.design.components["R99"] = SimpleNamespace(ref="R99", value="1k")  # type: ignore[assignment]
+        project.models["R4"].params["R"].value = 220000.0
+        project.models["R99"] = Model("R99", "R", "resistor", "test", params={"R": Param(2200.0, "ohm")})
+        project.bench["parts"]["R4"] = {"params": {"R": 220000.0}}
+        project.bench["parts"]["R99"] = {"params": {"R": 2200.0}}
+        bench_before = copy.deepcopy(project.bench)
+
+        real_replace = os.replace
+        count = [0]
+
+        def fail_second(src, dst):
+            count[0] += 1
+            if count[0] == 2:
+                raise OSError("simulated failure")
+            return real_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=fail_second):
+            with self.assertRaises(writeback.WriteBackError) as ctx:
+                writeback.apply(project, ["R4", "R99"])
+
+        self.assertEqual(count[0], 2)
+        msg = str(ctx.exception)
+        self.assertIn("nothing changed", msg.lower())
+        self.assertIn(writeback.BACKUPS, msg)
+        self.assertEqual(main_sch.read_text(encoding="utf-8"), main_before)
+        self.assertEqual(sub_sch.read_text(encoding="utf-8"), sub_text)
+        self.assertEqual(project.bench, bench_before)
+        self.assertEqual(list(folder.glob(".kispice-*")), [])
+
+    def test_l2_upload_does_not_follow_dangling_link(self) -> None:
+        folder, session = self._make_session()
+        outside = Path(tempfile.mkdtemp(prefix="kispice-outside-"))
+        self.addCleanup(shutil.rmtree, str(outside), True)
+        target_outside = outside / "created.lib"
+        models_dir = folder / "kispice-models"
+        models_dir.mkdir(exist_ok=True)
+        link = models_dir / "ln.lib"
+        os.symlink(str(target_outside), str(link))
+
+        res = session.upload("ln.lib", b"* safe model\n")
+        self.assertFalse(target_outside.exists(), "upload followed dangling symlink")
+        self.assertEqual(res["path"], "kispice-models/ln-2.lib")
+        self.assertEqual((models_dir / "ln-2.lib").read_bytes(), b"* safe model\n")
+
+    def test_l3_failed_bench_save_keeps_state(self) -> None:
+        _, session = self._make_session()
+        session.set_values({"R4": "47k"})
+        rev = session.rev
+        undo_len = len(session._undo)
+        redo_len = len(session._redo)
+        bench_before = copy.deepcopy(session.project.bench)
+
+        with mock.patch.object(benchmod, "save", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                session.undo()
+        self.assertEqual(session.rev, rev)
+        self.assertEqual(len(session._undo), undo_len)
+        self.assertEqual(len(session._redo), redo_len)
+        self.assertEqual(session.project.bench, bench_before)
+
+        with mock.patch.object(benchmod, "save", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                session.set_values({"R4": "22k"})
+        self.assertEqual(session.rev, rev)
+        self.assertEqual(len(session._undo), undo_len)
+        self.assertEqual(len(session._redo), redo_len)
+        self.assertEqual(session.project.bench, bench_before)
+
+    def test_l4_refused_request_closes_connection(self) -> None:
+        _, session = self._make_session()
+        server = self._start_server(session)
+        body = ("GET / HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n" % server.port).encode("ascii")
+        req = (
+            "POST /api/info HTTP/1.1\r\n"
+            "Host: 127.0.0.1:%d\r\n"
+            "Origin: http://evil.example\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: %d\r\n\r\n" % (server.port, len(body))
+        ).encode("ascii") + body
+        with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
+            sock.sendall(req)
+            chunks = []
+            while True:
+                part = sock.recv(4096)
+                if not part:
+                    break
+                chunks.append(part)
+        raw = b"".join(chunks)
+        self.assertEqual(raw.count(b"HTTP/1.1 "), 1, raw)
+        self.assertTrue(raw.startswith(b"HTTP/1.1 403 "))
+        self.assertIn(b"connection: close", raw.lower())
+
+    def test_l5_stopped_run_and_study_delete_their_folder(self) -> None:
+        _, session = self._make_session()
+        long = {"type": "tran", "stop": "5", "step": "1u", "max_step": "1u"}
+        for start in (lambda: session.start_run(long), lambda: session.start_sweep("R4", 1e4, 1e5, 3, analysis=long)):
+            job = start()
+            end = time.monotonic() + 5
+            while not list(session.folder.glob("run*")) and time.monotonic() < end:
+                time.sleep(0.02)
+            self.assertNotEqual(list(session.folder.glob("run*")), [])
+            session.stop(job.id)
+            self.assertTrue(job.finished.wait(5.0))
+            self.assertEqual(job.status, "stopped")
+            self.assertEqual(list(session.folder.glob("run*")), [])
+
+    def _end_during_run(self, end: "Callable[[subprocess.Popen, str], None]") -> None:
+        """Start the program, start a run of many seconds, and end the program. Nothing may stay: no process and no folder."""
+        cache, folder = (Path(tempfile.mkdtemp(prefix="kispice-end-")) for _ in range(2))
+        for path in (cache, folder):
+            self.addCleanup(shutil.rmtree, str(path), True)
+        _copy_example(folder)
+        proc = subprocess.Popen([sys.executable, "-m", "kispice", "open", "--no-browser", "--no-link", str(folder)], cwd=str(EXAMPLE.parent.parent),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ, KISPICE_CACHE=str(cache)), text=True)
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.communicate()))
+        address = proc.stdout.readline().split()[-1]
+        self.assertTrue(address.startswith("http://127.0.0.1:"), address)
+        self.assertEqual(len(list((cache / "runs").glob("session-*"))), 1)
+        _call(address, "/api/run", {"analysis": {"type": "tran", "stop": "5", "step": "1u", "max_step": "1u"}})
+        workers: list = []
+        limit = time.monotonic() + 5
+        while not list((cache / "runs").glob("session-*/run*/*/data.bin")) and time.monotonic() < limit:
+            time.sleep(0.02)
+        if shutil.which("pgrep"):
+            workers = [int(n) for n in subprocess.run(["pgrep", "-P", str(proc.pid)], capture_output=True, text=True).stdout.split()]
+            self.assertNotEqual(workers, [])
+        end(proc, address)
+        proc.wait(timeout=5.0)
+        self.assertEqual(list((cache / "runs").glob("session-*")), [])
+        for pid in workers:
+            self.assertTrue(_wait_dead(pid), "a worker stayed alive")
+
+    def test_l5_quit_during_a_run(self) -> None:
+        self._end_during_run(lambda proc, address: _call(address, "/api/quit"))
+
+    @unittest.skipIf(os.name == "nt", "Windows has no signals")
+    def test_l5_signal_during_a_run(self) -> None:
+        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            with self.subTest(signal=number):
+                self._end_during_run(lambda proc, address: proc.send_signal(number))
+
+    def test_l6_full_event_queue_closes_stream_and_idle_waits(self) -> None:
+        _, session = self._make_session()
+        server = self._start_server(session, idle=0.5)
+        req = (
+            "GET /api/events HTTP/1.1\r\n"
+            "Host: 127.0.0.1:%d\r\n"
+            "X-KiSpice-Token: %s\r\n\r\n" % (server.port, server.token)
+        ).encode("ascii")
+        sock = socket.create_connection(("127.0.0.1", server.port), timeout=5)
+        try:
+            sock.sendall(req)
+            head = b""
+            while b"event: hello" not in head:
+                part = sock.recv(4096)
+                if not part:
+                    break
+                head += part
+            self.assertIn(b"event: hello", head)
+            # Server must not stop for idle while the page stream is open.
+            time.sleep(5.3)
+            self.assertFalse(server._ending.is_set(), "idle ended server while a page was open")
+            # Overflow the listener queue while not reading the socket.
+            for i in range(2100):
+                session.emit("note", {"i": i})
+            sock.settimeout(3.0)
+            while sock.recv(65536):
+                pass
+        finally:
+            sock.close()
+
+    def test_l7_bad_input_gives_a_text(self) -> None:
+        _, session = self._make_session()
+        server = self._start_server(session)
+        cases = [
+            (400, "GET", "/api/trace?run=1&expr=V(/OUT)&n=inf", None, b""),
+            (400, "GET", "/api/trace?run=1&expr=V(/OUT)&from=nan", None, b""),
+            (400, "GET", "/api/at?run=1&expr=V(/OUT)&x=inf", None, b""),
+            (400, "POST", "/api/run", {"analysis": 5}, b""),
+            (400, "POST", "/api/values", {"run": 1, "exprs": 5}, b""),
+            (400, "POST", "/api/writeback", {"refs": 5}, b""),
+            (400, "POST", "/api/sweep", {"path": "R4", "values": 5}, b""),
+            (400, "POST", "/api/run", None, b'{"analysis": NaN}'),
+            (400, "POST", "/api/run", None, b"[" * 100000),
+        ]
+        psu = {"id": "PSU1", "type": "psu", "plus": "+12V"}
+        for bench in ({"sources": [5]}, {"probes": [5]}, {"analysis": 5}, {"analysis": {"type": []}}, {"ground": 5}, {"models": [5]}, {"models": [{"match": 5}]}, {"vars": [{"name": 5}]},
+                      {"sources": [dict(psu, id=None)]}, {"sources": [dict(psu, type=[])]}, {"sources": [dict(psu, plus=[5])]}, {"sources": [dict(psu, type="generator", points=[5])]},
+                      {"sources": [dict(psu, type="generator", file=5)]}, {"sources": [dict(psu, volts=10 ** 400)]}):
+            cases.append((422, "PUT", "/api/bench", {"bench": bench, "rev": session.rev}, b""))
+        cases.append((422, "PUT", "/api/bench", None, b'{"bench": {"temperature": 1e999}, "rev": %d}' % session.rev))
+        for wanted, method, path, body, raw in cases:
+            with self.subTest(path=path, body=str(body)[:80], raw=raw[:80]):
+                status, data = _request(server, method, path, body=body, raw_body=raw)
+                self.assertEqual((status, bool(data.get("error"))), (wanted, True))
+
+
+if __name__ == "__main__":
+    unittest.main()

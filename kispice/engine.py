@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
 from . import kicad
 
@@ -117,8 +117,12 @@ class Worker:
         self._proc: Optional[subprocess.Popen] = None
         self._queue: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
         self._errors: List[str] = []
+        self._lock = threading.Lock()
+        self._closed = False
 
     def _start(self) -> None:
+        if self._closed:
+            raise EngineError("KiSpice is closing")
         if not self.info.ngspice:
             raise EngineError("libngspice was not found. Install KiCad 9 or later, or set KISPICE_NGSPICE.")
         problems = []
@@ -127,6 +131,9 @@ class Worker:
                 self._spawn(python)
                 answer = self._ask({"do": "init", "library": self.info.ngspice, "codemodels": self.info.codemodels}, 60.0, None, None)
             except EngineError as exc:
+                if self._closed:
+                    self.stop()
+                    raise EngineError("KiSpice is closing") from exc
                 problems.append("%s: %s" % (python, exc))
                 self.stop()
                 continue
@@ -137,20 +144,32 @@ class Worker:
         raise EngineError("libngspice did not load. " + " | ".join(problems))
 
     def _spawn(self, python: str) -> None:
-        self._queue = queue.Queue()
-        self._errors = []
         flags = {"creationflags": 0x08000000} if os.name == "nt" else {}
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
         env.pop("PYTHONHOME", None)
-        self._proc = subprocess.Popen(
-            [python, "-I", str(Path(__file__).with_name("ngworker.py"))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, **flags)
-        threading.Thread(target=_pump, args=(self._proc.stdout, self._queue), daemon=True).start()
-        threading.Thread(target=_drain, args=(self._proc.stderr, self._errors), daemon=True).start()
+        with self._lock:
+            if self._closed:
+                raise EngineError("KiSpice is closing")
+            self._queue = queue.Queue()
+            self._errors = []
+            proc = subprocess.Popen(
+                [python, "-I", str(Path(__file__).with_name("ngworker.py"))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, **flags)
+            self._proc = proc
+            q, errors = self._queue, self._errors
+        threading.Thread(target=_pump, args=(proc.stdout, q), daemon=True).start()
+        threading.Thread(target=_drain, args=(proc.stderr, errors), daemon=True).start()
         self.runs = 0
+
+    def close(self) -> None:
+        """Stop the process and keep it from starting again."""
+        with self._lock:
+            self._closed = True
+        self.stop()
 
     def stop(self) -> None:
         """Kill the process."""
-        proc, self._proc = self._proc, None
+        with self._lock:
+            proc, self._proc = self._proc, None
         if proc is not None:
             try:
                 proc.kill()
@@ -161,17 +180,21 @@ class Worker:
                 try:
                     if stream:
                         stream.close()
-                except OSError:
+                except (OSError, ValueError):
                     pass
 
     def _ask(self, request: Dict[str, Any], timeout: float, progress: Optional[Callable[[str], None]], cancel: Optional[threading.Event]) -> Dict[str, Any]:
-        proc = self._proc
-        assert proc is not None and proc.stdin is not None
+        with self._lock:
+            proc = self._proc
+            q = self._queue
+            errors = self._errors
+        if proc is None or proc.stdin is None:
+            raise EngineError("the ngspice process stopped")
         try:
             proc.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
             proc.stdin.flush()
         except (OSError, ValueError) as exc:
-            raise EngineError("the ngspice process stopped: %s" % " ".join(self._errors[-3:])) from exc
+            raise EngineError("the ngspice process stopped: %s" % " ".join(errors[-3:])) from exc
         end = time.monotonic() + timeout
         while True:
             if cancel is not None and cancel.is_set():
@@ -182,12 +205,12 @@ class Worker:
                 self.stop()
                 raise EngineError("the run took more than %g s and was stopped" % timeout)
             try:
-                message = self._queue.get(timeout=min(left, 0.1))
+                message = q.get(timeout=min(left, 0.1))
             except queue.Empty:
                 continue
             if message is None:
                 self.stop()
-                raise EngineError("the ngspice process stopped during the run: %s" % (" ".join(self._errors[-3:]) or "no message"))
+                raise EngineError("the ngspice process stopped during the run: %s" % (" ".join(errors[-3:]) or "no message"))
             if "progress" in message:
                 if progress:
                     progress(message["progress"])
@@ -197,7 +220,8 @@ class Worker:
     def run(self, deck: Sequence[str], commands: Sequence[str], folder: Optional[Path] = None, timeout: float = 60.0,
             progress: Optional[Callable[[str], None]] = None, cancel: Optional[threading.Event] = None, cwd: Optional[Path] = None) -> Run:
         """Load the deck, run the commands and return the result. cwd is the folder for files that the circuit reads."""
-        if self._proc is None or self._proc.poll() is not None or self.runs >= 200:
+        proc = self._proc
+        if proc is None or proc.poll() is not None or self.runs >= 200:
             self.stop()
             self._start()
         temporary = folder is None
@@ -257,27 +281,37 @@ class Pool:
         self.size = size or max(1, min(3, (os.cpu_count() or 2) - 1))
         self.info = info or kicad.find()
         self._idle: List[Worker] = []
+        self._all: Set[Worker] = set()
+        self._closed = False
         self._lock = threading.Lock()
         atexit.register(self.close)
 
     def close(self) -> None:
-        """Stop all idle workers."""
+        """Stop all workers and close the pool."""
         with self._lock:
-            idle, self._idle = self._idle, []
-        for w in idle:
-            w.stop()
+            self._closed = True
+            workers = list(self._all)
+            self._all.clear()
+            self._idle.clear()
+        for w in workers:
+            w.close()
 
     def take(self) -> Worker:
         """Return a free worker. Give it back with give()."""
         with self._lock:
-            return self._idle.pop() if self._idle else Worker(self.info)
+            if self._closed:
+                raise EngineError("KiSpice is closing")
+            worker = self._idle.pop() if self._idle else Worker(self.info)
+            self._all.add(worker)
+            return worker
 
     def give(self, worker: Worker) -> None:
         """Return a worker to the pool."""
         with self._lock:
-            if len(self._idle) < self.size:
+            if not self._closed and len(self._idle) < self.size:
                 self._idle.append(worker)
                 return
+            self._all.discard(worker)
         worker.stop()
 
     def run(self, deck: Sequence[str], commands: Sequence[str], **options: Any) -> Run:
@@ -296,7 +330,10 @@ class Pool:
         done = [0]
 
         def loop() -> None:
-            worker = self.take()
+            try:
+                worker = self.take()
+            except EngineError:  # the pool closed
+                return
             try:
                 while not (cancel is not None and cancel.is_set()):
                     with self._lock:
@@ -322,4 +359,6 @@ class Pool:
             t.join()
         if cancel is not None and cancel.is_set():
             raise Cancelled("the run was stopped")
+        if self._closed:
+            raise EngineError("KiSpice is closing")
         return results

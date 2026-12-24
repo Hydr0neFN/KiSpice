@@ -43,7 +43,7 @@ _SIGNALS = ("V", "I", "P")
 
 class _Parser:
     def __init__(self, text: str):
-        self.text, self.pos = text, 0
+        self.text, self.pos, self.depth = text, 0, 0
 
     def fail(self, message: str) -> ExprError:
         return ExprError("%s at position %d of %r" % (message, self.pos + 1, self.text))
@@ -95,7 +95,13 @@ class _Parser:
         if not c:
             raise self.fail("the expression ends too early")
         if self.take("("):
-            inner = self.sum()
+            self.depth += 1
+            if self.depth > 100:
+                raise ExprError("too many brackets")
+            try:
+                inner = self.sum()
+            finally:
+                self.depth -= 1
             if not self.take(")"):
                 raise self.fail("a ')' is missing")
             return inner
@@ -117,14 +123,20 @@ class _Parser:
         self.pos += 1
         if name.upper() in _SIGNALS:
             return ("sig", name.upper(), tuple(self.names()))
-        args = []
-        if not self.take(")"):
-            while True:
-                args.append(self.sum())
-                if self.take(")"):
-                    break
-                if not self.take(","):
-                    raise self.fail("',' or ')' is missing")
+        self.depth += 1
+        if self.depth > 100:
+            raise ExprError("too many brackets")
+        try:
+            args = []
+            if not self.take(")"):
+                while True:
+                    args.append(self.sum())
+                    if self.take(")"):
+                        break
+                    if not self.take(","):
+                        raise self.fail("',' or ')' is missing")
+        finally:
+            self.depth -= 1
         if name.lower() not in FUNCTIONS:
             raise self.fail("the function %s() is not known" % name)
         return ("call", name.lower(), tuple(args))
@@ -233,7 +245,13 @@ def evaluate(tree: Union[Node, str], env: Env) -> Value:
 def number(text: Any, values: Optional[Dict[str, float]] = None) -> float:
     """Return a real number from a number, a text such as 4.7k, or an expression with variables: 2*K or, as in SPICE, {2*K}."""
     if isinstance(text, (int, float)) and not isinstance(text, bool):
-        return float(text)
+        try:
+            value = float(text)
+        except OverflowError:
+            value = math.inf
+        if not math.isfinite(value):
+            raise ExprError("a number is too large")
+        return value
     text = str(text).strip()
     if text.startswith("{") and text.endswith("}"):
         text = text[1:-1].strip()

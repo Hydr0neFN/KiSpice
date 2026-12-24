@@ -211,7 +211,11 @@ class Builder:
         if item["shape"] == "csv":
             path = Path(item.get("file") or "")
             path = path if path.is_absolute() else (self.folder or Path(".")) / path
+            if not path.is_file():
+                raise DeckError("%s is not a file." % path.name)
             try:
+                if path.stat().st_size > 64 * 1024 * 1024:
+                    raise DeckError("%s is larger than 64 MB." % path.name)
                 with open(str(path), newline="", encoding="utf-8-sig") as f:
                     for row in csv.reader(f):
                         try:

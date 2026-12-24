@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
 import time
 import webbrowser
@@ -20,6 +21,7 @@ from .session import USER_ERRORS, Session, _text
 from .values import parse_number, with_unit
 
 PASS, FAIL, ERROR, UNVERIFIED = 0, 1, 2, 3  # exit codes of the command check
+_ENDS = [name for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)]
 
 
 def _changes(rows: Sequence[str]) -> Dict[str, Any]:
@@ -60,23 +62,35 @@ def _unit(value: Optional[float], unit: str) -> str:
 
 # ---- commands --------------------------------------------------------------------------------------------------------------------
 
+def _end(number: int, frame: Any) -> None:
+    """Treat the end of the terminal or a kill like Ctrl+C. The clean-up must not stop half-way, so more signals have no effect."""
+    for name in _ENDS:
+        signal.signal(getattr(signal, name), signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
 def open_page(args: argparse.Namespace) -> int:
     from .link import Link
     from .server import Server
 
+    for name in _ENDS:
+        if signal.getsignal(getattr(signal, name)) != signal.SIG_IGN:  # nohup ignores SIGHUP
+            signal.signal(getattr(signal, name), _end)
     session = Session(Project(Path(args.project)))
-    if not args.no_link:
-        session.link = Link(session).start()
     try:
-        server = Server(session, args.port, args.verbose, args.idle)
-    except OSError as exc:
+        if not args.no_link:
+            session.link = Link(session).start()
+        try:
+            server = Server(session, args.port, args.verbose, args.idle)
+        except OSError as exc:
+            raise EngineError("KiSpice cannot use port %d: %s" % (args.port, exc.strerror or exc)) from exc
+        session.refresh()
+        print("KiSpice shows %s at %s" % (session.project.name, server.url), flush=True)
+        if not args.no_browser:
+            webbrowser.open(server.url)
+        server.run()
+    finally:
         session.close()
-        raise EngineError("KiSpice cannot use port %d: %s" % (args.port, exc.strerror or exc)) from exc
-    session.refresh()
-    print("KiSpice shows %s at %s" % (session.project.name, server.url), flush=True)
-    if not args.no_browser:
-        webbrowser.open(server.url)
-    server.run()
     return 0
 
 

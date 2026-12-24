@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import math
+from threading import Event
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import bench as benchmod
 from .deck import DeckError, describe
 from .design import is_ground_name
-from .engine import EngineError
+from .engine import Cancelled, EngineError
 from .expr import ExprError, Value, Wave, number, parse, signals, unit_of
 from .model import first_pin
 from .project import Project
@@ -198,7 +199,8 @@ def judge(project: Project, result: "Result", check: Dict[str, Any]) -> Dict[str
     return row
 
 
-def run_checks(sim: "Simulator", project: Project, changes: Optional[Dict[str, Any]] = None, first: Optional["Result"] = None) -> List[Dict[str, Any]]:
+def run_checks(sim: "Simulator", project: Project, changes: Optional[Dict[str, Any]] = None, first: Optional["Result"] = None,
+               cancel: Optional[Event] = None) -> List[Dict[str, Any]]:
     """Run the analyses that the checks need and return one row for each check. first is a finished run of the bench analysis."""
     checks = project.bench["checks"]
     groups: Dict[str, List[int]] = {}
@@ -206,16 +208,20 @@ def run_checks(sim: "Simulator", project: Project, changes: Optional[Dict[str, A
         groups.setdefault(json.dumps(c.get("analysis") or project.bench["analysis"], sort_keys=True), []).append(i)
     rows: List[Dict[str, Any]] = [{}] * len(checks)
     for key, members in groups.items():
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("the run was stopped")
         result = first if first is not None and key == json.dumps(project.bench["analysis"], sort_keys=True) else None
         own = result is None
         try:
             if result is None:
-                result = sim.run(project, json.loads(key), [checks[i]["expr"] for i in members], changes)
+                result = sim.run(project, json.loads(key), [checks[i]["expr"] for i in members], changes, cancel=cancel)
             for i in members:
                 try:
                     rows[i] = judge(project, result, checks[i])
                 except (EngineError, DeckError, benchmod.BenchError) as exc:
                     rows[i] = dict(empty_row(project, checks[i]), text=str(exc))
+        except Cancelled:
+            raise
         except (EngineError, DeckError, benchmod.BenchError) as exc:
             for i in members:
                 rows[i] = dict(empty_row(project, checks[i]), text=str(exc))

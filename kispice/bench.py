@@ -59,6 +59,14 @@ def empty() -> Dict[str, Any]:
     }
 
 
+def _one_of(value: Any, names: Iterable[str]) -> bool:
+    return isinstance(value, str) and value in names
+
+
+def _pairs(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(p, list) and len(p) == 2 for p in value)
+
+
 def _check(raw: Dict[str, Any]) -> List[str]:
     problems: List[str] = []
     base = empty()
@@ -67,8 +75,11 @@ def _check(raw: Dict[str, Any]) -> List[str]:
     for key, value in raw.items():
         if key not in base:
             problems.append("unknown key %r" % key)
-        elif base[key] is not None and not isinstance(value, type(base[key])) and not (key == "temperature"):
-            problems.append("%s must be a %s" % (key, {"list": "list", "dict": "object"}.get(type(base[key]).__name__, type(base[key]).__name__)))
+        elif key == "ground":
+            if value is not None and not isinstance(value, str):
+                problems.append("ground must be the name of a net")
+        elif key != "temperature" and not isinstance(value, type(base[key])):
+            problems.append("%s must be %s" % (key, {list: "a list", dict: "an object"}.get(type(base[key]), "a number")))
     if problems:
         return problems
     seen: Set[str] = set()
@@ -77,28 +88,40 @@ def _check(raw: Dict[str, Any]) -> List[str]:
             if not isinstance(item, dict):
                 problems.append("each entry of %s must be an object" % group)
                 continue
-            name = str(item.get("id", ""))
-            if not _ID.match(name):
+            name = item.get("id", "")
+            if not isinstance(name, str) or not _ID.match(name):
                 problems.append("%s: the id %r is not correct" % (group, name))
+                continue
             if name.lower() in seen:
                 problems.append("%s: the id %r is used twice" % (group, name))
             seen.add(name.lower())
-            if item.get("type") not in kinds:
+            if not _one_of(item.get("type"), kinds):
                 problems.append("%s %s: the type must be one of %s" % (group, name, ", ".join(kinds)))
-            if not item.get("plus"):
-                problems.append("%s %s: the net (plus) is missing" % (group, name))
-            if group == "sources" and item.get("type") == "generator" and item.get("shape", "sine") not in SHAPES:
-                problems.append("%s: the shape must be one of %s" % (name, ", ".join(SHAPES)))
+            if not item.get("plus") or not isinstance(item["plus"], str) or not isinstance(item.get("minus") or "", str):
+                problems.append("%s %s: the net (plus) is missing or is not a name" % (group, name))
+            if group == "sources" and item.get("type") == "generator":
+                if not _one_of(item.get("shape", "sine"), SHAPES):
+                    problems.append("%s: the shape must be one of %s" % (name, ", ".join(SHAPES)))
+                if not _pairs(item.get("points", [])):
+                    problems.append("%s: the points must be pairs of time and voltage" % name)
+                if not isinstance(item.get("file") or "", str):
+                    problems.append("%s: the file must be a path" % name)
     for ref, entry in raw.get("parts", {}).items():
         if not isinstance(entry, dict) or not isinstance(entry.get("params", {}), dict) or not isinstance(entry.get("model") or {}, dict):
             problems.append("parts: the entry of %s is not correct" % ref)
+    for item in raw.get("models", []):
+        if not isinstance(item, dict) or not isinstance(item.get("match") or {}, dict) or not isinstance(item.get("params") or {}, dict) or not isinstance(item.get("model") or {}, dict):
+            problems.append("models: a rule is not correct")
+    if not all(isinstance(text, str) for text in raw.get("probes", [])):
+        problems.append("probes: each entry must be an expression")
     names: Set[str] = set()
     for item in raw.get("vars", []):
-        name = str(item.get("name", "")) if isinstance(item, dict) else ""
-        if not re.match(r"[A-Za-z_]\w{0,31}$", name) or name in names:
+        name = item.get("name", "") if isinstance(item, dict) else ""
+        if not isinstance(name, str) or not re.match(r"[A-Za-z_]\w{0,31}$", name) or name in names:
             problems.append("vars: the name %r is not correct or is used twice" % name)
+            continue
         names.add(name)
-    if raw.get("analysis", {}).get("type", "op") not in ANALYSES:
+    if not _one_of(raw.get("analysis", {}).get("type", "op"), ANALYSES):
         problems.append("analysis: the type must be one of %s" % ", ".join(ANALYSES))
     for item in raw.get("checks", []):
         if not isinstance(item, dict) or not item.get("expr"):
@@ -111,9 +134,9 @@ def _check(raw: Dict[str, Any]) -> List[str]:
         if "analysis" in item and item["analysis"] is not None:
             if not isinstance(item["analysis"], dict):
                 problems.append("checks: analysis must be an object")
-            elif item["analysis"].get("type", "op") not in ANALYSES:
+            elif not _one_of(item["analysis"].get("type", "op"), ANALYSES):
                 problems.append("checks: analysis: the type must be one of %s" % ", ".join(ANALYSES))
-    if raw.get("options", {}).get("preset", "normal") not in PRESETS:
+    if not _one_of(raw.get("options", {}).get("preset", "normal"), PRESETS):
         problems.append("options: the preset must be one of %s" % ", ".join(PRESETS))
     return problems
 

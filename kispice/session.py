@@ -18,9 +18,10 @@ import time
 import traceback
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
+from contextlib import contextmanager
 from html import unescape
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from . import bench as benchmod
 from . import kicad, writeback
@@ -192,11 +193,13 @@ class Session:
 
     def emit(self, name: str, data: Any) -> None:
         with self._lock:
-            for q in list(self._listeners):
+            for q in self._listeners:
                 try:
                     q.put_nowait((name, data))
-                except queue.Full:
-                    self._listeners.remove(q)
+                except queue.Full:  # the reader is too slow: it gets "lost" as its next event and starts again
+                    with q.mutex:
+                        q.queue.clear()
+                    q.put_nowait(("lost", {}))
 
     def note(self, level: str, text: str) -> None:
         """Tell the user something. level: info, warning or error."""
@@ -289,9 +292,11 @@ class Session:
             source, target = (self._redo, self._undo) if redo else (self._undo, self._redo)
             if not source:
                 return False
-            key, _, bench = source.pop()
-            target.append((key, 0.0, copy.deepcopy(p.bench)))
+            key, _, bench = source[-1]
+            before = copy.deepcopy(p.bench)
             self._apply(bench)
+            source.pop()
+            target.append((key, 0.0, before))
         return True
 
     def set_values(self, changes: Dict[str, Any]) -> None:
@@ -398,6 +403,15 @@ class Session:
                 self._drop(old)
         self.emit("run", {"id": run.id})
 
+    @contextmanager
+    def _kept(self, run: RunSet) -> Iterator[None]:
+        """Delete the folder of a run that is not in the list at the end, because it failed or the user stopped it."""
+        try:
+            yield
+        finally:
+            if run.id not in self.runs:
+                shutil.rmtree(str(run.folder), ignore_errors=True)
+
     def _drop(self, run: RunSet) -> None:
         self.runs.pop(run.id, None)
         for key in [k for k in self._waves if k[0] == run.id]:
@@ -443,14 +457,15 @@ class Session:
             run = self._new_run("run", title(what), what)
             run.live = live
             step = Step({})
-            step.result = result = self.sim.run(self.project, what, self._expressions(), folder=run.folder, timeout=RUN_LIMIT, progress=job.message, cancel=job.cancel)
-            if not result.ok:
-                trouble = failure("ngspice stopped before the end", self.project, result.deck, result.run)
-                step.error, job.parts, job.log = str(trouble), trouble.parts, result.run.log[-80:]
-                if result.plot is None:
-                    raise trouble
-            run.steps.append(step)
-            self._add_run(run)
+            with self._kept(run):
+                step.result = result = self.sim.run(self.project, what, self._expressions(), folder=run.folder, timeout=RUN_LIMIT, progress=job.message, cancel=job.cancel)
+                if not result.ok:
+                    trouble = failure("ngspice stopped before the end", self.project, result.deck, result.run)
+                    step.error, job.parts, job.log = str(trouble), trouble.parts, result.run.log[-80:]
+                    if result.plot is None:
+                        raise trouble
+                run.steps.append(step)
+                self._add_run(run)
             with self.project.lock:
                 self._judge(result, what, run.circuit)
             return {"run": run.id, "error": step.error}
@@ -469,8 +484,9 @@ class Session:
         def work(job: Job) -> Dict[str, Any]:
             run = self._new_run("sweep", text, what)
             run.path, run.log_axis = path, log or bool(series)
-            run.steps = batch(self.sim, self.project, [{path: v} for v in steps], self._expressions(), what, lambda i: self._place(run, i), job.cancel, job.progress)
-            return self._finish(run)
+            with self._kept(run):
+                run.steps = batch(self.sim, self.project, [{path: v} for v in steps], self._expressions(), what, lambda i: self._place(run, i), job.cancel, job.progress)
+                return self._finish(run)
 
         return self.start("study", text, work)
 
@@ -483,14 +499,15 @@ class Session:
 
         def work(job: Job) -> Dict[str, Any]:
             run = self._new_run("montecarlo", text, what)
-            # Many long transients need much disk space, so only the first 100 runs keep their traces.
-            found = monte_carlo(self.sim, self.project, expressions, count, seed, gauss, what, lambda i: self._place(run, i) if i < 100 else None, job.cancel, job.progress)
-            run.steps, run.stats = found["steps"], [dict(s, unit=unit_of(s["expr"], what["type"] == "ac")) for s in found["stats"]]
-            for s in run.steps[100:]:
-                s.result = None
-            out = self._finish(run)
-            out.update({k: found[k] for k in ("varied", "fixed", "seed")}, stats=run.stats)
-            return out
+            with self._kept(run):
+                # Many long transients need much disk space, so only the first 100 runs keep their traces.
+                found = monte_carlo(self.sim, self.project, expressions, count, seed, gauss, what, lambda i: self._place(run, i) if i < 100 else None, job.cancel, job.progress)
+                run.steps, run.stats = found["steps"], [dict(s, unit=unit_of(s["expr"], what["type"] == "ac")) for s in found["stats"]]
+                for s in run.steps[100:]:
+                    s.result = None
+                out = self._finish(run)
+                out.update({k: found[k] for k in ("varied", "fixed", "seed")}, stats=run.stats)
+                return out
 
         return self.start("study", text, work)
 
@@ -540,7 +557,7 @@ class Session:
             circuit = self.circuit
             with self.project.lock:
                 checks = list(self.project.bench["checks"])
-            rows = run_checks(self.sim, self.project)
+            rows = run_checks(self.sim, self.project, cancel=job.cancel)
             for check, row in zip(checks, rows):
                 self._rows[_key(check)] = dict(row, circuit=circuit)
             self.emit("checks", {})
@@ -858,11 +875,23 @@ class Session:
         folder = self.project.folder / UPLOADS
         folder.mkdir(exist_ok=True)
         target, n = folder / clean, 1
-        while target.exists() and target.read_bytes() != data:
-            n += 1
-            target = folder / ("%s-%d%s" % (Path(clean).stem, n, Path(clean).suffix))
-        if not target.exists():
-            target.write_bytes(data)
+        while True:
+            if target.is_symlink():
+                n += 1
+                target = folder / ("%s-%d%s" % (Path(clean).stem, n, Path(clean).suffix))
+                continue
+            try:
+                with open(str(target), "xb") as f:
+                    f.write(data)
+                break
+            except FileExistsError:
+                try:
+                    if not target.is_symlink() and target.is_file() and target.stat().st_size == len(data) and target.read_bytes() == data:
+                        break
+                except OSError:
+                    pass
+                n += 1
+                target = folder / ("%s-%d%s" % (Path(clean).stem, n, Path(clean).suffix))
         path = "%s/%s" % (UPLOADS, target.name)
         return {"path": path, "models": list_models(target) if suffix in MODEL_FILES and suffix != ".asy" else []}
 
