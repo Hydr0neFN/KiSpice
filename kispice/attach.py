@@ -1,0 +1,343 @@
+"""Connect model files to parts: find the text, translate it, and match the pins."""
+
+from __future__ import annotations
+
+import re
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from . import ics, library
+from .design import Component
+from .kicad import cache_dir
+from .model import Block, Model, Param, Writer, norm, num, open_model
+from .spicefile import KicadNetlist, KicadPart
+from .translate import translate
+from .translate_guard import safe_lines
+from .values import parse_number
+
+_LETTER = {"d": "D", "npn": "Q", "pnp": "Q", "lpnp": "Q", "nmos": "M", "pmos": "M", "vdmos": "M", "njf": "J", "pjf": "J", "sw": "S", "csw": "W"}
+_MODEL_PINS = {"D": ["A", "K"], "Q": ["C", "B", "E"], "M": ["D", "G", "S"], "J": ["D", "G", "S"]}
+
+# Names with the same meaning. The first group that holds the name of the model pin and the name of the KiCad pin joins them.
+_SAME = [
+    {"+", "IN+", "+IN", "INP", "IN_P", "NONINV", "NON-INV", "VIN+", "INPLUS", "PLUS", "P", "VP_IN", "INPOS", "+INA", "INA+"},
+    {"-", "IN-", "-IN", "INN", "IN_N", "INV", "VIN-", "INMINUS", "MINUS", "N", "VN_IN", "INNEG", "-INA", "INA-"},
+    {"V+", "VCC", "VDD", "VS+", "+VS", "VS", "VCC+", "VPOS", "VPLUS", "AVDD", "VP", "+V", "VPWR", "99"},
+    {"V-", "VEE", "VSS", "VS-", "-VS", "VCC-", "VNEG", "VMINUS", "VN", "-V", "GND", "50"},
+    {"OUT", "VOUT", "O", "OUTPUT", "VO", "OUTA", "Q", "OUT1"},
+    {"GND", "0", "GROUND", "VSS", "COM", "COMMON", "V-", "AGND", "PGND", "EP", "PAD", "GND/EP", "EXPOSED"},
+    {"IN", "VIN", "VI", "INPUT", "VCC", "PVIN", "VS"},
+    {"ADJ", "FB", "VFB", "SET", "ADJUST", "SENSE"},
+    {"EN", "SHDN", "ENABLE", "ON/OFF", "CE", "RUN", "EN/UVLO", "SD"},
+    {"SW", "LX", "PH", "SWITCH"}, {"BOOST", "BST", "BOOT", "CB"}, {"VC", "COMP", "ITH"}, {"RT", "ROSC", "RT/CLK"}, {"SS", "TR/SS", "SS/TR", "TRACK"}, {"PG", "PGOOD", "POK", "PWRGD"},
+    {"A", "ANODE", "1A"}, {"K", "C", "CATHODE", "KA"}, {"C", "COLLECTOR", "COL"}, {"B", "BASE"}, {"E", "EMITTER"},
+    {"D", "DRAIN"}, {"G", "GATE"}, {"S", "SOURCE"}, {"REF", "VREF", "R"},
+]
+_BOYLE = ("IN+", "IN-", "V+", "V-", "OUT")
+
+
+@dataclass
+class Found:
+    """The text of a model with the pins in SPICE order."""
+
+    name: str
+    letter: str
+    pins: List[str]
+    block: Block
+    params: Dict[str, str] = field(default_factory=dict)
+    notes: List[str] = field(default_factory=list)
+    problem: str = ""
+    path: str = ""
+    order_is_guess: bool = False
+
+
+class LtspiceLibrary:
+    """The model library of the LTspice installation of the user."""
+
+    def __init__(self) -> None:
+        self._index: Optional[library.LtIndex] = None
+        self._lock = threading.Lock()
+        self._folders: Optional[List[Path]] = None
+
+    @property
+    def folder(self) -> Optional[Path]:
+        if self._folders is None:
+            self._folders = library.find_ltspice()
+        return self._folders[0] if self._folders else None
+
+    def index(self) -> Optional[library.LtIndex]:
+        """Return the index. The first call builds it and can take some seconds."""
+        with self._lock:
+            if self._index is None and self.folder is not None:
+                self._index = library.LtIndex(self.folder, cache_dir() / "ltspice-index.json")
+            return self._index
+
+    def search(self, query: str, limit: int = 50) -> List[Any]:
+        found = self.index()
+        return found.search(query, limit) if found else []
+
+    def find(self, name: str) -> Found:
+        """Read and translate one model. Raise LookupError when that is not possible."""
+        index = self.index()
+        if index is None or self.folder is None:
+            raise LookupError("LTspice was not found on this computer. Set KISPICE_LTSPICE to its lib folder.")
+        entry = index.get(name)
+        if entry is None:
+            raise LookupError("The LTspice library has no model %r." % name)
+        if entry.status == "encrypted":
+            raise LookupError("The model %s is encrypted by its owner. Only LTspice can run it. KiSpice does not decrypt it." % name)
+        if entry.status == "binary":
+            raise LookupError("The model %s is a compiled LTspice file. Only LTspice can run it." % name)
+        found = read_model(Path(entry.file), entry.name, [self.folder / "sub", self.folder / "cmp", self.folder])
+        if entry.symbol and found.letter == "X":
+            names = {p.spice_order: p.name for p in library.read_asy(entry.symbol).pins}
+            if all(i + 1 in names for i in range(len(found.pins))):
+                found.pins = [names[i + 1] for i in range(len(found.pins))]
+                found.order_is_guess = False
+        return found
+
+
+_files: Dict[Tuple[str, str], Tuple[Tuple[int, int], Found]] = {}
+
+
+def list_models(path: Path) -> List[Dict[str, Any]]:
+    """Return the names, kinds and pins of the models in a file."""
+    lib = library.load(path)
+    return [{"name": d.name, "kind": d.kind, "mtype": d.mtype, "pins": d.pins} for d in lib.defs.values()]
+
+
+def read_model(path: Path, name: str, folders: Sequence[Path] = ()) -> Found:
+    """Read one model with everything it needs, and translate it to ngspice."""
+    key = (str(path), name.lower())
+    try:
+        st = path.stat()
+    except OSError as exc:
+        raise LookupError("The model file %s cannot be read: %s" % (path.name, exc.strerror)) from exc
+    mark = (st.st_mtime_ns, st.st_size)
+    if key in _files and _files[key][0] == mark:
+        return _files[key][1]
+    lib = library.load(path)
+    if lib.status != "text":
+        raise LookupError("The model file %s is %s." % (path.name, lib.status))
+    if not name:
+        subs = [d for d in lib.defs.values() if d.kind == "subckt"] or list(lib.defs.values())
+        if len(subs) != 1:
+            raise LookupError("The file %s holds %d models. Choose one of them." % (path.name, len(subs)))
+        name = subs[0].name
+    main = lib.defs.get(name.lower())
+    if main is None:
+        raise LookupError("The file %s has no model %r." % (path.name, name))
+    got = library.extract(name, [lib], [path.parent] + list(folders))
+    done = translate(got.defs, got.globals)
+    letter = "X" if main.kind == "subckt" else _LETTER.get(main.mtype.lower(), "")
+    pins = list(main.pins) if letter == "X" else list(_MODEL_PINS.get(letter, []))
+    found = Found(main.name, letter, pins, Block("%s|%s" % key, main.name, _nest(done.lines, main.name)), dict(main.params), path=str(path))
+    if letter == "X" and all(p.isdigit() for p in pins):
+        named = _pin_comment(path, main.line, len(pins))
+        found.order_is_guess = named is None
+        if named:
+            found.pins = named
+        elif len(pins) == 5:
+            found.pins = list(_BOYLE)
+    changes = sorted({c.rule for c in done.changes if c.level == "approx"})
+    if changes:
+        found.notes.append("Approximate translation: %s." % ", ".join(changes[:6]))
+    if got.missing:
+        found.problem = "The model needs %s, which KiSpice cannot find." % ", ".join(got.missing[:4])
+    elif not letter:
+        found.problem = "KiSpice cannot use a model of the type %s." % main.mtype
+    elif done.unsupported:
+        found.problem = "KiSpice cannot translate %d lines: %s" % (len(done.unsupported), "; ".join(sorted({"%s (%s)" % (c.rule, c.before[:40]) for c in done.unsupported})[:3]))
+    _files[key] = (mark, found)
+    return found
+
+
+def _pin_comment(path: Path, line: int, count: int) -> Optional[List[str]]:
+    """Read pin names from the comment of a vendor file: 'PINOUT ORDER +IN -IN +V -V OUT', or the 'connections:' table of Boyle models."""
+    text = library.read_text(path)[0].splitlines()
+    near = text[max(0, line - 25): line + 15]
+    for raw in near:
+        m = re.search(r"(?:pin\s*out\s*order|node\s*assignments?|pin\s*order|pins?)\s*[:=]?\s+(.+)$", raw.lstrip("*").strip(), re.I)
+        if m:
+            words = m.group(1).replace(",", " ").split()
+            if len(words) == count and not all(w.isdigit() for w in words):
+                return [w.upper() for w in words]
+    for i, raw in enumerate(near):
+        if re.search(r"connections\s*:", raw, re.I):
+            out = []
+            for row in near[i:i + count + 2]:
+                low = row.lower()
+                for words, name in ((("non-inverting", "noninverting"), "IN+"), (("inverting",), "IN-"), (("positive", "vcc", "vdd"), "V+"), (("negative", "vee", "vss", "ground"), "V-"), (("output",), "OUT")):
+                    if any(w in low for w in words) and name not in out:
+                        out.append(name)
+                        break
+            if len(out) == count:
+                return out
+    return None
+
+
+def _nest(lines: Sequence[str], name: str) -> List[str]:
+    """Move all helper definitions into the main definition, so two model files can use the same helper names."""
+    blocks: List[List[str]] = []
+    depth = 0
+    for line in lines:
+        low = line.lower()
+        if depth == 0:
+            blocks.append([])
+        blocks[-1].append(line)
+        if low.startswith(".subckt"):
+            depth += 1
+        elif low.startswith(".ends"):
+            depth -= 1
+    main = [b for b in blocks if b and re.match(r"\.(subckt|model)\s+%s(\s|\(|$)" % re.escape(name), b[0], re.I)]
+    if len(main) != 1 or not main[0][0].lower().startswith(".subckt"):
+        return [ln for b in blocks for ln in b]
+    rest = [ln for b in blocks if b is not main[0] for ln in b]
+    return [main[0][0]] + rest + main[0][1:]
+
+
+# ---- pins ------------------------------------------------------------------------------------------------------------------------
+
+def _score(model_pin: str, pin_name: str) -> int:
+    a, b = norm(model_pin), norm(pin_name)
+    if not a or not b:
+        return 0
+    if a == b:
+        return 3
+    for group in _SAME:
+        if a in group and b in group:
+            return 2
+    plain = re.sub(r"[^A-Z0-9]", "", a), re.sub(r"[^A-Z0-9]", "", b)
+    return 1 if plain[0] and plain[0] == plain[1] else 0
+
+
+def _assign(pins: Sequence[str], comp: Component, numbers: Iterable[str]) -> List[str]:
+    """Give each model pin the best KiCad pin. Each KiCad pin is used once."""
+    free = [comp.pins[n] for n in numbers if n in comp.pins and comp.pins[n].type != "no_connect"]
+    out = [""] * len(pins)
+    pairs = sorted(((_score(m, p.name), p.net is not None, -i, -j) for i, m in enumerate(pins) for j, p in enumerate(free)), reverse=True)
+    taken = set()
+    for score, _, i, j in pairs:
+        if score > 0 and not out[-i] and -j not in taken:
+            out[-i] = free[-j].number
+            taken.add(-j)
+    return out
+
+
+def guess_pins(comp: Component, pins: Sequence[str]) -> List[List[str]]:
+    """Return the KiCad pins of each instance of the model, in the pin order of the model."""
+    amps = ics.amplifiers(comp)
+    roles = [_role(p) for p in pins]
+    if len(amps) >= 1 and {"+", "-", "O"} <= set(roles):
+        vp, vn = ics.supply_pins(comp)
+        rows = []
+        for plus, minus, out in amps:
+            names = {"+": plus, "-": minus, "O": out, "V+": vp.number if vp else "", "V-": vn.number if vn else ""}
+            rows.append([names.get(r, "") for r in roles])
+        return rows
+    if len(comp.pins) == 2 and len(pins) == 2:
+        both = _assign(pins, comp, comp.pins)
+        return [both if all(both) else sorted(comp.pins, key=lambda n: (len(n), n))]
+    if len(comp.units) > 1:
+        rows = [_assign(pins, comp, numbers) for _, numbers in comp.units]
+        rows = [r for r in rows if all(r)]
+        if rows:
+            return rows
+    return [_assign(pins, comp, comp.pins)]
+
+
+def _role(pin: str) -> str:
+    n = norm(pin)
+    for group, role in zip(_SAME[:5], ("+", "-", "V+", "V-", "O")):
+        if n in group:
+            return role
+    return ""
+
+
+def bind(comp: Component, spec: Dict[str, Any], folder: Path, ltspice: LtspiceLibrary) -> Model:
+    """Return the model of a part that uses a model file or the LTspice library."""
+    kind = spec["type"]
+    try:
+        if kind == "ltspice":
+            found = ltspice.find(str(spec.get("name") or comp.value))
+        else:
+            path = Path(str(spec.get("path") or ""))
+            found = read_model(path if path.is_absolute() else folder / path, str(spec.get("name") or ""))
+    except LookupError as exc:
+        return open_model(comp, str(exc), kind, True, "Model file")
+    except (OSError, ValueError, RecursionError) as exc:
+        return open_model(comp, "KiSpice cannot read this model: %s" % exc, kind, True, "Model file")
+    rows = [[str(p) for p in row] for row in spec.get("pins") or []] or guess_pins(comp, found.pins)
+    m = Model(comp.ref, kind, kind, "%s model %s" % ("LTspice" if kind == "ltspice" else "File", found.name), notes=list(found.notes))
+    m.mapping = {"pins": found.pins, "rows": rows, "guess": not spec.get("pins")}
+    if found.problem:
+        m.issue = found.problem
+        return m
+    unknown = sorted({p for row in rows for p in row if p and p not in comp.pins})
+    if unknown or any(len(row) != len(found.pins) for row in rows):
+        m.issue = "The pin table of the model does not fit the part."
+        return m
+    open_pins = sorted({found.pins[i] for row in rows for i, p in enumerate(row) if not p})
+    if open_pins:
+        m.issue = "These pins of the model have no pin of the part: %s. Set them in the pin table." % ", ".join(open_pins)
+    elif found.order_is_guess and not spec.get("pins"):
+        m.issue = "The model file has pin numbers without names. Check the pin table."
+    for name, text in found.params.items():
+        try:
+            v = parse_number(text)
+        except ValueError:
+            continue
+        m.params[name] = Param(v, "", v / 10 if v > 0 else None, v * 10 if v > 0 else None, v > 0, "Parameter of the model")
+    if len(rows) == 1 and len(found.pins) == 2:
+        m.two_pin, m.pins = True, tuple(rows[0])
+    original = {k: p.value for k, p in m.params.items()}
+
+    def write(w: Writer, mm: Model) -> None:
+        name = w.use(found.block)
+        extra = "".join(" %s=%s" % (k, num(p.value)) for k, p in mm.params.items() if p.value != original[k])
+        for i, row in enumerate(rows):
+            nodes = [w.node(p) if p else w.local("open%d_%d" % (i, j)) for j, p in enumerate(row)]
+            if found.letter == "M" and not _is_vdmos(found.block):
+                nodes.append(nodes[2])
+            w.add(found.letter, "" if len(rows) == 1 else str(i + 1), "%s %s%s" % (" ".join(nodes), name, extra))
+
+    m.write = write
+    return m
+
+
+def _is_vdmos(block: Block) -> bool:
+    return any(re.match(r"\.model\s+\S+\s+vdmos", ln, re.I) for ln in block.lines)
+
+
+# ---- models of the schematic -----------------------------------------------------------------------------------------------------
+
+def schematic_models(netlist: KicadNetlist, parts: Dict[str, KicadPart]) -> Tuple[List[str], Dict[str, List[str]]]:
+    """Return the text of the models that the schematic uses, and the missing names of each part.
+
+    The text is for ngspice already, so it is not translated. Lines that can start a program are removed.
+    """
+    files = [library.load(Path(p)) for p in netlist.includes]
+    known = {ln.split()[1].lower() for ln in netlist.models if len(ln.split()) > 1}
+    lines: List[str] = list(netlist.models)
+    seen: Dict[str, bool] = {}
+    missing: Dict[str, List[str]] = {}
+    for f in files:
+        lines += safe_lines("\n".join(f.globals))[0]
+    for ref, part in parts.items():
+        kind, names = library.references("%s %s %s" % (part.element, " ".join("n%d" % i for i in range(len(part.pins))), part.tail))
+        if kind not in ("subckt", "model") or not names:
+            continue
+        candidates = [n for n in names if n.lower() in known] or [n for n in names if any(n.lower() in f.defs for f in files)]
+        if not candidates:
+            missing[ref] = names[:1]
+            continue
+        got = library.extract(candidates[0], files, []) if candidates[0].lower() not in known else None
+        for d in got.defs if got else []:
+            if d.name.lower() not in seen and d.name.lower() not in known:
+                seen[d.name.lower()] = True
+                lines += safe_lines("\n".join(d.lines))[0]
+        if got and got.missing:
+            missing[ref] = got.missing
+    return lines, missing

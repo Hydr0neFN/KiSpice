@@ -1,0 +1,204 @@
+"""Find KiCad and run its command line tool."""
+
+from __future__ import annotations
+
+import ctypes.util
+import glob
+import hashlib
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence
+
+
+class KiCadError(RuntimeError):
+    """KiCad is missing or a kicad-cli command failed."""
+
+
+def cache_dir() -> Path:
+    """Return the cache folder of KiSpice."""
+    env = os.environ.get("KISPICE_CACHE")
+    if env:
+        base = Path(env)
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Caches" / "kispice"
+    elif os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "kispice" / "cache"
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "kispice"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def _version_key(path: str) -> List[int]:
+    return [int(n) for n in re.findall(r"\d+", path)] or [0]
+
+
+def _find_cli() -> Optional[List[str]]:
+    env = os.environ.get("KISPICE_KICAD_CLI")
+    if env:
+        return [env] if os.path.exists(env) else shlex.split(env)
+    if sys.platform == "darwin":
+        apps = glob.glob("/Applications/KiCad*/KiCad.app") + glob.glob("/Applications/KiCad.app")
+        apps += glob.glob(str(Path.home() / "Applications" / "KiCad*" / "KiCad.app"))
+        for app in sorted(apps, key=_version_key, reverse=True):
+            cli = os.path.join(app, "Contents", "MacOS", "kicad-cli")
+            if os.path.exists(cli):
+                return [cli]
+    if os.name == "nt":
+        roots = [os.environ.get("ProgramFiles", r"C:\Program Files"), os.environ.get("LOCALAPPDATA", "") + r"\Programs"]
+        found = [p for r in roots for p in glob.glob(os.path.join(r, "KiCad", "*", "bin", "kicad-cli.exe"))]
+        if found:
+            return [max(found, key=_version_key)]
+    path = shutil.which("kicad-cli")
+    if path:
+        return [path]
+    if shutil.which("flatpak"):
+        probe = subprocess.run(["flatpak", "info", "org.kicad.KiCad"], capture_output=True)
+        if probe.returncode == 0:
+            return ["flatpak", "run", "--command=kicad-cli", "org.kicad.KiCad"]
+    return None
+
+
+def _find_ngspice(cli: Optional[Sequence[str]]) -> Optional[str]:
+    env = os.environ.get("KISPICE_NGSPICE")
+    if env:
+        return env
+    if cli and len(cli) == 1:
+        bin_dir = Path(cli[0]).resolve().parent
+        for pattern in ("../PlugIns/sim/libngspice*.dylib", "ngspice.dll", "libngspice-0.dll", "../lib/libngspice.so*"):
+            found = sorted(glob.glob(str(bin_dir / pattern)))
+            if found:
+                return os.path.normpath(found[0])
+    for folder in ("/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib", "/usr/local/lib", "/opt/homebrew/lib"):
+        found = sorted(glob.glob(os.path.join(folder, "libngspice.so*")) + glob.glob(os.path.join(folder, "libngspice*.dylib")))
+        if found:
+            return found[0]
+    return ctypes.util.find_library("ngspice")
+
+
+def _find_codemodels(ngspice: Optional[str]) -> Optional[str]:
+    env = os.environ.get("KISPICE_CODEMODELS")
+    if env:
+        return env
+    if not ngspice or not os.path.isabs(ngspice):
+        return None
+    folder = Path(ngspice).resolve().parent
+    for candidate in (folder / "ngspice", folder.parent / "lib" / "ngspice", folder.parent / "ngspice"):
+        if glob.glob(str(candidate / "*.cm")):
+            return str(candidate)
+    return None
+
+
+@dataclass
+class KiCad:
+    """The KiCad installation that KiSpice uses."""
+
+    cli: List[str] = field(default_factory=list)
+    version: str = ""
+    ngspice: Optional[str] = None
+    codemodels: Optional[str] = None
+
+    def run(self, *args: str, timeout: float = 120.0) -> None:
+        """Run kicad-cli and raise KiCadError when it fails."""
+        if not self.cli:
+            raise KiCadError("kicad-cli was not found. Install KiCad 9 or later, or set KISPICE_KICAD_CLI.")
+        try:
+            done = subprocess.run(self.cli + list(args), capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise KiCadError("kicad-cli did not finish in %g s: %s" % (timeout, " ".join(args[:4]))) from exc
+        except OSError as exc:
+            raise KiCadError("kicad-cli did not start: %s" % exc) from exc
+        if done.returncode != 0:
+            text = (done.stderr + b"\n" + done.stdout).decode("utf-8", "replace")
+            lines = [ln for ln in text.splitlines() if ln.strip() and "ontconfig" not in ln]
+            raise KiCadError("kicad-cli %s failed (exit %d): %s" % (" ".join(args[:4]), done.returncode, " | ".join(lines[-3:])))
+
+
+_found: Dict[str, KiCad] = {}
+
+
+def find() -> KiCad:
+    """Return the KiCad installation (searched once per process)."""
+    if "kicad" not in _found:
+        cli = _find_cli()
+        ngspice = _find_ngspice(cli)
+        info = KiCad(cli or [], "", ngspice, _find_codemodels(ngspice))
+        if cli:
+            try:
+                out = subprocess.run(cli + ["version"], capture_output=True, timeout=60).stdout.decode("utf-8", "replace")
+                match = re.search(r"\d+\.\d+\.\d+\S*", out)
+                info.version = match.group() if match else ""
+            except (OSError, subprocess.TimeoutExpired):
+                info.cli = []
+        _found["kicad"] = info
+    return _found["kicad"]
+
+
+def fingerprint(files: Sequence[Path], extra: str = "") -> str:
+    """Return a hash of the paths, sizes and times of files."""
+    h = hashlib.sha256(extra.encode())
+    for f in sorted(str(p) for p in files):
+        try:
+            st = os.stat(f)
+            h.update(("%s|%d|%d;" % (f, st.st_size, st.st_mtime_ns)).encode())
+        except OSError:
+            h.update((f + "|missing;").encode())
+    return h.hexdigest()[:20]
+
+
+class Exports:
+    """Netlists and pictures of one schematic, made by kicad-cli and cached on disk."""
+
+    def __init__(self, root: Path, files: Sequence[Path], kicad: Optional[KiCad] = None):
+        self.kicad = kicad or find()
+        self.root = Path(root).resolve()
+        project = hashlib.sha256(str(self.root).encode()).hexdigest()[:12]
+        self.base = cache_dir() / "exports" / ("%s-%s" % (re.sub(r"\W+", "_", self.root.stem)[:40], project))
+        self.dir = self.base / fingerprint(files, self.kicad.version)
+
+    def _make(self, name: str, args: Sequence[str], is_dir: bool = False) -> Path:
+        target = self.dir / name
+        if target.exists():
+            return target
+        self._drop_old()
+        self.dir.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix="new-", dir=str(self.dir)))
+        try:
+            made = work / name
+            if is_dir:
+                made.mkdir()
+            self.kicad.run(*args, "-o", str(made), str(self.root))
+            if not made.exists():
+                raise KiCadError("kicad-cli wrote no %s for %s" % (name, self.root.name))
+            os.replace(str(made), str(target))
+        except OSError:
+            if not target.exists():
+                raise
+        finally:
+            shutil.rmtree(str(work), ignore_errors=True)
+        return target
+
+    def _drop_old(self) -> None:
+        if self.base.is_dir():
+            for old in self.base.iterdir():
+                if old != self.dir:
+                    shutil.rmtree(str(old), ignore_errors=True)
+
+    def netlist(self) -> Path:
+        """Return the XML netlist."""
+        return self._make("netlist.xml", ["sch", "export", "netlist", "--format", "kicadxml"])
+
+    def spice(self) -> Path:
+        """Return the SPICE netlist that KiCad writes for its own simulator."""
+        return self._make("netlist.cir", ["sch", "export", "netlist", "--format", "spice"])
+
+    def svg_dir(self) -> Path:
+        """Return the folder with one SVG per sheet."""
+        return self._make("svg", ["sch", "export", "svg", "--no-background-color"], is_dir=True)

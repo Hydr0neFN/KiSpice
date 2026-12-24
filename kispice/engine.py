@@ -1,0 +1,325 @@
+"""Run decks in ngspice worker processes and read the results."""
+
+from __future__ import annotations
+
+import array
+import atexit
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence
+
+from . import kicad
+
+
+class EngineError(RuntimeError):
+    """ngspice is missing, stopped or refused the circuit."""
+
+    def __init__(self, message: str, log: Optional[List[str]] = None):
+        super().__init__(message)
+        self.log = log or []
+        self.parts: List[str] = []
+
+
+class Cancelled(EngineError):
+    """The user stopped the run."""
+
+
+class Plot:
+    """The vectors of one analysis. The data stays on disk until it is read."""
+
+    def __init__(self, path: Path, entry: Dict[str, Any]):
+        self.path = path
+        self.command: str = entry["command"]
+        self.partial: bool = bool(entry.get("partial"))
+        self._vectors: Dict[str, List[int]] = entry["vectors"]
+        self._cache: Dict[str, Any] = {}
+
+    @property
+    def names(self) -> List[str]:
+        return list(self._vectors)
+
+    def __contains__(self, name: str) -> bool:
+        return name.lower() in self._vectors
+
+    def read(self, name: str) -> Any:
+        """Return a vector: array of float, or list of complex."""
+        key = name.lower()
+        if key not in self._cache:
+            offset, length, is_complex = self._vectors[key]
+            data = array.array("d")
+            with open(str(self.path), "rb") as f:
+                f.seek(offset)
+                data.fromfile(f, length * (2 if is_complex else 1))
+            self._cache[key] = [complex(data[i], data[i + 1]) for i in range(0, len(data), 2)] if is_complex else data
+        return self._cache[key]
+
+    def scalar(self, name: str) -> float:
+        """Return the first value of a vector."""
+        v = self.read(name)[0]
+        return v.real if isinstance(v, complex) else v
+
+
+class Run:
+    """The result of one deck."""
+
+    def __init__(self, folder: Path, answer: Dict[str, Any], temporary: bool = False):
+        self.folder = folder
+        self.ok: bool = bool(answer.get("ok"))
+        self.error: str = answer.get("error") or ""
+        self.log: List[str] = answer.get("log") or []
+        self.load_time: float = answer.get("load_time") or 0.0
+        self.run_time: float = answer.get("run_time") or 0.0
+        self.plots: List[Plot] = [Plot(folder / "data.bin", e) for e in answer.get("plots") or []]
+        self._temporary = temporary
+
+    def close(self) -> None:
+        """Delete the files of a temporary run."""
+        if self._temporary:
+            self.delete()
+
+    def delete(self) -> None:
+        """Delete the files of the run."""
+        shutil.rmtree(str(self.folder), ignore_errors=True)
+        self._temporary = False
+
+    def __enter__(self) -> "Run":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def messages(self) -> List[str]:
+        """Return the errors and warnings of ngspice without the usual noise."""
+        out: List[str] = []
+        for line in self.log:
+            text = line.split(" ", 1)[1].strip() if line.startswith(("stdout ", "stderr ")) and " " in line else line.strip()
+            low = text.lower()
+            if any(w in low for w in ("error", "warning", "singular", "aborted", "timestep", "unknown", "fatal", "can't", "cannot", "undefined", "failed", "no such")):
+                if not any(w in low for w in ("compatibility", "rshunt", "no graphics", "singular matrix:  check node", "note:")) and text not in out:
+                    out.append(text)
+        return out[:40]
+
+
+class Worker:
+    """One ngspice process."""
+
+    def __init__(self, info: Optional[kicad.KiCad] = None):
+        self.info = info or kicad.find()
+        self.runs = 0
+        self._proc: Optional[subprocess.Popen] = None
+        self._queue: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
+        self._errors: List[str] = []
+
+    def _start(self) -> None:
+        if not self.info.ngspice:
+            raise EngineError("libngspice was not found. Install KiCad 9 or later, or set KISPICE_NGSPICE.")
+        problems = []
+        for python in _interpreters(self.info):
+            try:
+                self._spawn(python)
+                answer = self._ask({"do": "init", "library": self.info.ngspice, "codemodels": self.info.codemodels}, 60.0, None, None)
+            except EngineError as exc:
+                problems.append("%s: %s" % (python, exc))
+                self.stop()
+                continue
+            if answer.get("ok"):
+                return
+            problems.append("%s: %s" % (python, answer.get("error")))
+            self.stop()
+        raise EngineError("libngspice did not load. " + " | ".join(problems))
+
+    def _spawn(self, python: str) -> None:
+        self._queue = queue.Queue()
+        self._errors = []
+        flags = {"creationflags": 0x08000000} if os.name == "nt" else {}
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        env.pop("PYTHONHOME", None)
+        self._proc = subprocess.Popen(
+            [python, "-I", str(Path(__file__).with_name("ngworker.py"))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, **flags)
+        threading.Thread(target=_pump, args=(self._proc.stdout, self._queue), daemon=True).start()
+        threading.Thread(target=_drain, args=(self._proc.stderr, self._errors), daemon=True).start()
+        self.runs = 0
+
+    def stop(self) -> None:
+        """Kill the process."""
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait(5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    if stream:
+                        stream.close()
+                except OSError:
+                    pass
+
+    def _ask(self, request: Dict[str, Any], timeout: float, progress: Optional[Callable[[str], None]], cancel: Optional[threading.Event]) -> Dict[str, Any]:
+        proc = self._proc
+        assert proc is not None and proc.stdin is not None
+        try:
+            proc.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            raise EngineError("the ngspice process stopped: %s" % " ".join(self._errors[-3:])) from exc
+        end = time.monotonic() + timeout
+        while True:
+            if cancel is not None and cancel.is_set():
+                self.stop()
+                raise Cancelled("the run was stopped")
+            left = end - time.monotonic()
+            if left <= 0:
+                self.stop()
+                raise EngineError("the run took more than %g s and was stopped" % timeout)
+            try:
+                message = self._queue.get(timeout=min(left, 0.1))
+            except queue.Empty:
+                continue
+            if message is None:
+                self.stop()
+                raise EngineError("the ngspice process stopped during the run: %s" % (" ".join(self._errors[-3:]) or "no message"))
+            if "progress" in message:
+                if progress:
+                    progress(message["progress"])
+                continue
+            return message
+
+    def run(self, deck: Sequence[str], commands: Sequence[str], folder: Optional[Path] = None, timeout: float = 60.0,
+            progress: Optional[Callable[[str], None]] = None, cancel: Optional[threading.Event] = None, cwd: Optional[Path] = None) -> Run:
+        """Load the deck, run the commands and return the result. cwd is the folder for files that the circuit reads."""
+        if self._proc is None or self._proc.poll() is not None or self.runs >= 200:
+            self.stop()
+            self._start()
+        temporary = folder is None
+        where = Path(tempfile.mkdtemp(prefix="kispice-")) if folder is None else Path(folder)
+        where.mkdir(parents=True, exist_ok=True)
+        self.runs += 1
+        try:
+            answer = self._ask({"do": "run", "deck": list(deck), "commands": list(commands), "path": str(where / "data.bin"), "folder": str(cwd) if cwd else None}, timeout, progress, cancel)
+        except EngineError:
+            if temporary:
+                shutil.rmtree(str(where), ignore_errors=True)
+            raise
+        if answer.get("fatal"):
+            self.stop()
+        elif not answer.get("ok"):
+            self.runs += 1000
+        return Run(where, answer, temporary)
+
+
+def _pump(stream: Any, out: "queue.Queue[Optional[Dict[str, Any]]]") -> None:
+    try:
+        for line in iter(stream.readline, b""):
+            try:
+                out.put(json.loads(line.decode("utf-8", "replace")))
+            except ValueError:
+                pass
+    except (OSError, ValueError):
+        pass
+    out.put(None)
+
+
+def _drain(stream: Any, out: List[str]) -> None:
+    try:
+        for line in iter(stream.readline, b""):
+            out.append(line.decode("utf-8", "replace").rstrip())
+            del out[:-50]
+    except (OSError, ValueError):
+        pass
+
+
+def _interpreters(info: kicad.KiCad) -> List[str]:
+    """Return the Python programs that can load libngspice: this one, then the one of KiCad."""
+    out = [sys.executable] if sys.executable else []
+    if len(info.cli) == 1:
+        folder = Path(info.cli[0]).resolve().parent
+        for rel in ("../Frameworks/Python.framework/Versions/Current/bin/python3", "python.exe"):
+            candidate = folder / rel
+            if candidate.exists():
+                out.append(os.path.normpath(str(candidate)))
+    return out
+
+
+class Pool:
+    """Up to size workers for sweeps, Monte Carlo runs and fault search."""
+
+    def __init__(self, size: int = 0, info: Optional[kicad.KiCad] = None):
+        self.size = size or max(1, min(3, (os.cpu_count() or 2) - 1))
+        self.info = info or kicad.find()
+        self._idle: List[Worker] = []
+        self._lock = threading.Lock()
+        atexit.register(self.close)
+
+    def close(self) -> None:
+        """Stop all idle workers."""
+        with self._lock:
+            idle, self._idle = self._idle, []
+        for w in idle:
+            w.stop()
+
+    def take(self) -> Worker:
+        """Return a free worker. Give it back with give()."""
+        with self._lock:
+            return self._idle.pop() if self._idle else Worker(self.info)
+
+    def give(self, worker: Worker) -> None:
+        """Return a worker to the pool."""
+        with self._lock:
+            if len(self._idle) < self.size:
+                self._idle.append(worker)
+                return
+        worker.stop()
+
+    def run(self, deck: Sequence[str], commands: Sequence[str], **options: Any) -> Run:
+        """Run one deck on a free worker."""
+        worker = self.take()
+        try:
+            return worker.run(deck, commands, **options)
+        finally:
+            self.give(worker)
+
+    def map(self, jobs: Sequence[Any], work: Callable[[Worker, Any], Any], cancel: Optional[threading.Event] = None,
+            progress: Optional[Callable[[int, int], None]] = None) -> List[Any]:
+        """Call work(worker, job) for each job, in parallel. An exception becomes the result of its job."""
+        results: List[Any] = [None] * len(jobs)
+        position = iter(range(len(jobs)))
+        done = [0]
+
+        def loop() -> None:
+            worker = self.take()
+            try:
+                while not (cancel is not None and cancel.is_set()):
+                    with self._lock:
+                        i = next(position, None)
+                    if i is None:
+                        return
+                    try:
+                        results[i] = work(worker, jobs[i])
+                    except Exception as exc:
+                        results[i] = exc
+                    with self._lock:
+                        done[0] += 1
+                        count = done[0]
+                    if progress:
+                        progress(count, len(jobs))
+            finally:
+                self.give(worker)
+
+        threads = [threading.Thread(target=loop, daemon=True) for _ in range(min(self.size, len(jobs)))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("the run was stopped")
+        return results

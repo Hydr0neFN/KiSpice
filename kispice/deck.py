@@ -1,0 +1,432 @@
+"""Write the ngspice deck of a design with its bench, and keep the map from nets and pins to ngspice vectors."""
+
+from __future__ import annotations
+
+import csv
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+from . import bench as benchmod
+from .design import Component, Design
+from .expr import ExprError, number
+from .model import Block, Model, Writer, num, smooth_positive
+from .spicefile import KicadNetlist, spice_net_name
+from .values import format_eng, net_voltage
+
+OPTIONS = {
+    "fast": "reltol=3e-3 abstol=1e-10 vntol=1e-5",
+    "normal": "reltol=1e-3 abstol=1e-11 vntol=1e-6",
+    "precise": "reltol=1e-4 abstol=1e-12 vntol=1e-7",
+}
+
+# Farad from each node to ground in a transient. A node without any capacitance can jump, and ngspice then stops with "timestep too small".
+STRAY = "1e-13"
+
+
+class DeckError(ValueError):
+    """The bench or the design does not give a circuit."""
+
+
+@dataclass
+class Deck:
+    """A circuit for ngspice."""
+
+    title: str = ""
+    lines: List[str] = field(default_factory=list)
+    commands: List[str] = field(default_factory=list)
+    nodes: Dict[str, str] = field(default_factory=dict)
+    loose: Dict[str, str] = field(default_factory=dict)
+    currents: Dict[str, Tuple[str, float]] = field(default_factory=dict)
+    supplies: Dict[str, Tuple[str, str, str]] = field(default_factory=dict)
+    first: Dict[str, str] = field(default_factory=dict)
+    tags: Dict[str, str] = field(default_factory=dict)
+    warnings: List[str] = field(default_factory=list)
+    sweep: str = ""
+
+    def text(self) -> str:
+        """Return a deck that ngspice can run alone."""
+        body = ["* " + self.title] + self.lines
+        return "\n".join(body + ["." + c for c in self.commands if c.split()[0] in ("op", "tran", "ac", "dc")] + [".end", ""])
+
+    def to_worker(self) -> List[str]:
+        return ["* " + self.title] + self.lines + [".end"]
+
+    def blame(self, messages: Iterable[str]) -> List[str]:
+        """Return the parts that the messages of ngspice name, in the order of the messages."""
+        by_tag = {tag: ref for ref, tag in self.tags.items()}
+        nets = {node: net for net, node in self.nodes.items() if node != "0"}
+        out: List[str] = []
+        for text in messages:
+            for word in re.findall(r"[a-z0-9_.:#]+", text.lower()):
+                for piece in re.split(r"[.:#]", word):
+                    if piece in nets:
+                        continue
+                    tail = re.sub(r"^(?:[a-z]_)+", "", piece)
+                    while tail and tail not in by_tag:
+                        tail = tail.rpartition("_")[0]
+                    if tail and piece != tail and by_tag[tail] not in out:
+                        out.append(by_tag[tail])
+        return out
+
+
+def make_tag(ref: str, used: Set[str]) -> str:
+    """Return a unique name of a part for SPICE element names."""
+    base = re.sub(r"[^a-z0-9]+", "_", ref.lower()).strip("_") or "part"
+    tag, n = base, 2
+    while tag in used:
+        tag, n = "%s_%d" % (base, n), n + 1
+    used.add(tag)
+    return tag
+
+
+class Builder:
+    """Builds one deck."""
+
+    def __init__(self, design: Design, models: Dict[str, Model], bench: Dict[str, Any], netlist: Optional[KicadNetlist] = None,
+                 library: Iterable[str] = (), folder: Optional[Path] = None, lifted: Iterable[str] = (), bridges: Iterable[Tuple[str, str]] = ()):
+        self.design, self.models, self.bench, self.netlist = design, models, bench, netlist or KicadNetlist()
+        self.library, self.folder = list(library), folder
+        self.lifted, self.bridges = set(lifted), list(bridges)
+        self.known = benchmod.values(bench)
+        self.deck = Deck(design.name)
+        self.tags = self.deck.tags
+        self.used: Set[str] = set(design.nodes.values()) | {"flt"}
+        self.blocks: Dict[str, str] = {}
+
+    def number(self, value: Any, what: str) -> float:
+        try:
+            return number(value, self.known)
+        except ExprError as exc:
+            raise DeckError("%s: %s" % (what, exc)) from exc
+
+    # ---- parts ---------------------------------------------------------------------------------------------------------------
+
+    def _use(self, block: Block) -> str:
+        """Add model text once, under a name that no other model has. Return the name."""
+        if block.key not in self.blocks:
+            name = "k%d_%s" % (len(self.blocks) + 1, re.sub(r"\W+", "_", block.name.lower()))
+            pattern = re.compile(r"(\.(?:subckt|model)\s+)%s(?=\s|\(|$)" % re.escape(block.name), re.I)
+            self.deck.lines += [pattern.sub(lambda m: m.group(1) + name, ln) if ln[:1] == "." else ln for ln in block.lines]
+            self.blocks[block.key] = name
+        return self.blocks[block.key]
+
+    def _part(self, comp: Component, model: Model, sense: Optional[Set[str]]) -> None:
+        tag = self.tags[comp.ref]
+        deck, design = self.deck, self.design
+        lines: List[str] = []
+        sensed: Dict[str, str] = {}
+        ends: List[str] = []
+
+        def node(pin_number: str) -> str:
+            if pin_number in sensed:
+                return sensed[pin_number]
+            pin = comp.pins[pin_number]
+            index = re.sub(r"\W+", "_", pin_number.lower())
+            if pin.net is None or pin.id in self.lifted:
+                base = deck.loose.setdefault(pin.id, "nc_%s_%s" % (tag, index))
+            else:
+                base = design.nodes[pin.net]
+            if pin_number not in ends:
+                ends.append(pin_number)
+            other = model.two_pin and len(ends) == 2 and pin_number == ends[1]
+            wanted = sense is None or pin.id in sense or comp.ref in sense or model.two_pin and any("%s.%s" % (comp.ref, n) in sense for n in comp.pins)
+            if other:
+                sensed[pin_number] = base
+                first = deck.currents.get("%s.%s" % (comp.ref, ends[0]))
+                if first:
+                    deck.currents[pin.id] = (first[0], -first[1])
+                return base
+            if not wanted:
+                sensed[pin_number] = base
+                return base
+            inner = "s_%s_%s" % (tag, index)
+            deck.lines.append("V_s_%s_%s %s %s 0" % (tag, index, base, inner))
+            deck.currents[pin.id] = ("v_s_%s_%s#branch" % (tag, index), 1.0)
+            sensed[pin_number] = inner
+            return inner
+
+        assert model.write is not None
+        model.write(Writer(comp.ref, tag, node, lines, self._use), model)
+        deck.lines += lines
+        first_pin = next(iter(model.pins), "") if model.pins else (ends[0] if ends else "")
+        if len(ends) == 2 or model.two_pin:
+            deck.first[comp.ref] = "%s.%s" % (comp.ref, first_pin)
+
+    # ---- bench equipment -----------------------------------------------------------------------------------------------------
+
+    def _ends(self, item: Dict[str, Any]) -> Optional[Tuple[str, str, str, str]]:
+        """Return the nets and nodes of the two terminals of a bench device."""
+        try:
+            plus = self.design.resolve_net(item["plus"])
+            minus = self.design.resolve_net(item["minus"]) if item.get("minus") else (self.design.ground or "")
+        except KeyError as exc:
+            self.deck.warnings.append("%s is not connected: %s" % (item["id"], exc.args[0]))
+            return None
+        if not minus:
+            raise DeckError("The design has no ground net. Choose the ground net.")
+        if plus == minus:
+            self.deck.warnings.append("%s has both terminals on %s." % (item["id"], plus))
+            return None
+        return plus, minus, self.design.nodes[plus], self.design.nodes[minus]
+
+    def _wave(self, item: Dict[str, Any], stop: float) -> Tuple[float, str]:
+        """Return the DC value and the time function of a generator."""
+        name = item["id"]
+        n = {k: self.number(item[k], "%s %s" % (name, k)) for k in ("offset", "amplitude", "frequency", "phase", "duty", "edge", "delay")}
+        low, high = n["offset"] - n["amplitude"], n["offset"] + n["amplitude"]
+        shape = item["shape"]
+        if shape == "dc":
+            return n["offset"], ""
+        if shape in ("pwl", "csv"):
+            points = self._points(item)
+            return points[0][1], "PWL(%s)" % " ".join("%s %s" % (num(t), num(v)) for t, v in points)
+        if n["frequency"] <= 0:
+            raise DeckError("%s: the frequency must be more than 0." % name)
+        period = 1 / n["frequency"]
+        if shape == "sine":
+            return n["offset"], "SIN(%s)" % " ".join(num(v) for v in (n["offset"], n["amplitude"], n["frequency"], n["delay"], 0.0, n["phase"]))
+        if shape == "triangle":
+            edge = period / 2
+            return low, "PULSE(%s)" % " ".join(num(v) for v in (low, high, n["delay"], edge * 0.9999, edge * 0.9999, period * 1e-4, period))
+        edge = n["edge"] or min(period / 1000, 1e-6)
+        width = max(min(max(n["duty"], 0.0), 1.0) * period - edge, edge)
+        return low, "PULSE(%s)" % " ".join(num(v) for v in (low, high, n["delay"], edge, edge, width, period))
+
+    def _points(self, item: Dict[str, Any]) -> List[Tuple[float, float]]:
+        points: List[Tuple[float, float]] = []
+        if item["shape"] == "csv":
+            path = Path(item.get("file") or "")
+            path = path if path.is_absolute() else (self.folder or Path(".")) / path
+            try:
+                with open(str(path), newline="", encoding="utf-8-sig") as f:
+                    for row in csv.reader(f):
+                        try:
+                            points.append((float(row[0]), float(row[1])))
+                        except (ValueError, IndexError):
+                            continue
+            except OSError as exc:
+                raise DeckError("%s: the file %s cannot be read: %s" % (item["id"], path.name, exc.strerror)) from exc
+        else:
+            points = [(self.number(p[0], item["id"]), self.number(p[1], item["id"])) for p in item["points"]]
+        if len(points) < 2:
+            raise DeckError("%s needs at least two points (time, voltage)." % item["id"])
+        if any(b[0] <= a[0] for a, b in zip(points, points[1:])):
+            raise DeckError("%s: the time must go up from point to point." % item["id"])
+        step = max(1, len(points) // 5000)
+        return points[::step] + ([points[-1]] if (len(points) - 1) % step else [])
+
+    def _source(self, item: Dict[str, Any], analysis: Dict[str, Any]) -> None:
+        ends = self._ends(item)
+        if ends is None:
+            return
+        plus, minus, p, m = ends
+        name, deck = item["id"], self.deck
+        tag = self.tags[name]
+        out, level = "%s_o" % tag, "%s_set" % tag
+        ac = " AC 1" if analysis["type"] == "ac" and analysis.get("source") == name else ""
+        rout = max(self.number(item["rout"], name + " rout"), 1e-6)
+        if item["type"] == "generator":
+            dc, wave = self._wave(item, self.number(analysis.get("stop") or 0.0, "analysis stop") if analysis["type"] == "tran" else 0.0)
+            deck.lines.append("V_%s %s %s DC %s%s%s" % (level, level, m, num(dc), ac, " " + wave if wave else ""))
+            deck.lines.append("R_%s %s %s %s" % (tag, level, out, num(rout)))
+        else:
+            volts = self.number(item["volts"], name + " volts")
+            ramp = self.number(item.get("ramp") or 0.0, name + " ramp")
+            wave = " PWL(0 0 %s %s)" % (num(ramp), num(volts)) if ramp > 0 else ""
+            limit = item.get("limit")
+            deck.lines.append("V_%s %s 0 DC %s%s%s" % (level, level, num(volts), ac, wave))
+            if limit in (None, "", 0):
+                deck.lines.append("E_%s %s_e %s %s 0 1" % (tag, tag, m, level))
+                deck.lines.append("R_%s %s_e %s %s" % (tag, tag, out, num(rout)))
+            else:
+                top = self.number(limit, name + " limit")
+                if top <= 0:
+                    raise DeckError("%s: the current limit must be more than 0." % name)
+                # Voltage as a function of the current. Above the limit the voltage falls, and the supply takes 1 mA at most.
+                i, steep, sink = "i(V_s_%s)" % tag, 1e3 / top, min(1e-3, top)
+                deck.lines.append("B_%s %s_e %s V=V(%s)-%s*(%s)+%s*(%s)" % (tag, tag, m, level, num(steep), smooth_positive("%s-%s" % (i, num(top)), top * 1e-4),
+                                                                          num(1e3 / sink), smooth_positive("-%s-%s" % (i, num(sink)), sink * 1e-3)))
+                deck.lines.append("R_%s %s_e %s %s" % (tag, tag, out, num(rout)))
+            if m == "0" or p == "0":
+                deck.lines.append(".nodeset v(%s)=%s" % (p if m == "0" else m, num(volts if m == "0" else -volts)))
+        deck.lines.append("V_s_%s %s %s 0" % (tag, out, p))
+        deck.supplies[name] = ("v_s_%s#branch" % tag, plus, minus)
+
+    def _load(self, item: Dict[str, Any]) -> None:
+        ends = self._ends(item)
+        if ends is None:
+            return
+        plus, minus, p, m = ends
+        name, deck = item["id"], self.deck
+        tag = self.tags[name]
+        i = "%s_i" % tag
+        deck.lines.append("V_s_%s %s %s 0" % (tag, p, i))
+        deck.supplies[name] = ("v_s_%s#branch" % tag, plus, minus)
+        if item["type"] == "r":
+            ohms = self.number(item["ohms"], name + " ohms")
+            if ohms <= 0:
+                raise DeckError("%s: the resistance must be more than 0." % name)
+            deck.lines.append("R_%s %s %s %s" % (tag, i, m, num(ohms)))
+            return
+        level = "%s_set" % tag
+        if item["type"] == "cc":
+            deck.lines.append("V_%s %s 0 DC %s" % (level, level, num(self.number(item["amps"], name + " amps"))))
+        else:
+            n = {k: self.number(item[k], "%s %s" % (name, k)) for k in ("low", "high", "delay", "width", "period", "edge")}
+            edge = max(n["edge"], 1e-9)
+            text = " ".join(num(v) for v in (n["low"], n["high"], n["delay"], edge, edge, n["width"]) + ((n["period"],) if n["period"] > 0 else ()))
+            deck.lines.append("V_%s %s 0 DC %s PULSE(%s)" % (level, level, num(n["low"]), text))
+        deck.lines.append("B_%s %s %s I=V(%s)*tanh(V(%s,%s)/0.05)" % (tag, i, m, level, i, m))
+
+    def _instrument(self, item: Dict[str, Any]) -> None:
+        ends = self._ends(item)
+        if ends is None:
+            return
+        tag = self.tags[item["id"]]
+        _, ohms, farads = benchmod.INSTRUMENTS[item["type"]]
+        self.deck.lines.append("R_%s %s %s %s" % (tag, ends[2], ends[3], num(ohms)))
+        if farads:
+            self.deck.lines.append("C_%s %s %s %s" % (tag, ends[2], ends[3], num(farads)))
+
+    # ---- text of the schematic -------------------------------------------------------------------------------------------------
+
+    def _schematic_text(self) -> None:
+        """Add the parameters, initial conditions and couplings of the KiCad export with our node names."""
+        n = self.netlist
+        names = {spice_net_name(net).lower(): node for net, node in self.design.nodes.items()}
+
+        def nodes(text: str) -> str:
+            def swap(m: "re.Match[str]") -> str:
+                inner = ",".join(names.get(a.strip().lower(), a.strip()) for a in m.group(1).split(","))
+                return "V(%s)" % inner
+            return re.sub(r"\bv\(([^()]*)\)", swap, text, flags=re.I)
+
+        self.deck.lines += n.params + [nodes(o) for o in n.options]
+        for line in n.couplings:
+            words = line.split()
+            for i, w in enumerate(words[1:-1], 1):
+                for ref, tag in self.tags.items():
+                    if ref.lower() == w.lower():
+                        words[i] = "L_%s" % tag
+            self.deck.lines.append(" ".join(words))
+        for line in n.other:
+            words = line.split()
+            self.deck.lines.append(" ".join([words[0]] + [names.get(w.lower(), w) for w in nodes(" ".join(words[1:])).split(" ")]))
+
+    # ---- analysis --------------------------------------------------------------------------------------------------------------
+
+    def _commands(self, analysis: Dict[str, Any]) -> None:
+        kind = analysis["type"]
+        n = lambda key: self.number(analysis[key], "analysis " + key)  # noqa: E731
+        deck = self.deck
+        if kind == "op":
+            deck.commands = ["op"]
+        elif kind == "tran":
+            stop, start = n("stop"), n("start")
+            if stop <= start or start < 0:
+                raise DeckError("The stop time must be more than the start time.")
+            step = n("step") if analysis.get("step") else (stop - start) / 1000
+            top = n("max_step") if analysis.get("max_step") else max((stop - start) / 500, step)
+            deck.commands = ["tran %s %s %s %s%s" % (num(step), num(stop), num(start), num(top), " uic" if analysis.get("uic") else "")]
+        elif kind == "ac":
+            low, high, points = n("start"), n("stop"), int(n("points"))
+            if not 0 < low < high or points < 1:
+                raise DeckError("The AC analysis needs 0 < start < stop and 1 point or more per decade.")
+            deck.commands = ["ac dec %d %s %s" % (points, num(low), num(high))]
+        elif kind == "dc":
+            source, low, high, step = str(analysis.get("source") or ""), n("start"), n("stop"), abs(n("step"))
+            if step == 0 or low == high:
+                raise DeckError("The DC sweep needs a step, and a stop value that differs from the start value.")
+            if (abs(high - low) / step) > 20000:
+                raise DeckError("The DC sweep has more than 20000 points.")
+            step = step if high > low else -step
+            name = self._sweep_name(source)
+            deck.commands = ["dc %s %s %s %s" % (name, num(low), num(high), num(step))]
+            deck.sweep = source
+
+    def _sweep_name(self, source: str) -> str:
+        if source in ("temp", "temperature"):
+            return "temp"
+        for item in self.bench["sources"]:
+            if item["id"] == source and item.get("on", True):
+                return "V_%s_set" % self.tags[source]
+        for item in self.bench["loads"]:
+            if item["id"] == source and item["type"] == "cc" and item.get("on", True):
+                return "V_%s_set" % self.tags[source]
+        model = self.models.get(source)
+        if model is not None and model.kind == "R" and model.write is not None:
+            return "R_%s" % self.tags[source]
+        if model is not None and model.origin == "kicad" and source[:1].upper() in "VIR":
+            return "%s_%s" % (source[0].upper(), self.tags[source])
+        raise DeckError("The DC sweep needs a source, a constant current load, a resistor or temp. %r is none of these." % source)
+
+    def build(self, analysis: Dict[str, Any], sense: Optional[Set[str]] = None, float_test: bool = False, options: str = "") -> Deck:
+        """Return the deck. sense is a set of pins and parts whose currents are measured. None measures all pins."""
+        deck, bench = self.deck, self.bench
+        if self.design.ground is None:
+            raise DeckError("The design has no ground net. Choose the ground net.")
+        deck.nodes = dict(self.design.nodes)
+        for ref in self.design.components:
+            self.tags[ref] = make_tag(ref, self.used)
+        for group in ("sources", "loads", "instruments"):
+            for item in bench[group]:
+                self.tags[item["id"]] = make_tag(item["id"], self.used)
+        temperature = self.number(bench["temperature"], "temperature")
+        preset = OPTIONS[bench["options"]["preset"]]
+        if analysis["type"] == "tran" and "cshunt" not in options:
+            options = ("cshunt=%s " % STRAY + options).strip()
+        deck.lines.append(".options rshunt=1e12 temp=%s %s %s" % (num(temperature), preset, options))
+        self._schematic_text()
+        deck.lines += self.library
+        for ref, comp in self.design.components.items():
+            model = self.models[ref]
+            if model.write is not None:
+                self._part(comp, model, sense)
+                net = comp.pins[model.outputs[0]].net if model.outputs and "Vout" in model.params else None
+                if net is not None and self.design.nodes[net] != "0":
+                    sign = -1 if (net_voltage(net) or 1) < 0 else 1
+                    deck.lines.append(".nodeset v(%s)=%s" % (self.design.nodes[net], num(sign * model.p("Vout"))))
+        for item in bench["sources"]:
+            if item.get("on", True):
+                self._source(item, analysis)
+        for item in bench["loads"]:
+            if item.get("on", True):
+                self._load(item)
+        for item in bench["instruments"]:
+            if item.get("on", True):
+                self._instrument(item)
+        for i, (a, b) in enumerate(self.bridges):
+            deck.lines.append("R_bridge_%d %s %s 0.1" % (i, self.design.nodes[a], self.design.nodes[b]))
+        self._commands(analysis)
+        if float_test:
+            deck.lines.append("V_flt flt 0 DC 0")
+            for i, node in enumerate(sorted(set(deck.nodes.values()) - {"0"})):
+                deck.lines.append("G_flt_%d 0 %s flt 0 1p" % (i, node))
+            deck.commands = ["op", "alter v_flt dc = 1", "op"]
+        elif analysis["type"] != "op":
+            nodes = sorted(set(deck.nodes.values()) - {"0"}) + sorted(deck.loose.values())
+            keep = ["v(%s)" % n for n in nodes] + ["i(%s)" % v[:-7] for v in sorted({c[0] for c in deck.currents.values()} | {s[0] for s in deck.supplies.values()})]
+            for i in range(0, len(keep), 40):
+                deck.lines.append(".save " + " ".join(keep[i:i + 40]))
+        return deck
+
+
+def describe(analysis: Dict[str, Any]) -> str:
+    """Return a short text for an analysis."""
+    kind = analysis["type"]
+
+    def show(value: Any, unit: str) -> str:
+        try:
+            return format_eng(number(value)) + unit
+        except ExprError:
+            return str(value)
+
+    if kind == "tran":
+        return "Transient, %s" % show(analysis["stop"], "s")
+    if kind == "ac":
+        return "AC, %s to %s" % (show(analysis["start"], "Hz"), show(analysis["stop"], "Hz"))
+    if kind == "dc":
+        return "DC sweep of %s, %s to %s" % (analysis["source"] or "?", show(analysis["start"], ""), show(analysis["stop"], ""))
+    return "Operating point"

@@ -1,0 +1,130 @@
+"""Reader for the S-expression files of KiCad (.kicad_sch, .kicad_pcb, .kicad_sym)."""
+
+from __future__ import annotations
+
+import re
+from typing import Any, List, NamedTuple, Optional
+
+_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[()]|[^\s()"]+', re.S)
+_ESCAPE = re.compile(r"\\(.)", re.S)
+_ESCAPES = {"n": "\n", "r": "\r", "t": "\t"}
+
+
+class Atom(NamedTuple):
+    """A token with its position in the source text."""
+
+    value: str
+    start: int
+    end: int
+
+
+def _unquote(token: str) -> str:
+    body = token[1:-1]
+    if "\\" in body:
+        body = _ESCAPE.sub(lambda m: _ESCAPES.get(m.group(1), m.group(1)), body)
+    return body
+
+
+_NAMES = {
+    "dblquote": '"', "quote": "'", "lt": "<", "gt": ">", "backslash": "\\", "slash": "/", "bar": "|", "colon": ":", "space": " ",
+    "tab": "\t", "return": "\n", "brace": "{",
+}
+_NAMED = re.compile(r"\{(" + "|".join(_NAMES) + r")\}")
+
+
+def unescape(name: str) -> str:
+    """Replace the {slash} style names that KiCad puts into labels and net names."""
+    return _NAMED.sub(lambda m: _NAMES[m.group(1)], name) if "{" in name else name
+
+
+def quote(text: str) -> str:
+    """Return text as a quoted KiCad string."""
+    text = text.replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + text.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + '"'
+
+
+def parse(text: str) -> List[Any]:
+    """Return the first expression as nested lists of strings."""
+    root: List[Any] = []
+    stack: List[List[Any]] = []
+    current = root
+    for token in _TOKEN.findall(text):
+        if token == "(":
+            child: List[Any] = []
+            current.append(child)
+            stack.append(current)
+            current = child
+        elif token == ")":
+            if not stack:
+                raise ValueError("unbalanced ')' in S-expression")
+            current = stack.pop()
+        elif token[0] == '"':
+            current.append(_unquote(token))
+        else:
+            current.append(token)
+    if stack or not root:
+        raise ValueError("incomplete S-expression")
+    return root[0]
+
+
+def parse_spans(text: str) -> List[Any]:
+    """Like parse(), but each leaf is an Atom with its source position."""
+    root: List[Any] = []
+    stack: List[List[Any]] = []
+    current = root
+    for match in _TOKEN.finditer(text):
+        token = match.group()
+        if token == "(":
+            child: List[Any] = []
+            current.append(child)
+            stack.append(current)
+            current = child
+        elif token == ")":
+            if not stack:
+                raise ValueError("unbalanced ')' in S-expression")
+            current = stack.pop()
+        else:
+            value = _unquote(token) if token[0] == '"' else token
+            current.append(Atom(value, match.start(), match.end()))
+    if stack or not root:
+        raise ValueError("incomplete S-expression")
+    return root[0]
+
+
+def children(node: List[Any], key: str) -> List[List[Any]]:
+    """Return all child lists whose first element is key."""
+    return [c for c in node if type(c) is list and c and c[0] == key]
+
+
+def child(node: Optional[List[Any]], key: str) -> Optional[List[Any]]:
+    """Return the first child list whose first element is key."""
+    for c in node or ():
+        if type(c) is list and c and c[0] == key:
+            return c
+    return None
+
+
+def value(node: Optional[List[Any]], key: str, default: Any = None) -> Any:
+    """Return the first argument of the child list key."""
+    c = child(node, key)
+    return c[1] if c is not None and len(c) > 1 else default
+
+
+def flag(node: List[Any], key: str) -> bool:
+    """Return the state of a KiCad flag: (key yes), (key) or the bare word key."""
+    c = child(node, key)
+    if c is not None:
+        return len(c) == 1 or c[1] == "yes"
+    return key in node
+
+
+def numbers(node: Optional[List[Any]]) -> List[float]:
+    """Return the numeric arguments of a list such as (at 1 2 90)."""
+    out = []
+    for c in (node or [])[1:]:
+        if type(c) is str:
+            try:
+                out.append(float(c))
+            except ValueError:
+                pass
+    return out

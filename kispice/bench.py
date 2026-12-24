@@ -1,0 +1,461 @@
+"""The bench: supplies, loads, tuned values, model choices, checks and readings of one project.
+
+The bench is a JSON file next to the KiCad project (<name>.kispice.json). Numbers can be numbers, text such as 4.7k, or expressions with
+the variables of the bench. KiSpice never changes the schematic for these settings.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+from .design import Design, is_ground_name
+from .expr import ExprError, number, parse, variables
+from .model import Model
+from .values import net_voltage
+
+SCHEMA = 1
+
+SOURCES: Dict[str, Dict[str, Any]] = {
+    "psu": {"volts": 5.0, "limit": 1.0, "rout": 0.01, "ramp": 0.0},
+    "battery": {"volts": 3.7, "rout": 0.1},
+    "generator": {"shape": "sine", "offset": 0.0, "amplitude": 1.0, "frequency": 1e3, "phase": 0.0, "duty": 0.5, "edge": 0.0, "delay": 0.0, "rout": 50.0, "points": [], "file": ""},
+}
+LOADS: Dict[str, Dict[str, Any]] = {
+    "r": {"ohms": 100.0},
+    "cc": {"amps": 0.1},
+    "step": {"low": 0.0, "high": 0.1, "delay": 1e-3, "width": 1e-3, "period": 0.0, "edge": 1e-6},
+}
+INSTRUMENTS: Dict[str, Tuple[str, float, float]] = {
+    "dmm": ("Multimeter, 10 Mohm", 10e6, 0.0),
+    "scope10": ("Oscilloscope with x10 probe, 10 Mohm and 12 pF", 10e6, 12e-12),
+    "scope1": ("Oscilloscope with x1 probe, 1 Mohm and 100 pF", 1e6, 100e-12),
+}
+SHAPES = ("dc", "sine", "square", "triangle", "pwl", "csv")
+ANALYSES: Dict[str, Dict[str, Any]] = {
+    "op": {},
+    "tran": {"stop": 10e-3, "step": None, "start": 0.0, "max_step": None, "uic": False},
+    "ac": {"start": 10.0, "stop": 1e6, "points": 20, "source": ""},
+    "dc": {"source": "", "start": 0.0, "stop": 5.0, "step": 0.05},
+}
+PRESETS = ("fast", "normal", "precise")
+_ID = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}$")
+
+
+class BenchError(ValueError):
+    """The bench file is not correct."""
+
+
+def empty() -> Dict[str, Any]:
+    """Return a bench without settings."""
+    return {
+        "kispice": SCHEMA, "ground": None, "temperature": 27.0, "sources": [], "loads": [], "instruments": [], "parts": {}, "models": [], "vars": [],
+        "analysis": {"type": "op"}, "probes": [], "checks": [], "readings": {}, "options": {"preset": "normal", "fit_dnp": False},
+    }
+
+
+def _check(raw: Dict[str, Any]) -> List[str]:
+    problems: List[str] = []
+    base = empty()
+    if raw.get("kispice", SCHEMA) != SCHEMA:
+        return ["the file has schema %r and this version reads schema %d" % (raw.get("kispice"), SCHEMA)]
+    for key, value in raw.items():
+        if key not in base:
+            problems.append("unknown key %r" % key)
+        elif base[key] is not None and not isinstance(value, type(base[key])) and not (key == "temperature"):
+            problems.append("%s must be a %s" % (key, {"list": "list", "dict": "object"}.get(type(base[key]).__name__, type(base[key]).__name__)))
+    if problems:
+        return problems
+    seen: Set[str] = set()
+    for group, kinds in (("sources", SOURCES), ("loads", LOADS), ("instruments", INSTRUMENTS)):
+        for item in raw.get(group, []):
+            if not isinstance(item, dict):
+                problems.append("each entry of %s must be an object" % group)
+                continue
+            name = str(item.get("id", ""))
+            if not _ID.match(name):
+                problems.append("%s: the id %r is not correct" % (group, name))
+            if name.lower() in seen:
+                problems.append("%s: the id %r is used twice" % (group, name))
+            seen.add(name.lower())
+            if item.get("type") not in kinds:
+                problems.append("%s %s: the type must be one of %s" % (group, name, ", ".join(kinds)))
+            if not item.get("plus"):
+                problems.append("%s %s: the net (plus) is missing" % (group, name))
+            if group == "sources" and item.get("type") == "generator" and item.get("shape", "sine") not in SHAPES:
+                problems.append("%s: the shape must be one of %s" % (name, ", ".join(SHAPES)))
+    for ref, entry in raw.get("parts", {}).items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("params", {}), dict) or not isinstance(entry.get("model") or {}, dict):
+            problems.append("parts: the entry of %s is not correct" % ref)
+    names: Set[str] = set()
+    for item in raw.get("vars", []):
+        name = str(item.get("name", "")) if isinstance(item, dict) else ""
+        if not re.match(r"[A-Za-z_]\w{0,31}$", name) or name in names:
+            problems.append("vars: the name %r is not correct or is used twice" % name)
+        names.add(name)
+    if raw.get("analysis", {}).get("type", "op") not in ANALYSES:
+        problems.append("analysis: the type must be one of %s" % ", ".join(ANALYSES))
+    for item in raw.get("checks", []):
+        if not isinstance(item, dict) or not item.get("expr"):
+            problems.append("checks: each check needs an expression")
+            continue
+        try:
+            parse(item["expr"])
+        except ExprError as exc:
+            problems.append("checks: %s" % exc)
+    if raw.get("options", {}).get("preset", "normal") not in PRESETS:
+        problems.append("options: the preset must be one of %s" % ", ".join(PRESETS))
+    return problems
+
+
+def normalize(raw: Any) -> Dict[str, Any]:
+    """Return a complete bench. Raise BenchError when the content is not correct."""
+    if not isinstance(raw, dict):
+        raise BenchError("the bench must be a JSON object")
+    problems = _check(raw)
+    if problems:
+        raise BenchError("; ".join(problems[:8]))
+    out = empty()
+    for key, value in copy.deepcopy(raw).items():
+        if isinstance(out[key], dict) and key == "options":
+            out[key].update(value)
+        else:
+            out[key] = value
+    for group, kinds in (("sources", SOURCES), ("loads", LOADS)):
+        for item in out[group]:
+            for k, v in kinds[item["type"]].items():
+                item.setdefault(k, copy.copy(v))
+            item.setdefault("on", True)
+            item.setdefault("minus", "")
+    for item in out["instruments"]:
+        item.setdefault("minus", "")
+        item.setdefault("on", True)
+    kind = out["analysis"].setdefault("type", "op")
+    for k, v in ANALYSES[kind].items():
+        out["analysis"].setdefault(k, v)
+    return out
+
+
+def load(path: Path) -> Dict[str, Any]:
+    """Read a bench file."""
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise BenchError("%s is not correct JSON: %s" % (Path(path).name, exc)) from exc
+    return normalize(raw)
+
+
+def save(path: Path, bench: Dict[str, Any]) -> None:
+    """Write a bench file. A crash cannot leave half a file."""
+    path = Path(path)
+    text = json.dumps(bench, indent=2, ensure_ascii=False) + "\n"
+    handle, name = tempfile.mkstemp(prefix=".kispice-", dir=str(path.parent))
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        if path.exists():
+            os.chmod(name, os.stat(str(path)).st_mode & 0o777)
+        else:
+            os.chmod(name, 0o644)
+        os.replace(name, str(path))
+    except OSError:
+        if os.path.exists(name):
+            os.unlink(name)
+        raise
+
+
+def path_for(root: Path) -> Path:
+    """Return the bench file of a schematic."""
+    return Path(root).with_suffix(".kispice.json")
+
+
+def values(bench: Dict[str, Any]) -> Dict[str, float]:
+    """Return the variables. A variable can use the variables before it."""
+    out: Dict[str, float] = {}
+    for item in bench["vars"]:
+        out[item["name"]] = number(item.get("value", 0.0), out)
+    return out
+
+
+def new_id(bench: Dict[str, Any], prefix: str) -> str:
+    """Return an unused id such as PSU2."""
+    used = {str(i["id"]).lower() for g in ("sources", "loads", "instruments") for i in bench[g]}
+    n = 1
+    while ("%s%d" % (prefix, n)).lower() in used:
+        n += 1
+    return "%s%d" % (prefix, n)
+
+
+# ---- tuning ----------------------------------------------------------------------------------------------------------------------
+
+def _entry(bench: Dict[str, Any], name: str) -> Optional[Dict[str, Any]]:
+    for group in ("sources", "loads"):
+        for item in bench[group]:
+            if item["id"] == name:
+                return item
+    return None
+
+
+_MAIN = {"psu": "volts", "battery": "volts", "generator": "amplitude", "r": "ohms", "cc": "amps", "step": "high"}
+
+
+def set_value(bench: Dict[str, Any], path: str, value: Any, models: Optional[Dict[str, Model]] = None) -> None:
+    """Set one tunable value: temperature, a variable, PSU1.volts, R1 or U2.GBW."""
+    if path in ("temp", "temperature"):
+        bench["temperature"] = value
+        return
+    for item in bench["vars"]:
+        if item["name"] == path:
+            item["value"] = value
+            return
+    name, _, key = path.partition(".")
+    item2 = _entry(bench, name)
+    if item2 is not None:
+        key = key or _MAIN[item2["type"]]
+        if key not in item2:
+            raise BenchError("%s has no value %r" % (name, key))
+        item2[key] = value
+        return
+    if models is not None:
+        ref = path if path in models else path.rpartition(".")[0]
+        model = models.get(ref)
+        if model is None:
+            raise BenchError("no part, source or variable has the name %r" % path)
+        key = path[len(ref) + 1:] if ref != path else next(iter(model.params), "")
+        if key not in model.params:
+            raise BenchError("%s has no value %r (it has %s)" % (ref, key, ", ".join(model.params) or "none"))
+        name = ref
+    elif not key:
+        raise BenchError("give the name of the value, for example %s.R" % name)
+    bench["parts"].setdefault(name, {}).setdefault("params", {})[key] = value
+
+
+def reset_value(bench: Dict[str, Any], path: str, models: Dict[str, Model]) -> None:
+    """Remove the bench value of a part, so that the value of the schematic counts again."""
+    ref = path if path in models else path.rpartition(".")[0]
+    entry = bench["parts"].get(ref)
+    if ref not in models:
+        raise BenchError("no part has the name %r" % path)
+    if not entry:
+        return
+    params = entry.get("params") or {}
+    params.pop(path[len(ref) + 1:] if ref != path else next(iter(models[ref].params), ""), None)
+    if not params:
+        entry.pop("params", None)
+    if not entry:
+        del bench["parts"][ref]
+
+
+def check_values(bench: Dict[str, Any]) -> List[str]:
+    """Return a text for each number of the bench that KiSpice cannot calculate."""
+    problems: List[str] = []
+    known: Dict[str, float] = {}
+
+    def test(name: str, value: Any) -> Optional[float]:
+        try:
+            return number(value, known)
+        except ExprError as exc:
+            problems.append("%s: %s" % (name, exc))
+            return None
+
+    for item in bench["vars"]:
+        found = test(item["name"], item.get("value", 0.0))
+        known[item["name"]] = found if found is not None else 0.0
+    test("temperature", bench["temperature"])
+    for group, kinds in (("sources", SOURCES), ("loads", LOADS)):
+        for item in bench[group]:
+            for key, default in kinds[item["type"]].items():
+                if isinstance(default, float) and item.get(key) not in (None, ""):
+                    test("%s.%s" % (item["id"], key), item[key])
+    for ref, entry in bench["parts"].items():
+        for key, value in (entry.get("params") or {}).items():
+            test("%s.%s" % (ref, key), value)
+    for key, value in bench["readings"].items():
+        if value is not None:
+            test(key, value)
+    return problems
+
+
+def get_value(bench: Dict[str, Any], path: str, models: Dict[str, Model]) -> float:
+    """Return the present number of a tunable value."""
+    known = values(bench)
+    if path in ("temp", "temperature"):
+        return number(bench["temperature"], known)
+    if path in known:
+        return known[path]
+    name, _, key = path.partition(".")
+    item = _entry(bench, name)
+    if item is not None:
+        return number(item.get(key or _MAIN[item["type"]]) or 0.0, known)
+    ref = path if path in models else path.rpartition(".")[0]
+    if ref in models:
+        key = path[len(ref) + 1:] if ref != path else next(iter(models[ref].params), "")
+        if key in models[ref].params:
+            return models[ref].params[key].value
+    raise BenchError("no part, source or variable has the name %r" % path)
+
+
+def with_values(bench: Dict[str, Any], changes: Dict[str, Any], models: Optional[Dict[str, Model]] = None) -> Dict[str, Any]:
+    """Return a copy of the bench with other values."""
+    out = copy.deepcopy(bench)
+    for path, value in changes.items():
+        set_value(out, path, value, models)
+    return out
+
+
+def unused_variables(bench: Dict[str, Any]) -> List[str]:
+    """Return the variables that no value uses."""
+    text: List[str] = []
+
+    def collect(x: Any) -> None:
+        if isinstance(x, dict):
+            for v in x.values():
+                collect(v)
+        elif isinstance(x, list):
+            for v in x:
+                collect(v)
+        elif isinstance(x, str):
+            text.append(x)
+
+    for key in ("sources", "loads", "parts", "vars", "temperature", "analysis", "checks"):
+        collect(bench[key])
+    used: Set[str] = set()
+    for t in text:
+        try:
+            used.update(variables(parse(t)))
+        except (ExprError, ValueError):
+            continue
+    return [v["name"] for v in bench["vars"] if v["name"] not in used]
+
+
+# ---- first power-up --------------------------------------------------------------------------------------------------------------
+
+_SERIES = {"short", "fuse", "bead", "nettie", "L"}
+
+
+def _groups(design: Design, models: Dict[str, Model]) -> Dict[str, str]:
+    """Join the nets that fuses, beads, net ties, closed switches and diodes connect. Return a group name for each net."""
+    parent = {n: n for n in design.nets}
+
+    def find(n: str) -> str:
+        while parent[n] != n:
+            parent[n] = parent[parent[n]]
+            n = parent[n]
+        return n
+
+    for ref, m in models.items():
+        closed = m.kind in ("switch", "jumper") and m.state not in ("open", "")
+        if m.write is None or not (m.kind in _SERIES or closed or m.kind == "diode"):
+            continue
+        nets = [p.net for p in design.components[ref].pins.values() if p.net and p.net != design.ground]
+        if len(set(nets)) == 2:
+            a, b = sorted(set(nets))
+            if not is_ground_name(a) and not is_ground_name(b):
+                parent[find(a)] = find(b)
+    return {n: find(n) for n in design.nets}
+
+
+def held_nets(design: Design, models: Dict[str, Model], bench: Optional[Dict[str, Any]] = None) -> Set[str]:
+    """Return the nets that a modelled part or a bench source holds at a voltage. Op-amps are in amplifier_nets."""
+    out: Set[str] = set()
+    for ref, m in models.items():
+        for number_ in m.outputs if m.kind != "opamp" else ():
+            net = design.components[ref].pins[number_].net
+            if net:
+                out.add(net)
+    for item in (bench or {}).get("sources", []):
+        if item.get("on", True):
+            for end in ("plus", "minus"):
+                try:
+                    out.add(design.resolve_net(item.get(end) or design.ground or ""))
+                except KeyError:
+                    pass
+    return out
+
+
+def supply_voltages(design: Design, models: Dict[str, Model], bench: Dict[str, Any]) -> Dict[str, Optional[float]]:
+    """Return the voltages that the bench supplies give to nets, also behind fuses, beads and diodes. Drops do not count."""
+    groups = _groups(design, models)
+    level: Dict[str, float] = {}
+    known = values(bench)
+    for item in bench["sources"]:
+        if item.get("on", True) and item["type"] in ("psu", "battery"):
+            try:
+                plus, minus = design.resolve_net(item["plus"]), design.resolve_net(item.get("minus") or design.ground or "")
+                volts = number(item["volts"], known)
+            except (KeyError, ExprError):
+                continue
+            if minus == design.ground:
+                level[groups[plus]] = volts
+            elif plus == design.ground:
+                level[groups[minus]] = -volts
+    out: Dict[str, Optional[float]] = {net: level[g] for net, g in groups.items() if g in level}
+    if design.ground:
+        out[design.ground] = 0.0
+    return out
+
+
+def amplifier_nets(design: Design, models: Dict[str, Model]) -> Set[str]:
+    """Return the nets that an op-amp output drives. The nets behind a clamp diode do not count."""
+    return {design.components[ref].pins[n].net or "" for ref, m in models.items() if m.kind == "opamp" for n in m.outputs}
+
+
+def _entry_net(design: Design, nets: Iterable[str]) -> Optional[str]:
+    """Return the net of the group where power comes in: a net on a connector or battery holder."""
+    best: Optional[Tuple[int, str]] = None
+    for net in nets:
+        for p in design.nets[net]:
+            comp = design.components[p.ref]
+            if comp.prefix in ("J", "P", "CN", "CON", "X", "BT", "TB") and not comp.dnp:
+                text = "%s %s" % (comp.value, comp.description)
+                score = 2 * bool(re.search(r"\bin\b|input|power|pwr|supply|batt|vin|barrel|jack|usb|\d\s*V\b", text, re.I)) - 3 * bool(re.search(r"\bout\b|output", text, re.I))
+                score -= len(comp.pins) > 6
+                if best is None or score > best[0]:
+                    best = (score, net)
+    return best[1] if best and best[0] > 0 else None
+
+
+def suggest_sources(design: Design, models: Dict[str, Model], bench: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Return a supply for each net whose name holds a voltage and that nothing drives."""
+    groups = _groups(design, models)
+    held = {groups[n] for n in held_nets(design, models, bench) if n in groups}
+    driven = amplifier_nets(design, models)
+    wanted: Dict[str, List[Tuple[str, float]]] = {}
+    for net in design.nets:
+        volts = net_voltage(net)
+        if volts and net != design.ground and net not in driven and groups[net] not in held and len(design.nets[net]) > 1:
+            wanted.setdefault(groups[net], []).append((net, volts))
+    out: List[Dict[str, Any]] = []
+    scratch = {"sources": list(bench["sources"]), "loads": bench["loads"], "instruments": bench["instruments"]}
+    for group, found in sorted(wanted.items(), key=lambda kv: -max(abs(v) for _, v in kv[1])):
+        net, volts = max(found, key=lambda f: (abs(f[1]), len(design.nets[f[0]])))
+        entry = _entry_net(design, [n for n, g in groups.items() if g == group])
+        item = dict(SOURCES["psu"], id=new_id(scratch, "PSU"), type="psu", plus=entry or net, minus="", on=True, volts=abs(volts), auto=True)
+        if volts < 0:
+            item["plus"], item["minus"] = "", entry or net
+        if not item["plus"]:
+            item["plus"] = design.ground or ""
+        out.append(item)
+        scratch["sources"].append(item)
+    return out
+
+
+def unpowered(design: Design, models: Dict[str, Model], bench: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Return the nets that feed supply pins but have no supply."""
+    groups = _groups(design, models)
+    held = {groups[n] for n in held_nets(design, models, bench) if n in groups}
+    driven = amplifier_nets(design, models)
+    out = []
+    for net, pins in design.nets.items():
+        if net == design.ground or net in driven or groups[net] in held or is_ground_name(net):
+            continue
+        users = [p.id for p in pins if p.type == "power_in" and models[p.ref].write is not None]
+        others = [p.id for p in pins if p.type == "power_in" and models[p.ref].write is None and models[p.ref].kind not in ("dnp", "excluded")]
+        if users or others:
+            out.append({"net": net, "pins": users + others, "volts": net_voltage(net), "modelled": bool(users)})
+    return sorted(out, key=lambda x: (not x["modelled"], -len(x["pins"])))

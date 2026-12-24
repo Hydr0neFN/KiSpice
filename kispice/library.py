@@ -1,0 +1,692 @@
+"""Read an LTspice model library: files, definitions, symbols and an index.
+
+Nothing here decodes encrypted or binary files. They are listed by name only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
+
+_CHARS = {
+    0xB5: "u", 0x3BC: "u", 0x3A9: "Ohm", 0x2126: "Ohm", 0xB0: "deg",
+    0xA0: " ", 0x2007: " ", 0x202F: " ", 0x2009: " ", 0xFEFF: "", 0x200B: "",
+    0x2013: "-", 0x2212: "-", 0x2018: "'", 0x2019: "'", 0x201C: '"', 0x201D: '"',
+}
+_OPEN = {"(": ")", "{": "}", "[": "]"}
+_KEY = re.compile(r"([A-Za-z_][\w.\[\]]*)\s*=(?!=)")
+_EXPR_KEYS = {"v", "i", "r", "q", "flux", "value", "table", "tbl", "laplace", "freq", "g", "p"}
+_MODEL_PREFIX = "dqmjzsownau"
+CACHE_VERSION = 3
+
+
+class Definition:
+    """One .subckt or .model with its complete text in logical lines."""
+
+    __slots__ = ("name", "kind", "mtype", "path", "line", "pins", "params", "lines")
+
+    def __init__(self, name: str, kind: str, mtype: str = "", path: str = "", line: int = 0,
+                 pins: Optional[List[str]] = None, params: Optional[Dict[str, str]] = None,
+                 lines: Optional[List[str]] = None) -> None:
+        self.name = name
+        self.kind = kind
+        self.mtype = mtype
+        self.path = path
+        self.line = line
+        self.pins = pins if pins is not None else []
+        self.params = params if params is not None else {}
+        self.lines = lines if lines is not None else []
+
+    def __repr__(self) -> str:
+        return "Definition(%r, %r, %r, pins=%r)" % (self.name, self.kind, self.mtype, self.pins)
+
+
+class LibFile:
+    """A model file and what it defines."""
+
+    __slots__ = ("path", "status", "encoding", "defs", "includes", "globals")
+
+    def __init__(self, path: str, status: str = "text", encoding: str = "") -> None:
+        self.path = path
+        self.status = status
+        self.encoding = encoding
+        self.defs: Dict[str, Definition] = {}
+        self.includes: List[str] = []
+        self.globals: List[str] = []
+
+
+class Entry(NamedTuple):
+    """One part in the index."""
+
+    name: str
+    kind: str
+    mtype: str
+    status: str
+    file: str
+    symbol: Optional[str]
+    pins: List[str]
+    description: str
+
+
+class Pin(NamedTuple):
+    name: str
+    spice_order: int
+    x: int
+    y: int
+    side: str
+
+
+class Symbol:
+    """An LTspice symbol: pins, attributes and raw graphics."""
+
+    __slots__ = ("path", "pins", "attrs", "graphics")
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.pins: List[Pin] = []
+        self.attrs: Dict[str, str] = {}
+        self.graphics: List[Tuple] = []
+
+
+class Extract:
+    """The definitions a name needs, dependencies first."""
+
+    __slots__ = ("defs", "missing", "globals")
+
+    def __init__(self) -> None:
+        self.defs: List[Definition] = []
+        self.missing: List[str] = []
+        self.globals: List[str] = []
+
+
+def decode(data: bytes) -> Tuple[str, str]:
+    """Decode bytes as UTF-16, UTF-8 or cp1252."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", "replace"), "utf-16"
+    head = data[:400]
+    if head and head[1::2].count(0) > len(head) // 4:
+        return data.decode("utf-16-le", "replace"), "utf-16-le"
+    if head and head[0::2].count(0) > len(head) // 4:
+        return data.decode("utf-16-be", "replace"), "utf-16-be"
+    if data[:3] == b"\xef\xbb\xbf":
+        return data[3:].decode("utf-8", "replace"), "utf-8"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            return data.decode("cp1252"), "cp1252"
+        except UnicodeDecodeError:
+            return data.decode("latin-1"), "latin-1"
+    return text, "ascii" if len(text) == len(data) else "utf-8"
+
+
+def read_text(path) -> Tuple[str, str]:
+    """Return (text, encoding) of a file."""
+    return decode(Path(path).read_bytes())
+
+
+def normalize(text: str) -> str:
+    """Replace micro, ohm, degree and typographic characters by ASCII."""
+    return text if text.isascii() else text.translate(_CHARS)
+
+
+def logical_lines(text: str) -> List[Tuple[int, str]]:
+    """Join continuation lines and remove comments. Return (line number, text)."""
+    out: List[Tuple[int, str]] = []
+    for number, raw in enumerate(re.split(r"\r\n|\n|\r", text), 1):
+        line = raw.split(";", 1)[0].strip().replace("\0", "")
+        if not line or line[0] == "*":
+            continue
+        if line[0] == "+" and out:
+            out[-1] = (out[-1][0], out[-1][1] + " " + line[1:].strip())
+        elif line[0] != "+":
+            out.append((number, line))
+    return out
+
+
+def split_top(text: str, seps: str = " \t") -> List[str]:
+    """Split at separators outside brackets and quotes."""
+    out: List[str] = []
+    stack: List[str] = []
+    word: List[str] = []
+    quote = ""
+    for ch in text:
+        if quote:
+            word.append(ch)
+            if ch == quote:
+                quote = ""
+            continue
+        if not stack and ch in seps:
+            if word:
+                out.append("".join(word))
+                word = []
+            continue
+        if ch in "\"'":
+            quote = ch
+        elif ch in _OPEN:
+            stack.append(_OPEN[ch])
+        elif stack and ch == stack[-1]:
+            stack.pop()
+        word.append(ch)
+    if word:
+        out.append("".join(word))
+    return out
+
+
+def _depth_map(text: str) -> List[bool]:
+    flags: List[bool] = []
+    stack: List[str] = []
+    quote = ""
+    for ch in text:
+        flags.append(not stack and not quote)
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "\"'":
+            quote = ch
+        elif ch in _OPEN:
+            stack.append(_OPEN[ch])
+        elif stack and ch == stack[-1]:
+            stack.pop()
+    return flags
+
+
+def parse_fields(text: str) -> Tuple[List[str], List[Tuple[str, str]]]:
+    """Split a line into positional words and (key, value) pairs.
+
+    A value that is an expression keeps its spaces. Words after a plain value
+    count as positional words.
+    """
+    top = _depth_map(text)
+    keys = []
+    last = -1
+    for match in _KEY.finditer(text):
+        start = match.start()
+        if start <= last or not top[start]:
+            continue
+        if start and not (text[start - 1] in " \t,)}'\""):
+            continue
+        keys.append(match)
+        last = match.end() - 1
+    first = keys[0].start() if keys else len(text)
+    words = split_top(text[:first], " \t,")
+    pairs: List[Tuple[str, str]] = []
+    for index, match in enumerate(keys):
+        end = keys[index + 1].start() if index + 1 < len(keys) else len(text)
+        value = text[match.end():end].strip().rstrip(",").strip()
+        key = match.group(1)
+        if key.lower() not in _EXPR_KEYS and value:
+            parts = split_top(value)
+            if len(parts) > 1 and not _is_expression(parts):
+                value = parts[0]
+                words.extend(p for p in parts[1:] if p != ",")
+        pairs.append((key, value))
+    return words, pairs
+
+
+def _is_expression(parts: Sequence[str]) -> bool:
+    operators = "+-*/^|&<>=?:"
+    return any(a[-1] in operators + "," or b[0] in operators + "(," for a, b in zip(parts, parts[1:]))
+
+
+def parse_subckt(line: str) -> Tuple[str, List[str], Dict[str, str]]:
+    """Return name, pins and default parameters of a .subckt line."""
+    body = re.sub(r"(?i)\bparams\s*:", " ", line.split(None, 1)[1] if " " in line or "\t" in line else "")
+    words, pairs = parse_fields(body)
+    if not words:
+        return "", [], {}
+    return words[0], words[1:], {k: v for k, v in pairs}
+
+
+def parse_model(line: str) -> Tuple[str, str, Dict[str, str], List[str], str]:
+    """Return name, type, parameters, flags and AKO base of a .model line."""
+    parts = line.split(None, 2)
+    if len(parts) < 3:
+        return (parts[1] if len(parts) > 1 else ""), "", {}, [], ""
+    name, rest = parts[1], parts[2].strip()
+    base = ""
+    match = re.match(r"(?i)ako\s*:\s*(\S+)\s*(.*)$", rest)
+    if match:
+        base, rest = match.group(1), match.group(2)
+    match = re.match(r"([A-Za-z_]\w*)\s*(.*)$", rest, re.S)
+    if not match:
+        return name, "", {}, [], base
+    mtype, body = match.group(1), match.group(2).strip()
+    if body.startswith("("):
+        body = body[1:]
+        flags = _depth_map(body)
+        for index, ch in enumerate(body):
+            if ch == ")" and flags[index]:
+                body = body[:index] + " " + body[index + 1:]
+                break
+    words, pairs = parse_fields(body.replace(",", " ") if "(" not in body and "{" not in body else body)
+    return name, mtype.upper(), {k.lower(): v for k, v in pairs}, words, base
+
+
+def parse_text(text: str, path: str = "") -> LibFile:
+    """Parse model text."""
+    lib = LibFile(path)
+    stack: List[Definition] = []
+    for number, line in logical_lines(normalize(text)):
+        low = line.lower()
+        word = low.split(None, 1)[0]
+        if word == ".subckt":
+            name, pins, params = parse_subckt(line)
+            stack.append(Definition(name, "subckt", "", path, number, pins, params, [line]))
+            continue
+        if word.startswith(".ends"):
+            if stack:
+                _close(lib, stack, line)
+            continue
+        if stack:
+            stack[-1].lines.append(line)
+            continue
+        if word == ".model":
+            name, mtype, params, _, _ = parse_model(line)
+            if name:
+                lib.defs.setdefault(name.lower(), Definition(name, "model", mtype, path, number, [], params, [line]))
+        elif word in (".lib", ".include", ".inc"):
+            target = include_target(line)
+            if target:
+                lib.includes.append(target)
+        elif word in (".param", ".params", ".func", ".option", ".options"):
+            lib.globals.append(line)
+    while stack:
+        _close(lib, stack, ".ends")
+    return lib
+
+
+def _close(lib: LibFile, stack: List[Definition], line: str) -> None:
+    done = stack.pop()
+    done.lines.append(".ends " + done.name)
+    if stack:
+        stack[-1].lines.extend(done.lines)
+    else:
+        lib.defs.setdefault(done.name.lower(), done)
+
+
+def include_target(line: str) -> str:
+    """File name of a .lib or .include line."""
+    parts = line.split(None, 1)
+    return parts[1].strip().strip("\"'").strip() if len(parts) > 1 else ""
+
+
+_loaded: Dict[Tuple[str, int, int], LibFile] = {}
+
+
+def _status(data: bytes) -> str:
+    head = data[:200]
+    if b"<Binary File>" in head:
+        return "binary"
+    if re.search(rb"(?i)encrypted", head):
+        return "encrypted"
+    plain = head.replace(b"\0", b"")
+    if plain and sum(b < 9 or 13 < b < 32 for b in plain) > len(plain) // 10:
+        return "binary"
+    return "text"
+
+
+def load(path) -> LibFile:
+    """Read one file. The result is cached by path, time and size."""
+    path = str(path)
+    try:
+        stat = os.stat(path)
+        key = (path, stat.st_mtime_ns, stat.st_size)
+        if key in _loaded:
+            return _loaded[key]
+        data = Path(path).read_bytes()
+    except OSError:
+        return LibFile(path, "missing")
+    status = _status(data)
+    if status == "text":
+        text, encoding = decode(data)
+        lib = parse_text(text, path)
+        lib.encoding = encoding
+    else:
+        lib = LibFile(path, status)
+    _loaded[key] = lib
+    return lib
+
+
+def find_ltspice() -> List[Path]:
+    """Return the LTspice lib folders on this machine."""
+    override = os.environ.get("KISPICE_LTSPICE")
+    if override:
+        found = [Path(p) for p in override.split(os.pathsep) if p]
+        return [p / "lib" if (p / "lib" / "sub").is_dir() else p for p in found if p.is_dir()]
+    home = Path.home()
+    roots: List[Path] = []
+    if sys.platform == "darwin":
+        support = home / "Library" / "Application Support" / "LTspice"
+        roots.append(support / "lib")
+        roots.extend(sorted((support / "Bottles").glob("*/drive_c/users/*/AppData/Local/LTspice/lib")))
+        roots.append(home / "Documents" / "LTspiceXVII" / "lib")
+    elif sys.platform == "win32":
+        for name in ("LOCALAPPDATA", "USERPROFILE", "ProgramFiles", "ProgramFiles(x86)"):
+            base = os.environ.get(name)
+            if not base:
+                continue
+            if name == "USERPROFILE":
+                roots.append(Path(base) / "Documents" / "LTspiceXVII" / "lib")
+            else:
+                roots.extend(Path(base) / p / "lib" for p in ("LTspice", "ADI/LTspice", "LTC/LTspiceXVII", "LTC/LTspiceIV"))
+    else:
+        prefix = Path(os.environ.get("WINEPREFIX") or home / ".wine")
+        for pattern in ("users/*/AppData/Local/LTspice/lib", "users/*/Documents/LTspiceXVII/lib",
+                        "users/*/My Documents/LTspiceXVII/lib", "Program Files*/LTC/*/lib", "Program Files/ADI/LTspice/lib"):
+            roots.extend(sorted((prefix / "drive_c").glob(pattern)))
+    return [p for p in roots if (p / "sub").is_dir() or (p / "cmp").is_dir()]
+
+
+def _side(x: int, y: int, justify: str) -> str:
+    for word, side in (("LEFT", "left"), ("RIGHT", "right"), ("TOP", "top"), ("BOTTOM", "bottom")):
+        if word in justify.upper():
+            return side
+    if abs(x) >= abs(y):
+        return "left" if x < 0 else "right"
+    return "top" if y < 0 else "bottom"
+
+
+def _numbers(words: Iterable[str]) -> List[int]:
+    out = []
+    for word in words:
+        try:
+            out.append(int(float(word)))
+        except ValueError:
+            break
+    return out
+
+
+def read_asy(path) -> Symbol:
+    """Read an LTspice symbol file."""
+    symbol = Symbol(str(path))
+    current: Optional[Dict] = None
+    pins: List[Dict] = []
+    text = read_text(path)[0].translate({0xA0: " "})
+    for line in text.splitlines():
+        words = line.split()
+        if not words:
+            continue
+        kind = words[0]
+        if kind == "PIN":
+            xy = _numbers(words[1:3])
+            current = {"x": xy[0] if xy else 0, "y": xy[1] if len(xy) > 1 else 0,
+                       "just": words[3] if len(words) > 3 else "", "name": "", "order": len(pins) + 1}
+            pins.append(current)
+        elif kind == "PINATTR" and current is not None and len(words) > 1:
+            value = line.split(None, 2)[2].strip() if len(words) > 2 else ""
+            if words[1] == "PinName":
+                current["name"] = value
+            elif words[1] == "SpiceOrder" and _numbers([value]):
+                current["order"] = _numbers([value])[0]
+        elif kind == "SYMATTR" and len(words) > 2:
+            symbol.attrs[words[1]] = line.split(None, 2)[2].strip()
+        elif kind == "SymbolType" and len(words) > 1:
+            symbol.attrs["SymbolType"] = words[1]
+        elif kind in ("LINE", "RECTANGLE", "CIRCLE", "ARC"):
+            symbol.graphics.append((kind, words[1] if len(words) > 1 else "Normal", _numbers(words[2:])))
+        elif kind == "TEXT" and len(words) > 4:
+            symbol.graphics.append((kind, words[3], _numbers(words[1:3]) + _numbers(words[4:5]),
+                                    line.split(None, 5)[5] if len(words) > 5 else ""))
+    symbol.pins = [Pin(p["name"], p["order"], p["x"], p["y"], _side(p["x"], p["y"], p["just"]))
+                   for p in sorted(pins, key=lambda p: p["order"])]
+    return symbol
+
+
+def _base(name: str) -> str:
+    return re.split(r"[\\/]", name)[-1]
+
+
+class LtIndex:
+    """Search the parts of one LTspice lib folder."""
+
+    def __init__(self, libdir, cache_file=None) -> None:
+        self.libdir = Path(libdir)
+        self.entries: List[Entry] = []
+        stamp = self._stamp()
+        if cache_file is None or not self._restore(Path(cache_file), stamp):
+            self._build()
+            if cache_file is not None:
+                self._store(Path(cache_file), stamp)
+        self._by_name: Dict[str, Entry] = {}
+        for entry in self.entries:
+            old = self._by_name.get(entry.name.lower())
+            if old is None or (old.status != "text" and entry.status == "text"):
+                self._by_name[entry.name.lower()] = entry
+
+    def _stamp(self) -> str:
+        stamps = [str(CACHE_VERSION), str(self.libdir)]
+        for part in ("sub", "cmp", "sym"):
+            for folder, _, files in os.walk(self.libdir / part):
+                stamps.append("%s:%d:%d" % (folder, os.stat(folder).st_mtime_ns, len(files)))
+        for path in sorted((self.libdir / "cmp").glob("*")):
+            stat = path.stat()
+            stamps.append("%s:%d:%d" % (path.name, stat.st_mtime_ns, stat.st_size))
+        return "|".join(stamps)
+
+    def _restore(self, cache: Path, stamp: str) -> bool:
+        try:
+            data = json.loads(cache.read_text("utf-8"))
+            if data["stamp"] != stamp:
+                return False
+            self.entries = [Entry(*row) for row in data["entries"]]
+            return True
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
+    def _store(self, cache: Path, stamp: str) -> None:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        part = cache.with_name(cache.name + ".part")
+        part.write_text(json.dumps({"stamp": stamp, "entries": self.entries}), "utf-8")
+        os.replace(part, cache)
+
+    def _build(self) -> None:
+        symbols: Dict[str, Tuple[str, List[str], str]] = {}
+        described: List[Tuple[str, Symbol]] = []
+        for folder, _, files in os.walk(self.libdir / "sym"):
+            for name in files:
+                if not name.lower().endswith(".asy"):
+                    continue
+                path = os.path.join(folder, name)
+                try:
+                    symbol = read_asy(path)
+                except OSError:
+                    continue
+                described.append((path, symbol))
+                info = (path, [p.name for p in symbol.pins], symbol.attrs.get("Description", ""))
+                keys = [name[:-4]]
+                for attr in ("SpiceModel", "Value", "Value2", "ModelFile"):
+                    value = _base(symbol.attrs.get(attr, "")).strip()
+                    if value:
+                        keys.append(value.split()[0])
+                        keys.append(os.path.splitext(value)[0])
+                for rank, key in enumerate(keys):
+                    if rank == 0 or key.lower() not in symbols:
+                        symbols[key.lower()] = info
+        seen: Set[str] = set()
+        paths: List[str] = []
+        for part in ("sub", "cmp"):
+            for folder, dirs, files in os.walk(self.libdir / part):
+                dirs.sort()
+                paths.extend(os.path.join(folder, f) for f in sorted(files)
+                             if part == "cmp" or f.lower().endswith((".lib", ".sub", ".mod", ".cir", ".inc")))
+        for path in paths:
+            stem = os.path.splitext(os.path.basename(path))[0]
+            lib = self._peek(path)
+            if lib.status == "text":
+                for definition in lib.defs.values():
+                    link = symbols.get(definition.name.lower())
+                    self.entries.append(Entry(definition.name, definition.kind, definition.mtype, "text", path,
+                                              link[0] if link else None, definition.pins, link[2] if link else ""))
+                    seen.add(definition.name.lower())
+            else:
+                link = symbols.get(stem.lower()) or symbols.get(os.path.basename(path).lower())
+                self.entries.append(Entry(stem, "subckt", "", lib.status, path, link[0] if link else None,
+                                          link[1] if link else [], link[2] if link else ""))
+                seen.add(stem.lower())
+        for path, symbol in described:
+            stem = os.path.basename(path)[:-4]
+            names = {stem.lower()} | {_base(symbol.attrs.get(a, "")).lower() for a in ("Value", "SpiceModel", "Value2")}
+            names |= {os.path.splitext(n)[0] for n in names}
+            if not names & seen:
+                kind = {"D": "model", "Q": "model", "M": "model", "J": "model"}.get(
+                    symbol.attrs.get("Prefix", "")[:1].upper(), "symbol")
+                self.entries.append(Entry(stem, kind, "", "missing", "", path, [p.name for p in symbol.pins],
+                                          symbol.attrs.get("Description", "")))
+
+    @staticmethod
+    def _peek(path: str) -> LibFile:
+        """Classify by the first bytes, then parse only text."""
+        try:
+            with open(path, "rb") as handle:
+                status = _status(handle.read(200))
+        except OSError:
+            return LibFile(path, "missing")
+        return load(path) if status == "text" else LibFile(path, status)
+
+    def get(self, name: str) -> Optional[Entry]:
+        """Return the entry with this name. Text wins over encrypted."""
+        return self._by_name.get(name.lower())
+
+    def search(self, query: str, limit: int = 50) -> List[Entry]:
+        """Find parts whose name or description holds every word of the query."""
+        words = query.lower().split()
+        ranked = []
+        for index, entry in enumerate(self.entries):
+            name = entry.name.lower()
+            text = name + " " + entry.description.lower()
+            if words and not all(w in text for w in words):
+                continue
+            first = words[0] if words else ""
+            rank = 0 if name == query.lower() else 1 if name.startswith(first) else 2 if first in name else 3
+            ranked.append((rank, entry.status != "text", len(name), index))
+        ranked.sort()
+        return [self.entries[row[3]] for row in ranked[:limit]]
+
+
+def _find_file(target: str, base: str, search_dirs: Sequence) -> Optional[str]:
+    parts = [p for p in re.split(r"[\\/]+", target) if p not in ("", ".")]
+    if not parts:
+        return None
+    if re.match(r"^([A-Za-z]:)?[\\/]", target) and os.path.isfile(target):
+        return target
+    folders = ([os.path.dirname(base)] if base else []) + [str(d) for d in search_dirs]
+    for folder in folders:
+        for tail in (parts, parts[-1:]):
+            path = _walk_nocase(folder, tail)
+            if path:
+                return path
+    return None
+
+
+def _walk_nocase(folder: str, parts: Sequence[str]) -> Optional[str]:
+    for part in parts:
+        direct = os.path.join(folder, part)
+        if not os.path.exists(direct):
+            try:
+                names = [n for n in os.listdir(folder) if n.lower() == part.lower()]
+            except OSError:
+                return None
+            if not names:
+                return None
+            direct = os.path.join(folder, names[0])
+        folder = direct
+    return folder if os.path.isfile(folder) else None
+
+
+def references(line: str) -> Tuple[str, List[str]]:
+    """Return the kind and the candidate names one element line refers to."""
+    prefix = line[0].lower()
+    if prefix == "x":
+        words, _ = parse_fields(re.sub(r"(?i)\bparams\s*:", " ", line))
+        return "subckt", words[-1:] if len(words) > 1 else []
+    if prefix in _MODEL_PREFIX and prefix != "a":
+        first = {"d": 3, "q": 4, "j": 4, "z": 4, "m": 4, "s": 5, "w": 4, "o": 5, "u": 4}.get(prefix, 3)
+        words, _ = parse_fields(line)
+        return "model", words[first:first + 3]
+    if prefix in "rcl":
+        words, _ = parse_fields(line)
+        return "maybe", [w for w in words[3:4] if re.match(r"[A-Za-z_]", w)]
+    return "", []
+
+
+def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> Extract:
+    """Collect a definition and everything it needs."""
+    result = Extract()
+    pool: List[LibFile] = list(files)
+    known = {f.path for f in pool}
+    done: Dict[str, bool] = {}
+
+    def include(target: str, base: str) -> None:
+        path = _find_file(target, base, search_dirs)
+        if path is None:
+            if target not in result.missing:
+                result.missing.append(target)
+        elif path not in known:
+            known.add(path)
+            lib = load(path)
+            if lib.status == "text":
+                pool.append(lib)
+            else:
+                result.missing.append("%s (%s)" % (target, lib.status))
+
+    def lookup(key: str) -> Optional[Definition]:
+        index = 0
+        while index < len(pool):
+            lib = pool[index]
+            if key in lib.defs:
+                return lib.defs[key]
+            pending, lib_includes = lib.includes, []
+            for target in pending:
+                include(target, lib.path)
+            index += 1
+        return None
+
+    def need(key: str, shown: str, strict: bool) -> bool:
+        if key in done:
+            return done[key]
+        definition = lookup(key)
+        if definition is None:
+            if strict and shown not in result.missing:
+                result.missing.append(shown)
+            return False
+        done[key] = True
+        scan(definition)
+        result.defs.append(definition)
+        return True
+
+    def scan(definition: Definition) -> None:
+        if definition.kind == "model":
+            base = parse_model(definition.lines[0])[4]
+            if base:
+                need(base.lower(), base, True)
+            return
+        local: Set[str] = set()
+        for line in definition.lines[1:]:
+            words = line.split(None, 2)
+            if words[0].lower() in (".model", ".subckt") and len(words) > 1:
+                local.add(words[1].lower())
+        for line in definition.lines[1:]:
+            low = line.lower()
+            if low.startswith((".lib", ".inc")):
+                include(include_target(line), definition.path)
+            elif low.startswith(".model"):
+                base = parse_model(line)[4]
+                if base and base.lower() not in local:
+                    need(base.lower(), base, True)
+        for line in definition.lines[1:]:
+            if line[0] == ".":
+                continue
+            kind, names = references(line)
+            found = [n for n in names if n.lower() in local or need(n.lower(), n, False)]
+            if names and not found and kind in ("subckt", "model") and names[0] not in result.missing:
+                result.missing.append(names[0])
+
+    need(name.lower(), name, True)
+    used = {d.path for d in result.defs}
+    for lib in pool:
+        if lib.path in used or not lib.path:
+            result.globals.extend(g for g in lib.globals if g not in result.globals)
+    return result

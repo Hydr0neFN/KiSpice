@@ -1,0 +1,2061 @@
+"""Translate LTspice model text to text for ngspice 45 (ngbehavior=ltpsa).
+
+Every line is parsed and written again from its parsed form. Text that no rule
+knows never reaches the output, so .control blocks, shell commands and file
+writes cannot pass.
+"""
+from __future__ import annotations
+
+import math
+import re
+from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
+
+from .library import Definition, normalize, parse_fields, parse_model, parse_subckt, split_top
+
+Node = Tuple
+Maker = Callable[[str], str]
+
+
+class Change(NamedTuple):
+    """One difference between the LTspice text and the ngspice text."""
+
+    where: str
+    rule: str
+    before: str
+    after: str
+    level: str
+
+
+class Translation:
+    """The result: deck lines, the changes and what has no translation."""
+
+    def __init__(self) -> None:
+        self.lines: List[str] = []
+        self.changes: List[Change] = []
+        self.unsupported: List[Change] = []
+
+
+class Unsupported(Exception):
+    """An LTspice construct without a translation."""
+
+
+CONSTANTS = {"pi": math.pi, "boltz": 1.38065e-23, "planck": 6.6262e-34, "echarge": 1.602176e-19, "kelvin": -273.15}
+_SUFFIX = {"meg": 1e6, "mil": 25.4e-6, "t": 1e12, "g": 1e9, "k": 1e3, "m": 1e-3, "u": 1e-6, "n": 1e-9, "p": 1e-12, "f": 1e-15}
+_NUMBER = re.compile(r"(\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)(meg|mil|[tgkmunpf])?(\d+)?[a-z_]*", re.I)
+_TOKEN = re.compile(r"\s*(?:(\*\*|&&|\|\||==|!=|<>|>=|<=|[-+*/%^|&!~<>?:(),={}\[\]'\"])|([A-Za-z_][\w.:#$@]*))")
+_COMPARE = {">", "<", ">=", "<=", "==", "!="}
+_BOOL_OPS = _COMPARE | {"&", "|", "^"}
+ZERO: Node = ("n", 0.0)
+ONE: Node = ("n", 1.0)
+GMIN: Node = ("n", 1e-12)
+_RESERVED = set("""and or not div mod if else end while macro funct defined include for to downto is var sqr sqrt sin cos
+exp ln log arctan abs pow pwr max min int log10 sinh cosh tanh ternary_fcn agauss gauss unif aunif limit ceil floor asin
+acos atan asinh acosh atanh tan sgn nint v i time temper hertz pi e c kelvin echarge boltz planck temp ddt pwl u stp uramp
+true false no yes vec const""".split())
+
+
+def number(text: str) -> Optional[float]:
+    """Read a number with an LTspice suffix. Return None when it is not one."""
+    text = text.strip()
+    sign = 1.0
+    if text[:1] in ("+", "-"):
+        sign = -1.0 if text[0] == "-" else 1.0
+        text = text[1:]
+    match = _NUMBER.fullmatch(text)
+    return sign * _scaled(match) if match else None
+
+
+def _scaled(match) -> float:
+    suffix = (match.group(2) or "").lower()
+    digits = match.group(1)
+    if match.group(3) and suffix:
+        digits = digits + ("" if "." in digits else ".") + match.group(3)
+    return float(digits) * _SUFFIX.get(suffix, 1.0)
+
+
+def fmt(value: float) -> str:
+    """Shortest text of a number that ngspice reads back exactly."""
+    if value != value or value in (math.inf, -math.inf):
+        raise Unsupported("a constant expression is not finite")
+    text = repr(float(value))
+    return text[:-2] if text.endswith(".0") else text
+
+
+class Parser:
+    """Parse an LTspice expression with LTspice operator precedence."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.pos = 0
+
+    def peek(self) -> str:
+        match = _TOKEN.match(self.text, self.pos)
+        return match.group(1) or "" if match else ""
+
+    def take(self, *ops: str) -> str:
+        match = _TOKEN.match(self.text, self.pos)
+        if match and match.group(1) in ops:
+            self.pos = match.end()
+            return match.group(1)
+        return ""
+
+    def expect(self, op: str) -> None:
+        if not self.take(op):
+            raise Unsupported("expression: expected %s in %s" % (op, self.text[:80]))
+
+    def parse(self) -> Node:
+        node = self.ternary()
+        if self.text[self.pos:].strip():
+            raise Unsupported("expression: cannot read %s" % self.text[self.pos:][:60])
+        return node
+
+    def ternary(self) -> Node:
+        node = self.logic()
+        if self.take("?"):
+            yes = self.ternary()
+            self.expect(":")
+            return iif(node, yes, self.ternary())
+        return node
+
+    def logic(self) -> Node:
+        node = self.compare()
+        while True:
+            op = self.take("&&", "||", "&", "|", "^")
+            if not op:
+                return node
+            node = op2(op[0], node, self.compare())
+
+    def compare(self) -> Node:
+        node = self.sum()
+        while True:
+            op = self.take(">=", "<=", "==", "!=", "<>", ">", "<", "=")
+            if not op:
+                return node
+            node = op2({"<>": "!=", "=": "=="}.get(op, op), node, self.sum())
+
+    def sum(self) -> Node:
+        node = self.product()
+        while True:
+            op = self.take("+", "-")
+            if not op:
+                return node
+            node = op2(op, node, self.product())
+
+    def product(self) -> Node:
+        node = self.power()
+        while True:
+            op = self.take("*", "/", "%")
+            if not op:
+                return node
+            node = op2(op, node, self.power())
+
+    def power(self) -> Node:
+        node = self.unary()
+        if self.take("**"):
+            return op2("**", node, self.power())
+        return node
+
+    def unary(self) -> Node:
+        op = self.take("-", "+", "!", "~")
+        if op == "-":
+            return neg(self.unary())
+        if op in ("!", "~"):
+            return iif(self.unary(), ZERO, ONE)
+        return self.unary() if op else self.atom()
+
+    def atom(self) -> Node:
+        for left, right in (("(", ")"), ("{", "}"), ("[", "]"), ("'", "'"), ('"', '"')):
+            if self.take(left):
+                node = self.ternary()
+                self.expect(right)
+                return node
+        while self.pos < len(self.text) and self.text[self.pos].isspace():
+            self.pos += 1
+        match = _NUMBER.match(self.text, self.pos)
+        if match:
+            self.pos = match.end()
+            return ("n", _scaled(match))
+        match = _TOKEN.match(self.text, self.pos)
+        if not match or not match.group(2):
+            raise Unsupported("expression: cannot read %s" % (self.text[self.pos:][:60] or "the end"))
+        self.pos = match.end()
+        name = match.group(2).lower()
+        rest = self.text[self.pos:]
+        if not rest.lstrip().startswith("("):
+            return ("id", name)
+        self.pos += len(rest) - len(rest.lstrip()) + 1
+        if name == "v" or re.fullmatch(r"i[a-z]{0,2}", name) and name not in ("if", "int", "inv", "idt"):
+            return self.probe(name)
+        args = []
+        while not self.take(")"):
+            args.append(self.ternary())
+            if not self.take(","):
+                self.expect(")")
+                break
+        return call(name, args)
+
+    def probe(self, name: str) -> Node:
+        end = self.text.find(")", self.pos)
+        if end < 0:
+            raise Unsupported("expression: missing )")
+        inner = [w for w in re.split(r"[,\s]+", self.text[self.pos:end].strip()) if w]
+        self.pos = end + 1
+        if name == "v" and inner:
+            return ("v", node_name(inner[0]), node_name(inner[1]) if len(inner) > 1 else "0")
+        if not inner:
+            raise Unsupported("expression: empty probe")
+        return ("i", name, inner[0].lower())
+
+
+def parse_expr(text: str) -> Node:
+    """Parse expression text."""
+    return Parser(text).parse()
+
+
+def _power(a: float, b: float) -> float:
+    if a < 0 and b != int(b):
+        return 0.0
+    return a ** b
+
+
+def _sgn(x: float) -> float:
+    return (x > 0) - (x < 0)
+
+
+_FOLD1: Dict[str, Callable[[float], float]] = {
+    "sin": math.sin, "cos": math.cos, "tan": math.tan, "asin": lambda x: math.asin(max(-1, min(1, x))),
+    "acos": lambda x: math.acos(max(-1, min(1, x))), "atan": math.atan, "sinh": math.sinh, "cosh": math.cosh,
+    "tanh": math.tanh, "asinh": math.asinh, "acosh": lambda x: math.acosh(max(1, x)), "atanh": math.atanh, "exp": math.exp,
+    "ln": lambda x: math.log(abs(x) or 1e-100), "log10": lambda x: math.log10(abs(x) or 1e-100),
+    "sqrt": lambda x: math.sqrt(max(x, 0)), "abs": abs, "int": lambda x: float(int(x)), "floor": math.floor,
+    "ceil": math.ceil, "sgn": _sgn,
+}
+
+
+def neg(a: Node) -> Node:
+    return ("n", -a[1]) if a[0] == "n" else a[1] if a[0] == "neg" else ("neg", a)
+
+
+def op2(op: str, a: Node, b: Node) -> Node:
+    """Build a binary operation and fold constants."""
+    if a[0] == "n" and b[0] == "n":
+        value = _fold2(op, a[1], b[1])
+        if value is not None:
+            return ("n", value)
+    if op == "*":
+        if a == ONE:
+            return b
+        if b == ONE:
+            return a
+        if a == ZERO or b == ZERO:
+            return ZERO
+    elif op == "+":
+        if a == ZERO:
+            return b
+        if b == ZERO:
+            return a
+    elif op == "-":
+        if b == ZERO:
+            return a
+        if a == ZERO:
+            return neg(b)
+    elif op == "/" and b == ONE:
+        return a
+    return ("op", op, a, b)
+
+
+def _fold2(op: str, a: float, b: float) -> Optional[float]:
+    try:
+        if op in ("&", "|", "^"):
+            p, q = a > 0.5, b > 0.5
+            return float(p and q if op == "&" else p or q if op == "|" else p != q)
+        if op in _COMPARE:
+            return float({">": a > b, "<": a < b, ">=": a >= b, "<=": a <= b, "==": a == b, "!=": a != b}[op])
+        value = {"+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b, "/": lambda: a / b,
+                 "%": lambda: math.fmod(a, b), "**": lambda: _power(a, b)}[op]()
+    except (ZeroDivisionError, OverflowError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def add(*items: Node) -> Node:
+    out = items[0]
+    for item in items[1:]:
+        out = op2("+", out, item)
+    return out
+
+
+def sub(a: Node, b: Node) -> Node:
+    return op2("-", a, b)
+
+
+def mul(*items: Node) -> Node:
+    out = items[0]
+    for item in items[1:]:
+        out = op2("*", out, item)
+    return out
+
+
+def div(a: Node, b: Node) -> Node:
+    return op2("/", a, b)
+
+
+def num(value: float) -> Node:
+    return ("n", float(value))
+
+
+def is_bool(node: Node) -> bool:
+    return node[0] == "op" and node[1] in _BOOL_OPS or node[0] == "?" and node[2] in (ZERO, ONE) and node[3] in (ZERO, ONE)
+
+
+def iif(cond: Node, yes: Node, no: Node) -> Node:
+    if cond[0] == "n":
+        return yes if cond[1] > 0.5 else no
+    return ("?", cond if is_bool(cond) else op2(">", cond, num(0.5)), yes, no)
+
+
+def fmin(a: Node, b: Node) -> Node:
+    return num(min(a[1], b[1])) if a[0] == b[0] == "n" else ("f", "min", (a, b))
+
+
+def fmax(a: Node, b: Node) -> Node:
+    return num(max(a[1], b[1])) if a[0] == b[0] == "n" else ("f", "max", (a, b))
+
+
+def fn(name: str, a: Node) -> Node:
+    if a[0] == "n" and name in _FOLD1:
+        try:
+            value = float(_FOLD1[name](a[1]))
+            if math.isfinite(value):
+                return ("n", value)
+        except (ValueError, OverflowError):
+            pass
+    return ("f", name, (a,))
+
+
+def clamp(x: Node, low: Node, high: Node) -> Node:
+    return fmin(fmax(x, low), high)
+
+
+_ALIAS = {"arctan": "atan", "arcsin": "asin", "arccos": "acos", "log": "ln", "fabs": "abs", "ceiling": "ceil"}
+
+
+def call(name: str, args: List[Node]) -> Node:
+    """Build a function call. LTspice functions become plain arithmetic."""
+    name = _ALIAS.get(name, name)
+    count = len(args)
+    if name in _FOLD1 and count == 1:
+        return fn(name, args[0])
+    if count == 0:
+        if name == "smallsig":
+            return ZERO
+        if name in ("rand", "random", "white", "flat", "gauss"):
+            return ("f", name, ())
+        return ("f", name, ())
+    a = args[0]
+    if count == 1:
+        if name == "buf":
+            return iif(a, ONE, ZERO)
+        if name == "inv":
+            return iif(a, ZERO, ONE)
+        if name in ("u", "stp"):
+            return iif(op2(">", a, ZERO), ONE, ZERO)
+        if name == "uramp":
+            return fmax(a, ZERO)
+        if name == "square":
+            return mul(a, a)
+        if name == "round":
+            return mul(fn("sgn", a), fn("floor", add(fn("abs", a), num(0.5))))
+        if name == "cbrt":
+            return mul(fn("sgn", a), op2("**", fn("abs", a), num(1 / 3)))
+        if name == "db":
+            return mul(num(20), fn("log10", fn("abs", a)))
+        if name == "smallsig":
+            return ZERO
+        if name in ("min", "max"):
+            return a
+    if name in ("min", "max") and count >= 2:
+        for b in args[1:]:
+            a = fmin(a, b) if name == "min" else fmax(a, b)
+        return a
+    if count == 2:
+        b = args[1]
+        if name == "pow":
+            return op2("**", a, b)
+        if name == "pwr":
+            return op2("**", fn("abs", a), b)
+        if name == "pwrs":
+            return mul(fn("sgn", a), op2("**", fn("abs", a), b))
+        if name == "hypot":
+            return fn("sqrt", add(mul(a, a), mul(b, b)))
+        if name == "atan2":
+            return mul(num(2), fn("atan", div(a, add(fn("sqrt", add(mul(a, a), mul(b, b), num(1e-300))), b, num(1e-150)))))
+        if name in ("fmod", "mod"):
+            return op2("%", a, b)
+        if name == "xor":
+            return op2("^", a, b)
+        if name == "mc":
+            return a
+    if name in ("if", "ternary_fcn") and count == 3:
+        return iif(a, args[1], args[2])
+    if name == "limit" and count == 3:
+        b, c = args[1], args[2]
+        if b[0] == c[0] == "n":
+            return clamp(a, num(min(b[1], c[1])), num(max(b[1], c[1])))
+        return clamp(a, fmin(b, c), fmax(b, c))
+    if name in ("uplim", "dnlim") and count == 3:
+        return _soft_limit(name, a, args[1], args[2])
+    if name in ("table", "tbl") and count >= 3 and count % 2 == 1:
+        return table(a, list(zip(args[1::2], args[2::2])))
+    return ("f", name, tuple(args))
+
+
+def _soft_limit(name: str, x: Node, y: Node, z: Node) -> Node:
+    if z[0] == "n" and z[1] <= 0:
+        return fmin(x, y) if name == "uplim" else fmax(x, y)
+    z = z if z[0] == "n" else fmax(z, num(1e-12))
+    if name == "uplim":
+        over = sub(x, sub(y, z))
+        return add(sub(y, mul(z, fn("exp", neg(div(fmax(over, ZERO), z))))), fmin(over, ZERO))
+    over = sub(add(y, z), x)
+    return sub(add(y, mul(z, fn("exp", neg(div(fmax(over, ZERO), z))))), fmin(over, ZERO))
+
+
+def table(x: Node, points: List[Tuple[Node, Node]]) -> Node:
+    """Interpolate linearly between points and hold the end values."""
+    if all(p[0][0] == "n" for p in points):
+        points = sorted(points, key=lambda p: p[0][1])
+        span = max(abs(points[-1][0][1] - points[0][0][1]), 1e-9)
+        fixed: List[Tuple[Node, Node]] = []
+        for px, py in points:
+            if fixed and px[1] <= fixed[-1][0][1]:
+                if py == fixed[-1][1]:
+                    continue
+                px = num(fixed[-1][0][1] + span * 1e-9)
+            fixed.append((px, py))
+        points = fixed
+        if x[0] == "n" and all(p[1][0] == "n" for p in points):
+            return num(_interpolate(x[1], [(p[0][1], p[1][1]) for p in points]))
+    if len(points) == 1:
+        return points[0][1]
+    return ("table", x, tuple(points))
+
+
+def _interpolate(x: float, points: List[Tuple[float, float]]) -> float:
+    if x <= points[0][0]:
+        return points[0][1]
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x <= x1:
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return points[-1][1]
+
+
+def children(node: Node) -> List[Node]:
+    kind = node[0]
+    if kind == "op":
+        return [node[2], node[3]]
+    if kind == "neg":
+        return [node[1]]
+    if kind == "?":
+        return [node[1], node[2], node[3]]
+    if kind == "f":
+        return list(node[2])
+    if kind == "table":
+        return [node[1]] + [n for p in node[2] for n in p]
+    return []
+
+
+def rebuild(node: Node, change: Callable[[Node], Optional[Node]]) -> Node:
+    """Copy a tree, replacing the nodes for which change returns a tree."""
+    new = change(node)
+    if new is not None:
+        return new
+    kind = node[0]
+    if kind == "op":
+        return op2(node[1], rebuild(node[2], change), rebuild(node[3], change))
+    if kind == "neg":
+        return neg(rebuild(node[1], change))
+    if kind == "?":
+        return iif(*[rebuild(n, change) for n in node[1:]])
+    if kind == "f":
+        args = [rebuild(n, change) for n in node[2]]
+        if node[1] in ("min", "max"):
+            return (fmin if node[1] == "min" else fmax)(*args)
+        return call(node[1], args)
+    if kind == "table":
+        return table(rebuild(node[1], change), [(rebuild(a, change), rebuild(b, change)) for a, b in node[2]])
+    return node
+
+
+def walk(node: Node) -> Iterable[Node]:
+    todo = [node]
+    while todo:
+        item = todo.pop()
+        yield item
+        todo.extend(children(item))
+
+
+_DYNAMIC = {"idt", "sdt", "idtmod", "ddt", "delay", "absdelay", "white", "rand", "random"}
+
+
+def is_dynamic(node: Node) -> bool:
+    """True when the value depends on the circuit or on time."""
+    return any(n[0] in ("v", "i") or n == ("id", "time") or n[0] == "f" and n[1] in _DYNAMIC for n in walk(node))
+
+
+def _plain(name: str) -> str:
+    """Replace characters that ngspice reads as syntax by their code, so that two names stay different."""
+    return re.sub(r"[^\w.+\-]", lambda m: "_x%02x" % ord(m.group()), name.strip().lower(), flags=re.ASCII)
+
+
+def node_name(name: str) -> str:
+    """Return a node name that ngspice reads as one word."""
+    name = _plain(name)
+    return "0" if name == "gnd" else name
+
+
+def safe_name(name: str) -> str:
+    """Return an element, model or subcircuit name without special characters.
+
+    ngspice cuts the name of a subcircuit with parameters at a dot.
+    """
+    return _plain(name).replace(".", "_x2e")
+
+
+def param_name(name: str) -> str:
+    """Return a parameter name that is not an ngspice function or keyword."""
+    name = re.sub(r"\W", "_", name.lower(), flags=re.ASCII)
+    return "p_" + name if name in _RESERVED else name
+
+
+class Scope:
+    """Parameters, functions and models that are visible in one subcircuit."""
+
+    def __init__(self, parent: Optional["Scope"] = None) -> None:
+        self.parent = parent
+        self.params: Set[str] = set(parent.params) if parent else set()
+        self.const: Dict[str, Node] = dict(parent.const) if parent else {}
+        self.funcs: Dict[str, Tuple[List[str], str]] = dict(parent.funcs) if parent else {}
+        self.models: Dict[str, "Model"] = dict(parent.models) if parent else {}
+        self.default: Dict[str, Node] = dict(parent.default) if parent else {}
+        self.texts: Dict[str, str] = dict(parent.texts) if parent else {}
+        self.formal: Dict[str, Set[str]] = parent.formal if parent else {}
+        self.local: Set[str] = set()
+
+    def resolve(self, node: Node, bound: Optional[Dict[str, Node]] = None, depth: int = 0) -> Node:
+        """Insert .func bodies and LTspice constants."""
+        if depth > 40:
+            raise Unsupported(".func calls itself")
+        if bound is None and not any(n[0] in ("id", "f") for n in walk(node)):
+            return node
+
+        def change(item: Node) -> Optional[Node]:
+            if item[0] == "id":
+                name = item[1]
+                if bound is not None and name in bound:
+                    return bound[name]
+                if name in self.const and name not in self.local:
+                    return self.const[name]
+                if name in self.params or name in ("time", "temp", "temper", "x", "s"):
+                    return item
+                return num(CONSTANTS[name]) if name in CONSTANTS else item
+            if item[0] == "f" and item[1] in self.funcs:
+                names, body = self.funcs[item[1]]
+                if len(names) != len(item[2]):
+                    raise Unsupported("function %s: wrong number of arguments" % item[1])
+                args = {n: self.resolve(a, bound, depth + 1) for n, a in zip(names, item[2])}
+                return self.resolve(parse_expr(body), args, depth + 1)
+            return None
+
+        return rebuild(node, change)
+
+    def check(self, node: Node) -> None:
+        """Refuse a tree with a name that has no value."""
+        for item in walk(node):
+            if item[0] == "id" and item[1] not in self.params and item[1] not in ("time", "temp", "temper", "x", "s"):
+                raise Unsupported("missing parameter %s" % item[1])
+
+    def value(self, node: Node) -> Optional[float]:
+        """Return the number when it does not depend on a call parameter."""
+        def change(item: Node) -> Optional[Node]:
+            return self.const.get(item[1]) if item[0] == "id" else None
+
+        result = rebuild(node, change)
+        return result[1] if result[0] == "n" else None
+
+
+class Model:
+    """A parsed .model line."""
+
+    def __init__(self, name: str, mtype: str, params: Dict[str, str], flags: List[str]) -> None:
+        self.name = name
+        self.mtype = mtype
+        self.params = params
+        self.flags = flags
+
+
+def write_param(node: Node) -> str:
+    """Write a tree for a .param line or a brace expression."""
+    kind = node[0]
+    if kind == "n":
+        return fmt(node[1]) if node[1] >= 0 else "(%s)" % fmt(node[1])
+    if kind == "id":
+        if node[1] in ("temp", "temper"):
+            return "27"
+        return param_name(node[1])
+    if kind == "neg":
+        return "(0-%s)" % write_param(node[1])
+    if kind == "op":
+        op, a, b = node[1], write_param(node[2]), write_param(node[3])
+        if op == "**":
+            return "pow(%s,%s)" % (a, b)
+        if op == "%":
+            return "(%s-%s*int(%s/%s))" % (a, b, a, b)
+        if op in ("&", "|", "^"):
+            a, b = write_cond(node[2], write_param), write_cond(node[3], write_param)
+            return "((%s%s%s)?1:0)" % (a, {"&": "&&", "|": "||", "^": "!="}[op], b)
+        return "(%s%s%s)" % (a, op, b)
+    if kind == "?":
+        return "((%s)?(%s):(%s))" % (write_cond(node[1], write_param), write_param(node[2]), write_param(node[3]))
+    if kind == "table":
+        return write_param(_table_tree(node))
+    if kind == "f":
+        name, args = node[1], [write_param(a) for a in node[2]]
+        if name == "sqrt":
+            return "sqrt(max(%s,0))" % args[0]
+        if name in _FOLD1 or name in ("min", "max"):
+            return "%s(%s)" % (name, ",".join(args))
+        raise Unsupported("function %s in a parameter" % name)
+    raise Unsupported("a parameter depends on a node voltage or a current")
+
+
+def _table_tree(node: Node) -> Node:
+    x, points = node[1], node[2]
+    out = points[-1][1]
+    for (x0, y0), (x1, y1) in reversed(list(zip(points, points[1:]))):
+        out = iif(op2("<", x, x1), add(y0, div(mul(sub(y1, y0), sub(x, x0)), sub(x1, x0))), out)
+    return iif(op2("<", x, points[0][0]), points[0][1], out)
+
+
+def write_cond(node: Node, write: Maker) -> str:
+    """Write a tree as a condition. LTspice calls a value above 0.5 true."""
+    text = write(node)
+    return text if is_bool(node) else "(%s>0.5)" % text
+
+
+def brace(node: Node) -> str:
+    """Write a value: a number, or an expression in braces."""
+    return fmt(node[1]) if node[0] == "n" else "{%s}" % write_param(node)
+
+
+
+def _quadratic_knee(x: Node, g: Node, eps: Node, limit: Optional[Node]) -> Node:
+    """Current of one ideal-diode branch for the voltage x past its knee.
+
+    Without epsilon: g*x, or limit*tanh(g*x/limit). With epsilon the current
+    starts as a parabola and joins the straight line or the tanh smoothly.
+    """
+    on = fmax(x, ZERO)
+    if eps == ZERO:
+        return mul(g, on) if limit is None else mul(limit, fn("tanh", div(mul(g, on), limit)))
+    if eps[0] != "n":
+        eps = fmax(eps, num(1e-12))
+    if limit is None:
+        return iif(op2("<", x, eps), div(mul(g, on, on), mul(num(2), eps)), mul(g, sub(x, div(eps, num(2)))))
+    start = div(mul(g, eps), num(2))
+    ratio = div(limit, start)
+    k = div(num(2), add(ONE, fn("sqrt", add(ONE, div(num(4), mul(ratio, ratio))))))
+    part = div(mul(k, start), limit)
+    shift = mul(num(0.5), fn("ln", div(add(ONE, part), sub(ONE, part))))
+    line = mul(limit, fn("tanh", add(shift, div(mul(g, sub(x, eps)), limit))))
+    return iif(op2("<", x, eps), div(mul(k, g, on, on), mul(num(2), eps)), line)
+
+
+_IDEAL = {"ron", "roff", "vfwd", "vrev", "rrev", "ilimit", "revilimit", "epsilon", "revepsilon"}
+_NOTES = {"mfg", "manufacturer", "type", "vds", "vceo", "icrating", "iave", "irms", "vpk", "qg", "date", "part", "diss",
+          "vgs", "vces", "package", "lot", "source", "note"}
+_MODEL_TYPES = {"D", "NPN", "PNP", "LPNP", "NMOS", "PMOS", "NJF", "PJF", "NMF", "PMF", "VDMOS", "SW", "CSW", "RES", "R", "CAP",
+                "C", "IND", "L", "LTRA", "URC", "VSWITCH", "ISWITCH"}
+_WAVES = {"pulse": "PULSE", "sine": "SIN", "sin": "SIN", "exp": "EXP", "sffm": "SFFM", "pwl": "PWL", "am": "AM"}
+_ANALYSES = {".tran", ".ac", ".dc", ".op", ".noise", ".tf", ".four", ".step", ".temp", ".meas", ".measure", ".save", ".probe",
+             ".print", ".plot", ".backanno", ".end", ".options", ".option", ".wave", ".net", ".sens", ".pz", ".disto", ".title",
+             ".lib", ".include", ".inc", ".text", ".width", ".savestate", ".savebias", ".loadbias", ".loadstate", ".ferret"}
+_GATES = {"buf", "inv", "and", "or", "xor"}
+_LAW_KS = [(2e-5, 0.02722), (2e-4, 0.02722), (2e-3, 0.05969), (2e-2, 0.17115), (0.2, 0.4549)]
+
+
+def _polynomials(node: Node) -> Tuple[List[Node], List[Node], Node]:
+    """Return numerator, denominator (constant term first) and delay of a function of s."""
+    if not any(n == ("id", "s") for n in walk(node)):
+        return [node], [ONE], ZERO
+    kind = node[0]
+    if kind == "id":
+        return [ZERO, ONE], [ONE], ZERO
+    if kind == "neg":
+        top, low, wait = _polynomials(node[1])
+        return [neg(c) for c in top], low, wait
+    if kind == "f" and node[1] == "exp":
+        top, low, _ = _polynomials(node[2][0])
+        if low == [ONE] and len(top) == 2 and top[0] == ZERO:
+            return [ONE], [ONE], neg(top[1])
+    if kind == "op":
+        op, a, b = node[1:]
+        if op == "**" and b[0] == "n" and b[1] == int(b[1]) and 0 <= b[1] <= 12:
+            top, low, wait = _polynomials(a)
+            out: Tuple[List[Node], List[Node], Node] = ([ONE], [ONE], ZERO)
+            for _ in range(int(b[1])):
+                out = (_poly_mul(out[0], top), _poly_mul(out[1], low), add(out[2], wait))
+            return out
+        left, right = _polynomials(a), _polynomials(b)
+        if op == "*":
+            return _poly_mul(left[0], right[0]), _poly_mul(left[1], right[1]), add(left[2], right[2])
+        if op == "/":
+            return _poly_mul(left[0], right[1]), _poly_mul(left[1], right[0]), sub(left[2], right[2])
+        if op in "+-" and left[2] == right[2] == ZERO:
+            if left[1] == right[1]:
+                return _poly_add(left[0], right[0], op), left[1], ZERO
+            return (_poly_add(_poly_mul(left[0], right[1]), _poly_mul(right[0], left[1]), op),
+                    _poly_mul(left[1], right[1]), ZERO)
+    raise Unsupported("LAPLACE expression is not a ratio of polynomials in s")
+
+
+def _poly_mul(a: List[Node], b: List[Node]) -> List[Node]:
+    out = [ZERO] * (len(a) + len(b) - 1)
+    for i, x in enumerate(a):
+        for j, y in enumerate(b):
+            out[i + j] = add(out[i + j], mul(x, y))
+    return out
+
+
+def _poly_add(a: List[Node], b: List[Node], op: str) -> List[Node]:
+    size = max(len(a), len(b))
+    a, b = a + [ZERO] * (size - len(a)), b + [ZERO] * (size - len(b))
+    return [op2(op, x, y) for x, y in zip(a, b)]
+
+
+def _open_pairs(text: str, count: int) -> str:
+    """Write node pairs such as (a,b) without brackets."""
+    words = split_top(text, " \t")
+    out = words[:1]
+    for index, word in enumerate(words[1:], 1):
+        pair = re.fullmatch(r"\(\s*([^\s(),]+)\s*[\s,]\s*([^\s(),]+)\s*\)", word)
+        if len(out) > count or not pair and not re.fullmatch(r"[^\s(){}=]+", word):
+            return " ".join(out + words[index:])
+        out.extend(pair.groups() if pair else [word])
+    return " ".join(out)
+
+
+def _first_group(text: str) -> Tuple[str, str]:
+    """Split text after its first bracketed group or word."""
+    depth = 0
+    for index, ch in enumerate(text):
+        depth += (ch in "({[") - (ch in ")}]")
+        if depth == 0 and (ch in ")}]" and index + 1 < len(text) or ch in " =" and index):
+            end = index + (ch in ")}]")
+            if ch in " =" or text[0] in "({[":
+                return text[:end], text[end:]
+    return text, ""
+
+
+class Translator:
+    """Translate the lines of one circuit level."""
+
+    def __init__(self, result: Translation, scope: Scope, where: str, body: Sequence[str]) -> None:
+        self.out = result
+        self.scope = scope
+        self.where = where
+        self.counter = 0
+        self.lines: List[str] = []
+        self.elem = ""
+        text = "\n".join(body).lower()
+        self.sensed: Dict[str, Set[str]] = {}
+        for kind, name in re.findall(r"\bi([a-z]{0,2})\(\s*([^\s()]+)\s*\)", text):
+            if name[0] not in "v0123456789" and "i" + kind not in ("int", "inv", "idt", "if"):
+                self.sensed.setdefault(name, set()).add(kind)
+        for line in body:
+            if line[:1] in "FfHhWw":
+                words = line.split()
+                if len(words) > 3 and words[3][0] not in "vV({":
+                    self.sensed.setdefault(words[3].lower(), set()).add("")
+        self.coupled = {w.lower() for line in body if line[:1] in "Kk" for w in line.split()[1:-1]}
+
+    def note(self, rule: str, before: str, after: str, level: str = "exact") -> None:
+        self.out.changes.append(Change(self.where, rule, before[:200], after[:200], level))
+
+    def refuse(self, rule: str, line: str, reason: str) -> None:
+        self.out.unsupported.append(Change(self.where, rule, line[:200], reason, "dropped"))
+
+    def emit(self, *lines: str) -> None:
+        self.lines.extend(lines)
+
+    def fresh(self, tag: str) -> str:
+        self.counter += 1
+        return "%s_%s%d" % (self.elem, tag, self.counter)
+
+    def expr(self, text: str) -> Node:
+        node = self.scope.resolve(parse_expr(text))
+        self.scope.check(node)
+        return node
+
+    def const(self, node: Node) -> Optional[float]:
+        return self.scope.value(node)
+
+    def write(self, node: Node) -> str:
+        """Write a tree for a B source. State functions become extra elements."""
+        kind = node[0]
+        if kind == "n":
+            return fmt(node[1]) if node[1] >= 0 else "(0%s)" % fmt(node[1])
+        if kind == "id":
+            if node[1] == "time":
+                return "time"
+            if node[1] in ("temp", "temper"):
+                return "temper"
+            if node[1] not in self.scope.params:
+                raise Unsupported("unknown name %s" % node[1])
+            return "({%s})" % param_name(node[1])
+        if kind == "v":
+            return "v(%s)" % node[1] if node[2] == "0" else "v(%s,%s)" % (node[1], node[2])
+        if kind == "i":
+            return "i(%s)" % self.sense_name(node[1], node[2])
+        if kind == "neg":
+            return "(0-%s)" % self.write(node[1])
+        if kind == "op":
+            op, a, b = node[1:]
+            if op == "**":
+                if a[0] != "n" and b[0] == "n" and b[1] != int(b[1]) and not (a[0] == "f" and a[1] == "abs"):
+                    a = fmax(a, ZERO)
+                return "pow(%s,%s)" % (self.write(a), self.write(b))
+            if op == "%":
+                x, y = self.write(a), self.write(b)
+                return "(%s-%s*int(%s/%s))" % (x, y, x, y)
+            if op in ("&", "|", "^"):
+                return "(%s%s%s)" % (write_cond(a, self.write), {"&": "&&", "|": "||", "^": "!="}[op], write_cond(b, self.write))
+            return "(%s%s%s)" % (self.write(a), op, self.write(b))
+        if kind == "?":
+            return "((%s)?(%s):(%s))" % (write_cond(node[1], self.write), self.write(node[2]), self.write(node[3]))
+        if kind == "table":
+            return self.write_table(node)
+        return self.write_call(node[1], list(node[2]))
+
+    def write_table(self, node: Node) -> str:
+        x, points = node[1], node[2]
+        if any(is_dynamic(n) for p in points for n in p):
+            return self.write(_table_tree(node))
+        ends = clamp(x, points[0][0], points[-1][0])
+        flat = ",".join(brace(n) for p in points for n in p)
+        return "pwl(%s,%s)" % (self.write(ends), flat)
+
+    def write_call(self, name: str, args: List[Node]) -> str:
+        if name in ("min", "max"):
+            return "%s(%s,%s)" % (name, self.write(args[0]), self.write(args[1]))
+        if name in _FOLD1 and len(args) == 1:
+            a = args[0]
+            if name in ("asin", "acos"):
+                a = clamp(a, num(-1), ONE)
+            if name == "sqrt":
+                a = fmax(a, ZERO)
+            if name in ("ln", "log10"):
+                a = fmax(a, num(1e-100))
+            if name == "acosh":
+                return self.write(fn("ln", add(a, fn("sqrt", sub(mul(a, a), ONE)))))
+            if name == "exp" and not (a[0] == "neg" and a[1][0] == "op" and a[1][2][:2] == ("f", "max")):
+                return "pow(%s,min(%s,600))" % (fmt(math.e), self.write(a))
+            return "%s(%s)" % (name, self.write(a))
+        if name == "ddt" and len(args) == 1:
+            return "ddt(%s)" % self.write(args[0])
+        if name in ("idt", "sdt") and 1 <= len(args) <= 2:
+            return "v(%s)" % self.integral(args[0], args[1] if len(args) > 1 else ZERO)
+        if name == "idtmod" and 2 <= len(args) <= 4:
+            start = args[1]
+            total = ("v", self.integral(args[0], start), "0")
+            if len(args) < 3:
+                return self.write(total)
+            offset = args[3] if len(args) > 3 else ZERO
+            total = sub(total, offset)
+            turns = fn("floor", div(total, args[2]))
+            return self.write(add(sub(total, mul(args[2], turns)), offset))
+        if name in ("delay", "absdelay") and len(args) >= 2:
+            return "v(%s)" % self.delayed(self.hoist(args[0]), args[1])
+        if name in ("white", "rand", "random"):
+            self.note("random function", name, "constant", "approx")
+            return "0" if name == "white" else "0.5"
+        raise Unsupported("function %s" % name)
+
+    def hoist(self, node: Node) -> str:
+        """Put an expression on its own node."""
+        name = self.fresh("h")
+        self.emit("B%s %s 0 V=%s" % (name, name, self.write(node)))
+        return name
+
+    def integral(self, node: Node, start: Node) -> str:
+        source, name = self.hoist(node), self.fresh("n")
+        self.emit("A%s %s %s %s_m" % (name, source, name, name),
+                  ".model %s_m int(in_offset=0 gain=1 out_lower_limit=-1e30 out_upper_limit=1e30 limit_range=1e-9 out_ic=%s)"
+                  % (name, brace(start)))
+        return name
+
+    def delayed(self, source: str, wait: Node) -> str:
+        if is_dynamic(wait):
+            raise Unsupported("delay time is not constant")
+        value = self.const(wait)
+        if value is not None and value <= 0:
+            return source
+        name = self.fresh("d")
+        self.emit("T%s %s 0 %s 0 z0=50 td=%s" % (name, source, name, brace(wait)), "R%s %s 0 50" % (name, name))
+        return name
+
+    def sense_name(self, kind: str, target: str) -> str:
+        tail = kind[1:]
+        if target[0] == "v" and not tail:
+            return safe_name(target)
+        if target[0] == "x":
+            raise Unsupported("current into a subcircuit pin")
+        return "v%s_s%s" % (safe_name(target), tail)
+
+    def pins(self, name: str, nodes: List[str]) -> List[str]:
+        """Read element nodes. Put a 0 V source in series where a current is read."""
+        nodes = [node_name(n) for n in nodes]
+        letters = {"d": "ak", "q": "cbes", "m": "dgsb", "j": "dgs", "z": "dgs", "s": "", "w": ""}.get(name[:1].lower(), "")
+        for tail in sorted(self.sensed.get(name.lower(), ())):
+            index = letters.find(tail[-1]) if tail and letters else 0
+            if index < 0 or index >= len(nodes) or name[0].lower() == "v":
+                continue
+            inner = "%s_s%s" % (self.elem, tail)
+            self.emit("V%s %s %s 0" % (inner, nodes[index], inner))
+            nodes[index] = inner
+        return nodes
+
+    def line(self, text: str) -> None:
+        """Translate one element line."""
+        text = re.sub(r"^[^\x00-\x7f]+", "", text) if re.match(r"[^\x00-\x7f]+[A-Za-z]", text) else text
+        self.elem = safe_name(text.split()[0])
+        mark = len(self.lines)
+        letter = text[0].lower()
+        if letter in "egfhsw":
+            text = _open_pairs(text, 2 if letter in "fhw" else 4)
+        handler = getattr(self, "do_" + letter, None) if "a" <= letter <= "z" else None
+        if handler is None:
+            self.refuse("element", text, "unknown element letter")
+            return
+        try:
+            handler(text)
+        except Unsupported as error:
+            del self.lines[mark:]
+            self.refuse("element " + letter.upper(), text, str(error))
+        except (IndexError, ValueError, OverflowError, RecursionError) as error:
+            del self.lines[mark:]
+            self.refuse("element " + letter.upper(), text, "cannot read the line (%s)" % error)
+
+    def split(self, text: str) -> Tuple[List[str], Dict[str, str]]:
+        words, pairs = parse_fields(text)
+        return words, {k.lower(): v for k, v in pairs}
+
+    def extras(self, text: str, words: Sequence[str], keys: Iterable[str], known: Iterable[str]) -> None:
+        """Record words and keys that no rule reads."""
+        left = [k for k in keys if k not in set(known)] + [w for w in words if w.lower() != "noiseless"]
+        if left:
+            self.note("ignored option", " ".join(left), "", "approx")
+
+    def opt(self, keys: Dict[str, str], name: str) -> Optional[Node]:
+        """Read an option. A constant zero counts as absent."""
+        if name not in keys or keys[name] == "":
+            return None
+        node = self.expr(keys[name])
+        return None if self.const(node) == 0 else node
+
+    def behave(self, a: str, b: str, kind: str, node: Node, tag: str = "") -> None:
+        self.emit("B%s%s %s %s %s=%s" % (self.elem, tag, a, b, kind, self.write(node)))
+
+    def across(self, a: str, b: str, keys: Dict[str, str], scale: Node = ONE) -> None:
+        """Add Rpar and Cpar over two nodes."""
+        for key, letter in (("rpar", "R"), ("cpar", "C")):
+            node = self.opt(keys, key)
+            if node is not None:
+                node = div(node, scale) if letter == "R" else mul(node, scale)
+                self.emit("%s%s_%s %s %s %s" % (letter, self.elem, key, a, b, brace(node)))
+                self.note("parasitic " + key, key + "=" + keys[key], "parallel element")
+
+    def series(self, a: str, node: Optional[Node], letter: str, tag: str) -> str:
+        if node is None:
+            return a
+        name = "%s_%s" % (self.elem, tag)
+        self.emit("%s%s %s %s %s" % (letter, name, a, name, brace(node)))
+        self.note("parasitic " + tag, tag, "series element")
+        return name
+
+    def scale(self, keys: Dict[str, str]) -> Node:
+        return self.expr(keys["m"]) if keys.get("m") else ONE
+
+    def do_r(self, text: str) -> None:
+        words, keys = self.split(text)
+        a, b = self.pins(words[0], words[1:3])
+        rest = words[3:]
+        value = keys.get("r") or (rest.pop(0) if rest else None)
+        noise = " noisy=0" if any(w.lower() == "noiseless" for w in rest) else ""
+        tail = ""
+        if keys.get("tc"):
+            for index, part in enumerate(split_top(keys["tc"], " ,")[:2], 1):
+                tail += " tc%d=%s" % (index, brace(self.expr(part)))
+        for key in ("tc1", "tc2", "temp", "m", "l", "w"):
+            if keys.get(key):
+                tail += " %s=%s" % (key, brace(self.expr(keys[key])))
+        named = value is not None and value.lower() in self.scope.models
+        self.extras(text, [w for w in rest[1 if named else 0:] if w.lower() not in self.scope.models], keys,
+                    ("r", "tc", "tc1", "tc2", "temp", "m", "l", "w", "rpar", "cpar"))
+        if value is None:
+            raise Unsupported("resistor without a value")
+        self.across(a, b, keys)
+        model = value.lower() if value.lower() in self.scope.models else ""
+        if model:
+            size = " " + brace(self.expr(rest[0])) if rest and rest[0].lower() != "noiseless" else ""
+            self.emit("R%s %s %s%s %s%s%s" % (self.elem[1:], a, b, size, safe_name(model), tail, noise))
+            return
+        node = self.expr(value)
+        if is_dynamic(node):
+            self.note("behavioural resistor", value, "B source")
+            self.behave(a, b, "I", div(mul(("v", a, b), self.scale(keys)), node))
+            return
+        names = [safe_name(w) for w in rest if w.lower() in self.scope.models]
+        self.emit(" ".join(["R%s %s %s %s" % (self.elem[1:], a, b, brace(node))] + names) + tail + noise)
+
+    def do_c(self, text: str) -> None:
+        words, keys = self.split(text)
+        a, b = self.pins(words[0], words[1:3])
+        rest = words[3:]
+        many = self.scale(keys)
+        self.extras(text, rest[1:] if "c" not in keys and "q" not in keys else rest, keys,
+                    ("c", "q", "m", "ic", "temp", "tc", "tc1", "tc2", "rser", "lser", "rpar", "cpar", "rlshunt", "irms", "v", "mfg", "pn", "type"))
+        if keys.get("q"):
+            charge = rebuild(self.expr(keys["q"]), lambda n: ("v", a, b) if n == ("id", "x") else None)
+            self.note("charge expression", "Q=" + keys["q"], "I=ddt(Q)")
+            self.behave(a, b, "I", ("f", "ddt", (mul(charge, many),)))
+            return
+        value = keys.get("c") or rest[0]
+        self.across(a, b, keys, many)
+        if value.lower() in self.scope.models:
+            self.emit("C%s %s %s %s" % (self.elem[1:], a, b, safe_name(value)))
+            return
+        node = self.expr(value)
+        inner = self.series(a, self._over(self.opt(keys, "rser"), many), "R", "rser")
+        coil = self._over(self.opt(keys, "lser"), many)
+        before, inner = inner, self.series(inner, coil, "L", "lser")
+        shunt = self.opt(keys, "rlshunt")
+        if coil is not None and shunt is not None:
+            self.emit("R%s_shunt %s %s %s" % (self.elem, before, inner, brace(div(shunt, many))))
+        if is_dynamic(node):
+            self.note("voltage dependent capacitor", value, "I=C*ddt(V)")
+            self.behave(inner, b, "I", mul(node, many, ("f", "ddt", (("v", inner, b),))))
+            return
+        tail = " ic=%s" % brace(self.expr(keys["ic"])) if keys.get("ic") else ""
+        self.emit("C%s %s %s %s%s" % (self.elem[1:], inner, b, brace(mul(node, many)), tail))
+
+    @staticmethod
+    def _over(node: Optional[Node], many: Node) -> Optional[Node]:
+        return None if node is None else div(node, many)
+
+    def do_l(self, text: str) -> None:
+        words, keys = self.split(text)
+        a, b = self.pins(words[0], words[1:3])
+        rest = words[3:]
+        if any(k in keys for k in ("hc", "bs", "br")):
+            raise Unsupported("magnetic core inductor")
+        many = self.scale(keys)
+        self.extras(text, rest[1:] if "l" not in keys and "flux" not in keys else rest, keys,
+                    ("l", "flux", "m", "ic", "temp", "tc", "tc1", "tc2", "rser", "rpar", "cpar", "ipk", "irms", "mfg", "pn", "rdc"))
+        self.across(a, b, keys, many)
+        loss = self.opt(keys, "rser")
+        if "rser" not in keys and "flux" not in keys and words[0].lower() not in self.coupled:
+            loss = num(1e-3)
+            self.note("default Rser", text, "1 mOhm in series, as LTspice adds it")
+        inner = self.series(a, self._over(loss, many), "R", "rser")
+        if keys.get("flux"):
+            probe = self.elem + "_f"
+            self.emit("V%s %s %s 0" % (probe, inner, probe))
+            current = div(("i", "i", "v" + probe), many)
+            flux = rebuild(self.expr(keys["flux"]), lambda n: current if n == ("id", "x") else None)
+            self.note("flux expression", "Flux=" + keys["flux"], "V=ddt(flux)")
+            self.behave(probe, b, "V", ("f", "ddt", (flux,)))
+            return
+        tail = " ic=%s" % brace(self.expr(keys["ic"])) if keys.get("ic") else ""
+        self.emit("%s %s %s %s%s" % (self.elem, inner, b, brace(div(self.expr(keys.get("l") or rest[0]), many)), tail))
+
+    def do_k(self, text: str) -> None:
+        words = text.split(None, 1)[1]
+        parts = split_top(words)
+        coils, value = [safe_name(p) for p in parts[:-1]], brace(self.expr(parts[-1]))
+        if len(coils) == 2:
+            self.emit("%s %s %s %s" % (self.elem, coils[0], coils[1], value))
+            return
+        self.note("coupling of %d coils" % len(coils), text, "one K line for each pair")
+        for i, first in enumerate(coils):
+            for j in range(i + 1, len(coils)):
+                self.emit("%s_%d_%d %s %s %s" % (self.elem, i, j, first, coils[j], value))
+
+    def source_value(self, words: List[str], keys: Dict[str, str]) -> str:
+        """Write DC, AC and waveform parts of a V or I source."""
+        out: List[str] = []
+        items = []
+        for word in words:
+            match = re.match(r"(?i)([a-z]+)\((.*)\)$", word, re.S)
+            if match and match.group(1).lower() in _WAVES:
+                items.extend([match.group(1), "(" + match.group(2) + ")"])
+            else:
+                items.append(word)
+        index = 0
+        while index < len(items):
+            low = items[index].lower()
+            if low in _WAVES:
+                body = " ".join(items[index + 1:])
+                index = len(items)
+                match = re.match(r"\((.*?)\)\s*$", body.strip(), re.S)
+                body = match.group(1) if match else body
+                if "=" in body or re.search(r"(?i)\b(repeat|file|trigger)\b", body):
+                    raise Unsupported("waveform option")
+                args = [brace(self.expr(p)) for p in split_top(body, " ,\t")]
+                if low in ("sine", "sin") and len(args) > 6:
+                    self.note("sine cycles", body, "Ncycles removed", "approx")
+                    args = args[:6]
+                if not out:
+                    out.append(args[1] if low == "pwl" else args[0])
+                out.append("%s(%s)" % (_WAVES[low], " ".join(args)))
+            elif low == "dc" and index + 1 < len(items):
+                out.append(brace(self.expr(items[index + 1])))
+                index += 2
+            elif low == "ac":
+                index += 1
+                out.append("AC")
+                for item in items[index:index + 2]:
+                    if number(item) is None and item[0] != "{":
+                        break
+                    out.append(brace(self.expr(item)))
+                    index += 1
+            else:
+                out.append(brace(self.expr(items[index])))
+                index += 1
+        if keys.get("ac"):
+            out.append("AC " + brace(self.expr(split_top(keys["ac"], " ,")[0])))
+        return " ".join(out) if out else "0"
+
+    def do_v(self, text: str) -> None:
+        words, keys = self.split(text)
+        a, b = [node_name(n) for n in words[1:3]]
+        self.extras(text, [], keys, ("v", "value", "rser", "cpar", "ac", "dc", "tripdv", "tripdt"))
+        if any(k in keys for k in ("wavefile", "file")):
+            raise Unsupported("source reads a file")
+        self.across(a, b, {k: v for k, v in keys.items() if k == "cpar"})
+        inner = self.series(a, self.opt(keys, "rser"), "R", "rser")
+        formula = keys.get("v") or keys.get("value")
+        if formula or len(words) == 4 and not re.match(r"(?i)[a-z]+(\(|$)", words[3]) and is_dynamic(self.expr(words[3])):
+            self.behave(inner, b, "V", self.expr(formula or words[3]))
+            return
+        self.emit("%s %s %s %s" % (self.elem, inner, b, self.source_value(words[3:], keys)))
+
+    def do_i(self, text: str) -> None:
+        words, keys = self.split(text)
+        a, b = self.pins(words[0], words[1:3])
+        rest = [w for w in words[3:] if w.lower() != "load"]
+        self.extras(text, [], keys, ("i", "value", "ac", "dc", "tbl", "table", "r", "load"))
+        across = ("v", a, b)
+        curve = keys.get("tbl") or keys.get("table")
+        if curve:
+            self.behave(a, b, "I", table(across, self.points(curve)))
+        elif keys.get("r"):
+            self.behave(a, b, "I", div(across, self.expr(keys["r"])))
+        elif keys.get("i") or keys.get("value"):
+            self.behave(a, b, "I", self.expr(keys.get("i") or keys["value"]))
+        elif len(rest) < len(words) - 3 or "load" in keys:
+            level = self.expr(rest[0])
+            self.note("load current source", text, "B source that falls to 0 below 0.5 V")
+            edge = sub(ONE, mul(num(2), across))
+            knee = mul(level, sub(ONE, mul(edge, edge)))
+            self.behave(a, b, "I", iif(op2("<", across, ZERO), mul(num(4), level, across),
+                                       iif(op2("<", across, num(0.5)), knee, level)))
+        elif len(rest) == 1 and not re.match(r"(?i)[a-z]+(\(|$)", rest[0]) and is_dynamic(self.expr(rest[0])):
+            self.behave(a, b, "I", self.expr(rest[0]))
+        else:
+            self.emit("%s %s %s %s" % (self.elem, a, b, self.source_value(rest, keys)))
+
+    def points(self, text: str) -> List[Tuple[Node, Node]]:
+        """Read table points in any of the LTspice notations."""
+        flat: List[Node] = []
+
+        def read(part: str) -> None:
+            part = part.strip()
+            for item in split_top(part, " ,\t"):
+                if item[0] == "(" and item[-1] == ")" and len(split_top(item[1:-1], " ,\t")) > 1:
+                    read(item[1:-1])
+                else:
+                    flat.append(self.expr(item))
+
+        read(re.sub(r"([)}])\s*(?=[({])", r"\1 ", text))
+        if len(flat) < 2 or len(flat) % 2:
+            raise Unsupported("table points")
+        return list(zip(flat[::2], flat[1::2]))
+
+    def do_e(self, text: str) -> None:
+        self.controlled(text, "V")
+
+    def do_g(self, text: str) -> None:
+        self.controlled(text, "I")
+
+    def do_f(self, text: str) -> None:
+        self.controlled(text, "I")
+
+    def do_h(self, text: str) -> None:
+        self.controlled(text, "V")
+
+    def controlled(self, text: str, kind: str) -> None:
+        """Translate E, G, F and H."""
+        head = split_top(text, " \t")
+        rest = text.split(None, 3)[3] if len(head) > 3 else ""
+        words, keys = self.split(text)
+        letter = text[0].lower()
+        a, b = self.pins(words[0], words[1:3])
+        low = rest.lower()
+        by_current = letter in "fh"
+        if kind == "I":
+            self.across(a, b, keys)
+        formula = keys.get("value") or keys.get("v" if kind == "V" else "i")
+        match = re.match(r"(?i)value\s*([{'\"].*)$", rest, re.S)
+        if match and formula is None:
+            formula = split_top(match.group(1))[0]
+        if formula:
+            node = self.expr(formula)
+            if keys.get("laplace"):
+                node = self.laplace(node, keys["laplace"])
+            self.behave(a, b, kind, node)
+            return
+        match = re.match(r"(?i)(table|laplace|freq)\s*([{('\"v].*)$", rest, re.S)
+        if match:
+            first, tail = _first_group(match.group(2))
+            source = self.expr(first)
+            tail = tail.lstrip("= ")
+            if match.group(1).lower() == "freq":
+                raise Unsupported("FREQ table")
+            if match.group(1).lower() == "table":
+                self.behave(a, b, kind, table(source, self.points(tail)))
+            else:
+                self.behave(a, b, kind, self.laplace(source, tail))
+            return
+        match = re.match(r"(?i)poly\s*\(\s*(\d+)\s*\)\s*(.*)$", rest, re.S)
+        if match:
+            self.note("POLY", text, "B source")
+            self.behave(a, b, kind, self.poly(int(match.group(1)), split_top(match.group(2), " ,\t()"), by_current))
+            return
+        if by_current:
+            gain = self.expr(words[4])
+            self.emit("%s %s %s %s %s" % (self.elem, a, b, self.control(words[3]), brace(gain)))
+            return
+        if len(words) < 5:
+            formula = words[3]
+            self.behave(a, b, kind, self.expr(formula))
+            return
+        source = ("v", node_name(words[3]), node_name(words[4]))
+        if len(words) > 5 and re.match(r"(?i)table\s*\(", words[5]):
+            keys["table"] = words[5][5:]
+            del words[5]
+        elif len(words) > 6 and words[5].lower() == "table":
+            keys["table"] = " ".join(words[6:])
+            del words[5:]
+        gain_text = words[5] if len(words) > 5 else keys.get("g") or keys.get("gain")
+        gain = self.expr(gain_text) if gain_text else ONE
+        self.extras(text, words[6:], keys, ("table", "laplace", "rpar", "cpar", "vto", "dir", "m", "g", "gain", "rser"))
+        if keys.get("m"):
+            gain = mul(gain, self.expr(keys["m"]))
+        if keys.get("table"):
+            self.behave(a, b, kind, mul(gain, table(source, self.points(keys["table"]))))
+        elif keys.get("laplace"):
+            self.behave(a, b, kind, mul(gain, self.laplace(source, keys["laplace"])))
+        elif keys.get("dir") and self.const(self.expr(keys["dir"])) != 0:
+            start = self.expr(keys["vto"]) if keys.get("vto") else ZERO
+            over = fmax(mul(self.expr(keys["dir"]), sub(source, start)), ZERO)
+            self.note("square law G", text, "I=g*max(dir*(V-vto),0)**2")
+            self.behave(a, b, kind, mul(gain, over, over))
+        elif is_dynamic(gain):
+            self.behave(a, b, kind, mul(gain, source))
+        else:
+            self.emit("%s %s %s %s %s %s" % (self.elem, a, b, source[1], source[2], brace(gain)))
+
+    def control(self, name: str) -> str:
+        if name[0] in "xX":
+            raise Unsupported("current into a subcircuit pin")
+        return safe_name(name) if name[0] in "vV" else "v%s_s" % safe_name(name)
+
+    def poly(self, size: int, parts: List[str], by_current: bool) -> Node:
+        """Expand POLY in the SPICE order of coefficients."""
+        inputs: List[Node] = []
+        if by_current:
+            inputs = [("i", "i", p.lower()) for p in parts[:size]]
+            parts = parts[size:]
+        else:
+            for index in range(size):
+                inputs.append(("v", node_name(parts[2 * index]), node_name(parts[2 * index + 1])))
+            parts = parts[2 * size:]
+        factors = [self.expr(p) for p in parts]
+        if len(factors) == 1:
+            return mul(factors[0], inputs[0])
+        total: Node = ZERO
+        terms: List[Tuple[int, ...]] = [()]
+        used = 0
+        while used < len(factors):
+            for term in terms:
+                if used >= len(factors):
+                    break
+                total = add(total, mul(factors[used], *[inputs[i] for i in term]))
+                used += 1
+            terms = [t + (i,) for t in terms for i in range(t[-1] if t else 0, size)]
+        return total
+
+    def laplace(self, source: Node, text: str) -> Node:
+        """Build a transfer function from an s_xfer code model and a delay line."""
+        top, low, wait = _polynomials(self.scope.resolve(parse_expr(text)))
+        for part in (top, low):
+            while len(part) > 1 and self.const(part[-1]) == 0:
+                part.pop()
+        level = "exact"
+        if len(top) > len(low):
+            level = "approx"
+            for _ in range(len(top) - len(low)):
+                low = _poly_mul(low, [ONE, num(1e-12)])
+        self.note("LAPLACE", text, "s_xfer" + (" with far poles" if level == "approx" else ""), level)
+        node = self.hoist(source)
+        if len(low) == 1:
+            result: Node = mul(div(top[0], low[0]), ("v", node, "0"))
+        else:
+            name = self.fresh("s")
+            zeros = " ".join("0" for _ in low[1:])
+            self.emit("A%s %s %s %s_m" % (name, node, name, name),
+                      ".model %s_m s_xfer(in_offset=0 gain=1 num_coeff=[%s] den_coeff=[%s] int_ic=[%s])"
+                      % (name, " ".join(brace(c) for c in reversed(top)), " ".join(brace(c) for c in reversed(low)), zeros))
+            result = ("v", name, "0")
+        if wait != ZERO:
+            result = ("v", self.delayed(self.hoist(result), wait), "0")
+        return result
+
+    def do_b(self, text: str) -> None:
+        words, keys = self.split(re.sub(r"(?i)\s+nojacob\b", " ", text))
+        a, b = self.pins(words[0], words[1:3])
+        self.extras(text, words[3:], keys, ("v", "i", "r", "p", "rpar", "cpar", "laplace", "ic", "tripdv", "tripdt", "nfft", "window", "mtol"))
+        if keys.get("laplace"):
+            keys["laplace"] = re.split(r"(?i)\s+(?:window|nfft|mtol)\b", keys["laplace"])[0]
+        for key in ("v", "i", "r"):
+            if keys.get(key):
+                node = self.expr(keys[key])
+                break
+        else:
+            raise Unsupported("B source without V=, I= or R=")
+        if keys.get("laplace"):
+            node = self.laplace(node, keys["laplace"])
+        if key == "r":
+            node = div(("v", a, b), node)
+        if key != "v":
+            self.across(a, b, keys)
+        self.emit("%s %s %s %s=%s" % (self.elem, a, b, "V" if key == "v" else "I", self.write(node)))
+
+    def model_of(self, name: str) -> Optional[Model]:
+        return self.scope.models.get(name.lower())
+
+    def device(self, text: str, first: int, limit: int) -> Tuple[List[str], str, List[str], Dict[str, str]]:
+        """Split a device line at its model name."""
+        words, keys = self.split(text)
+        for index in range(first, min(limit, len(words))):
+            if words[index].lower() in self.scope.models:
+                return words[1:index], words[index], words[index + 1:], keys
+        self.refuse("missing model", text, "no .model %s" % words[min(first, len(words) - 1)])
+        return words[1:first], words[first], words[first + 1:], keys
+
+    def numbers(self, keys: Dict[str, str], names: Iterable[str]) -> str:
+        return "".join(" %s=%s" % (k, brace(self.expr(keys[k]))) for k in names if keys.get(k))
+
+    def do_d(self, text: str) -> None:
+        nodes, name, rest, keys = self.device(text, 3, 4)
+        a, k = self.pins(text.split()[0], nodes)
+        model = self.model_of(name)
+        flags = [w for w in rest if w.lower() != "off"]
+        area = keys.get("area") or (flags.pop(0) if flags else None)
+        self.extras(text, flags, keys, ("area", "m", "n", "temp", "ic"))
+        if model and _IDEAL & set(model.params):
+            self.ideal_diode(a, k, model, keys)
+            return
+        serial = self.const(self.expr(keys["n"])) if keys.get("n") else 1
+        if serial is None or serial != int(serial) or not 1 <= serial <= 200:
+            raise Unsupported("diodes in series with n=")
+        tail = " " + brace(self.expr(area)) if area else ""
+        tail += self.numbers(keys, ("m", "temp", "ic") if serial == 1 else ("m", "temp"))
+        if serial > 1:
+            self.note("diodes in series", text, "%d diodes" % serial)
+        chain = [a] + ["%s_%d" % (self.elem, i) for i in range(1, int(serial))] + [k]
+        for i, (top, low) in enumerate(zip(chain, chain[1:])):
+            self.emit("%s %s %s %s%s" % (self.elem + ("_%d" % i if i else ""), top, low, safe_name(name), tail))
+
+    def model_value(self, model: Model, key: str, default: Optional[Node]) -> Optional[Node]:
+        return self.expr(model.params[key]) if model.params.get(key) else default
+
+    def ideal_diode(self, a: str, k: str, model: Model, keys: Dict[str, str]) -> None:
+        """Write the LTspice region-wise linear diode as a B source."""
+        get = lambda key, default: self.model_value(model, key, default)
+        volts: Node = ("v", a, k)
+        if keys.get("n"):
+            volts = div(volts, self.expr(keys["n"]))
+        ron, roff = get("ron", num(1e-3)), get("roff", num(1e12))
+        vfwd, vrev = get("vfwd", ZERO), get("vrev", None)
+        current = _quadratic_knee(sub(volts, vfwd), div(ONE, ron), get("epsilon", ZERO), self._limit(get("ilimit", None)))
+        leak = fmin(volts, vfwd)
+        if vrev is not None and self.const(vrev) != 0:
+            leak = fmax(leak, neg(vrev))
+            back = _quadratic_knee(sub(neg(volts), vrev), div(ONE, get("rrev", ron)), get("revepsilon", ZERO),
+                                   self._limit(get("revilimit", None)))
+            current = sub(current, back)
+        elif vrev is not None:
+            leak = fmax(leak, ZERO)
+            back = _quadratic_knee(neg(volts), div(ONE, get("rrev", ron)), get("revepsilon", ZERO), self._limit(get("revilimit", None)))
+            current = sub(current, back)
+        current = add(current, div(leak, roff), mul(GMIN, volts))
+        self.note("ideal diode", "D model %s" % model.name, "B source")
+        self.behave(a, k, "I", mul(self.scale(keys), current))
+
+    def _limit(self, node: Optional[Node]) -> Optional[Node]:
+        value = None if node is None else self.const(node)
+        return None if node is None or value is not None and (value >= 1e30 or value <= 0) else node
+
+    def do_q(self, text: str) -> None:
+        nodes, name, rest, keys = self.device(text, 4, 6)
+        nodes = self.pins(text.split()[0], nodes)
+        flags = [w for w in rest if w.lower() != "off"]
+        area = keys.get("area") or (flags.pop(0) if flags else None)
+        self.extras(text, flags, keys, ("area", "m", "temp", "ic"))
+        many = self.scale(keys)
+        if area:
+            many = mul(many, self.expr(area))
+        tail = " m=%s" % brace(many) if many != ONE else ""
+        self.emit("%s %s %s%s%s" % (self.elem, " ".join(nodes), safe_name(name), tail, self.numbers(keys, ("temp",))))
+
+    def do_m(self, text: str) -> None:
+        nodes, name, rest, keys = self.device(text, 4, 6)
+        nodes = self.pins(text.split()[0], nodes)
+        model = self.model_of(name)
+        self.extras(text, [w for w in rest if w.lower() != "off"], keys,
+                    ("l", "w", "ad", "as", "pd", "ps", "nrd", "nrs", "m", "temp", "ic", "nf", "sa", "sb"))
+        if model and model.mtype == "VDMOS":
+            self.emit("%s %s %s%s" % (self.elem, " ".join(nodes[:3]), safe_name(name), self.numbers(keys, ("m", "temp"))))
+            return
+        if len(nodes) == 3:
+            nodes.append(nodes[2])
+        for key in ("l", "w"):
+            if model and model.params.get(key) and not keys.get(key):
+                keys[key] = model.params[key]
+        self.emit("%s %s %s%s" % (self.elem, " ".join(nodes), safe_name(name),
+                                  self.numbers(keys, ("l", "w", "ad", "as", "pd", "ps", "nrd", "nrs", "m", "temp"))))
+
+    def do_j(self, text: str) -> None:
+        nodes, name, rest, keys = self.device(text, 4, 5)
+        nodes = self.pins(text.split()[0], nodes)
+        flags = [w for w in rest if w.lower() != "off"]
+        area = " " + brace(self.expr(flags[0])) if flags else ""
+        self.emit("%s %s %s%s%s" % (self.elem, " ".join(nodes), safe_name(name), area, self.numbers(keys, ("area", "m", "temp"))))
+
+    do_z = do_j
+
+    def do_t(self, text: str) -> None:
+        words, keys = self.split(text)
+        self.emit("%s %s%s" % (self.elem, " ".join(node_name(n) for n in words[1:5]),
+                               self.numbers(keys, ("z0", "td", "f", "nl"))))
+
+    def do_o(self, text: str) -> None:
+        nodes, name, _, _ = self.device(text, 5, 6)
+        self.emit("%s %s %s" % (self.elem, " ".join(node_name(n) for n in nodes), safe_name(name)))
+
+    def do_u(self, text: str) -> None:
+        nodes, name, _, keys = self.device(text, 4, 5)
+        self.emit("%s %s %s%s" % (self.elem, " ".join(node_name(n) for n in nodes), safe_name(name), self.numbers(keys, ("l", "n"))))
+
+    def do_w(self, text: str) -> None:
+        nodes, name, _, _ = self.device(text, 4, 5)
+        self.emit("%s %s %s %s %s" % (self.elem, node_name(nodes[0]), node_name(nodes[1]), self.control(nodes[2]), safe_name(name)))
+
+    def do_x(self, text: str) -> None:
+        words, keys = self.split(re.sub(r"(?i)\bparams\s*:", " ", text))
+        nodes = [node_name(n) for n in words[1:-1]]
+        name = words[-1]
+        if name[0] in "{'":
+            name = self.scope.texts.get(name.strip("{}' ").lower(), "").strip("{}\"' ")
+            if not re.fullmatch(r"[\w.\-]+", name):
+                raise Unsupported("subcircuit name from a parameter")
+            self.note("subcircuit name from a parameter", text, name, "approx")
+        tail = ""
+        for key, value in keys.items():
+            tail += " %s=%s" % (param_name(key), brace(self.expr(value)))
+        self.emit("%s %s %s%s" % (self.elem, " ".join(nodes), safe_name(name), tail))
+
+    def do_s(self, text: str) -> None:
+        nodes, name, rest, _ = self.device(text, 5, 6)
+        a, b = self.pins(text.split()[0], nodes[:2])
+        c, d = [node_name(n) for n in nodes[2:4]]
+        model = self.model_of(name)
+        if model is None:
+            raise Unsupported("no switch model %s" % name)
+        self.switch(a, b, ("v", c, d), model, any(w.lower() == "on" for w in rest))
+
+    def switch(self, a: str, b: str, drive: Node, model: Model, start_on: bool) -> None:
+        """Write a voltage controlled switch in one of the LTspice levels."""
+        get = lambda key, default: self.model_value(model, key, default)
+        a = self.series(a, self.nonzero(get("lser", None)), "L", "lser")
+        ron, roff = get("ron", ONE), get("roff", num(1e12 if model.mtype == "SW" else 1e6))
+        limit = self._limit(get("ilimit", None))
+        push = self.nonzero(get("vser", None))
+        volts: Node = ("v", a, b)
+        middle = mul(num(0.5), fn("ln", mul(ron, roff)))
+        if model.mtype == "VSWITCH":
+            von, voff = get("von", ONE), get("voff", ZERO)
+            centre, half = mul(num(0.5), add(von, voff)), mul(num(0.5), sub(von, voff))
+        else:
+            centre, half = get("vt", ZERO), get("vh", ZERO)
+            level = self.guess(get("level", ONE))
+            if level == 2:
+                self.note("switch level 2", "SW model %s" % model.name, "B source")
+                slope = div(fn("ln", div(roff, ron)), num(math.pi))
+                angle = fn("atan", div(sub(drive, centre), fn("abs", half)))
+                g = fn("exp", sub(mul(slope, angle), middle))
+                knee = self.nonzero(get("epsilon", None))
+                if push is None and knee is None:
+                    current = mul(g, volts) if limit is None else mul(limit, fn("tanh", div(mul(g, volts), limit)))
+                else:
+                    current = iif(op2("<", volts, ZERO),
+                                  neg(_quadratic_knee(sub(neg(volts), push or ZERO), g, knee or ZERO, limit)),
+                                  ZERO)
+                    current = add(current, mul(GMIN, volts))
+                self.behave(a, b, "I", current)
+                return
+        size = self.guess(half)
+        if model.mtype != "VSWITCH" and (size is None or size >= 0):
+            law = ".model %s_m sw(vt=%s vh=%s ron=%s roff=%s)"
+            control = "%s %s" % (drive[1], drive[2])
+            flag = " on" if start_on else ""
+            if limit is None and push is None:
+                self.emit("S%s %s %s %s %s_m%s" % (self.elem[1:], a, b, control, self.elem, flag),
+                          law % (self.elem, brace(centre), brace(half), brace(ron), brace(roff)))
+                return
+            self.note("switch with Ilimit or Vser", "SW model %s" % model.name, "S and B source")
+            state = self.latch(control, centre, half, start_on)
+            g = add(div(ONE, roff), mul(state, sub(div(ONE, ron), div(ONE, roff))))
+            current = mul(g, add(volts, push or ZERO))
+        else:
+            self.note("smooth switch", "%s model %s" % (model.mtype, model.name), "B source")
+            z = clamp(div(sub(drive, centre), half if model.mtype == "VSWITCH" else fn("abs", half)), num(-1), ONE)
+            shape = sub(mul(num(0.75), z), mul(num(0.25), z, z, z))
+            g = fn("exp", neg(add(middle, mul(fn("ln", div(ron, roff)), shape))))
+            current = mul(g, volts)
+            if push is not None:
+                total = add(volts, push)
+                current = iif(op2("<", total, ZERO), mul(g, total), div(total, roff))
+        if limit is not None:
+            current = clamp(current, neg(limit), limit)
+        self.behave(a, b, "I", current)
+
+    def latch(self, control: str, centre: Node, half: Node, start_on: bool) -> Node:
+        """Return a 0 to 1 voltage that switches with hysteresis."""
+        name = self.fresh("k")
+        self.emit("V%s %s_1 0 1" % (name, name),
+                  "S%s %s_1 %s %s %s_m%s" % (name, name, name, control, name, " on" if start_on else ""),
+                  "R%s %s 0 1k" % (name, name),
+                  ".model %s_m sw(vt=%s vh=%s ron=1m roff=1e12)" % (name, brace(centre), brace(half)))
+        return ("v", name, "0")
+
+    def nonzero(self, node: Optional[Node]) -> Optional[Node]:
+        return None if node is None or self.const(node) == 0 else node
+
+    def guess(self, node: Node) -> Optional[float]:
+        """Evaluate with the default values of the subcircuit parameters."""
+        def change(item: Node) -> Optional[Node]:
+            if item[0] == "id":
+                return self.scope.const.get(item[1]) or self.scope.default.get(item[1])
+            return None
+
+        result = rebuild(node, change)
+        return result[1] if result[0] == "n" else None
+
+    def do_a(self, text: str) -> None:
+        flags = r"(?i)(?<=\s)(linear|asym|noiseless)(?=\s|$)"
+        words, keys = self.split(re.sub(flags, "", text))
+        keys.update((w.lower(), "1") for w in re.findall(flags, text))
+        if len(words) < 10:
+            raise Unsupported("A-device without 8 nodes")
+        kind = words[9].lower()
+        nodes = [node_name(n) for n in words[1:9]]
+        table_ = {"ota": self.ota, "varistor": self.varistor, "schmitt": self.schmitt, "dflop": self.dflop,
+                  "srflop": self.srflop, "modulator": self.modulator, "samplehold": self.samplehold}
+        if kind in _GATES:
+            table_[kind] = lambda n, k: self.gate(kind, n, k)
+        if kind not in table_:
+            raise Unsupported("A-device %s" % words[9])
+        self.extras(text, words[10:], keys, _A_KEYS)
+        self.note("A-device " + kind.upper(), text, "behavioural circuit")
+        table_[kind](nodes, keys)
+
+    def option(self, keys: Dict[str, str], name: str, default: Node) -> Node:
+        return self.expr(keys[name]) if keys.get(name) else default
+
+    def levels(self, keys: Dict[str, str]) -> Tuple[Node, Node, Node]:
+        """Return high level, low level and input threshold."""
+        high, low = self.option(keys, "vhigh", ONE), self.option(keys, "vlow", ZERO)
+        middle = mul(num(0.5), add(high, low))
+        return high, low, self.option(keys, "vt", self.option(keys, "ref", middle))
+
+    def step(self, volts: Node, level: Node) -> Node:
+        """A 0 to 1 decision with a finite slope, so that the solver can follow it."""
+        return clamp(add(num(0.5), mul(num(1e4), sub(volts, level))), ZERO, ONE)
+
+    def gate(self, kind: str, nodes: List[str], keys: Dict[str, str]) -> None:
+        com = nodes[7]
+        level = self.levels(keys)[2]
+        bits = [self.step(("v", n, com), level) for n in nodes[:5] if n != com]
+        if kind == "xor":
+            total = add(*bits) if bits else ZERO
+            state = fmax(sub(ONE, fn("abs", sub(total, ONE))), ZERO)
+        else:
+            state = bits[0] if bits else num(1 if kind == "and" else 0)
+            for bit in bits[1:]:
+                state = fmin(state, bit) if kind == "and" else fmax(state, bit)
+        if kind == "inv":
+            nodes = nodes[:5] + [nodes[6], nodes[5], com]
+        self.drive(nodes, keys, state)
+
+    def schmitt(self, nodes: List[str], keys: Dict[str, str]) -> None:
+        if all(k not in keys for k in ("vt", "ref")):
+            keys = dict(keys, vt="0.5")
+        level, half = self.levels(keys)[2], self.option(keys, "vh", ZERO)
+        if self.guess(half) == 0:
+            self.drive(nodes, keys, self.step(("v", nodes[0], nodes[1]), level))
+        else:
+            self.drive(nodes, keys, self.latch("%s %s" % (nodes[0], nodes[1]), level, half, self.initial(keys)))
+
+    def initial(self, keys: Dict[str, str]) -> bool:
+        return bool(keys.get("ic")) and (self.guess(self.expr(keys["ic"])) or 0) > 0
+
+    def srflop(self, nodes: List[str], keys: Dict[str, str]) -> None:
+        level, com = self.levels(keys)[2], nodes[7]
+        high = lambda n: op2(">", ("v", n, com), level) if n != com else ZERO
+        control = self.hoist(iif(high(nodes[1]), num(-1), iif(high(nodes[0]), ONE, ZERO)))
+        self.drive(nodes, keys, self.latch(control + " 0", ZERO, num(0.5), self.initial(keys)))
+
+    def dflop(self, nodes: List[str], keys: Dict[str, str]) -> None:
+        level, com = self.levels(keys)[2], nodes[7]
+        bit = lambda n: self.step(("v", n, com), level) if n != com else ZERO
+        clear = bit(nodes[4])
+        inputs = [bit(nodes[0]), bit(nodes[2]), fmin(bit(nodes[3]), sub(ONE, clear)), clear]
+        analog = [self.hoist(n) for n in inputs]
+        name = self.fresh("f")
+        digital = " ".join("%s_i%d" % (name, i) for i in range(4))
+        rise = self.option(keys, "trise", self.option(keys, "tfall", num(1e-10)))
+        fall = self.option(keys, "tfall", rise)
+        self.emit("A%s_a [%s] [%s] %s_a" % (name, " ".join(analog), digital, name),
+                  ".model %s_a adc_bridge(in_low=0.5 in_high=0.5 rise_delay=1e-12 fall_delay=1e-12)" % name,
+                  "A%s_f %s %s_q %s_n %s_f" % (name, digital, name, name, name),
+                  ".model %s_f d_dff(clk_delay=1e-12 set_delay=1e-12 reset_delay=1e-12 ic=%d)" % (name, self.initial(keys)),
+                  "A%s_d [%s_q] [%s] %s_d" % (name, name, name, name),
+                  ".model %s_d dac_bridge(out_low=0 out_high=1 out_undef=0 t_rise=%s t_fall=%s)"
+                  % (name, brace(fmax(rise, num(1e-12))), brace(fmax(fall, num(1e-12)))))
+        self.drive(nodes, {k: v for k, v in keys.items() if k not in ("trise", "tfall")}, ("v", name, "0"))
+
+    def drive(self, nodes: List[str], keys: Dict[str, str], state: Node) -> None:
+        """Turn a 0 to 1 state into the two output pins with timing and impedance."""
+        com = nodes[7]
+        if nodes[5] == com and nodes[6] == com:
+            return
+        rise, fall = self.opt(keys, "trise"), self.opt(keys, "tfall")
+        rise, fall = rise or fall, fall or rise
+        if rise is not None and fall is not None:
+            source, name = self.hoist(state), self.fresh("r")
+            self.emit("A%s %s %s %s_m" % (name, source, name, name),
+                      ".model %s_m slew(rise_slope=%s fall_slope=%s)" % (name, brace(div(ONE, rise)), brace(div(ONE, fall))))
+            state = ("v", name, "0")
+        wait = self.opt(keys, "td")
+        if wait is not None:
+            state = ("v", self.delayed(self.hoist(state), wait), "0")
+        high, low, _ = self.levels(keys)
+        rout = self.option(keys, "rout", ONE)
+        up, down = self.option(keys, "rhigh", rout), self.option(keys, "rlow", rout)
+        tau, cout = self.opt(keys, "tau"), self.opt(keys, "cout")
+        for tag, node, bit in (("q", nodes[6], state), ("n", nodes[5], sub(ONE, state))):
+            if node == com:
+                continue
+            level = add(low, mul(sub(high, low), bit))
+            if up == down and self.guess(up) != 0:
+                inner = "%s_%s" % (self.elem, tag)
+                self.behave(inner, com, "V", level, "_" + tag)
+                self.emit("R%s %s %s %s" % (inner, inner, node, brace(up)))
+            else:
+                g = add(div(ONE, down), mul(bit, sub(div(ONE, up), div(ONE, down))))
+                self.behave(node, com, "I", mul(g, sub(("v", node, com), level)), "_" + tag)
+            if tau is not None:
+                size = mul(num(0.5), tau, add(div(ONE, up), div(ONE, down)))
+                self.emit("C%s_t%s %s %s %s" % (self.elem, tag, node, com, brace(size)))
+            if cout is not None:
+                self.emit("C%s_c%s %s %s %s" % (self.elem, tag, node, com, brace(cout)))
+
+    def ota(self, nodes: List[str], keys: Dict[str, str]) -> None:
+        com = nodes[7]
+        x: Node = add(("v", nodes[1], nodes[0]) if nodes[0] != nodes[1] else ZERO, self.option(keys, "ref", ZERO))
+        if nodes[2] != nodes[3]:
+            x = mul(x, ("v", nodes[2], nodes[3]))
+        signal = mul(self.option(keys, "g", num(1e-5)), x)
+        if "linear" not in keys:
+            limit = self.option(keys, "iout", self.option(keys, "isrc", num(1e-5)))
+            top, low = self.option(keys, "isource", limit), self.option(keys, "isink", neg(limit))
+            if "asym" in keys:
+                low = fn("abs", low)
+                signal = iif(op2(">", x, ZERO), mul(top, fn("tanh", div(signal, top))), mul(low, fn("tanh", div(signal, low))))
+            else:
+                centre, half = mul(num(0.5), add(top, low)), mul(num(0.5), sub(top, low))
+                signal = add(centre, mul(half, fn("tanh", div(signal, half))))
+        rclamp, eps = self.option(keys, "rclamp", ONE), self.option(keys, "epsilon", ZERO)
+        high, low = self.option(keys, "vhigh", num(2)), self.option(keys, "vlow", ZERO)
+        for tag, node in (("q", nodes[6]), ("n", nodes[5])):
+            if node == com:
+                continue
+            volts: Node = ("v", node, com)
+            total = signal
+            for bound, over in ((high, sub(volts, high)), (low, sub(low, volts))):
+                size = self.guess(bound)
+                if size is None or abs(size) < 1e30:
+                    knee = _quadratic_knee(over, div(ONE, rclamp), eps, None)
+                    total = sub(total, knee) if bound is high else add(total, knee)
+            self.behave(com, node, "I", total, "_" + tag)
+            for key, letter in (("rout", "R"), ("cout", "C")):
+                part = self.opt(keys, key)
+                if part is not None:
+                    self.emit("%s%s_%s %s %s %s" % (letter, self.elem, tag, node, com, brace(part)))
+        if any(k in keys for k in ("en", "enk", "in", "ink", "incm", "incmk")):
+            self.note("OTA noise", "en in", "", "approx")
+
+    def varistor(self, nodes: List[str], keys: Dict[str, str]) -> None:
+        a, com = nodes[6], nodes[7]
+        volts: Node = ("v", a, com)
+        limit: Node = ("v", nodes[0], nodes[1])
+        g = div(ONE, self.option(keys, "rclamp", ONE))
+        self.behave(a, com, "I", mul(g, sub(fmax(sub(volts, limit), ZERO), fmax(sub(neg(volts), limit), ZERO))))
+
+    def modulator(self, nodes: List[str], keys: Dict[str, str]) -> None:
+        com = nodes[7]
+        mark, space = self.option(keys, "mark", ONE), self.option(keys, "space", ZERO)
+        speed = add(space, mul(("v", nodes[0], com) if nodes[0] != com else ZERO, sub(mark, space)))
+        phase = ("v", self.integral(speed, ZERO), "0")
+        size: Node = ("v", nodes[1], com) if nodes[1] != com else ONE
+        wave = mul(size, fn("sin", mul(num(2 * math.pi), phase)))
+        for tag, node, sign in (("q", nodes[6], ONE), ("n", nodes[5], num(-1))):
+            if node != com:
+                self.behave("%s_%s" % (self.elem, tag), com, "V", mul(sign, wave), "_" + tag)
+                self.emit("R%s_%s %s_%s %s %s" % (self.elem, tag, self.elem, tag, node, brace(self.option(keys, "rout", ONE))))
+
+    def samplehold(self, nodes: List[str], keys: Dict[str, str]) -> None:
+        com = nodes[7]
+        if nodes[2] != com:
+            raise Unsupported("SAMPLEHOLD with an edge clock")
+        source, name = self.hoist(("v", nodes[0], nodes[1])), self.fresh("w")
+        self.emit("S%s %s %s %s %s %s_m" % (name, source, name, nodes[3], com, name), "C%s %s 0 1n ic=0" % (name, name),
+                  ".model %s_m sw(vt=%s vh=0 ron=1 roff=1e15)" % (name, brace(self.levels(keys)[2])))
+        inner = self.elem + "_q"
+        self.behave(inner, com, "V", ("v", name, "0"), "_q")
+        self.emit("R%s %s %s %s" % (inner, inner, nodes[6], brace(self.option(keys, "rout", ONE))))
+
+    def model(self, model: Model) -> None:
+        """Write a .model line for a device that ngspice has."""
+        kind = {"RES": "R", "CAP": "C", "IND": "L", "LPNP": "PNP"}.get(model.mtype, model.mtype)
+        shown = ".model %s %s" % (model.name, model.mtype)
+        params = dict(model.params)
+        if kind in ("SW", "VSWITCH") or kind == "D" and _IDEAL & set(params):
+            return
+        if kind == "ISWITCH":
+            raise Unsupported("ISWITCH model")
+        if model.mtype == "LPNP":
+            params.setdefault("subs", "-1")
+        level = params.get("level")
+        if kind == "D" and params.get("bv"):
+            params.setdefault("ibv", "1e-10")
+            params.setdefault("nbv", "1")
+        flags = ""
+        if kind == "VDMOS":
+            flags = self.vdmos(model, params)
+        allowed = _MODEL_KEYS.get(kind) or set(params)
+        if level and kind in ("NMOS", "PMOS") and (number(level) or 0) > 6:
+            allowed = set(params)
+        used = {"l", "w"} if kind in ("NMOS", "PMOS") else set()
+        lost = sorted(k for k in params if k not in allowed and k not in _NOTES and k not in used)
+        if lost:
+            self.note("model parameter", shown + ": " + " ".join(lost), "", "approx")
+        body = "".join(" %s=%s" % (k, brace(self.expr(v))) for k, v in params.items() if k in allowed and v)
+        self.emit(".model %s %s(%s)" % (safe_name(model.name), kind, (flags + body).strip()))
+
+    def vdmos(self, model: Model, params: Dict[str, str]) -> str:
+        """Set the LTspice defaults of VDMOS parameters."""
+        shown = ".model %s VDMOS" % model.name
+        channel = "pchan" if "pchan" in [f.lower() for f in model.flags] else "nchan"
+        params.pop("pchan", None)
+        params.pop("nchan", None)
+        params.setdefault("kp", "1")
+        params.setdefault("vto", "0")
+        if (number(params.get("is", "1")) or 0) == 0:
+            params["is"] = "1e-30"
+        if "ksubthres" not in params:
+            soft = 1e-4
+            if "subthres" in params:
+                level = self.guess(self.expr(params["subthres"])) or 0
+                strength = self.guess(self.expr(params["kp"])) or 1
+                ratio = level / strength
+                if ratio > 5e-6:
+                    points = [(math.log(r), math.log(k)) for r, k in _LAW_KS]
+                    soft = math.exp(_interpolate(math.log(ratio), points))
+                self.note("VDMOS subthres", shown, "ksubthres=%.4g" % soft, "approx")
+            params["ksubthres"] = "%.4g" % soft
+        params.pop("subthres", None)
+        return channel
+
+
+_A_KEYS = {"vhigh", "vlow", "ref", "vt", "vh", "trise", "tfall", "td", "tau", "cout", "rout", "rhigh", "rlow", "ic", "g", "iout",
+           "isource", "isrc", "isink", "asym", "linear", "rclamp", "epsilon", "en", "enk", "in", "ink", "incm", "incmk", "mark", "space",
+           "tripdt", "tripdv", "temp", "noiseless"}
+_MOS = """level vto vt0 kp gamma phi lambda rd rs cbd cbs is pb cgso cgdo cgbo rsh cj mj cjsw mjsw js tox ld u0 uo fc nsub tpg nss tnom
+kf af nlev gdsnoi xl wd xw delvto delvt0 vmax xj nfs xd alpha eta delta theta kappa ucrit uexp utra neff"""
+_BJT = """subs tnom tref is ibe ibc bf nf vaf va ikf ik ise c2 ne br nr var vb ikr isc c4 nc rb irb rbm re rc cje vje pe mje me tf xtf vtf
+itf ptf cjc vjc pc mjc mc xcjc tr cjs csub ccs vjs ps mjs ms xtb eg xti fc kf af iss ns rco vo gamma qco tlev tlevc trb1 trb2 trc1 trc2 tre1
+tre2 trm1 trm2 nkf nk ctc cte cts quasimod vg cn d level"""
+_JFET = "vt0 vto beta lambda rd rs cgs cgd pb is n fc b tnom tcv vtotc bex betatce xti eg kf af nlev gdsnoi level"
+_MODEL_KEYS: Dict[str, Set[str]] = {
+    "D": set("""level is js jsw isw tnom tref rs trs trs1 trs2 n ns tt ttt1 ttt2 cjo cj0 cj vj pb m mj tm1 tm2 cjp cjsw php vjsw mjsw
+ikf ik ikr nbv nz area pj tlev tlevc eg gap1 gap2 xti cta ctc ctp tpb tvj tphp kf af fc fcs bv vb vrb var ibv ib tcv tbv1 isr nr""".split()),
+    "NPN": set(_BJT.split()), "PNP": set(_BJT.split()), "NMOS": set(_MOS.split()), "PMOS": set(_MOS.split()),
+    "NJF": set(_JFET.split()), "PJF": set(_JFET.split()),
+    "VDMOS": set("""vto vth0 kp phi lambda theta rd rs rg tnom kf af rq vq mtriode tcvth vtotc mu bex texp0 texp1 trd1 trd2 trg1 trg2 trs1
+trs2 trb1 trb2 subshift ksubthres tksubthres1 tksubthres2 bv ibv nbv rds rb n tt eg xti is vj cjo m fc cgdmin cgdmax a cgs""".split()),
+    "R": set("rsh narrow dw short dlr tc1 tc1r tc2 tc2r tce defw w l kf af tnom r res lf wf ef".split()),
+    "C": set("cap cj cox cjsw capsw defw w defl l narrow short del tc1 tc2 tnom di thick".split()),
+    "L": set("ind tc1 tc2 tnom csect dia length nt mu".split()),
+    "CSW": set("it ih ron roff".split()), "LTRA": set("r l g c len rel abs".split()),
+    "URC": set("k fmax rperl cperl isperl rsperl".split()),
+}
+
+
+def _split_blocks(lines: Sequence[str]) -> Tuple[List[str], List[List[str]], int]:
+    """Separate nested subcircuits and remove .control blocks."""
+    body: List[str] = []
+    blocks: List[List[str]] = []
+    depth = control = removed = 0
+    for line in lines:
+        word = line.split(None, 1)[0].lower() if line.strip() else ""
+        if word == ".control":
+            control = 1
+            removed += 1
+        elif word == ".endc":
+            control = 0
+        elif control or not word:
+            continue
+        elif word == ".subckt":
+            if depth == 0:
+                blocks.append([])
+            blocks[-1].append(line)
+            depth += 1
+        elif word == ".ends":
+            depth -= 1
+            blocks[-1].append(line)
+        elif depth:
+            blocks[-1].append(line)
+        else:
+            body.append(line)
+    return body, blocks, removed
+
+
+def _read_functions(line: str, scope: Scope) -> bool:
+    match = re.match(r"(?i)\.(?:func|params?)\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*=?\s*(.+)$", line)
+    if match:
+        names = [n.strip().lower() for n in match.group(2).split(",") if n.strip()]
+        scope.funcs[match.group(1).lower()] = (names, match.group(3))
+    return bool(match)
+
+
+def _read_params(lines: Iterable[str], scope: Scope) -> Dict[str, str]:
+    """Collect .param values and .func bodies."""
+    found: Dict[str, str] = {}
+    for line in lines:
+        word = line.split(None, 1)[0].lower()
+        if word in (".param", ".params", ".func") and not _read_functions(line, scope) and word != ".func":
+            words, pairs = parse_fields(line)
+            if not pairs and len(words) == 3:
+                pairs = [(words[1], words[2])]
+            found.update((k.lower(), v) for k, v in pairs)
+    return found
+
+
+def _read_models(lines: Iterable[str], scope: Scope) -> List[Model]:
+    """Collect .model lines. An AKO model gets the parameters of its base."""
+    out: List[Model] = []
+    for line in lines:
+        if line.split(None, 1)[0].lower() != ".model":
+            continue
+        name, mtype, params, flags, base = parse_model(line)
+        if not name:
+            continue
+        parent = scope.models.get(base.lower())
+        if parent is not None:
+            params, mtype, flags = {**parent.params, **params}, mtype or parent.mtype, flags + parent.flags
+        model = Model(name, mtype, params, flags)
+        scope.models[name.lower()] = model
+        out.append(model)
+    return out
+
+
+def _calls(lines: Iterable[str], found: Dict[str, Set[str]]) -> None:
+    """Record which parameters the X lines give to each subcircuit."""
+    for line in lines:
+        if line[:1] in "Xx":
+            words, pairs = parse_fields(re.sub(r"(?i)\bparams\s*:", " ", line))
+            found.setdefault(words[-1].lower(), set()).update(k.lower() for k, _ in pairs)
+
+
+def _order(values: Dict[str, Node]) -> List[str]:
+    """Sort parameters so that each follows the ones it uses."""
+    out: List[str] = []
+    state: Dict[str, int] = {}
+
+    def visit(name: str) -> None:
+        if name in state:
+            return
+        state[name] = 1
+        for node in walk(values[name]):
+            if node[0] == "id" and node[1] in values:
+                visit(node[1])
+        out.append(name)
+
+    for name in values:
+        visit(name)
+    return out
+
+
+def _directive(worker: Translator, line: str) -> None:
+    word = line.split(None, 1)[0].lower()
+    if word in (".param", ".params", ".func", ".model"):
+        return
+    if word in (".ic", ".nodeset"):
+        for node, value in re.findall(r"(?i)\bv\(\s*([^\s(),]+)\s*\)\s*=\s*(\{[^}]*\}|\S+)", line):
+            worker.emit("%s v(%s)=%s" % (word, node_name(node), brace(worker.expr(value))))
+    elif word == ".global":
+        worker.emit(".global " + " ".join(node_name(n) for n in line.split()[1:]))
+    elif word in _ANALYSES:
+        worker.note("directive", line, "", "dropped")
+    else:
+        worker.refuse("directive", line, "no translation for %s" % word)
+
+
+def _used_words(lines: Iterable[str]) -> Set[str]:
+    return {w.lower() for line in lines if line[0] != "." for w in re.split(r"[\s=,]+", line)}
+
+
+def _translate_level(result: Translation, scope: Scope, where: str, lines: Sequence[str], calls: Dict[str, Set[str]],
+                     head: Optional[str]) -> List[str]:
+    """Translate one subcircuit, or the top level when head is None."""
+    scope = Scope(scope)
+    body, blocks, removed = _split_blocks(lines)
+    worker = Translator(result, scope, where, body)
+    if removed:
+        worker.note("security", ".control", "", "dropped")
+    texts = _read_params(body, scope)
+    name, pins, defaults = parse_subckt(head) if head else ("", [], {})
+    formal = {k.lower(): v for k, v in defaults.items()}
+    for key in calls.get(name.lower(), ()) if head else ():
+        if key not in formal:
+            formal[key] = texts.get(key, key if key in scope.params else "0")
+    for key in formal:
+        texts.pop(key, None)
+    scope.local = set(formal) | set(texts)
+    scope.formal[name.lower()] = set(formal)
+    scope.params |= scope.local
+    scope.texts.update(texts)
+    scope.texts.update(formal)
+    for key in scope.local:
+        scope.const.pop(key, None)
+    _read_models(body, scope)
+    values: Dict[str, Node] = {}
+    for key, text in list(formal.items()) + list(texts.items()):
+        try:
+            values[key] = scope.resolve(parse_expr(text)) if text else ZERO
+            scope.check(values[key])
+            if any(n[0] == "id" and n[1] in ("temp", "temper") for n in walk(values[key])):
+                worker.note("temperature in a parameter", "%s=%s" % (key, text), "27", "approx")
+            write_param(values[key])
+        except Unsupported as error:
+            values.pop(key, None)
+            if not re.fullmatch(r"[{\"']?[A-Za-z_][\w.\-]*[}\"']?", text):
+                worker.refuse("parameter", "%s=%s" % (key, text), str(error))
+    first: List[str] = []
+    shown: List[str] = []
+    order = _order(values)
+    needed = {n[1] for key in formal if key in values for n in walk(values[key]) if n[0] == "id"}
+    for key in reversed(order):
+        if key in needed and key not in formal:
+            formal[key] = ""
+            needed |= {n[1] for n in walk(values[key]) if n[0] == "id"}
+    for key in order:
+        number_ = worker.guess(values[key])
+        if number_ is not None:
+            scope.default[key] = num(number_)
+        if key in formal:
+            shown.append("%s=%s" % (param_name(key), brace(values[key])))
+            continue
+        fixed = scope.value(values[key])
+        if fixed is not None:
+            scope.const[key] = values[key] = num(fixed)
+        first.append(".param %s=%s" % (param_name(key), brace(values[key])))
+    for line in body:
+        if line[0] == ".":
+            try:
+                _directive(worker, line)
+            except Unsupported as error:
+                worker.refuse("directive", line, str(error))
+    for block in blocks:
+        inner = parse_subckt(block[0])[0]
+        worker.emit(*_translate_level(result, scope, where + ":" + inner if where else inner, block[1:-1], calls, block[0]))
+    for line in body:
+        if line[0] != ".":
+            worker.line(line)
+    used = _used_words(line for block in [body] + blocks for line in block)
+    for model in _read_models(body, Scope(scope)):
+        if model.name.lower() in used or head is None:
+            _write_model(worker, model)
+    text = first + worker.lines
+    if head is None:
+        return text
+    top = ".subckt %s %s" % (safe_name(name), " ".join(node_name(p) for p in pins))
+    return [top + (" params: " + " ".join(shown) if shown else "")] + text + [".ends " + safe_name(name)]
+
+
+def _write_model(worker: Translator, model: Model) -> None:
+    shown = ".model %s %s" % (model.name, model.mtype)
+    worker.elem = safe_name(model.name)
+    try:
+        if model.mtype not in _MODEL_TYPES:
+            raise Unsupported("model type %s" % (model.mtype or "missing"))
+        worker.model(model)
+    except Unsupported as error:
+        worker.refuse("model", shown, str(error))
+
+
+def translate(defs: Sequence[Definition], globals: Sequence[str] = (), calls: Sequence[str] = ()) -> Translation:
+    """Translate definitions for a deck that runs with ngbehavior=ltpsa.
+
+    calls holds the X lines of the deck that uses the result. LTspice lets them
+    set any .param of the subcircuit, so those names become formal parameters.
+    """
+    lines: List[str] = list(globals)
+    for definition in defs:
+        lines.extend(definition.lines)
+    return translate_lines(lines, calls)
+
+
+def translate_lines(lines: Sequence[str], calls: Sequence[str] = ()) -> Translation:
+    """Translate logical lines: elements, directives, models and subcircuits."""
+    result = Translation()
+    lines = [normalize(line).strip() for line in lines]
+    lines = [line for line in lines if line and line[0] not in "*;"]
+    found: Dict[str, Set[str]] = {}
+    _calls(list(calls) + lines, found)
+    result.lines = _translate_level(result, Scope(), "", lines, found, None)
+    return result

@@ -1,0 +1,238 @@
+"""One KiCad project with its design, board, models and bench."""
+
+from __future__ import annotations
+
+import os
+import re
+import threading
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+from . import bench as benchmod
+from . import kicad
+from .attach import LtspiceLibrary, bind, schematic_models
+from .board import Board
+from .deck import Builder, Deck
+from .design import Component, Design, load_xml
+from .model import Model
+from .models import Context, choose
+from .schematic import Schematic, find_root
+from .spicefile import KicadNetlist, read_netlist
+
+
+LTSPICE = LtspiceLibrary()
+
+
+class Project:
+    """A project that KiSpice has open."""
+
+    def __init__(self, path: Path, info: Optional[kicad.KiCad] = None, use_bench: bool = True):
+        self.root = find_root(Path(path))
+        self.info = info or kicad.find()
+        self.lock = threading.RLock()
+        self.schematic: Schematic
+        self.design: Design
+        self.netlist = KicadNetlist()
+        self.exports: kicad.Exports
+        self.notes: List[str] = []
+        self._board: Optional[Board] = None
+        self._board_mark = ""
+        self._mark = ""
+        self.bench_path = benchmod.path_for(self.root)
+        self.bench = benchmod.empty()
+        self.bench_is_new = True
+        self.models: Dict[str, Model] = {}
+        self.library: List[str] = []
+        self.reload()
+        if use_bench and self.bench_path.exists():
+            self.bench = benchmod.load(self.bench_path)
+            self.bench_is_new = False
+        self.apply_bench()
+        if self.bench_is_new and use_bench:
+            self._first_bench()
+
+    @property
+    def name(self) -> str:
+        return self.root.stem
+
+    @property
+    def folder(self) -> Path:
+        return self.root.parent
+
+    @property
+    def board_path(self) -> Path:
+        return self.root.with_suffix(".kicad_pcb")
+
+    def reload(self) -> bool:
+        """Read the schematic again when a file changed. Return True when it did."""
+        with self.lock:
+            files = getattr(self, "schematic", None) and self.schematic.files or [self.root]
+            mark = kicad.fingerprint(files)
+            if mark == self._mark:
+                return False
+            schematic = Schematic(self.root)
+            exports = kicad.Exports(self.root, schematic.files, self.info)
+            design = load_xml(exports.netlist(), self.root.stem)
+            schematic.attach(design)
+            self.schematic, self.exports, self.design = schematic, exports, design
+            self._mark = kicad.fingerprint(schematic.files)
+            self.notes = list(schematic.warnings)
+            self.netlist, self.library = KicadNetlist(), []
+            if any(c.explicit_model() for c in design.components.values()) or self._has_directives():
+                try:
+                    self.netlist = read_netlist(exports.spice(), design)
+                    self._check_library()
+                except kicad.KiCadError as exc:
+                    self.notes.append("KiCad cannot write the SPICE netlist, so KiSpice uses its own models. %s" % exc)
+            return True
+
+    def changed(self) -> bool:
+        """Return True when a schematic file is not the one that KiSpice read."""
+        return kicad.fingerprint(self.schematic.files) != self._mark
+
+    def _check_library(self) -> None:
+        """Read the model files of the schematic. Parts without a model text fall back to the models of KiSpice."""
+        self.library, missing = schematic_models(self.netlist, self.netlist.parts)
+        for ref, names in missing.items():
+            del self.netlist.parts[ref]
+            self.notes.append("%s: the schematic uses the model %s, and its text was not found." % (ref, ", ".join(names)))
+
+    def _has_directives(self) -> bool:
+        for f in self.schematic.files:
+            try:
+                if re.search(r'\(text\s+"\s*[.*]', Path(f).read_text(encoding="utf-8", errors="replace")):
+                    return True
+            except OSError:
+                continue
+        return False
+
+    def board(self) -> Optional[Board]:
+        """Return the PCB, or None when the project has no board file."""
+        with self.lock:
+            if not self.board_path.exists():
+                return None
+            mark = kicad.fingerprint([self.board_path])
+            if self._board is None or mark != self._board_mark:
+                self._board, self._board_mark = Board(self.board_path), mark
+            return self._board
+
+    # ---- bench ---------------------------------------------------------------------------------------------------------------
+
+    def _first_bench(self) -> None:
+        """Fill a new bench: the analysis of the schematic, and a supply for each net with a voltage in its name."""
+        for line in self.netlist.analyses:
+            found = read_directive(line)
+            if found:
+                self.bench["analysis"] = found
+                break
+        self.bench["sources"] += benchmod.suggest_sources(self.design, self.models, self.bench)
+        self.bench = benchmod.normalize(self.bench)
+
+    def context(self, bench: Dict[str, Any]) -> Context:
+        return Context(self.netlist.parts, bool(bench["options"].get("fit_dnp")), lambda comp, spec: bind(comp, spec, self.folder, LTSPICE))
+
+    def choose_models(self, bench: Dict[str, Any]) -> Dict[str, Model]:
+        """Return the model of each part for a bench."""
+        known = benchmod.values(bench)
+        context = self.context(bench)
+        out: Dict[str, Model] = {}
+        for ref, comp in self.design.components.items():
+            entry = dict(_match(bench["models"], comp), **bench["parts"].get(ref, {}))
+            params = entry.get("params")
+            if params:
+                entry["params"] = {k: _resolve(v, known) for k, v in params.items()}
+            out[ref] = choose(comp, entry, context)
+        return out
+
+    def apply_bench(self) -> None:
+        """Use the ground, the variables and the model choices of the bench."""
+        with self.lock:
+            try:
+                self.design.set_ground(self.bench["ground"])
+            except KeyError as exc:
+                self.notes.append("The ground net of the bench does not exist: %s" % exc.args[0])
+                self.design.set_ground()
+            self.models = self.choose_models(self.bench)
+
+    def set_bench(self, raw: Dict[str, Any], save: bool = True) -> None:
+        """Replace the bench."""
+        new = benchmod.normalize(raw)
+        with self.lock:
+            old = self.bench
+            self.bench = new
+            try:
+                self.apply_bench()
+            except Exception:
+                self.bench = old
+                self.apply_bench()
+                raise
+            if save:
+                benchmod.save(self.bench_path, new)
+                self.bench_is_new = False
+
+    # ---- deck ----------------------------------------------------------------------------------------------------------------
+
+    def deck(self, analysis: Optional[Dict[str, Any]] = None, sense: Optional[Set[str]] = None, changes: Optional[Dict[str, Any]] = None,
+             float_test: bool = False, options: str = "", bench: Optional[Dict[str, Any]] = None, models: Optional[Dict[str, Model]] = None,
+             lifted: Iterable[str] = (), bridges: Iterable[Tuple[str, str]] = ()) -> Deck:
+        """Return the deck of the project.
+
+        changes holds other values for this deck only, for example {"R1": 4700}. lifted pins have no contact, and bridges join two nets.
+        """
+        with self.lock:
+            bench = bench or self.bench
+            if changes:
+                bench = benchmod.with_values(bench, changes, self.models)
+                models = self.choose_models(bench)
+            what = benchmod.normalize({"analysis": dict(analysis or bench["analysis"])})["analysis"]
+            used = models or self.models
+            return Builder(self.design, used, bench, self.netlist, self.library, self.folder, lifted, bridges).build(what, sense, float_test, options)
+
+
+def _resolve(value: Any, known: Dict[str, float]) -> float:
+    from .expr import number
+
+    return number(value, known)
+
+
+def _match(rules: List[Dict[str, Any]], comp: Component) -> Dict[str, Any]:
+    """Return the part settings of the last rule that fits. A rule has match: {"part": .., "value": .., "lib": ..}."""
+    out: Dict[str, Any] = {}
+    for rule in rules:
+        wanted = rule.get("match") or {}
+        if wanted and all(re.fullmatch(re.escape(str(v)).replace(r"\*", ".*"), str(getattr(comp, k, "")), re.I) for k, v in wanted.items() if k in ("part", "value", "lib")):
+            out = {k: v for k, v in rule.items() if k != "match"}
+    return out
+
+
+def read_directive(line: str) -> Optional[Dict[str, Any]]:
+    """Return the analysis of a line such as .tran 1u 10m."""
+    from .values import parse_number
+
+    words = line.split()
+    kind = words[0].lower().lstrip(".")
+    try:
+        if kind == "tran":
+            uic = any(w.lower() == "uic" for w in words)
+            n = [spice_number(w) for w in words[1:] if w.lower() not in ("uic", "startup")]
+            if len(n) == 1:
+                n = [0.0, n[0]]
+            return {"type": "tran", "step": n[0] or None, "stop": n[1], "start": n[2] if len(n) > 2 else 0.0, "max_step": n[3] if len(n) > 3 else None, "uic": uic}
+        if kind == "ac" and words[1].lower() == "dec":
+            return {"type": "ac", "points": int(parse_number(words[2])), "start": spice_number(words[3]), "stop": spice_number(words[4]), "source": ""}
+        if kind == "op":
+            return {"type": "op"}
+        if kind == "dc" and len(words) >= 5:
+            return {"type": "dc", "source": words[1], "start": spice_number(words[2]), "stop": spice_number(words[3]), "step": spice_number(words[4])}
+    except (ValueError, IndexError):
+        pass
+    return None
+
+
+def spice_number(text: str) -> float:
+    """Read a number in SPICE style: M and m are milli, meg is mega."""
+    m = re.match(r"([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(meg|mil|[tgkmunpfa])?", text.strip(), re.I)
+    if not m:
+        raise ValueError("%r is not a number" % text)
+    scale = {"t": 1e12, "g": 1e9, "meg": 1e6, "k": 1e3, "mil": 25.4e-6, "m": 1e-3, "u": 1e-6, "n": 1e-9, "p": 1e-12, "f": 1e-15, "a": 1e-18}
+    return float(m.group(1)) * scale.get((m.group(2) or "").lower(), 1.0)

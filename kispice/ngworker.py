@@ -1,0 +1,166 @@
+"""ngspice worker process.
+
+It loads libngspice, reads one JSON command per line from stdin and writes one JSON answer per line to stdout.
+This file uses no other module of the package, so each Python 3 interpreter can run it.
+"""
+
+import ctypes as C
+import glob
+import json
+import os
+import sys
+import time
+
+
+class _VecInfo(C.Structure):
+    _fields_ = [
+        ("name", C.c_char_p), ("type", C.c_int), ("flags", C.c_short), ("real", C.POINTER(C.c_double)), ("comp", C.c_void_p), ("length", C.c_int),
+    ]
+
+
+_TEXT = C.CFUNCTYPE(C.c_int, C.c_char_p, C.c_int, C.c_void_p)
+_EXIT = C.CFUNCTYPE(C.c_int, C.c_int, C.c_bool, C.c_bool, C.c_int, C.c_void_p)
+_DATA = C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_int, C.c_int, C.c_void_p)
+_INIT = C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_int, C.c_void_p)
+_BACK = C.CFUNCTYPE(C.c_int, C.c_bool, C.c_int, C.c_void_p)
+
+
+class Ngspice(object):
+    def __init__(self, library, codemodels, send):
+        self.send = send
+        self.log = []
+        self.last_progress = 0.0
+        if os.name == "nt" and os.path.isabs(library):
+            os.add_dll_directory(os.path.dirname(library))
+        self.lib = C.CDLL(library)
+        self.callbacks = (_TEXT(self._text), _TEXT(self._status), _EXIT(self._exit), _DATA(lambda *a: 0), _INIT(lambda *a: 0), _BACK(lambda *a: 0))
+        self.lib.ngSpice_Init(*(self.callbacks + (None,)))
+        self.lib.ngGet_Vec_Info.restype = C.POINTER(_VecInfo)
+        self.lib.ngGet_Vec_Info.argtypes = [C.c_char_p]
+        self.lib.ngSpice_CurPlot.restype = C.c_char_p
+        self.lib.ngSpice_AllVecs.restype = C.POINTER(C.c_char_p)
+        self.lib.ngSpice_AllVecs.argtypes = [C.c_char_p]
+        self.lib.ngSpice_Command.argtypes = [C.c_char_p]
+        self.models = []
+        if codemodels:
+            for path in sorted(glob.glob(os.path.join(codemodels, "*.cm"))):
+                self.command("codemodel '%s'" % path)
+                self.models.append(os.path.basename(path))
+        self.command("set ngbehavior=ltpsa")
+        self.command("set noaskquit")
+        self.command("set nomoremode")
+
+    def _text(self, text, ident, user):
+        line = text.decode("utf-8", "replace") if text else ""
+        if len(self.log) < 4000:
+            self.log.append(line)
+        return 0
+
+    def _status(self, text, ident, user):
+        now = time.time()
+        if now - self.last_progress > 0.15:
+            self.last_progress = now
+            self.send({"progress": text.decode("utf-8", "replace") if text else ""})
+        return 0
+
+    def _exit(self, status, immediate, quit_, ident, user):
+        self.send({"ok": False, "fatal": True, "error": "ngspice stopped (status %d)" % status, "log": self.log[-60:]})
+        os._exit(3)
+
+    def command(self, text):
+        return self.lib.ngSpice_Command(text.encode("utf-8"))
+
+    def plot(self):
+        name = self.lib.ngSpice_CurPlot()
+        return name.decode("utf-8", "replace") if name else ""
+
+    def vectors(self, plot):
+        names, found = [], self.lib.ngSpice_AllVecs(plot.encode("utf-8"))
+        i = 0
+        while found and found[i]:
+            names.append(found[i].decode("utf-8", "replace"))
+            i += 1
+        return names
+
+    def run(self, lines, commands, path):
+        """Load a circuit, run the commands and write all vectors to path. Return one entry per plot."""
+        self.log = []
+        self.command("destroy all")
+        self.command("remcirc")
+        self.log = []
+        self.last_progress = 0.0
+        array = (C.c_char_p * (len(lines) + 1))(*([ln.encode("utf-8") for ln in lines] + [None]))
+        started = time.time()
+        code = self.lib.ngSpice_Circ(array)
+        loaded = time.time()
+        if code != 0:
+            return {"ok": False, "stage": "load", "error": "ngspice did not accept the circuit", "log": self.log, "plots": []}
+        plots, ok, error = [], True, ""
+        with open(path, "wb") as out:
+            for text in commands:
+                before = self.plot()
+                mark = len(self.log)
+                code = self.command(text)
+                after = self.plot()
+                bad = [ln for ln in self.log[mark:] if "aborted" in ln.lower() or "simulation(s) aborted" in ln.lower() or "no such vector" in ln.lower()]
+                if text.startswith(("set ", "option ", "alter ", "optran ")):
+                    continue
+                if after == before or after in ("", "const"):
+                    ok, error = False, "no result from: " + text
+                    break
+                plots.append(self._save(after, text, out))
+                if code != 0 or bad:
+                    ok, error = False, (bad[0] if bad else "failed: " + text)
+                    plots[-1]["partial"] = True
+                    break
+        return {
+            "ok": ok, "stage": "run", "error": error, "log": self.log, "plots": plots,
+            "load_time": round(loaded - started, 4), "run_time": round(time.time() - loaded, 4),
+        }
+
+    def _save(self, plot, text, out):
+        entry = {"command": text, "plot": plot, "vectors": {}}
+        for name in self.vectors(plot):
+            info = self.lib.ngGet_Vec_Info(("%s.%s" % (plot, name)).encode("utf-8"))
+            if not info:
+                continue
+            v = info.contents
+            if v.length <= 0 or not (v.real or v.comp):
+                continue
+            is_complex = not v.real
+            size = v.length * (16 if is_complex else 8)
+            offset = out.tell()
+            out.write(C.string_at(v.comp if is_complex else v.real, size))
+            entry["vectors"][name.lower()] = [offset, v.length, 1 if is_complex else 0]
+        return entry
+
+
+def main():
+    out = os.fdopen(os.dup(1), "w", encoding="utf-8", newline="\n")
+    os.dup2(2, 1)
+
+    def send(message):
+        out.write(json.dumps(message) + "\n")
+        out.flush()
+
+    spice = None
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        request = json.loads(line)
+        try:
+            if request["do"] == "init":
+                spice = Ngspice(request["library"], request.get("codemodels"), send)
+                send({"ok": True, "models": spice.models, "log": spice.log})
+            elif request["do"] == "run":
+                if request.get("folder"):
+                    os.chdir(request["folder"])
+                send(spice.run(request["deck"], request["commands"], request["path"]))
+        except Exception as exc:
+            send({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc), "log": spice.log[-60:] if spice else [], "plots": []})
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    main()

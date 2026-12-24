@@ -1,0 +1,392 @@
+"""Pages of a KiCad schematic: pins, wires, labels and symbol boxes in sheet coordinates (mm)."""
+
+from __future__ import annotations
+
+import re
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from . import sexpr
+from .design import Design
+from .sexpr import child, children, flag, numbers, unescape, value
+
+Point = Tuple[float, float]
+_UNIT = re.compile(r".*_(\d+)_(\d+)$", re.S)
+
+
+@dataclass
+class LibPin:
+    unit: int
+    style: int
+    number: str
+    name: str
+    x: float
+    y: float
+    angle: float
+    length: float
+    hidden: bool
+
+
+@dataclass
+class LibSymbol:
+    pins: List[LibPin] = field(default_factory=list)
+    shapes: List[Tuple[int, int, List[Point]]] = field(default_factory=list)
+    power: bool = False
+
+
+@dataclass
+class PlacedPin:
+    ref: str
+    number: str
+    name: str
+    x: float
+    y: float
+    hidden: bool = False
+    net: Optional[str] = None
+
+
+@dataclass
+class PlacedSymbol:
+    ref: str
+    unit: int
+    uuid: str
+    lib_id: str
+    value: str
+    x: float
+    y: float
+    box: Tuple[float, float, float, float]
+    power: bool = False
+    dnp: bool = False
+    exclude_from_sim: bool = False
+    path: str = ""
+
+
+@dataclass
+class Wire:
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    group: int = -1
+
+
+@dataclass
+class Label:
+    kind: str  # local, global, hier, sheet
+    text: str
+    x: float
+    y: float
+    group: int = -1
+    target: str = ""
+
+
+@dataclass
+class Page:
+    """One sheet instance."""
+
+    name: str
+    path: str
+    file: Path
+    number: str = ""
+    symbols: List[PlacedSymbol] = field(default_factory=list)
+    pins: List[PlacedPin] = field(default_factory=list)
+    wires: List[Wire] = field(default_factory=list)
+    labels: List[Label] = field(default_factory=list)
+    junctions: List[Point] = field(default_factory=list)
+    group_nets: List[Optional[str]] = field(default_factory=list)
+
+
+def _r(v: float) -> float:
+    return round(v, 4)
+
+
+def _place(px: float, py: float, at: List[float], mirror: Optional[str]) -> Point:
+    """Move a library point (y up) to the sheet (y down)."""
+    x, y = px, -py
+    for _ in range(int(round((at[2] if len(at) > 2 else 0) / 90.0)) % 4):
+        x, y = y, -x
+    if mirror == "x":
+        y = -y
+    elif mirror == "y":
+        x = -x
+    return (_r(at[0] + x), _r(at[1] + y))
+
+
+def _read_lib(node: List[Any]) -> LibSymbol:
+    out = LibSymbol(power=child(node, "power") is not None)
+    for part in children(node, "symbol"):
+        m = _UNIT.match(part[1])
+        unit, style = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+        for p in children(part, "pin"):
+            at = numbers(child(p, "at")) + [0.0, 0.0, 0.0]
+            length = numbers(child(p, "length"))
+            out.pins.append(LibPin(unit, style, value(p, "number", ""), value(p, "name", ""), at[0], at[1], at[2], length[0] if length else 0.0,
+                                   flag(p, "hide")))
+        for key in ("rectangle", "polyline", "circle", "arc", "bezier"):
+            for g in children(part, key):
+                pts: List[Point] = []
+                for k in ("start", "mid", "end"):
+                    n = numbers(child(g, k))
+                    if len(n) >= 2:
+                        pts.append((n[0], n[1]))
+                for xy in children(child(g, "pts") or [], "xy"):
+                    n = numbers(xy)
+                    pts.append((n[0], n[1]))
+                center, radius = numbers(child(g, "center")), numbers(child(g, "radius"))
+                if key == "circle" and len(center) >= 2 and radius:
+                    pts += [(center[0] - radius[0], center[1] - radius[0]), (center[0] + radius[0], center[1] + radius[0])]
+                if pts:
+                    out.shapes.append((unit, style, pts))
+    return out
+
+
+def _box(points: Iterable[Point], pad: float = 0.0) -> Tuple[float, float, float, float]:
+    pts = list(points)
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    return (_r(min(xs) - pad), _r(min(ys) - pad), _r(max(xs) + pad), _r(max(ys) + pad))
+
+
+class Schematic:
+    """All pages of a schematic."""
+
+    def __init__(self, root: Path):
+        self.root = Path(root).resolve()
+        self.pages: List[Page] = []
+        self.files: List[Path] = []
+        self.warnings: List[str] = []
+        self._trees: Dict[Path, List[Any]] = {}
+        self._libs: Dict[Path, Dict[str, LibSymbol]] = {}
+        tree = self._tree(self.root)
+        self._old_instances = {
+            p[1]: (value(p, "reference", "?"), int(value(p, "unit", "1")))
+            for p in children(child(tree, "symbol_instances") or [], "path")
+        }
+        root_uuid = value(tree, "uuid", "")
+        numbers_ = {p[1]: value(p, "page", "") for p in children(child(tree, "sheet_instances") or [], "path")}
+        self._load(self.root, "/" + root_uuid, "/", numbers_.get("/", "1"), 0)
+        for page in self.pages:
+            _group_wires(page)
+
+    def _tree(self, path: Path) -> List[Any]:
+        if path not in self._trees:
+            tree = sexpr.parse(path.read_text(encoding="utf-8"))
+            if not tree or tree[0] != "kicad_sch":
+                raise ValueError("%s is not a KiCad schematic" % path.name)
+            self._trees[path] = tree
+            self.files.append(path)
+            self._libs[path] = {s[1]: _read_lib(s) for s in children(child(tree, "lib_symbols") or [], "symbol")}
+        return self._trees[path]
+
+    def _instance(self, sym: List[Any], path: str) -> Optional[Tuple[str, int]]:
+        for project in children(child(sym, "instances") or [], "project"):
+            for p in children(project, "path"):
+                if p[1] == path:
+                    return value(p, "reference", "?"), int(value(p, "unit", "1"))
+        return self._old_instances.get("/" + "/".join((path + "/" + value(sym, "uuid", "")).split("/")[2:]))
+
+    def _load(self, file: Path, path: str, name: str, number: str, depth: int) -> None:
+        tree, libs = self._tree(file), self._libs[file]
+        page = Page(name, path, file, number)
+        self.pages.append(page)
+        for s in children(tree, "symbol"):
+            lib = value(s, "lib_name") or value(s, "lib_id", "")
+            at, mirror = numbers(child(s, "at")), value(s, "mirror")
+            props = {p[1]: p[2] for p in children(s, "property") if len(p) > 2}
+            style = int(value(s, "body_style") or value(s, "convert") or 1)
+            found = self._instance(s, path)
+            ref, unit = found if found else (props.get("Reference", "?"), int(value(s, "unit", "1")))
+            symbol = libs.get(lib) or LibSymbol()
+            outline, ends = [], []
+            for p in symbol.pins:
+                if p.unit in (0, unit) and p.style in (0, style):
+                    x, y = _place(p.x, p.y, at, mirror)
+                    ends.append((x, y))
+                    page.pins.append(PlacedPin(ref, p.number, p.name, x, y, p.hidden))
+            for u, st, pts in symbol.shapes:
+                if u in (0, unit) and st in (0, style):
+                    outline += [_place(px, py, at, mirror) for px, py in pts]
+            box = _box(outline or ends or [(at[0], at[1])], 0.0 if outline else 0.6)
+            page.symbols.append(PlacedSymbol(ref, unit, value(s, "uuid", ""), value(s, "lib_id", ""), props.get("Value", ""), at[0], at[1], box,
+                                             symbol.power, flag(s, "dnp"), flag(s, "exclude_from_sim"), path))
+        for w in children(tree, "wire"):
+            pts = [numbers(q) for q in children(child(w, "pts") or [], "xy")]
+            for a, b in zip(pts, pts[1:]):
+                page.wires.append(Wire(_r(a[0]), _r(a[1]), _r(b[0]), _r(b[1])))
+        for key, kind in (("label", "local"), ("global_label", "global"), ("hierarchical_label", "hier")):
+            for l in children(tree, key):
+                at = numbers(child(l, "at"))
+                page.labels.append(Label(kind, unescape(l[1]), _r(at[0]), _r(at[1])))
+        for j in children(tree, "junction"):
+            at = numbers(child(j, "at"))
+            page.junctions.append((_r(at[0]), _r(at[1])))
+        for sh in children(tree, "sheet"):
+            props = {p[1]: p[2] for p in children(sh, "property") if len(p) > 2}
+            sub = props.get("Sheetfile") or props.get("Sheet file")
+            title = unescape(props.get("Sheetname") or props.get("Sheet name") or "sheet")
+            sub_path = path + "/" + value(sh, "uuid", "")
+            for p in children(sh, "pin"):
+                at = numbers(child(p, "at"))
+                page.labels.append(Label("sheet", unescape(p[1]), _r(at[0]), _r(at[1]), target=sub_path))
+            target = (file.parent / sub.replace("\\", "/")).resolve() if sub else None
+            if target is None or not target.exists():
+                self.warnings.append("Sheet file %s is missing (sheet %s%s)." % (sub, name, title))
+                continue
+            if depth > 30:
+                raise ValueError("the sheet hierarchy is recursive at %s" % target.name)
+            sub_number = ""
+            for project in children(child(sh, "instances") or [], "project"):
+                for p in children(project, "path"):
+                    if p[1] == path:
+                        sub_number = value(p, "page", "")
+            self._load(target, sub_path, name + title + "/", sub_number, depth + 1)
+
+    def attach(self, design: Design) -> None:
+        """Give each pin and each wire group its net."""
+        net_of = {(p.ref, p.number): net for net, pins in design.nets.items() for p in pins}
+        for page in self.pages:
+            for pin in page.pins:
+                pin.net = net_of.get((pin.ref, pin.number))
+        _name_groups(self.pages, design)
+        by_uuid = {u: c for c in design.components.values() for u in c.uuids}
+        for page in self.pages:
+            for s in page.symbols:
+                comp = design.components.get(s.ref) or by_uuid.get(s.uuid)
+                if comp is not None:
+                    comp.dnp = comp.dnp or s.dnp
+                    comp.exclude_from_sim = comp.exclude_from_sim or s.exclude_from_sim
+
+
+class _Points:
+    """Points of a page with fast lookup along horizontal and vertical lines."""
+
+    def __init__(self, points: Iterable[Point]):
+        self.all = sorted(set(points))
+        self.rows: Dict[float, List[float]] = {}
+        self.cols: Dict[float, List[float]] = {}
+        for x, y in self.all:
+            self.rows.setdefault(y, []).append(x)
+            self.cols.setdefault(x, []).append(y)
+        for table in (self.rows, self.cols):
+            for v in table.values():
+                v.sort()
+
+    def on(self, w: Wire) -> List[Point]:
+        eps = 1e-3
+        if w.y1 == w.y2:
+            row = self.rows.get(w.y1, [])
+            lo, hi = min(w.x1, w.x2) - eps, max(w.x1, w.x2) + eps
+            return [(x, w.y1) for x in row[bisect_left(row, lo):bisect_right(row, hi)]]
+        if w.x1 == w.x2:
+            col = self.cols.get(w.x1, [])
+            lo, hi = min(w.y1, w.y2) - eps, max(w.y1, w.y2) + eps
+            return [(w.x1, y) for y in col[bisect_left(col, lo):bisect_right(col, hi)]]
+        x1, x2, y1, y2 = min(w.x1, w.x2) - eps, max(w.x1, w.x2) + eps, min(w.y1, w.y2) - eps, max(w.y1, w.y2) + eps
+        return [(x, y) for x, y in self.all if x1 <= x <= x2 and y1 <= y <= y2
+                and abs((w.x2 - w.x1) * (y - w.y1) - (w.y2 - w.y1) * (x - w.x1)) < 1e-2]
+
+
+def _group_wires(page: Page) -> None:
+    """Join the wires that touch. Two wires that only cross stay apart."""
+    parent = list(range(len(page.wires)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    ends = [(w.x1, w.y1) for w in page.wires] + [(w.x2, w.y2) for w in page.wires] + page.junctions
+    points = _Points(ends)
+    owner: Dict[Point, int] = {}
+    for i, w in enumerate(page.wires):
+        for p in points.on(w):
+            if p in owner:
+                parent[find(i)] = find(owner[p])
+            else:
+                owner[p] = i
+    ids: Dict[int, int] = {}
+    for i, w in enumerate(page.wires):
+        w.group = ids.setdefault(find(i), len(ids))
+    page.group_nets = [None] * len(ids)
+    labels = _Points([(l.x, l.y) for l in page.labels])
+    at: Dict[Point, List[Label]] = {}
+    for l in page.labels:
+        at.setdefault((l.x, l.y), []).append(l)
+    for w in page.wires:
+        for p in labels.on(w):
+            for l in at[p]:
+                l.group = w.group
+
+
+def _name_groups(pages: List[Page], design: Design) -> None:
+    parent: Dict[Any, Any] = {}
+
+    def find(k: Any) -> Any:
+        parent.setdefault(k, k)
+        while parent[k] != k:
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        return k
+
+    nets: Dict[Any, str] = {}
+    for n, page in enumerate(pages):
+        placed = _Points([(p.x, p.y) for p in page.pins if p.net])
+        net_at = {(p.x, p.y): p.net for p in page.pins if p.net}
+        for w in page.wires:
+            for p in placed.on(w):
+                nets.setdefault(("g", n, w.group), net_at[p])
+        for l in page.labels:
+            key = {"local": ("l", page.path, l.text), "global": ("x", l.text), "hier": ("h", page.path, l.text), "sheet": ("h", l.target, l.text)}[l.kind]
+            if l.group >= 0:
+                parent[find(("g", n, l.group))] = find(key)
+            elif (l.x, l.y) in net_at:
+                nets.setdefault(key, net_at[(l.x, l.y)])
+    resolved: Dict[Any, str] = {}
+    for key, net in nets.items():
+        resolved.setdefault(find(key), net)
+    for n, page in enumerate(pages):
+        for g in range(len(page.group_nets)):
+            page.group_nets[g] = nets.get(("g", n, g)) or resolved.get(find(("g", n, g)))
+        for l in page.labels:
+            if l.group >= 0 and page.group_nets[l.group] is None:
+                full = l.text if l.kind == "global" else page.name + l.text
+                if full in design.nets:
+                    page.group_nets[l.group] = full
+
+
+def page_svg(svg_dir: Path, root: Path, page: Page) -> Optional[Path]:
+    """Return the SVG that kicad-cli made for a page."""
+    parts = [root.stem] + [p for p in page.name.strip("/").split("/") if p]
+    direct = svg_dir / ("-".join(parts) + ".svg")
+    if direct.exists():
+        return direct
+    clean = lambda s: re.sub(r"[^a-z0-9]+", "", s.lower())
+    wanted = clean("".join(parts))
+    for f in sorted(svg_dir.glob("*.svg")):
+        if clean(f.stem) == wanted:
+            return f
+    return None
+
+
+def find_root(path: Path) -> Path:
+    """Return the root schematic for a project folder, a .kicad_pro, a .kicad_pcb or a .kicad_sch file."""
+    p = Path(path).expanduser().resolve()
+    if p.is_dir():
+        projects = sorted(p.glob("*.kicad_pro"))
+        if len(projects) == 1:
+            p = projects[0]
+        else:
+            sheets = sorted(p.glob("*.kicad_sch"))
+            if len(sheets) == 1:
+                return sheets[0]
+            names = ", ".join(f.name for f in (projects or sheets)[:8])
+            raise ValueError("%s has %s. Give the file." % (p.name, "more than one project: " + names if names else "no KiCad project"))
+    if p.suffix in (".kicad_pro", ".kicad_pcb"):
+        p = p.with_suffix(".kicad_sch")
+    if not p.exists():
+        raise ValueError("%s does not exist" % p)
+    if p.suffix != ".kicad_sch":
+        raise ValueError("%s is not a KiCad schematic or project" % p.name)
+    return p

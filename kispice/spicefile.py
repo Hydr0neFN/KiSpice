@@ -1,0 +1,115 @@
+"""Read the SPICE netlist that kicad-cli exports, and give its parts back to the KiCad pins."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from .design import Component, Design
+from .translate_guard import join_lines
+
+
+@dataclass
+class KicadPart:
+    """One element line of the export. pins holds the KiCad pin number of each node, in SPICE order."""
+
+    ref: str
+    element: str
+    pins: List[str]
+    tail: str
+
+
+@dataclass
+class KicadNetlist:
+    parts: Dict[str, KicadPart] = field(default_factory=dict)
+    models: List[str] = field(default_factory=list)
+    includes: List[str] = field(default_factory=list)
+    params: List[str] = field(default_factory=list)
+    options: List[str] = field(default_factory=list)
+    couplings: List[str] = field(default_factory=list)
+    analyses: List[str] = field(default_factory=list)
+    other: List[str] = field(default_factory=list)
+    dropped: List[str] = field(default_factory=list)
+
+
+def spice_net_name(net: str) -> str:
+    """Return the node name that the KiCad exporter writes for a net."""
+    s = re.sub(r"~\{([^{}]*)\}", r"~\1", net)
+    s = re.sub(r"[_^]\{([^{}]*)\}", r"\1", s)
+    s = re.sub(r"[%(),\[\]<>~ ]", "_", s)
+    if s.endswith("/0") and not s.endswith("//0"):
+        return "0"
+    if s.lower() == "/gnd":
+        return s[1:]
+    if s.startswith("//"):
+        s = "/root/" + s[2:]
+    return s
+
+
+def _pins(comp: Component, tokens: List[str]) -> List[str]:
+    """Give each node token the pin of the part that is on this net."""
+    free: Dict[str, List[str]] = {}
+    for p in comp.pins.values():
+        if p.net:
+            free.setdefault(spice_net_name(p.net).lower(), []).append(p.number)
+    out = []
+    for t in tokens:
+        options = free.get(t.lower(), [])
+        out.append(options.pop(0) if len(options) > 1 else options[0] if options else "")
+    return out
+
+
+def read_netlist(path: Path, design: Design) -> KicadNetlist:
+    """Read the exported netlist. Only parts with an explicit model are used."""
+    out = KicadNetlist()
+    explicit = {c.ref.lower(): c for c in design.components.values() if c.explicit_model()}
+    refs = {c.ref.lower() for c in design.components.values()}
+    control = False
+    for line in join_lines(path.read_text(encoding="utf-8", errors="replace")):
+        low = line.lower()
+        if low.startswith(".control"):
+            control = True
+        if control:
+            if low.startswith(".endc"):
+                control = False
+            else:
+                out.dropped.append(line)
+            continue
+        if low.startswith("."):
+            word = low.split()[0]
+            if word == ".model":
+                out.models.append(line)
+            elif word in (".include", ".inc", ".lib"):
+                out.includes.append(line.split(None, 1)[1].strip().strip('"'))
+            elif word in (".param", ".params", ".func"):
+                out.params.append(line)
+            elif word in (".option", ".options", ".ic", ".nodeset", ".temp", ".global"):
+                out.options.append(line)
+            elif word in (".tran", ".ac", ".dc", ".op", ".noise"):
+                out.analyses.append(line)
+            elif word not in (".title", ".end", ".save", ".probe", ".backanno"):
+                out.other.append(line)
+            continue
+        tokens = line.split()
+        name = tokens[0].lower()
+        comp: Optional[Component] = explicit.get(name) or explicit.get(name[1:])
+        if comp is None:
+            if name[0] == "k" and name not in refs:
+                out.couplings.append(line)
+            elif name not in refs and name[1:] not in refs:
+                out.other.append(line)
+            continue
+        nets = {spice_net_name(p.net).lower() for p in comp.pins.values() if p.net}
+        count = 0
+        for t in tokens[1:]:
+            if t.lower() not in nets or count >= len(comp.pins):
+                break
+            count += 1
+        out.parts[comp.ref] = KicadPart(comp.ref, tokens[0], _pins(comp, tokens[1:1 + count]), _tail(line, 1 + count))
+    return out
+
+
+def _tail(line: str, skip: int) -> str:
+    return line.split(None, skip)[skip] if len(line.split(None, skip)) > skip else ""
