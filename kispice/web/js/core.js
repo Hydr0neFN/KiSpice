@@ -613,8 +613,8 @@ export async function showInKiCad(item) {
 // ---- numbers ------------------------------------------------------------------------------------------------------------------------------
 
 const PREFIX = [[1e12, 'T'], [1e9, 'G'], [1e6, 'M'], [1e3, 'k'], [1, ''], [1e-3, 'm'], [1e-6, 'µ'], [1e-9, 'n'], [1e-12, 'p'], [1e-15, 'f']];
-const UNITS = { ohm: 'Ω', ohms: 'Ω', degC: '°C', deg: '°' };
-const PLAIN = new Set(['°C', '°', '%', 'dB']); // no prefix with these units
+const UNITS = { ohm: 'Ω', ohms: 'Ω', degC: '°C', deg: '°', 'V/us': 'V/µs' };
+const PLAIN = new Set(['°C', '°', '%', 'dB', 'V/µs']); // no prefix with these units
 const NOISE = { V: 1e-10, A: 1e-13, W: 1e-13 }; // smaller values are 0 for the reader
 
 export const unitText = (unit) => UNITS[unit] ?? unit ?? '';
@@ -654,8 +654,17 @@ export function parseNumber(text) {
   if (/^[^.,]*,[^.,]*$/.test(t)) t = t.replace(',', '.');
   let m = /^([+-]?\d+)([TGMKkmuµμnp]|R|V|Ω)(\d+)(?:[a-zA-ZΩ]*)$/.exec(t);
   if (m) return Number(`${m[1]}.${m[3]}`) * (SCALE[m[2]] ?? 1);
-  m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(meg|MEG|Meg|[TGMKkmuµμnpf]?)(?:ohms?|Ohms?|Ω|R|Hz|hz|V|A|W|F|H|s|°C|degC|deg|°|C|%|dB)?$/.exec(t);
+  m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(meg|MEG|Meg|[TGMKkmuµμnpf]?)(?:ohms?|Ohms?|Ω|R|Hz|hz|V\/[uµμ]s|V|A|W|F|H|s|°C|degC|deg|°|C|%|dB)?$/.exec(t);
   return m ? Number(m[1]) * SCALE[m[2].length > 1 ? 'MEG' : m[2]] : NaN;
+}
+
+/** Name of an analysis for the reader: "Transient, 50 ms". The numbers of a bench can be texts such as "50m". */
+export function analysisText(analysis) {
+  const show = (value, unit) => (Number.isNaN(parseNumber(value)) ? String(value) : fmt(parseNumber(value), unit, 3));
+  if (analysis?.type === 'tran') return `Transient, ${show(analysis.stop, 's')}`;
+  if (analysis?.type === 'ac') return `AC, ${show(analysis.start, 'Hz')} to ${show(analysis.stop, 'Hz')}`;
+  if (analysis?.type === 'dc') return `DC sweep, ${analysis.source || 'source'}`;
+  return 'Operating point';
 }
 
 // ---- colours --------------------------------------------------------------------------------------------------------------------------------

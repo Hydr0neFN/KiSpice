@@ -1,6 +1,6 @@
 // Checks tab: measurement checks and circuit warnings.
 
-import { app, currentOf, dialog, editBench, fmt, h, icon, netLabel, numberBox, on, openTab, powerOf, readChecks, report, runJob, select, stopJob, voltageOf } from './core.js';
+import { analysisText, app, currentOf, dialog, editBench, fmt, h, icon, netLabel, numberBox, on, openTab, parseNumber, powerOf, readChecks, report, runJob, select, stopJob, voltageOf } from './core.js';
 
 let rootEl = null;
 let runJobId = null;
@@ -42,21 +42,14 @@ function guessUnit(expr) {
   return '';
 }
 
-function formatLimits(min, max, unit) {
+function formatLimits(low, high, unit) {
+  const [min, max] = [low, high].map((v) => (typeof v === 'string' && !Number.isNaN(parseNumber(v)) ? parseNumber(v) : v));
   const hasMin = typeof min === 'number';
   const hasMax = typeof max === 'number';
-  if (hasMin && hasMax) return `${fmt(min, '', 4)} to ${fmt(max, unit, 4)}`;
+  if (hasMin && hasMax) return `${fmt(min, unit, 4)} to ${fmt(max, unit, 4)}`;
   if (hasMin) return `≥ ${fmt(min, unit, 4)}`;
   if (hasMax) return `≤ ${fmt(max, unit, 4)}`;
   return 'no limit';
-}
-
-function analysisLabel(analysis) {
-  if (!analysis || analysis.type === 'op') return 'Operating point';
-  if (analysis.type === 'tran') return `Transient, ${typeof analysis.stop === 'string' ? analysis.stop : fmt(analysis.stop, 's', 3)}`;
-  if (analysis.type === 'ac') return `AC, ${fmt(analysis.start, 'Hz', 3)} to ${fmt(analysis.stop, 'Hz', 3)}`;
-  if (analysis.type === 'dc') return `DC sweep, ${analysis.source || 'source'}`;
-  return analysis.type;
 }
 
 async function openCheckDialog({ index = -1, initialExpr = '' } = {}) {
@@ -89,7 +82,7 @@ async function openCheckDialog({ index = -1, initialExpr = '' } = {}) {
   const exprIn = h('input', { type: 'text', class: 'code', value: draft.expr, placeholder: 'V(+5V)', 'aria-label': 'Expression', oninput: (e) => { draft.expr = e.target.value; }, onkeydown: stopEnter });
   const minBox = numberBox({ value: draft.min, empty: 'none', title: 'Minimum value', onChange: (v) => { draft.min = typeof v === 'number' ? v : null; } });
   const maxBox = numberBox({ value: draft.max, empty: 'none', title: 'Maximum value', onChange: (v) => { draft.max = typeof v === 'number' ? v : null; } });
-  const savedLabel = existing?.analysis ? analysisLabel(existing.analysis) : analysisLabel(app.state.bench.analysis);
+  const savedLabel = existing?.analysis ? analysisText(existing.analysis) : analysisText(app.state.bench.analysis);
   const analysisSel = h('select', {
     'aria-label': 'Analysis',
     value: draft.useSaved ? 'saved' : 'bench',
@@ -150,7 +143,7 @@ function renderChecksGroup() {
 
   const items = rows.map((c, index) => {
     const [statusLabel, statusClass] = STATUS_BADGE[c.status] || [c.status || 'new', ''];
-    const unit = guessUnit(c.expr);
+    const unit = c.unit ?? guessUnit(c.expr);
     const valText = typeof c.value === 'number' ? fmt(c.value, unit, 4) : 'no data';
     const def = app.state.bench.checks[index];
     const min = c.min ?? def?.min ?? null;

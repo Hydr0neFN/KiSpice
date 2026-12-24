@@ -52,7 +52,7 @@ def batch(sim: Simulator, project: Project, jobs: Sequence[Dict[str, float]], ex
             step.problems = [step.error] * len(expressions)
             return step
         if not step.result.ok:
-            step.error = str(failure("ngspice stopped before the end", step.result.deck, step.result.run))
+            step.error = str(failure("ngspice stopped before the end", project, step.result.deck, step.result.run))
         for text in expressions if step.result.ok else ():
             try:
                 step.values.append(one_number(step.result.value(text)))

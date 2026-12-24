@@ -26,7 +26,7 @@ from . import kicad, writeback
 from .analysis import Point, Result, Simulator, failure, operating_point, title
 from .attach import list_models
 from .bench import BenchError
-from .checks import assumptions, influences_of, judge, preflight, run_checks, stress
+from .checks import assumptions, empty_row, influences_of, judge, preflight, run_checks, stress
 from .deck import DeckError
 from .engine import Cancelled, EngineError
 from .expr import FUNCTIONS, ExprError, Wave, _window, evaluate, number, parse, unit_of, unwrap_degrees
@@ -444,7 +444,7 @@ class Session:
             step = Step({})
             step.result = result = self.sim.run(self.project, what, self._expressions(), folder=run.folder, timeout=RUN_LIMIT, progress=job.message, cancel=job.cancel)
             if not result.ok:
-                trouble = failure("ngspice stopped before the end", result.deck, result.run)
+                trouble = failure("ngspice stopped before the end", self.project, result.deck, result.run)
                 step.error, job.parts, job.log = str(trouble), trouble.parts, result.run.log[-80:]
                 if result.plot is None:
                     raise trouble
@@ -552,8 +552,7 @@ class Session:
         out = []
         for check in self.project.bench["checks"]:
             row = self._rows.get(_key(check))
-            out.append(dict(row, stale=row["circuit"] != self.circuit) if row else
-                       {"name": check.get("name") or check["expr"], "expr": check["expr"], "value": None, "min": None, "max": None, "status": "new", "text": "", "assumes": [], "stale": False})
+            out.append(dict(row, stale=row["circuit"] != self.circuit) if row else dict(empty_row(self.project, check), status="new", stale=False))
         return out
 
     # ---- faults --------------------------------------------------------------------------------------------------------------

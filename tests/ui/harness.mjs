@@ -4,7 +4,8 @@
 //   await bench('views', async ({ page, shot, until, api, click }) => { ... });
 //
 // bench() starts the server on a copy of examples/sensor-board, runs the scenario and ends with status 1 on an error.
-// Options: {theme: 'light' | 'dark', width, height, project}. Pictures go to build/ui/NAME.png.
+// Options: {theme: 'light' | 'dark', width, height, project, keepBench}. Pictures go to build/ui/NAME.png.
+// The copy has no bench file, so that a scenario starts with a new bench. keepBench: true keeps the file of the example.
 // Environment: KISPICE_PYTHON (default python3), CHROME (path of the browser), PUPPETEER (path of the package puppeteer-core).
 
 import { spawn, execFileSync } from 'node:child_process';
@@ -37,11 +38,12 @@ function chrome() {
 }
 
 /** Start kispice on a copy of a project. Returns {url, folder, stop}. */
-export async function serve(project = join(ROOT, 'examples/sensor-board')) {
+export async function serve(project = join(ROOT, 'examples/sensor-board'), keepBench = false) {
   const folder = mkdtempSync(join(tmpdir(), 'kispice-ui-'));
   cpSync(project, folder, { recursive: true });
+  if (!keepBench) for (const name of readdirSync(folder).filter((n) => n.endsWith('.kispice.json'))) rmSync(join(folder, name));
   const root = readdirSync(folder).find((n) => n.endsWith('.kicad_pro')).replace('.kicad_pro', '.kicad_sch');
-  const child = spawn(process.env.KISPICE_PYTHON || 'python3', ['-m', 'kispice', 'open', join(folder, root), '--no-browser', '--no-link'], { cwd: ROOT, env: { ...process.env, PYTHONPATH: ROOT } });
+  const child = spawn(process.env.KISPICE_PYTHON || 'python3', ['-m', 'kispice', 'open', join(folder, root), '--no-browser', '--no-link', '--idle', '120'], { cwd: ROOT, env: { ...process.env, PYTHONPATH: ROOT } });
   let text = '';
   const url = await new Promise((done, fail) => {
     const timer = setTimeout(() => fail(new Error(`KiSpice did not start:\n${text}`)), 60000);
@@ -67,10 +69,10 @@ export async function serve(project = join(ROOT, 'examples/sensor-board')) {
 }
 
 /** Run a page scenario. Any error of the page, of the server or of the scenario ends the process with status 1. */
-export async function bench(name, scenario, { theme = 'light', width = 1440, height = 900, project } = {}) {
+export async function bench(name, scenario, { theme = 'light', width = 1440, height = 900, project, keepBench } = {}) {
   mkdirSync(OUT, { recursive: true });
   const errors = [];
-  const server = await serve(project);
+  const server = await serve(project, keepBench);
   const browser = await (await puppeteer()).launch({ executablePath: chrome(), headless: true, args: ['--no-sandbox', '--force-color-profile=srgb'] });
   try {
     const page = await browser.newPage();

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import math
+import re
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from . import bench as benchmod
+from .checks import blockers
 from .deck import Deck, describe
 from .design import Design
 from .engine import Cancelled, EngineError, Pool, Run, Worker
@@ -17,11 +19,14 @@ from .model import Model
 from .project import Project
 
 # Name, options and settings of the start-up run that ngspice uses when all other methods fail (optran: step, stop time and ramp).
+_START, _MORE = "optran 1 1 1 100n 10u 0", "itl1=1000 itl2=500 itl4=200 cshunt=1e-12"
 LADDER = (
-    ("", "", "optran 1 1 1 100n 10u 0"),
-    ("Gear integration and more iterations", "method=gear itl1=1000 itl2=500 itl4=200 cshunt=1e-12", "optran 1 1 1 100n 10u 0"),
+    ("", "", _START),
+    ("more iterations", _MORE, _START),
     ("larger gmin and tolerance", "method=gear itl1=2000 itl2=1000 itl4=500 gmin=1e-10 reltol=5e-3 abstol=1e-9 vntol=1e-5 cshunt=1e-12", "optran 1 1 1 2u 20m 0"),
 )
+# Gear integration damps a resonance too much, so a transient tries it late.
+TRAN_LADDER = LADDER[:2] + (("Gear integration and more iterations", "method=gear " + _MORE, _START),) + LADDER[2:]
 OP_TIMEOUT = 20.0
 
 
@@ -234,8 +239,8 @@ class Simulator:
             design, values = project.design, benchmod.values(bench)
             sense = sense_for(project, list(expressions) + list(bench["probes"])) if analysis["type"] != "op" else None
         best: Optional[Result] = None
-        steps = LADDER if ladder else LADDER[:1]
         point = analysis["type"] == "op"
+        steps = (TRAN_LADDER if analysis["type"] == "tran" else LADDER)[:None if ladder else 1]
         end = time.monotonic() + min(timeout, OP_TIMEOUT)
         trouble: Optional[EngineError] = None
         for i, (name, options, start) in enumerate(steps):
@@ -291,13 +296,13 @@ def settled(result: Result) -> bool:
     return all(abs(float(result._vector(node))) < 1e6 for node in result.deck.nodes.values() if node != "0")  # type: ignore[arg-type]
 
 
-def failure(text: str, deck: Deck, run: Run) -> EngineError:
-    """Return the error for a run that failed. It names the parts that ngspice has trouble with."""
-    messages = run.messages() or [run.error]
-    out = EngineError("%s: %s" % (text, "; ".join(messages[:3])), run.log)
+def failure(text: str, project: Project, deck: Deck, run: Run) -> EngineError:
+    """Return the error for a run that failed. It gives the errors of the bench, or else the parts that ngspice has trouble with."""
+    messages = [m for m in run.messages() if not re.match(r"Warning: .* stepping failed", m) and not m.endswith("simulation(s) aborted")] or run.messages() or [run.error]
+    out = EngineError(text, run.log)
     out.parts = deck.blame(messages)[:5]
-    if out.parts:
-        out.args = ("%s. Look at %s. ngspice says: %s" % (text, ", ".join(out.parts), "; ".join(messages[:3])),)
+    hint = blockers(project) or ("Look at %s." % ", ".join(out.parts) if out.parts else "")
+    out.args = ("%s. %s ngspice says: %s" % (text, hint, "; ".join(messages[:3])) if hint else "%s: %s" % (text, "; ".join(messages[:3])),)
     return out
 
 
@@ -378,7 +383,7 @@ def operating_point(sim: Simulator, project: Project, changes: Optional[Dict[str
         if last is None:
             raise trouble or EngineError("ngspice gave no result")
         last.close()
-        raise failure("ngspice did not find an operating point", deck, last)
+        raise failure("ngspice did not find an operating point", project, deck, last)
     finally:
         if worker is None:
             sim.pool.give(own)

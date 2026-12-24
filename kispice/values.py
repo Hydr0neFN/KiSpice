@@ -75,13 +75,13 @@ def format_eng(x: float, digits: int = 4) -> str:
     return text + names[exp]
 
 
-_SIGNS = {"ohm": "Ω", "degC": "°C", "deg": "°"}
+_SIGNS = {"ohm": "Ω", "degC": "°C", "deg": "°", "V/us": "V/µs"}
 
 
 def with_unit(x: float, unit: str, digits: int = 4) -> str:
     """Return x as text for a reader, for example 4.7 kΩ. parse_number() does not read all of these texts back."""
     sign = _SIGNS.get(unit, unit)
-    if sign in ("°C", "°", "%", "dB"):
+    if sign in ("°C", "°", "%", "dB", "V/µs"):
         return "%.*g%s%s" % (digits, x, "" if sign == "°" else " ", sign)
     m = re.match(r"(-?[\d.]+)([fpnumkMGT]?)$", format_eng(x, digits))
     if not m or not sign:
@@ -155,6 +155,9 @@ def parse_part_value(kind: str, text: str) -> PartValue:
     for pattern in (_VOLTS, _WATTS, _AMPS):
         masked = pattern.sub(lambda q: " " * len(q.group()), masked)
     masked = _TOL.sub(lambda q: " " * len(q.group()), masked)
+    masked = masked.replace("_", " ")  # C_0805_100nF
+    if kind in "CL":
+        masked = re.sub(r"(?<![A-Za-z0-9])[%s](?=\d)" % kind, " ", masked)  # C100nF. R47 is 0.47 ohm.
 
     best = None
     for pattern in _PATTERNS[kind]:

@@ -1,7 +1,7 @@
 """Typical data of common parts for the generic models.
 
 The numbers are typical values. A generic model is an estimate: KiSpice always shows its origin.
-Voltages are in V, currents in A, frequencies in Hz, slew rates in V/s.
+Voltages are in V, currents in A, frequencies in Hz, slew rates in V/us.
 """
 
 from __future__ import annotations
@@ -205,7 +205,6 @@ def opamp(names: List[str]) -> Optional[Dict[str, float]]:
         return None
     keys = ("gbw", "sr", "ib", "iq", "voh", "vol", "vcmh", "vcml", "imax", "vos_max", "vs_min", "vs_max")
     out = dict(zip(keys, found[1]))
-    out["sr"] *= 1e6
     return out
 
 

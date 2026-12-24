@@ -21,6 +21,14 @@ OPTIONS = {
     "precise": "reltol=1e-4 abstol=1e-12 vntol=1e-7",
 }
 
+# These options come after OPTIONS in a transient. With the default trtol=7 the trapezoidal method rings after an edge, and a resonance grows
+# that has to decay. A current tolerance far below 1 nA stops ngspice at small time steps: the rounding error of a capacitor current is larger.
+TRAN_OPTIONS = {
+    "fast": "abstol=1e-9 trtol=3 itl4=40",
+    "normal": "abstol=1e-9 trtol=1 itl4=40",
+    "precise": "abstol=1e-9 vntol=1e-6 trtol=1 itl4=40",
+}
+
 # Farad from each node to ground in a transient. A node without any capacitance can jump, and ngspice then stops with "timestep too small".
 STRAY = "1e-13"
 
@@ -375,9 +383,9 @@ class Builder:
                 self.tags[item["id"]] = make_tag(item["id"], self.used)
         temperature = self.number(bench["temperature"], "temperature")
         preset = OPTIONS[bench["options"]["preset"]]
-        if analysis["type"] == "tran" and "cshunt" not in options:
-            options = ("cshunt=%s " % STRAY + options).strip()
-        deck.lines.append(".options rshunt=1e12 temp=%s %s %s" % (num(temperature), preset, options))
+        if analysis["type"] == "tran":
+            preset += " cshunt=%s %s" % (STRAY, TRAN_OPTIONS[bench["options"]["preset"]])
+        deck.lines.append((".options rshunt=1e12 temp=%s %s %s" % (num(temperature), preset, options)).strip())
         self._schematic_text()
         deck.lines += self.library
         for ref, comp in self.design.components.items():

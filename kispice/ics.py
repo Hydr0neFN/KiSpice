@@ -93,15 +93,15 @@ def opamp(comp: Component, override: Dict[str, Any]) -> Model:
     data = partdb.opamp(names)
     known = data is not None
     if data is None:
-        data = {"gbw": 3e6, "sr": 3e6, "ib": 1e-9, "iq": 1e-3, "voh": 0.1, "vol": 0.1, "vcmh": 0.0, "vcml": 0.0, "imax": 30e-3, "vos_max": 5e-3, "vs_min": 2.7, "vs_max": 36.0}
+        data = {"gbw": 3e6, "sr": 3.0, "ib": 1e-9, "iq": 1e-3, "voh": 0.1, "vol": 0.1, "vcmh": 0.0, "vcml": 0.0, "imax": 30e-3, "vos_max": 5e-3, "vs_min": 2.7, "vs_max": 36.0}
         found = re.search(r"(\d+(?:\.\d+)?)\s*(k|M|G)Hz", comp.description)
         if found:
             data["gbw"] = float(found.group(1)) * {"k": 1e3, "M": 1e6, "G": 1e9}[found.group(2)]
-            data["sr"] = data["gbw"] * 1.0
+            data["sr"] = data["gbw"] * 1e-6
     m = Model(comp.ref, "opamp", "generic", "Op-amp, %s" % ("typical values of " + names[0] if known else "generic"))
     m.params = {
         "GBW": Param(data["gbw"], "Hz", data["gbw"] / 10, data["gbw"] * 10, True, "Gain-bandwidth product"),
-        "SR": Param(data["sr"], "V/s", data["sr"] / 10, data["sr"] * 10, True, "Slew rate"),
+        "SR": Param(data["sr"], "V/us", data["sr"] / 10, data["sr"] * 10, True, "Slew rate"),
         "Vos": Param(0.0, "V", -10e-3, 10e-3, False, "Input offset voltage"),
         "Ib": Param(data["ib"], "A", -1e-6, 1e-6, False, "Input bias current"),
         "Iq": Param(data["iq"], "A", 1e-6, 20e-3, True, "Supply current of one amplifier"),
@@ -120,7 +120,7 @@ def opamp(comp: Component, override: Dict[str, Any]) -> Model:
         p, n = w.node(vp.number), w.node(vn.number)
         cap = 10e-12
         gm = 2 * math.pi * mm.p("GBW") * cap
-        slew = mm.p("SR") * cap
+        slew = mm.p("SR") * 1e6 * cap
         shift = 0.2 * VT * math.log(max(slew, 1e-12) / 1e-15)
         for i, (plus, minus, out) in enumerate(units):
             w.unit = "" if len(units) == 1 else "_%d" % (i + 1)

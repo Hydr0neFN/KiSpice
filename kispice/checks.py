@@ -128,6 +128,14 @@ def assumptions(project: Project, refs: Iterable[str]) -> List[Dict[str, str]]:
     return out
 
 
+def reasons(guesses: Sequence[Dict[str, str]]) -> str:
+    """Return assumptions() as text, for example: D1, U1 (typical numbers), U4 (no model)."""
+    groups: Dict[str, List[str]] = {}
+    for g in guesses:
+        groups.setdefault(g["why"], []).append(g["ref"])
+    return ", ".join("%s (%s)" % (_some(refs, 8), why) for why, refs in groups.items())
+
+
 # ---- checks of the bench ---------------------------------------------------------------------------------------------------------
 
 def one_number(value: Value) -> float:
@@ -143,7 +151,7 @@ def one_number(value: Value) -> float:
     return float(value)
 
 
-def _row(project: Project, check: Dict[str, Any]) -> Dict[str, Any]:
+def empty_row(project: Project, check: Dict[str, Any]) -> Dict[str, Any]:
     """Return the row of a check that has no result yet."""
     analysis = benchmod.normalize({"analysis": dict(check.get("analysis") or project.bench["analysis"])})["analysis"]
     return {"name": check.get("name") or check["expr"], "expr": check["expr"], "value": None, "min": None, "max": None, "unit": unit_of(check["expr"], analysis["type"] == "ac"),
@@ -160,7 +168,7 @@ def limits_text(row: Dict[str, Any]) -> str:
 
 def judge(project: Project, result: "Result", check: Dict[str, Any]) -> Dict[str, Any]:
     """Compare one check with a result."""
-    row = _row(project, check)
+    row = empty_row(project, check)
     try:
         for key in ("min", "max"):
             if check.get(key) not in (None, ""):
@@ -181,7 +189,7 @@ def judge(project: Project, result: "Result", check: Dict[str, Any]) -> Dict[str
     row["assumes"] = assumptions(project, influences_of(project, check["expr"]))
     row["status"] = "unverified" if row["assumes"] else "pass"
     if row["assumes"]:
-        row["text"] = "in range, but it depends on %s" % ", ".join("%s (%s)" % (a["ref"], a["why"]) for a in row["assumes"][:6])
+        row["text"] = "in range, but it depends on %s" % reasons(row["assumes"])
     return row
 
 
@@ -202,7 +210,7 @@ def run_checks(sim: "Simulator", project: Project, changes: Optional[Dict[str, A
                 rows[i] = judge(project, result, checks[i])
         except (EngineError, DeckError, benchmod.BenchError) as exc:
             for i in members:
-                rows[i] = dict(_row(project, checks[i]), text=str(exc))
+                rows[i] = dict(empty_row(project, checks[i]), text=str(exc))
         finally:
             if own and result is not None:
                 result.run.close()
@@ -395,6 +403,12 @@ def preflight(project: Project, point: Optional["Point"] = None) -> List[Dict[st
             add("info", "floating", "Without a DC path: %s. These nets have no defined voltage" % _some(sorted(nets), 6), (), sorted(nets))
     order = {"error": 0, "warning": 1, "info": 2}
     return sorted(out, key=lambda r: order[r["level"]])
+
+
+def blockers(project: Project) -> str:
+    """Return the errors of the bench that can stop ngspice, as one text. It is empty when there are none."""
+    found = [r["text"] for r in preflight(project) if r["level"] == "error"]
+    return "Correct this first: %s." % ("; ".join(found[:2]) + ("; and %d more" % (len(found) - 2) if len(found) > 2 else "")) if found else ""
 
 
 def _reversed_supplies(project: Project, point: Optional["Point"]) -> List[Dict[str, Any]]:

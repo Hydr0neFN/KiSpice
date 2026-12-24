@@ -85,6 +85,7 @@
 .part-head strong { font-size: 17px; font-weight: 600; }
 .part-head .part-value { font-weight: 500; }
 .part-title { margin-bottom: 4px; font-size: 13px; }
+.part-notes + label.tick { margin-top: 8px; }
 .part-notes { margin-top: 6px; display: flex; flex-direction: column; gap: 3px; }
 .part-states { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .part-param { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 0 4px; border-top: 1px solid var(--line-weak); }

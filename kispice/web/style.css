@@ -76,7 +76,7 @@
 
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; overflow: clip; }
-body { background: var(--mask); color: var(--ink); font: 400 14px/1.4 var(--text); font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; }
+body { background: var(--mask); color: var(--ink); font: 400 14px/1.4 var(--text); font-variant-numeric: tabular-nums; font-variant-ligatures: none; -webkit-font-smoothing: antialiased; }
 h2, h3, p { margin: 0; }
 h2 { font-size: 17px; font-weight: 600; }
 h3 { font-size: 15px; font-weight: 600; }

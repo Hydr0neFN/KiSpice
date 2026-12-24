@@ -341,12 +341,12 @@ function sheetHasItem(data, item) {
 }
 
 function benchChipInfo(entry) {
-  if (entry.type === 'psu' || entry.type === 'battery') return { icon: entry.type === 'battery' ? 'battery' : 'supply', text: `${entry.id} ${fmt(entry.volts, 'V', 3)}` };
-  if (entry.type === 'generator') return { icon: 'generator', text: `${entry.id} ${fmt(entry.frequency, 'Hz', 3)}` };
-  if (entry.type === 'r') return { icon: 'load', text: `${entry.id} ${fmt(entry.ohms, 'ohm', 3)}` };
-  if (entry.type === 'cc') return { icon: 'load', text: `${entry.id} ${fmt(entry.amps, 'A', 3)}` };
-  if (entry.type === 'step') return { icon: 'load', text: `${entry.id} ${fmt(entry.high, 'A', 3)}` };
-  return { icon: 'meter', text: entry.id };
+  if (entry.type === 'psu' || entry.type === 'battery') return { icon: entry.type === 'battery' ? 'battery' : 'supply', value: fmt(entry.volts, 'V', 3) };
+  if (entry.type === 'generator') return { icon: 'generator', value: fmt(entry.frequency, 'Hz', 3) };
+  if (entry.type === 'r') return { icon: 'load', value: fmt(entry.ohms, 'ohm', 3) };
+  if (entry.type === 'cc') return { icon: 'load', value: fmt(entry.amps, 'A', 3) };
+  if (entry.type === 'step') return { icon: 'load', value: fmt(entry.high, 'A', 3) };
+  return { icon: 'meter', value: '' };
 }
 
 function usedBounds(data) {
@@ -776,7 +776,7 @@ export async function init(root) {
         const n = pinUsed.get(entry.plus) || 0;
         pinUsed.set(entry.plus, n + 1);
         const info = benchChipInfo(entry);
-        const bw = info.text.length * 6.2 + 22;
+        const bw = (entry.id.length + info.value.length) * 6.2 + 28;
         const bh = 18;
         let cx = pin.x + n * 16;
         let cy = pin.y - 10 - n * 6;
@@ -803,7 +803,7 @@ export async function init(root) {
             e.stopPropagation();
             openTab('power', { id: entry.id });
           },
-        }, icon(info.icon), info.text);
+        }, icon(info.icon), h('b', null, entry.id), info.value);
         addChip(btn, cx, cy);
       }
     }

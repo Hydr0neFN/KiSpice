@@ -478,6 +478,14 @@ function renderModelSection(part) {
   return group;
 }
 
+/** A check that depends on a guess is "unverified". The user can compare the model with the data sheet and trust it. */
+function renderTrust(part) {
+  if (!part.entry?.accept && !part.issue && part.origin !== 'generic' && part.origin !== 'stub') return null;
+  return h('label', { class: 'tick', title: `Without it, a check that depends on ${part.ref} is "unverified".` },
+    h('input', { type: 'checkbox', checked: Boolean(part.entry?.accept), onchange: (e) => setPart(part.ref, { accept: e.target.checked || null }).catch(report) }),
+    'I compared this model with the data sheet: checks can pass with it');
+}
+
 function renderDetail(part) {
   pinLive.clear();
   const stars = new Set(starred());
@@ -509,6 +517,7 @@ function renderDetail(part) {
     part.description && part.description !== part.title && h('p', { class: 'hint' }, part.description),
     part.issue && h('div', { class: 'note warning', style: { 'margin-top': '8px' } }, icon('warn'), h('p', null, part.issue)),
     part.notes?.length > 0 && h('div', { class: 'part-notes' }, part.notes.map((n) => h('p', { class: 'hint' }, n))),
+    renderTrust(part),
     stateBtns);
 
   const pinRows = part.pins.map((pin) => {

@@ -1,0 +1,99 @@
+{
+  "kispice": 1,
+  "ground": null,
+  "temperature": 27,
+  "sources": [
+    {
+      "id": "PSU1",
+      "type": "psu",
+      "plus": "/VIN",
+      "minus": "",
+      "volts": 12,
+      "limit": 0.5,
+      "rout": 0.01,
+      "ramp": 0,
+      "on": true
+    },
+    {
+      "id": "SIG1",
+      "type": "generator",
+      "plus": "/SENSE_IN",
+      "minus": "",
+      "shape": "sine",
+      "offset": 0.2,
+      "amplitude": 0.05,
+      "frequency": 100,
+      "phase": 0,
+      "duty": 0.5,
+      "edge": 0,
+      "delay": 0,
+      "rout": 50,
+      "points": [],
+      "file": "",
+      "on": true
+    }
+  ],
+  "loads": [],
+  "instruments": [],
+  "parts": {},
+  "models": [],
+  "vars": [],
+  "analysis": {
+    "type": "tran",
+    "stop": "50m"
+  },
+  "probes": [
+    "V(/SENSE_IN)",
+    "V(/OUT)",
+    "V(/VTH)",
+    "I(D3)"
+  ],
+  "checks": [
+    {
+      "name": "5 V rail",
+      "expr": "V(+5V)",
+      "min": 4.75,
+      "max": 5.25,
+      "analysis": {
+        "type": "op"
+      }
+    },
+    {
+      "name": "Supply current",
+      "expr": "I(PSU1)",
+      "max": "50m",
+      "analysis": {
+        "type": "op"
+      }
+    },
+    {
+      "name": "Gain at 100 Hz",
+      "expr": "pp(V(/OUT))/pp(V(/SENSE_IN))",
+      "min": 9,
+      "max": 10
+    },
+    {
+      "name": "Filter bandwidth",
+      "expr": "bw(V(/OUT))",
+      "min": 140,
+      "max": 180,
+      "analysis": {
+        "type": "ac",
+        "start": 10,
+        "stop": "100k",
+        "source": "SIG1"
+      }
+    },
+    {
+      "name": "Alarm LED current",
+      "expr": "max(I(D3))",
+      "min": "5m",
+      "max": "15m"
+    }
+  ],
+  "readings": {},
+  "options": {
+    "preset": "normal",
+    "fit_dnp": false
+  }
+}

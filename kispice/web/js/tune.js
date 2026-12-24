@@ -1,6 +1,6 @@
 // Tune tab: sliders, variables, sweep, solve, tolerances (sensitivity and Monte Carlo) and writeback.
 
-import { act, allNets, api, app, dialog, editBench, editText, fmt, h, icon, numberBox, on, partOf, picker, readRuns, readState, report, runJob, select, setValue, slider, stopJob, toast } from './core.js';
+import { act, allNets, analysisText, api, app, dialog, editBench, editText, fmt, h, icon, numberBox, on, partOf, picker, readRuns, readState, report, runJob, select, setValue, slider, stopJob, toast } from './core.js';
 
 let charts = {};
 let rootEl = null;
@@ -164,14 +164,6 @@ function findParamMeta(path) {
     }
   }
   return null;
-}
-
-function analysisText(analysis) {
-  if (!analysis || analysis.type === 'op') return 'Operating point';
-  if (analysis.type === 'tran') return `Transient, ${typeof analysis.stop === 'string' ? analysis.stop : fmt(analysis.stop, 's', 3)}`;
-  if (analysis.type === 'ac') return `AC, ${fmt(analysis.start, 'Hz', 3)} to ${fmt(analysis.stop, 'Hz', 3)}`;
-  if (analysis.type === 'dc') return `DC sweep, ${analysis.source || 'source'}`;
-  return app.info?.analysis_title || analysis.type;
 }
 
 function makeStarredSlider(part, param) {

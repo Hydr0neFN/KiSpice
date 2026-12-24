@@ -100,7 +100,7 @@ function renderBringup() {
     const tbody = h('tbody');
     for (const row of rows) {
       const val = readings[row.expr] ?? null;
-      const expText = row.floating ? 'undefined' : typeof row.volts === 'number' ? `${fmt(row.volts, 'V', 3)} ± ${fmt(row.tolerance, '', 2)}` : 'no data';
+      const expText = row.floating ? 'undefined' : typeof row.volts === 'number' ? `${fmt(row.volts, 'V', 3)} ± ${fmt(row.tolerance, 'V', 2)}` : 'no data';
       const box = numberBox({
         value: val,
         unit: 'V',
@@ -140,7 +140,7 @@ function renderBringup() {
       onChange: (v) => saveReading(expr, v),
     });
     supplyRows.push(h('tr', null,
-      h('td', null, h('span', { class: 'code' }, expr)),
+      h('td', { title: expr }, s.id),
       h('td', null, ''),
       h('td', { class: 'exp' }, typeof expAmps === 'number' ? fmt(expAmps, 'A', 3) : 'no data'),
       h('td', null, box),
