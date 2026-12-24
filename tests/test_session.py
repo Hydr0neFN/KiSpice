@@ -1,0 +1,70 @@
+"""A session: the values at the cursors of the plot."""
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from kispice import kicad
+from kispice.expr import ExprError
+from kispice.project import Project
+from kispice.session import Session
+
+EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
+SOURCE = {"id": "SIG1", "type": "generator", "plus": "/SENSE_IN", "minus": "", "on": True, "shape": "sine", "offset": 0.2, "amplitude": 0.05, "frequency": 100}
+
+try:
+    KICAD = kicad.find()
+except kicad.KiCadError:
+    KICAD = None
+
+
+@unittest.skipUnless(KICAD, "KiCad is not installed")
+class CursorValues(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        folder = Path(tempfile.mkdtemp(prefix="kispice-test-"))
+        cls.addClassCleanup(shutil.rmtree, str(folder), True)
+        for f in EXAMPLE.glob("*.kicad_*"):
+            shutil.copy(str(f), str(folder))
+        cls.session = Session(Project(folder), watch=False)
+        cls.addClassCleanup(cls.session.close)
+        bench = dict(cls.session.project.bench, sources=list(cls.session.project.bench["sources"]) + [SOURCE])
+        cls.session.set_bench(bench, cls.session.rev)
+
+    def finish(self, job):
+        self.assertTrue(job.finished.wait(120))
+        self.assertEqual((job.status, job.text), ("done", ""))
+        return job.result["run"]
+
+    def test_a_transient_gives_the_value_between_two_points(self):
+        run = self.finish(self.session.start_run({"type": "tran", "stop": "20m"}))
+        wave = self.session.waves(run, "V(/OUT)")[1][0][1]
+        i = len(wave) // 2
+        middle = (wave.x[i] + wave.x[i + 1]) / 2
+        (row,) = self.session.at(run, ["V(/OUT)"], [wave.x[i], middle, 0.02, 0.021])
+        self.assertAlmostEqual(row["steps"][0]["y"][0], wave.y[i], delta=1e-9)
+        self.assertAlmostEqual(row["steps"][0]["y"][1], (wave.y[i] + wave.y[i + 1]) / 2, delta=1e-9)
+        self.assertAlmostEqual(row["steps"][0]["y"][2], wave.y[-1], delta=1e-9)
+        self.assertIsNone(row["steps"][0]["y"][3])
+        with self.assertRaises(ExprError):
+            self.session.at(run, ["V(/NOPE)"], [0.01])
+
+    def test_an_ac_run_gives_db_and_degrees(self):
+        run = self.finish(self.session.start_run({"type": "ac", "source": "SIG1", "start": 10, "stop": "1M", "points": 20}))
+        (row,) = self.session.at(run, ["V(/OUT)"], [10.0, 1e6])
+        shown = self.session.trace(run, "V(/OUT)")["steps"][0]
+        for key, ends in (("y", shown["y"]), ("phase", shown["phase"])):
+            self.assertAlmostEqual(row["steps"][0][key][0], ends[0], delta=1e-3)
+            self.assertAlmostEqual(row["steps"][0][key][1], ends[-1], delta=1e-3)
+        self.assertAlmostEqual(row["steps"][0]["y"][0], 20.8, delta=0.3)  # a gain of 11
+
+    def test_a_sweep_of_operating_points_is_a_trace_over_the_value(self):
+        run = self.finish(self.session.start_sweep("R4", 10e3, 100e3, 4, analysis={"type": "op"}))
+        (row,) = self.session.at(run, ["V(/OUT)"], [10e3, 25e3, 100e3])
+        first, between, last = row["steps"][0]["y"]
+        self.assertAlmostEqual(last / first, 11 / 2, delta=0.05)
+        self.assertTrue(first < between < last)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -90,6 +90,12 @@ Usual measurements of a trace, for all points or between two cursors.
 {"run": 5, "expr": "V(/OUT)", "names": ["max", "min", "pp", "avg", "rms", "freq", "duty", "rise", "fall", "overshoot", "settle"], "units": {"max": "V", "min": "V", "pp": "V", "avg": "V", "rms": "V", "freq": "Hz", "duty": "", "rise": "s", "fall": "s", "overshoot": "", "settle": "s"}, "rows": [{"label": "", "error": "", "values": {"max": 2.6739460244719946, "min": 1.7347056877315, "pp": 0.9392403367404947, "avg": 2.206109666343367, "rms": 2.2305584827505456, "freq": 98.09079458082635, "duty": 0.5067114113016314, "rise": null, "fall": 0.0008698796081366032, "overshoot": 0.5695565733570773, "settle": 0.0499819089275684}}]}
 ```
 
+### GET /api/at?run=ID&x=X&x=X&expr=EXPR&expr=EXPR
+The value of each trace at each `x`, between two points when needed, for each step. `null` for a place outside the axis. An AC trace gives dB in `y`, and `phase` in degrees.
+```json
+[{"expr": "V(/OUT)", "steps": [{"label": "", "error": "", "y": [1.9001, 2.5563]}]}]
+```
+
 ### POST /api/values {"run": ID, "exprs": [...]}
 One number for each expression and step.
 ```json

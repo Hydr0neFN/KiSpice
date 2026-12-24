@@ -228,6 +228,15 @@ def _measure(s: Session, m: Any, q: Query, b: Any) -> Any:
     return s.measure(run, expr, _number(q, "from"), _number(q, "to"))
 
 
+def _at(s: Session, m: Any, q: Query, b: Any) -> Any:
+    run = _expression(q)[0]
+    try:
+        places = [float(x) for x in q.get("x", [])]
+    except ValueError:
+        raise Problem(400, "x must be a number") from None
+    return s.at(run, q["expr"], places)
+
+
 def _values(s: Session, m: Any, q: Query, b: Any) -> Any:
     run, exprs = _need(b, "run", "exprs")
     return s.values(int(run), [str(e) for e in exprs])
@@ -320,6 +329,7 @@ ROUTES: List[Tuple[str, str, Route]] = [
     ("POST", r"/api/runs/(\d+)", _pin_run),
     ("GET", r"/api/trace", _trace),
     ("GET", r"/api/measure", _measure),
+    ("GET", r"/api/at", _at),
     ("POST", r"/api/values", _values),
     ("GET", r"/api/csv", _csv),
     ("GET", r"/api/deck", _deck),

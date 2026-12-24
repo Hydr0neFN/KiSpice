@@ -652,6 +652,31 @@ class Session:
             out["rows"].append({"label": label, "error": error, "values": found})
         return out
 
+    def at(self, run_id: int, texts: Sequence[str], places: Sequence[float]) -> List[Dict[str, Any]]:
+        """Return each trace at some places of the axis, for each step of the run. An AC trace gives dB, and the phase in degrees."""
+        def read(wave: Wave, name: str = "") -> List[Optional[float]]:
+            part = FUNCTIONS[name][2](wave) if name else wave
+            row: List[Optional[float]] = []
+            for x in places:
+                try:
+                    row.append(FUNCTIONS["at"][2](part, x))  # type: ignore[arg-type]
+                except ExprError:
+                    row.append(None)
+            return row
+
+        out = []
+        for text in texts:
+            steps: List[Dict[str, Any]] = []
+            for label, wave, error in self.waves(run_id, text)[1]:
+                if wave is None:
+                    steps.append({"label": label, "error": error, "y": [None] * len(places)})
+                elif wave.is_complex:
+                    steps.append({"label": label, "error": error, "y": read(wave, "db"), "phase": read(wave, "phase")})
+                else:
+                    steps.append({"label": label, "error": error, "y": read(wave)})
+            out.append({"expr": text, "steps": steps})
+        return out
+
     def values(self, run_id: int, texts: Sequence[str]) -> List[Dict[str, Any]]:
         """Return expressions with one number as the result, for each step of the run."""
         run = self._run(run_id)
