@@ -212,10 +212,11 @@ class Project:
 
     def deck(self, analysis: Optional[Dict[str, Any]] = None, sense: Optional[Set[str]] = None, changes: Optional[Dict[str, Any]] = None,
              float_test: bool = False, options: str = "", bench: Optional[Dict[str, Any]] = None, models: Optional[Dict[str, Model]] = None,
-             lifted: Iterable[str] = (), bridges: Iterable[Tuple[str, str]] = ()) -> Deck:
+             lifted: Iterable[str] = (), bridges: Iterable[Tuple[str, str]] = (), probe: Optional[Dict[str, float]] = None) -> Deck:
         """Return the deck of the project.
 
         changes holds other values for this deck only, for example {"R1": 4700}. lifted pins have no contact, and bridges join two nets.
+        float_test and probe: see Builder.build.
         """
         with self.lock:
             bench = bench or self.bench
@@ -224,7 +225,7 @@ class Project:
                 models = self.choose_models(bench)
             what = benchmod.normalize({"analysis": dict(analysis or bench["analysis"])})["analysis"]
             used = models or self.models
-            return Builder(self.design, used, bench, self.netlist, self.library, self.folder, lifted, bridges).build(what, sense, float_test, options)
+            return Builder(self.design, used, bench, self.netlist, self.library, self.folder, lifted, bridges).build(what, sense, float_test, options, probe)
 
 
 def _resolve(value: Any, known: Dict[str, float]) -> float:

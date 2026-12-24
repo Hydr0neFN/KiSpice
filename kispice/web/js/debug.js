@@ -1,6 +1,6 @@
 // Debug tab: first power-on bringup table and fault finder.
 
-import { api, app, dialog, editBench, fmt, h, icon, netLabel, netOfPin, numberBox, on, openTab, panel, report, runStudy, select, showInKiCad, single } from './core.js';
+import { api, app, dialog, editBench, fmt, fmtFlow, h, icon, netLabel, netOfPin, numberBox, on, openTab, panel, report, runStudy, select, showInKiCad, single } from './core.js';
 
 let view = null;
 let bringupRows = [];
@@ -125,7 +125,7 @@ function renderBringup() {
     supplyRows.push(h('tr', null,
       h('td', { title: expr }, s.id),
       h('td', null, ''),
-      h('td', { class: 'exp' }, typeof expAmps === 'number' ? fmt(expAmps, 'A', 3) : 'no data'),
+      h('td', { class: 'exp' }, fmtFlow(expAmps, 'A', 3)),
       h('td', null, box),
       h('td', { class: 'mark' }, markIcon(expAmps, val, tol, 'A'))));
   }

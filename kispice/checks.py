@@ -408,7 +408,7 @@ def preflight(project: Project, point: Optional["Point"] = None) -> List[Dict[st
         add("warning" if u["modelled"] else "info", "unpowered", text, sorted({p.rpartition(".")[0] for p in u["pins"]}), [u["net"]])
     others = [n for n in design.grounds() if n != design.ground and len(design.nets[n]) > 1]
     if others and point is not None:
-        lost = [n for n in others if n in point.floating or abs(point.voltages.get(n) or 0.0) > 0.05]
+        lost = [n for n in others if n in point.lost or abs(point.voltages.get(n) or 0.0) > 0.05]
         if lost:
             add("warning", "ground-split", "%s has no low-resistance path to %s. Connect the grounds, or add a 0 V source" % (_some(lost), design.ground), (), lost)
     for ref, m in models.items():
@@ -422,10 +422,15 @@ def preflight(project: Project, point: Optional["Point"] = None) -> List[Dict[st
         add("info", "unused-variable", "No value uses the variable %s" % _some(unused))
     out += _reversed_supplies(project, point)
     if point is not None:
-        nets = [n for n in point.floating if len(design.nets[n]) > 1 and not is_ground_name(n)
-                and any(models[p.ref].write is not None for p in design.nets[n])]
+        nets = sorted(n for n in point.floating if len(design.nets[n]) > 1 and not is_ground_name(n)
+                      and any(models[p.ref].write is not None for p in design.nets[n]))
+        led = sorted(n for n, roots in point.depends.items() if roots)
         if nets:
-            add("info", "floating", "Without a DC path: %s. These nets have no defined voltage" % _some(sorted(nets), 6), (), sorted(nets))
+            text = "These nets and the nets that depend on them have no defined voltage: %s" % _some(led, 6) if led else "These nets have no defined voltage"
+            add("warning" if led else "info", "floating", "Without a DC path: %s. %s" % (_some(nets, 6), text), (), nets)
+        restless = sorted(n for n, roots in point.depends.items() if not roots)
+        if restless:
+            add("warning", "undefined", "No defined voltage: %s. A current of 1 pA changes it, because a gain is very high or the circuit has more than one state" % _some(restless, 6), (), restless)
     order = {"error": 0, "warning": 1, "info": 2}
     return sorted(out, key=lambda r: order[r["level"]])
 

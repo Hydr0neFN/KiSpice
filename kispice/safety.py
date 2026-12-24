@@ -23,9 +23,9 @@ COMMANDS = ("op", "tran", "ac", "dc", "alter", "optran")
 # Options that change the numbers of a simulation. ngspice takes any other name as a variable of its command language.
 OPTIONS = frozenset("""
     absdv abstol autopartial badmos3 bypass chgtol convabsstep convlimit convstep copynodesets cshunt defad defas defl defm defw epsmin gmin gminfactor
-    gminsteps gshunt indverbosity interp itl1 itl2 itl3 itl4 itl5 itl6 keepopinfo klu klu_memgrow_factor maxevtiter maxopalter maxord method minbreak
-    nodedamping noopac noopalter noopiter oldlimit pivrel pivtol ramptime reldv reltol rshunt savecurrents scale seed sparse srcsteps temp tnom trtol
-    trytocompact vntol xmu""".split())
+    gminsteps gshunt indverbosity interp itl1 itl2 itl3 itl4 itl5 itl6 keepopinfo klu klu_memgrow_factor maxevtiter maxopalter maxord maxwarns method
+    minbreak nodedamping noinit noopac noopalter noopiter numdgt oldlimit pivrel pivtol ramptime reldv reltol rshunt savecurrents scale seed sparse
+    srcsteps temp tnom trtol trytocompact vntol xmu""".split())
 
 # The devices of ngspice, the types of PSpice that ngspice converts, and the code models that use no file.
 MODEL_TYPES = frozenset("""

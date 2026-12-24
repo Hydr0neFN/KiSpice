@@ -36,8 +36,16 @@ const scenario = (theme) => async ({ page, shot, until }) => {
     const t = document.querySelector('.tip.view-tip');
     return t && !t.hidden && /OUT/.test(t.textContent);
   });
-  const readingOut = await page.$eval('#reading', (e) => e.textContent);
-  assert(!/Point at/.test(readingOut) && (/\d/.test(readingOut) || ['floating', 'unknown'].includes(readingOut)), `#reading did not update on hover: ${readingOut}`);
+  // Nothing drives the input of this new bench, so the output has no value
+  const tip = () => page.$eval('.tip.view-tip', (e) => e.textContent);
+  equal(await page.$eval('#reading', (e) => e.textContent), 'unknown', '#reading of /OUT');
+  assert((await tip()).includes('It depends on SENSE_F and SENSE_IN, which float.'), `tip of /OUT: ${await tip()}`);
+  const inPt = await sheet((s) => s.screenOf({ kind: 'net', net: '/SENSE_IN' }));
+  await page.mouse.move(inPt.x, inPt.y);
+  await until(() => document.querySelector('#reading').textContent === 'floating');
+  assert((await tip()).includes('Nothing sets the voltage of this net.'), `tip of /SENSE_IN: ${await tip()}`);
+  assert(/unknown current/.test(await page.$eval('#tab-power .entry[data-id="PSU1"]', (e) => e.textContent)), 'PSU1 shows a current');
+  await page.mouse.move(outPt.x, outPt.y);
 
   // 3. Real mouse click on /OUT adds trace V(/OUT) and selects the net
   await page.mouse.click(outPt.x, outPt.y);

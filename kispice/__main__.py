@@ -98,18 +98,20 @@ def op(args: argparse.Namespace) -> int:
     project = _project(args)
     sim = Simulator()
     try:
-        point = operating_point(sim, project)
+        point = operating_point(sim, project, causes=True)
         warnings = preflight(project, point)
     finally:
         sim.close()
     if args.json:
-        _show({"voltages": point.voltages, "currents": point.currents, "powers": point.powers, "supplies": point.supplies, "floating": sorted(point.floating), "warnings": warnings})
+        _show(dict(point.answer(), warnings=warnings))
         return 0
-    _table(["Net", "Voltage"], [[net, "floating" if v is None else _unit(v, "V")] for net, v in sorted(point.voltages.items())])
-    if point.supplies:
+    found = point.answer()
+    word = lambda v, unit: "unknown" if v is None else _unit(v, unit)  # noqa: E731
+    _table(["Net", "Voltage"], [[net, "floating" if net in point.floating else word(v, "V")] for net, v in sorted(found["voltages"].items())])
+    if found["supplies"]:
         print()
-        _table(["Supply", "Voltage", "Current", "Power"], [[n, _unit(s["volts"], "V"), _unit(s["amps"], "A"), _unit(s["watts"], "W")] for n, s in point.supplies.items()])
-    hot = sorted(((ref, w) for ref, w in point.powers.items() if abs(w) > 1e-9), key=lambda x: -abs(x[1]))[:15]
+        _table(["Supply", "Voltage", "Current", "Power"], [[n, _unit(s["volts"], "V"), word(s["amps"], "A"), word(s["watts"], "W")] for n, s in found["supplies"].items()])
+    hot = sorted(((ref, w) for ref, w in found["powers"].items() if w is not None and abs(w) > 1e-9), key=lambda x: -abs(x[1]))[:15]
     if hot:
         print()
         _table(["Part", "Value", "Power"], [[ref, project.design.components[ref].value, _unit(w, "W")] for ref, w in hot])

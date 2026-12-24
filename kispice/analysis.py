@@ -51,6 +51,8 @@ class Result(Env):
         self.design, self.models, self.deck, self.run = design, models, deck, run
         self.plot = run.plots[plot] if run.plots else None
         self.attempt = ""
+        self.lost: Set[str] = set()  # nets without a defined voltage at the operating point
+        self.unsure: Set[str] = set()  # pins, parts and supplies without a defined current at the operating point
         self.kind = deck.commands[0].split()[0]
         self._axis: Optional[Tuple[str, List[float]]] = None
 
@@ -145,6 +147,7 @@ class Result(Env):
         return total
 
     def signal(self, kind: str, names: Tuple[str, ...]) -> Value:
+        self._refuse_lost(kind, names)
         if kind == "V":
             return self._voltage(names[0]) if len(names) == 1 else _subtract(self._voltage(names[0]), self._voltage(names[1]))
         if len(names) != 1:
@@ -152,6 +155,22 @@ class Result(Env):
         if kind == "P" and self.kind == "ac":
             raise ExprError("P() has no meaning in an AC analysis")
         return self._current(names[0]) if kind == "I" else self._power(names[0])
+
+    def _refuse_lost(self, kind: str, names: Tuple[str, ...]) -> None:
+        """Raise an error for a signal without a defined value. A number would look like a result."""
+        for name in names if self.lost else ():
+            pin, comp = self.design.find_pin(name), self.design.components.get(name)
+            if kind != "V":
+                bad = (name if kind == "P" or name in self.deck.supplies else self.deck.first.get(name) or (pin.id if pin else name)) in self.unsure
+            elif name in self.design.nets or not (pin or comp):
+                try:
+                    bad = self.design.resolve_net(name) in self.lost
+                except KeyError:
+                    continue  # _voltage() gives the message
+            else:
+                bad = any(p.net in self.lost for p in ([pin] if pin else comp.pins.values()))  # type: ignore[union-attr]
+            if bad:
+                raise ExprError("%s(%s) has no defined value, because a net floats" % (kind, name))
 
     def variable(self, name: str) -> Value:
         low = name.lower()
@@ -253,7 +272,7 @@ class Simulator:
         end = time.monotonic() + min(timeout, OP_TIMEOUT)
         trouble: Optional[EngineError] = None
         for i, (name, options, start) in enumerate(steps):
-            deck = project.deck(analysis, sense, options=options, bench=bench, models=models)
+            deck = project.deck(analysis, sense, options=options, bench=bench, models=models, float_test=point)
             place = folder / ("try%d" % (i + 1)) if folder is not None else None  # a later try must not write over the data of the best one
             try:
                 run = worker.run(deck.to_worker(), [start] + deck.commands, place, _share(end, len(steps) - i) if point else timeout, progress, cancel)
@@ -270,6 +289,8 @@ class Simulator:
                 else:
                     run.ok, run.error = False, UNSETTLED
             if run.ok:
+                if point:
+                    Point(result, Result(design, models, deck, run, values, 1))  # marks the signals of the result that have no defined value
                 if best is not None:
                     best.run.delete()
                 if "cshunt" in options and not point:
@@ -353,25 +374,62 @@ def _length(result: Result) -> int:
         return 0
 
 
-class Point:
-    """The operating point: voltage of each net, current of each pin and power of each part."""
+# Parts with two pins that let a direct current through. The nets on both sides then float together.
+JOINS = frozenset(("R", "L", "bead", "fuse", "nettie", "short", "jumper", "switch", "thermistor", "battery", "diode", "led", "zener"))
+TEST_CURRENT, MOVED = 1e-12, 0.3  # A, and V: 1 pA times the 1 Tohm that deck.py puts on each net gives 1 V
 
-    def __init__(self, result: Result, floating: Set[str]):
-        self.result, self.floating = result, floating
+
+class Point:
+    """The operating point: voltage of each net, current of each pin and power of each part.
+
+    lost holds the nets without a defined voltage: a test current of 1 pA into each net changes it. floating holds those without a DC path.
+    depends gives for each other lost net the floating nets that change it. unsure holds the pins, parts and supplies whose current changes too.
+    second is the operating point with the test current.
+    """
+
+    def __init__(self, result: Result, second: Result):
+        self.result = result
         d, deck = result.design, result.deck
-        self.voltages: Dict[str, Optional[float]] = {n: None if n in floating else _finite(result.node_voltage(n)) for n in d.nets}
-        self.currents: Dict[str, Optional[float]] = {}
-        for pin, (vector, sign) in deck.currents.items():
-            self.currents[pin] = _finite(result._vector(vector)) * sign  # type: ignore[operator]
-        self.powers: Dict[str, float] = {}
-        for ref, comp in d.components.items():
-            if any(p.id in self.currents for p in comp.pins.values()):
-                self.powers[ref] = float(result._power(ref))  # type: ignore[arg-type]
-        self.supplies: Dict[str, Dict[str, float]] = {}
+        self.lost: Set[str] = {n for n in d.nets if n != d.ground and abs(_finite(second.node_voltage(n)) - _finite(result.node_voltage(n))) > MOVED}
+        self.floating, self.depends = set(self.lost), {}  # type: Set[str], Dict[str, List[str]]
+        self.voltages: Dict[str, Optional[float]] = {n: None if n in self.lost else _finite(result.node_voltage(n)) for n in d.nets}
+        self.currents, self.powers, self.supplies = self._flows(result)
+        self.unsure: Set[str] = set()
+        if any(n in self.lost for ref, nets in _active(result.design, result.models) for n in nets):  # else no current depends on a lost net
+            currents, powers, supplies = self._flows(second)
+            self.unsure = {k for k, v in self.currents.items() if abs(v - currents[k]) > 1e-8 + 0.05 * abs(v)}
+            self.unsure |= {k for k, v in self.powers.items() if abs(v - powers[k]) > 1e-7 + 0.1 * abs(v)
+                            and any(p.id in self.unsure or p.net in self.lost for p in d.components[k].pins.values())}
+            self.unsure |= {k for k, v in self.supplies.items() if abs(v["amps"] - supplies[k]["amps"]) > 1e-8 + 0.05 * abs(v["amps"])}
+        result.lost, result.unsure = self.lost, self.unsure
+
+    @staticmethod
+    def _flows(result: Result) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, Dict[str, float]]]:
+        """Return the current of each pin, the power of each part, and the values of each bench supply."""
+        deck = result.deck
+        currents = {pin: _finite(result._vector(vector)) * sign for pin, (vector, sign) in deck.currents.items()}
+        powers = {ref: float(result._power(ref)) for ref, c in result.design.components.items() if any(p.id in currents for p in c.pins.values())}  # type: ignore[arg-type]
+        supplies = {}
         for name, (vector, plus, minus) in deck.supplies.items():
             volts = float(result.node_voltage(plus)) - float(result.node_voltage(minus))  # type: ignore[arg-type]
             amps = float(result._vector(vector))  # type: ignore[arg-type]
-            self.supplies[name] = {"volts": volts, "amps": amps, "watts": volts * amps}
+            supplies[name] = {"volts": volts, "amps": amps, "watts": volts * amps}
+        return currents, powers, supplies
+
+    def answer(self) -> Dict[str, Any]:
+        """Return the values for the page and for scripts. null is a value that is not defined, because a net floats."""
+        def sure(values: Dict[str, float]) -> Dict[str, Optional[float]]:
+            return {k: None if k in self.unsure else v for k, v in values.items()}
+
+        supplies = {k: dict(s, amps=None, watts=None) if k in self.unsure else s for k, s in self.supplies.items()}
+        return {"voltages": self.voltages, "currents": sure(self.currents), "powers": sure(self.powers), "supplies": supplies,
+                "floating": sorted(self.floating), "depends": {n: sorted(r) for n, r in sorted(self.depends.items())}}
+
+
+def _active(design: Design, models: Dict[str, Model]) -> List[Tuple[str, List[str]]]:
+    """Return the parts that can set the voltage of a net from the voltage of another net, with their nets."""
+    return [(ref, [p.net for p in design.components[ref].pins.values() if p.net]) for ref, m in models.items()
+            if m.write is not None and not (m.two_pin and m.kind in JOINS | {"C"})]
 
 
 def _finite(v: Any) -> float:
@@ -383,11 +441,11 @@ def _finite(v: Any) -> float:
 
 def operating_point(sim: Simulator, project: Project, changes: Optional[Dict[str, Any]] = None, worker: Optional[Worker] = None,
                     models: Optional[Dict[str, Model]] = None, lifted: Sequence[str] = (), bridges: Sequence[Tuple[str, str]] = (),
-                    timeout: float = OP_TIMEOUT, cancel: Optional[threading.Event] = None) -> Point:
-    """Calculate the operating point and find the floating nets.
+                    timeout: float = OP_TIMEOUT, cancel: Optional[threading.Event] = None, causes: bool = False) -> Point:
+    """Calculate the operating point and find the nets without a defined voltage.
 
     The second run puts 1 pA into each net. A net without a DC path then moves by about 1 V (1 pA times the 1 Tohm of rshunt).
-    models, lifted pins and bridges between nets describe a board with faults.
+    models, lifted pins and bridges between nets describe a board with faults. causes: tell the floating nets from the nets that depend on them.
     """
     own = worker or sim.pool.take()
     try:
@@ -398,8 +456,9 @@ def operating_point(sim: Simulator, project: Project, changes: Optional[Dict[str
             bench = benchmod.with_values(project.bench, changes, project.models) if changes else project.bench
             models = models or (project.choose_models(bench) if changes else project.models)
             design, values = project.design, benchmod.values(bench)
+        board = {"bench": bench, "models": models, "lifted": lifted, "bridges": bridges}
         for i, (name, options, start) in enumerate(LADDER):
-            deck = project.deck({"type": "op"}, None, options=options, bench=bench, models=models, float_test=True, lifted=lifted, bridges=bridges)
+            deck = project.deck({"type": "op"}, None, options=options, float_test=True, **board)
             try:
                 run = own.run(deck.to_worker(), [start] + deck.commands, timeout=_share(end, len(LADDER) - i), cancel=cancel)
             except EngineError as exc:
@@ -411,11 +470,12 @@ def operating_point(sim: Simulator, project: Project, changes: Optional[Dict[str
             if first is not None and started_up(run) and not settled(first, start):
                 run.ok, run.error = False, UNSETTLED
             if run.ok and first is not None:
-                second = Result(design, models, deck, run, values, 1)
                 first.attempt = name
-                floating = {n for n in design.nets if n != design.ground and abs(float(second.node_voltage(n)) - float(first.node_voltage(n))) > 0.3}  # type: ignore[arg-type]
-                point = Point(first, floating)
+                point = Point(first, Result(design, models, deck, run, values, 1))
                 run.close()
+                if causes and point.lost:
+                    loose = (options + " rshunt=1e12").strip()  # the sweep is much faster with it, and with no sources that measure a current
+                    _find_causes(point, own, lambda probe: project.deck({"type": "op"}, set(), options=loose, probe=probe, **board), start, _share(end, 1), cancel)
                 return point
             if last is not None:
                 last.close()
@@ -427,6 +487,49 @@ def operating_point(sim: Simulator, project: Project, changes: Optional[Dict[str
     finally:
         if worker is None:
             sim.pool.give(own)
+
+
+def _find_causes(point: Point, worker: Worker, deck_for: Callable[[Dict[str, float]], Deck], start: str, timeout: float, cancel: Optional[threading.Event]) -> None:
+    """Tell the floating nets of a point from the nets that depend on them.
+
+    A small current into a floating net moves this net. It does not move a net that a part drives, or that has a DC path. No part drives a net that
+    has only resistors, diodes and such parts on it, so only the other nets need the sweep. The current grows with the number of the nets
+    that two-pin parts join, because each net has its own 1 Tohm to ground.
+    """
+    design, models = point.result.design, point.result.models
+    parent = {n: n for n in point.lost}
+
+    def top(net: str) -> str:
+        while parent[net] != net:
+            parent[net] = net = parent[parent[net]]
+        return net
+
+    for ref, m in models.items():
+        nets = [p.net for p in design.components[ref].pins.values() if p.net in parent]
+        if m.write is not None and m.two_pin and m.kind in JOINS and len(nets) == 2:
+            parent[top(nets[0])] = top(nets[1])  # type: ignore[arg-type]
+    count: Dict[str, int] = {}
+    for net in point.lost:
+        count[top(net)] = count.get(top(net), 0) + 1
+    driven = {top(n) for _, nets in _active(design, models) for n in nets if n in parent}
+    test = {n: TEST_CURRENT * count[top(n)] for n in sorted(point.lost) if top(n) in driven}
+    point.floating, point.depends = point.lost - set(test), {n: [] for n in test}
+    if not test:
+        return
+    deck = deck_for(test)
+    try:
+        with worker.run(deck.to_worker(), [start] + deck.commands, timeout=timeout, cancel=cancel) as run:
+            if not run.ok:
+                return
+            volts = {n: list(run.plots[0].read(deck.nodes[n])) for n in test}
+    except Cancelled:
+        raise
+    except EngineError:
+        return
+    moves = {n: [abs(v - volts[n][1]) > 0.05 for v in volts[n][2:]] for n in test}
+    floats = [n for i, n in enumerate(test) if moves[n][i]]
+    point.floating |= set(floats)
+    point.depends = {n: [m for m, moved in zip(test, moves[n]) if moved and m in floats] for n in test if n not in floats}
 
 
 def title(analysis: Dict[str, Any]) -> str:

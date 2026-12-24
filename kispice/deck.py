@@ -392,8 +392,12 @@ class Builder:
             return "%s_%s" % (source[0].upper(), self.tags[source])
         raise DeckError("The DC sweep needs a source, a constant current load, a resistor or temp. %r is none of these." % source)
 
-    def build(self, analysis: Dict[str, Any], sense: Optional[Set[str]] = None, float_test: bool = False, options: str = "") -> Deck:
-        """Return the deck. sense is a set of pins and parts whose currents are measured. None measures all pins."""
+    def build(self, analysis: Dict[str, Any], sense: Optional[Set[str]] = None, float_test: bool = False, options: str = "",
+              probe: Optional[Dict[str, float]] = None) -> Deck:
+        """Return the deck. sense is a set of pins and parts whose currents are measured. None measures all pins.
+
+        float_test adds a second operating point with 1 pA into each net. probe holds a test current for some nets: a sweep puts them in one after the other.
+        """
         deck, bench = self.deck, self.bench
         if self.design.ground is None:
             raise DeckError("The design has no ground net. Choose the ground net.")
@@ -440,6 +444,13 @@ class Builder:
             for i, node in enumerate(sorted(set(deck.nodes.values()) - {"0"})):
                 deck.lines.append("G_flt_%d 0 %s flt 0 1p" % (i, node))
             deck.commands = ["op", "alter v_flt dc = 1", "op"]
+        elif probe:
+            # The points 0 and 1 have no test current: point 1 removes the error that point 0 can have. The first net has its current at point 2.
+            deck.lines.append("V_flt flt 0 DC 0")
+            for i, (net, amps) in enumerate(probe.items(), 2):
+                deck.lines.append("B_flt_%d 0 %s I = %s * max(0, 1 - abs(v(flt) - %d))" % (i, deck.nodes[net], num(amps), i))
+                deck.lines.append(".save v(%s)" % deck.nodes[net])
+            deck.commands = ["dc v_flt 0 %d 1" % (len(probe) + 1)]
         elif analysis["type"] != "op":
             nodes = sorted(set(deck.nodes.values()) - {"0"}) + sorted(deck.loose.values())
             keep = ["v(%s)" % n for n in nodes] + ["i(%s)" % v[:-7] for v in sorted({c[0] for c in deck.currents.values()} | {s[0] for s in deck.supplies.values()})]

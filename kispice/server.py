@@ -238,9 +238,8 @@ def _get_job(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 
 def _stop_job(s: Session, m: Any, q: Query, b: Any) -> Any:
-    if m.group(1) not in s.jobs:
+    if not s.stop(m.group(1)):
         raise Problem(404, "the job does not exist any more")
-    s.stop(m.group(1))
     return {"ok": True}
 
 

@@ -39,7 +39,7 @@ xu1 a b c opamp params: gain=1e5
 .param x = {2*3}
 .func limit(x,a,b) {min(max(x,a),b)}
 .ic V(out)=0
-.options reltol=1e-3 abstol = 1e-9 method=gear klu savecurrents
+.options reltol=1e-3 abstol = 1e-9 method=gear klu savecurrents numdgt=7 noinit maxwarns=10
 .option temp=27
 .if (x > 1)
 .endif

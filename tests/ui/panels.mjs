@@ -24,8 +24,9 @@ const scenario = (theme) => async ({ page, shot, until, api, click, server, forg
   await until(() => document.querySelector('#tab-power .entry[data-id="PSU1"]'));
 
   // ---- Power ----
+  // The input of the new bench floats, so the LED is on or off: 9.6 mA or 18.7 mA
   const psuText = await page.$eval('#tab-power .entry[data-id="PSU1"] .entry-read', (e) => e.textContent);
-  assert(/9\.6\d*\s*mA/.test(psuText), `Expected PSU1 reading around 9.6 mA, got: ${psuText}`);
+  assert(/12\s*V, unknown current/.test(psuText), `PSU1 with a floating input: ${psuText}`);
 
   await core((c) => c.select({ kind: 'net', net: '/SENSE_IN' }));
   await click('#tab-power .group header button');
@@ -39,6 +40,7 @@ const scenario = (theme) => async ({ page, shot, until, api, click, server, forg
   await setInputValue(page, '#tab-power .entry[data-id="SIG1"] input[title="SIG1 offset"]', '0.2');
   await setInputValue(page, '#tab-power .entry[data-id="SIG1"] input[title="SIG1 frequency"]', '100');
   await until(() => import('/js/core.js').then((c) => c.app.state.bench.sources.find((s) => s.id === 'SIG1')?.frequency === 100));
+  await until(() => /9\.6\d*\s*mA/.test(document.querySelector('#tab-power .entry[data-id="PSU1"] .entry-read').textContent));
 
   await shot(`panels-power-${theme}`);
 

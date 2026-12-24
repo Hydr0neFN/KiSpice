@@ -1,6 +1,6 @@
 // Parts tab: searchable part list, part detail with live pins, sliders, tolerance, and model chooser.
 
-import { act, api, app, currentOf, fmt, fmtVolts, h, icon, netLabel, numberBox, on, ownValue, panel, partOf, report, select, setPart, setValue, slider, toast, voltageOf } from './core.js';
+import { act, api, app, currentOf, fmt, fmtFlow, fmtVolts, h, icon, lostWord, netLabel, numberBox, on, ownValue, panel, partOf, report, select, setPart, setValue, slider, toast, voltageOf } from './core.js';
 import { starred, toggleStar } from './tune.js';
 
 let rootEl = null;
@@ -192,8 +192,8 @@ function paintPinLive(key) {
   if (!rec) return;
   const v = rec.net ? voltageOf(rec.net) : undefined;
   const i = currentOf(`${rec.ref}.${rec.num}`);
-  rec.vEl.textContent = rec.net ? fmtVolts(v, 3) : '—';
-  rec.iEl.textContent = i === undefined ? 'no data' : fmt(i, 'A', 3);
+  rec.vEl.textContent = rec.net ? fmtVolts(v, 3, false, lostWord(rec.net)) : '—';
+  rec.iEl.textContent = fmtFlow(i, 'A', 3);
 }
 
 function limitsText(limits) {

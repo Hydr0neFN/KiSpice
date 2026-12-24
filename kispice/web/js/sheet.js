@@ -1,7 +1,7 @@
 // Schematic view and helpers shared with board.js.
 
 import {
-  app, cssVar, currentOf, fmt, fmtVolts, h, hover, icon, lostWord, menu, netColor, netLabel, netMenu, netOfPin, on,
+  app, cssVar, currentOf, fmt, fmtFlow, fmtVolts, h, hover, icon, lostText, lostWord, menu, netColor, netLabel, netMenu, netOfPin, on,
   openTab, ownValue, partOf, pick, pinsOfNet, powerOf, probe, reading, report, select, setPart, setSheet, sheetData,
   sheetUrl, showInKiCad, voltColor, voltRange, voltageOf,
 } from './core.js';
@@ -18,10 +18,6 @@ const SETTLE_MS = 80;
 const PAN_MS = 150;
 /** Height in px that "Show all" keeps free at the bottom for the voltage scale. */
 export const SCALE_ROOM = 40;
-const LOST = {
-  floating: 'Nothing sets the voltage of this net. Attach a source, or add a pull-up or a pull-down resistor.',
-  unknown: 'It depends on a floating net.',
-};
 /** Places for the chip of a supply or a load around its pin, in mm. */
 const BENCH_SPOTS = [[0, -10], [8, -10], [-8, -10], [0, -16], [10, 10], [-10, 10], [0, 10], [0, -7], [0, 16], [16, -10], [-16, -10], [0, -22], [16, 10], [-16, 10], [16, 16], [24, -10], [24, 10], [24, 16], [0, 22], [16, 22]];
 /** Parts that the bench takes out of the circuit. */
@@ -71,16 +67,16 @@ export function selectedNetOf(item) {
 export function buildProblems() {
   const parts = new Map();
   const nets = new Map();
-  const add = (map, key, level, text) => {
+  const add = (map, key, level, text, code = '') => {
     if (!key) return;
     if (!map.has(key)) map.set(key, []);
-    map.get(key).push({ level, text });
+    map.get(key).push({ level, text, code });
   };
   for (const s of app.op?.stress || []) add(parts, s.ref, s.level || 'warning', s.text);
   for (const p of app.op?.preflight || []) {
     if (p.level !== 'error' && p.level !== 'warning') continue;
     for (const ref of p.refs || []) add(parts, ref, p.level, p.text);
-    for (const net of p.nets || []) add(nets, net, p.level, p.text);
+    for (const net of p.nets || []) add(nets, net, p.level, p.text, p.code);
   }
   return { parts, nets };
 }
@@ -159,10 +155,10 @@ function tipLines(item, probs) {
   };
   if (item.kind === 'net') {
     const count = pinsOfNet(item.net).length;
-    const found = probs.nets.get(item.net) || [];
+    const found = (probs.nets.get(item.net) || []).filter((p) => !['floating', 'undefined'].includes(p.code)); // lostText() tells these
     lines.push(h('div', { class: 'tip-title' }, netLabel(item.net)));
     lines.push(h('div', null, `${app.mode === 'dV' && app.minus ? 'ΔV: ' : ''}${voltsText(item.net)} · ${count} ${count === 1 ? 'pin' : 'pins'}`));
-    if (voltageOf(item.net) === null && !found.length) lines.push(h('div', { class: 'tip-sub' }, LOST[lostWord(item.net)]));
+    if (voltageOf(item.net) === null) lines.push(h('div', { class: 'tip-sub' }, lostText(item.net)));
     for (const p of found) lines.push(h('div', { class: ['tip-prob', p.level] }, p.text));
   } else if (item.kind === 'pin') {
     const part = partOf(item.ref);
@@ -172,7 +168,7 @@ function tipLines(item, probs) {
     const name = pin?.name && pin.name !== '~' ? ` (${pin.name})` : '';
     lines.push(h('div', { class: 'tip-title' }, `${item.ref}.${item.num}${name}`));
     lines.push(h('div', { class: 'tip-sub' }, net ? `${netLabel(net)}: ${voltsText(net)}` : 'Not connected'));
-    if (i !== undefined) lines.push(h('div', null, `Current: ${fmt(i, 'A')}`));
+    if (i !== undefined) lines.push(h('div', null, `Current: ${fmtFlow(i, 'A')}`));
     for (const p of probs.parts.get(item.ref) || []) lines.push(h('div', { class: ['tip-prob', p.level] }, p.text));
     if (net) for (const p of probs.nets.get(net) || []) lines.push(h('div', { class: ['tip-prob', p.level] }, p.text));
   } else if (item.kind === 'part') {
@@ -181,7 +177,7 @@ function tipLines(item, probs) {
     lines.push(h('div', { class: 'tip-title' }, part ? `${part.ref} · ${part.value}` : item.ref));
     if (part?.title) lines.push(h('div', { class: 'tip-sub' }, part.title));
     if (benchWord(part)) lines.push(h('div', { class: 'tip-sub' }, `On the bench: ${benchWord(part)}`));
-    if (pwr !== undefined) lines.push(h('div', null, `Power: ${fmt(pwr, 'W')}`));
+    if (pwr !== undefined) lines.push(h('div', null, `Power: ${fmtFlow(pwr, 'W')}`));
     for (const p of probs.parts.get(item.ref) || []) lines.push(h('div', { class: ['tip-prob', p.level] }, p.text));
   }
   return lines;
@@ -243,7 +239,7 @@ export function createVoltScale() {
   const lowEl = h('span', null, '');
   const highEl = h('span', null, '');
   const bar = h('div', { class: 'volt-scale-bar' });
-  const lost = Object.keys(LOST).map((word) => h('span', { class: ['volt-scale-lost', word] }, word));
+  const lost = ['floating', 'unknown'].map((word) => h('span', { class: ['volt-scale-lost', word] }, word));
   const colours = [lowEl, bar, highEl, ...lost];
   const el = h('div', { class: 'volt-scale', 'aria-label': 'Voltage colour scale' }, h('span', { class: 'volt-scale-name' }, 'Operating point'), colours);
   const update = () => {

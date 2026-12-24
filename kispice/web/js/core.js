@@ -468,11 +468,19 @@ function splitPin(id) {
 
 /** The voltage of a net at the operating point. null: no defined voltage, see lostWord(). undefined: no data. */
 export const voltageOf = (net) => (app.op && app.op.ok ? app.op.voltages[net] : undefined);
-/** The current into a pin such as "R1.1". undefined: no data. */
+/** The current into a pin such as "R1.1", and the power of a part. null: no defined value, because a net floats. undefined: no data. */
 export const currentOf = (pin) => (app.op && app.op.ok ? app.op.currents[pin] : undefined);
 export const powerOf = (ref) => (app.op && app.op.ok ? app.op.powers[ref] : undefined);
 /** Why a net has no voltage: nothing drives it ("floating"), or it depends on such a net ("unknown"). */
 export const lostWord = (net) => (app.op?.floating?.includes(net) ? 'floating' : 'unknown');
+/** The same as a sentence that tells what to do. */
+export function lostText(net) {
+  if (lostWord(net) === 'floating') return 'Nothing sets the voltage of this net. Attach a source, or add a pull-up or a pull-down resistor.';
+  const causes = (app.op?.depends?.[net] || []).map(netLabel);
+  if (!causes.length) return 'A current of 1 pA changes this voltage. A gain is very high, or the circuit has more than one state.';
+  const names = causes.length > 2 ? `${causes[0]} and ${causes.length - 1} more nets` : causes.join(' and ');
+  return `It depends on ${names}, which ${causes.length > 1 ? 'float' : 'floats'}.`;
+}
 
 /** What the meter shows for an item in a mode: {expr, value, unit}, or null when the mode has no value for it. */
 export function reading(item, mode = app.mode) {
@@ -487,9 +495,9 @@ export function reading(item, mode = app.mode) {
   }
   const part = partOf(item.ref);
   if (!part) return null;
-  if (mode === 'P') return { expr: `P(${part.ref})`, value: powerOf(part.ref), unit: 'W' };
-  if (item.num && !part.two_pin) return { expr: `I(${part.ref}.${item.num})`, value: currentOf(`${part.ref}.${item.num}`), unit: 'A' };
-  return part.two_pin ? { expr: `I(${part.ref})`, value: currentOf(`${part.ref}.${part.first}`), unit: 'A' } : null;
+  if (mode === 'P') return { expr: `P(${part.ref})`, value: powerOf(part.ref), unit: 'W', lost: 'unknown' };
+  if (item.num && !part.two_pin) return { expr: `I(${part.ref}.${item.num})`, value: currentOf(`${part.ref}.${item.num}`), unit: 'A', lost: 'unknown' };
+  return part.two_pin ? { expr: `I(${part.ref})`, value: currentOf(`${part.ref}.${part.first}`), unit: 'A', lost: 'unknown' } : null;
 }
 
 // ---- selection, mode and traces ------------------------------------------------------------------------------------------------------------
@@ -657,6 +665,8 @@ export function fmt(value, unit = '', digits = 4, fixed = false) {
 
 /** Text of a voltage of the operating point. null is a net without a defined voltage: never show 0 V for it. Less than 1 µV is the error of the simulator. */
 export const fmtVolts = (volts, digits = 4, fixed = false, lost = 'unknown') => (volts === null ? lost : fmt(Math.abs(volts) < 1e-6 ? 0 : volts, 'V', digits, fixed));
+/** Text of a current or a power of the operating point. */
+export const fmtFlow = (value, unit, digits = 4, fixed = false) => (value === null ? 'unknown' : fmt(value, unit, digits, fixed));
 
 /** Short text to edit a value: 4.7k, 100n. A text such as {2*K} stays as it is. */
 export function editText(value, unit = '') {

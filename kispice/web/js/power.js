@@ -1,6 +1,6 @@
 // Power tab: supplies, signal generators, loads, instruments, unpowered nets and ground.
 
-import { act, addEntry, allNets, api, app, dialog, editBench, fmt, fmtVolts, h, icon, menu, netLabel, netOptions, netOfPin, numberBox, on, panel, parseNumber, picker, readOp, readState, report, select, toast, voltageOf } from './core.js';
+import { act, addEntry, allNets, api, app, dialog, editBench, fmt, fmtVolts, h, icon, lostWord, menu, netLabel, netOptions, netOfPin, numberBox, on, panel, parseNumber, picker, readOp, readState, report, select, toast, voltageOf } from './core.js';
 
 let waveFn = null;
 let view = null;
@@ -201,7 +201,7 @@ function paintLive(id) {
       if (s.amps < -1e-9) {
         nodes.push(h('span', { class: 'badge warn' }, 'takes current'));
       }
-      nodes.push(h('span', { class: 'hint' }, `${fmt(s.volts, 'V', 4)}, ${fmt(s.amps, 'A', 4)}, ${fmt(s.watts, 'W', 4)}`));
+      nodes.push(h('span', { class: 'hint' }, s.amps === null ? `${fmt(s.volts, 'V', 4)}, unknown current` : `${fmt(s.volts, 'V', 4)}, ${fmt(s.amps, 'A', 4)}, ${fmt(s.watts, 'W', 4)}`));
     }
   } else if (kind === 'load') {
     const va = voltageOf(item.plus);
@@ -218,7 +218,7 @@ function paintLive(id) {
   } else if (kind === 'instrument') {
     const va = voltageOf(item.plus);
     const vb = item.minus ? voltageOf(item.minus) : 0;
-    const text = va === undefined || vb === undefined ? 'no data' : va === null || vb === null ? 'unknown' : fmtVolts(va - vb, 4);
+    const text = va === undefined || vb === undefined ? 'no data' : va === null || vb === null ? lostWord(va === null ? item.plus : item.minus) : fmtVolts(va - vb, 4);
     nodes.push(h('span', { class: 'hint' }, text));
   }
   el.replaceChildren(...nodes);

@@ -153,7 +153,7 @@ function buildMeter() {
     const found = app.mode === 'dV' && !app.minus ? null : reading(item);
     const box = $('reading');
     box.className = !found ? 'empty-reading' : found.value === null ? found.lost : '';
-    box.textContent = !found ? HINTS[app.mode] : found.unit === 'V' ? fmtVolts(found.value, 5, true, found.lost) : fmt(found.value, found.unit, 5, true);
+    box.textContent = !found ? HINTS[app.mode] : found.value === null ? found.lost : found.unit === 'V' ? fmtVolts(found.value, 5, true) : fmt(found.value, found.unit, 5, true);
     $('subject').replaceChildren(...(item ? [found ? h('code', null, found.expr) : '', h('span', { class: 'hint' }, subject(item))] : []));
   };
   for (const name of ['mode', 'hover', 'select', 'op', 'state', 'theme']) on(name, draw);

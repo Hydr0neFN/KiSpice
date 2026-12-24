@@ -245,8 +245,12 @@ class Session:
         job.finished.set()
         self.emit("job", job.view())
 
-    def stop(self, job_id: str) -> None:
-        self.jobs[job_id].cancel.set()
+    def stop(self, job_id: str) -> bool:
+        """Stop a job. Return False when the job does not exist any more: start() forgets old jobs."""
+        job = self.jobs.get(job_id)
+        if job is not None:
+            job.cancel.set()
+        return job is not None
 
     # ---- bench ---------------------------------------------------------------------------------------------------------------
 
@@ -366,7 +370,7 @@ class Session:
                 answer["error"] = next(r["text"] for r in first if r["code"] == "no-ground")
             else:
                 try:
-                    point = operating_point(self.sim, p, cancel=job.cancel)
+                    point = operating_point(self.sim, p, cancel=job.cancel, causes=True)
                 except Cancelled:
                     raise
                 except (EngineError, DeckError, BenchError) as exc:
@@ -376,8 +380,7 @@ class Session:
                     raise Cancelled("a newer bench is in use")
                 answer["preflight"] = preflight(p, point)
                 if point is not None:
-                    answer.update(ok=True, attempt=point.result.attempt, voltages=point.voltages, currents=point.currents, powers=point.powers, supplies=point.supplies,
-                                  floating=sorted(point.floating), stress=stress(p, point.result, point.floating), warnings=point.result.deck.warnings[:20])
+                    answer.update(point.answer(), ok=True, attempt=point.result.attempt, stress=stress(p, point.result, point.lost), warnings=point.result.deck.warnings[:20])
                     self._judge(point.result, {"type": "op"}, circuit)
                 self.point, self.op = point, answer
             self.emit("op", {"rev": circuit, "ok": answer["ok"]})
