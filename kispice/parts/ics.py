@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from ..kicad.design import Component, Pin
 from ..values import normalize
 from . import partdb
-from .model import VT, Model, Param, Writer, first_pin, norm, num, open_model, part_names, smooth_min, smooth_positive
+from .model import VT, Model, Param, Writer, first_pin, gate, norm, num, open_model, part_names, sink, smooth_min, smooth_positive
 
 _VPLUS = ("V+", "VCC", "VCC+", "VDD", "VS+", "+VS", "VS", "V_S+", "AVDD", "AVCC", "VP", "VDDA", "+V", "+VCC", "VIN")
 _VMINUS = ("V-", "VEE", "VSS", "VS-", "-VS", "VCC-", "GND", "VN", "AGND", "AVSS", "-V", "GNDA", "-VCC", "VDD-")
@@ -177,10 +177,10 @@ def comparator(comp: Component, override: Dict[str, Any]) -> Model:
             w.add("R", "z", "%s %s 1k" % (y, z))
             w.add("C", "z", "%s 0 %s" % (z, num(mm.p("Delay") / 0.7e3)))
             if open_collector:
-                w.add("B", "out", "%s %s I=(1-V(%s))*%s*%s*tanh(V(%s,%s)/%s)" % (o, low, z, alive, num(mm.p("Imax")), o, low, num(mm.p("Ron") * mm.p("Imax"))))
+                w.add("B", "out", "%s %s I=(1-%s)*%s*%s*%s" % (o, low, gate(z, 50), alive, num(mm.p("Imax")), sink("V(%s,%s)" % (o, low), num(mm.p("Ron") * mm.p("Imax")))))
             else:
                 t = w.local("t")
-                w.add("B", "t", "%s 0 V=V(%s)+V(%s)*(V(%s)-V(%s))" % (t, low, z, p, low))
+                w.add("B", "t", "%s 0 V=V(%s)+%s*(V(%s)-V(%s))" % (t, low, gate(z, 50), p, low))
                 _push_pull(w, o, p, low, t, mm.p("Imax"), mm.p("Ron"))
             w.add("B", "iq", "%s %s I=%s*%s" % (p, n, num(mm.p("Iq")), _supply_factor(p, n)))
             w.add("B", "iba", "%s %s I=%s*%s" % (a, n, num(mm.p("Ib")), _supply_factor(p, n)))
@@ -393,9 +393,9 @@ def timer555(comp: Component, override: Dict[str, Any]) -> Model:
         w.add("R", "q", "%s %s 1k" % (w.local("d"), q))
         w.add("C", "q", "%s 0 100p" % q)
         t = w.local("t")
-        w.add("B", "t", "%s 0 V=V(%s)+0.5*(1+tanh((V(%s)-0.5)*20))*max(V(%s,%s)-%s,0)" % (t, g, q, v, g, num(mm.p("Drop"))))
+        w.add("B", "t", "%s 0 V=V(%s)+%s*max(V(%s,%s)-%s,0)" % (t, g, gate(q), v, g, num(mm.p("Drop"))))
         _push_pull(w, n["out"], v, g, t, mm.p("Imax"), 10.0)
-        w.add("B", "dis", "%s %s I=(1-0.5*(1+tanh((V(%s)-0.5)*20)))*0.1*tanh(V(%s,%s)/1.5)" % (n["dis"], g, q, n["dis"], g))
+        w.add("B", "dis", "%s %s I=(1-%s)*0.1*%s" % (n["dis"], g, gate(q), sink("V(%s,%s)" % (n["dis"], g), "1.5")))
         w.add("B", "iq", "%s %s I=%s*%s" % (v, g, num(mm.p("Iq")), _supply_factor(v, g)))
 
     m.write = write
@@ -430,7 +430,7 @@ def optocoupler(comp: Component, override: Dict[str, Any]) -> Optional[Model]:
         w.add("R", "y", "%s %s 1k" % (w.local("i"), y))
         w.add("C", "y", "%s 0 %s" % (y, num(mm.p("Tr") / 2.2e3)))
         cc, ee = w.node(c), w.node(e)
-        w.add("B", "c", "%s %s I=%s*max(V(%s),0)*1e-3*tanh(V(%s,%s)/0.1)" % (cc, ee, num(mm.p("CTR")), y, cc, ee))
+        w.add("B", "c", "%s %s I=%s*max(V(%s),0)*1e-3*%s" % (cc, ee, num(mm.p("CTR")), y, sink("V(%s,%s)" % (cc, ee), "0.1")))
 
     m.write = write
     return m

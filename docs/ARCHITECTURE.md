@@ -71,7 +71,7 @@ ngspice can give a number for a value that it does not know. KiSpice looks for t
 
 | Case | Test | Answer |
 |---|---|---|
-| A net floats | a second operating point with 1 pA into each net | no voltage, the word "floating", and the reason |
+| A net floats | a second operating point with 1 pA into each net, and the small-signal response to this current when a net seems to float | no voltage, the word "floating", and the reason |
 | ngspice lost the digits of a net | the 0 V sources must have 0 V (`misfit()`) | another run with a different pivot rule, or a warning |
 | No operating point was found, only the end of a start-up | the currents of the capacitors must be 0 (`settled()`) | an error, or a warning for a transient |
 | The model is only typical | the origin of each part that has an effect | the check says "unverified", not "pass" |

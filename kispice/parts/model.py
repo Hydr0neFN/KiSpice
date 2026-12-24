@@ -121,6 +121,21 @@ def smooth_positive(expr: str, width: float) -> str:
     return "0.5*((%s)+sqrt((%s)*(%s)+%s))" % (expr, expr, expr, num(width * width))
 
 
+def sink(volts: str, knee: str) -> str:
+    """Return a factor for a current source that lets a constant current through. It goes from 0 to 1 at the voltage knee.
+
+    It is linear below 0 V. With tanh() on both sides ngspice finds no operating point when such a pin has only a large resistor: the current
+    does not change with the voltage, so the voltage jumps between two large values of both signs.
+    """
+    u = "%s/%s" % (volts, knee)
+    return "(%s<0 ? %s : tanh(%s))" % (volts, u, u)
+
+
+def gate(signal: str, gain: int = 20) -> str:
+    """Return a factor that goes from 0 to 1 when the voltage of a node passes 0.5 V. The voltage goes from 0 V to 1 V."""
+    return "0.5*(1+tanh((V(%s)-0.5)*%d))" % (signal, gain)
+
+
 def smooth_min(a: str, b: str, width: float) -> str:
     return "0.5*((%s)+(%s)-sqrt(((%s)-(%s))*((%s)-(%s))+%s))" % (a, b, a, b, a, b, num(width * width))
 

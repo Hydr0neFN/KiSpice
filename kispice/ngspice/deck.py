@@ -12,7 +12,7 @@ from .. import bench as benchmod
 from ..expr import ExprError, number
 from ..kicad.design import Component, Design
 from ..kicad.spicefile import KicadNetlist, spice_net_name
-from ..parts.model import Block, Model, Writer, num, smooth_positive
+from ..parts.model import Block, Model, Writer, num, sink, smooth_positive
 from ..safety import check_deck, check_file, full_paths
 from ..values import net_voltage, with_unit
 
@@ -320,7 +320,7 @@ class Builder:
             edge = max(n["edge"], 1e-9)
             text = " ".join(num(v) for v in (n["low"], n["high"], n["delay"], edge, edge, n["width"]) + ((n["period"],) if n["period"] > 0 else ()))
             deck.lines.append("V_%s %s 0 DC %s PULSE(%s)" % (level, level, num(n["low"]), text))
-        deck.lines.append("B_%s %s %s I=V(%s)*tanh(V(%s,%s)/0.05)" % (tag, i, m, level, i, m))
+        deck.lines.append("B_%s %s %s I=V(%s)*%s" % (tag, i, m, level, sink("V(%s,%s)" % (i, m), "0.05")))
 
     def _instrument(self, item: Dict[str, Any]) -> None:
         ends = self._ends(item)
@@ -465,7 +465,7 @@ class Builder:
                 deck.lines.append("C__%d %s 0 %s" % (i, node, STRAY))
         self._commands(analysis)
         if float_test:
-            deck.lines.append("V_flt flt 0 DC 0")
+            deck.lines.append("V_flt flt 0 DC 0 AC 1")
             for i, node in enumerate(sorted(set(deck.nodes.values()) - {"0"})):
                 deck.lines.append("G_flt_%d 0 %s flt 0 1p" % (i, node))
             deck.commands = ["op", "alter v_flt dc = 1", "op"]

@@ -2,11 +2,13 @@
 import copy
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from kispice import kicad
 from kispice.expr import ExprError
 from kispice.project import Project
-from kispice.sim.analysis import Simulator, operating_point
+from kispice.sim import analysis
+from kispice.sim.analysis import Simulator, find_lost, operating_point
 from kispice.sim.checks import judge, preflight, run_checks
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
@@ -62,6 +64,29 @@ class FloatingNets(unittest.TestCase):
         self.assertEqual((answer["floating"], answer["depends"]), ([], {}))
         for kind in ("voltages", "currents", "powers"):
             self.assertNotIn(None, answer[kind].values(), kind)
+
+    def test_a_second_operating_point_in_another_state(self):
+        """ngspice can find another state, or none, when it searches the operating point with the test current. No driven net floats because of it."""
+        start = analysis.LADDER[0][2]
+        for signal, floating in ((True, set()), (False, {"/SENSE_IN", "/SENSE_F"})):
+            project = self.project(signal)
+            deck = project.deck({"type": "op"}, None, float_test=True)
+            worker = self.sim.pool.take()
+            self.addCleanup(self.sim.pool.give, worker)
+            with worker.run(deck.to_worker(), [start] + deck.commands) as run:
+                self.assertTrue(run.ok, run.messages())
+                first, second = (analysis.Result(project.design, project.models, deck, run, {}, k) for k in (0, 1))
+                right = second.node_voltage
+                second.node_voltage = lambda net: 0.0 if net == "+5V" else right(net)
+                lost = find_lost(first, second, worker, start, 20.0).lost
+                self.assertEqual({n for n in lost if n in floating or n == "+5V"}, floating | ({"+5V"} if floating else set()))
+                with mock.patch.multiple(analysis, started_up=lambda run: True, settled=lambda result, start: False):
+                    point = find_lost(first, second, worker, start, 20.0)
+                self.assertEqual(point is None, bool(floating))  # with a net that floats, the next method must give the second operating point
+
+    def test_a_large_capacitor_is_no_path(self):
+        project = self.project(False)
+        self.assertEqual(operating_point(self.sim, project, {"C5": 0.01}).floating & {"/SENSE_IN", "/SENSE_F"}, {"/SENSE_IN", "/SENSE_F"})
 
     def test_a_check_of_such_a_net_does_not_pass(self):
         project = self.project(False)

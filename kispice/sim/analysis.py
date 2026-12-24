@@ -299,9 +299,10 @@ class Simulator:
                 result.gap = misfit(deck, run)
                 if point and result.gap[0]:
                     run.refuse(LOST % result.gap)
+            # The operating point marks the signals of the result that have no defined value.
+            if run.ok and point and find_lost(result, Result(design, models, deck, run, values, 1), worker, start, _share(end, len(steps) - i), cancel) is None:
+                run.refuse(UNSETTLED)
             if run.ok:
-                if point:
-                    Point(result, Result(design, models, deck, run, values, 1))  # marks the signals of the result that have no defined value
                 if best is not None:
                     best.run.delete()
                 if result.gap[0] and not only:
@@ -478,6 +479,27 @@ class Point:
                 "floating": sorted(self.floating), "depends": {n: sorted(r) for n, r in sorted(self.depends.items())}}
 
 
+def find_lost(result: Result, tested: Result, worker: Worker, start: str, timeout: float, cancel: Optional[threading.Event] = None) -> Optional[Point]:
+    """Return the operating point with its lost nets. tested is the second operating point of the run. Return None when it does not show them.
+
+    ngspice searches the second operating point from the start. In a circuit with more than one state it can find another state, or no state, and then
+    also the net of a supply seems to float. The small-signal response to the test current cannot do this, so it decides if there is a floating net.
+    It does not decide which nets are lost: the response of an op-amp at its limit is 0, also when its input floats. The frequency is so low that a
+    capacitor of 1 F is open.
+    """
+    point = Point(result, tested) if not started_up(tested.run) or settled(tested, start) else None
+    if point is not None and not point.lost:
+        return point
+    try:
+        with worker.run(result.deck.to_worker(), [start, "ac lin 1 1e-15 1e-15"], timeout=timeout, cancel=cancel) as run:
+            held = run.ok and all(abs(run.plots[0].read(node)[0]) <= MOVED for node in set(result.deck.nodes.values()) - {"0"})
+    except EngineError as exc:
+        if isinstance(exc, Cancelled):
+            raise
+        held = False
+    return Point(result, result) if held else point
+
+
 def _active(design: Design, models: Dict[str, Model]) -> List[Tuple[str, List[str]]]:
     """Return the parts that can set the voltage of a net from the voltage of another net, with their nets."""
     return [(ref, [p.net for p in design.components[ref].pins.values() if p.net]) for ref, m in models.items()
@@ -524,9 +546,13 @@ def operating_point(sim: Simulator, project: Project, changes: Optional[Dict[str
             gap = misfit(deck, run) if run.ok else ("", 0.0)
             if gap[0]:
                 run.refuse(LOST % gap)
+            point = None
             if run.ok and first is not None:
                 first.attempt = name
-                point = Point(first, Result(design, models, deck, run, values, 1))
+                point = find_lost(first, Result(design, models, deck, run, values, 1), own, start, _share(end, len(LADDER) - i), cancel)
+                if point is None:
+                    run.refuse(UNSETTLED)
+            if point is not None:
                 run.close()
                 if causes and point.lost:
                     loose = (options + " rshunt=1e12").strip()  # the sweep is much faster with it, and with no sources that measure a current
