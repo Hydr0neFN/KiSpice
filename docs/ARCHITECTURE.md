@@ -76,7 +76,7 @@ ngspice can give a number for a value that it does not know. KiSpice looks for t
 ## Safety
 
 A project of a stranger must not start a program. ngspice can do that from a circuit (`.control`, some models), so `safety.py` holds a list of the forms that
-KiSpice knows, and refuses all others. The worker process also switches off the commands of ngspice that start a program or write a file.
+KiSpice knows, and refuses all others. On macOS and Linux the worker process also cannot start another process.
 The server listens on 127.0.0.1 only, needs a token, and refuses other host names and pages.
 
 ## Files that KiSpice writes
