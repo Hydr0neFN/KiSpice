@@ -6,9 +6,7 @@ Units: SI inside (W, K, m); mm only in the geometry input.
 
 from __future__ import annotations
 
-import array
 import math
-import struct
 import threading
 from dataclasses import dataclass
 from operator import add, mul
@@ -67,14 +65,6 @@ class Problem:
         self.q = q
         self.area = area
         self.cap = cap
-
-    def save(self, path: str) -> None:
-        """Write the problem arrays to a binary file."""
-        with open(path, "wb") as f:
-            f.write(struct.pack("<4d", self.nx, self.ny, self.L, self.cell))
-            for part in (self.gx, self.gy, self.gz, self.q, [self.area], self.cap or []):
-                for a in part:
-                    array.array("d", a).tofile(f)
 
 
 class Level:

@@ -48,6 +48,11 @@ flowchart TD
 | | `studies.py` | sweep, sensitivity, Monte Carlo, goal seek |
 | | `checks.py` | problems before a run, limits after it, parts under stress |
 | | `faults.py` | the list for the first power-on, and the fault finder |
+| | `heat.py` | the [temperature](HEAT.md) of each part: power, way of the heat, the loop between circuit and heat |
+| `kispice.thermal` | `raster.py`, `grid.py` | the copper of the board as a grid of thermal links |
+| | `solve.py` | the solver for the temperature of each cell |
+| | `data.py` | typical thermal resistances of the packages |
+| | `picture.py` | the map as a PNG file |
 
 The folder `plugin/` holds the button for KiCad: `open_kispice.py` asks KiCad for the open project and starts KiSpice. `python3 plugin/build.py` makes the package for
 the Plugin and Content Manager.
@@ -112,5 +117,5 @@ for f in tests/ui/*.mjs; do node $f; done   # the page in a real browser, needs 
 ## Limits
 
 - KiSpice does not decrypt models, and does not ship models of LTspice or of a part maker.
-- It does not simulate tracks: no resistance, no crosstalk, no fields.
+- The circuit has no tracks: no resistance, no crosstalk, no fields.
 - In a model file with sections (`.lib tt` ... `.endl`), the first section counts.

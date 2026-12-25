@@ -22,6 +22,7 @@ To let an AI draw the schematic and lay out the board, see the sister project [K
 - **Use the files of part makers.** SPICE files work as they are, also those for PSpice and HSPICE. [S-parameter files](docs/TOUCHSTONE.md) give models of beads, inductors, capacitors
   and filters. [IBIS files](docs/IBIS.md) give the signals at the pins of digital ICs. KiSpice can make a KiCad symbol from a SPICE model or an S-parameter file.
 - **Debug the real board.** The PCB shows the expected voltage on the copper. Type what your multimeter reads, and KiSpice names the faults that fit and the next point to measure.
+- **Heat.** Get the temperature of each part from its power and the copper of the PCB, with a map on the board. It is good for [comparing layouts](docs/HEAT.md#how-good-it-is), not for one exact temperature.
 - **Check.** Set limits for a measurement and test them in the page or in CI. KiSpice warns when a part gets too much voltage, current or power.
 
 ![Tune: seven values of C6 in an AC sweep, and the sliders](docs/images/tune.png)
@@ -91,13 +92,15 @@ not decrypt them. An LTspice schematic (`.asc`) runs too: [import it in KiCad](d
   Of 198 example schematics of LTspice, 176 have the same operating point after the import, and 18 in the simulator of KiCad. [The comparison](docs/LTSPICE.md#compared-with-ltspice) names the
   others.
 - KiSpice shows no voltage for a net that floats, and warns when ngspice lost the digits of a voltage. ngspice reports neither.
+- The order of two layouts was right in all 220 pairs of measured boards. A single temperature is less certain: the rise was within 25 % in 39 of 53 cases, and the worst was 67 % too high.
+  [The comparison](docs/HEAT.md#how-good-it-is) has the details.
 
 ## Limits
 
 - Analyses: operating point, transient, AC and DC sweep. For noise, an S-parameter analysis or your own ngspice commands, use the simulator of KiCad.
 - Switching regulators and microcontrollers have no generic model. Put a supply on the output of the regulator, or choose a model. An IBIS file gives the signals of a microcontroller,
   but it does not run its program.
-- The copper is ideal: no track resistance, no crosstalk, no fields.
+- For the circuit, the copper is ideal: no track resistance, no crosstalk, no fields.
 - Each project needs one ground net.
 
 ## Safety
@@ -112,6 +115,7 @@ kispice check                                    # test the limits of the bench:
 kispice op                                       # print the operating point
 kispice run --ac 10 10k --measure "bw(V(/OUT))"
 kispice run --set R4=47k --measure "pp(V(/OUT))"
+kispice heat --power U1=0.8 --png heat.png       # temperature of the parts, and a map of the board
 kispice search ADP7102                           # search the LTspice library
 kispice import model.lib                         # make a KiCad symbol from a model
 kispice import bead.s2p --ref FB                 # make the symbol of a bead from its S-parameters
@@ -121,6 +125,7 @@ kispice import bead.s2p --ref FB                 # make the symbol of a bead fro
 
 - [LTspice and other SPICE files](docs/LTSPICE.md): what works, how to import a schematic, the comparison with LTspice
 - [S-parameter files](docs/TOUCHSTONE.md) and [IBIS files](docs/IBIS.md): how to use them, how good the models are, the limits
+- [Temperature](docs/HEAT.md): how to use it, the method, the comparison with measured boards
 - [How KiSpice works](docs/ARCHITECTURE.md): the modules, a run from start to end, the tests
 - [HTTP API](docs/API.md), [the page](docs/PAGE.md), [sources of the part data](docs/PART-DATA.md)
 

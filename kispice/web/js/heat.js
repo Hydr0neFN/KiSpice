@@ -52,6 +52,8 @@ function setPartKey(ref, key, value) {
 
 const tempText = (value) => (typeof value === 'number' && Number.isFinite(value) ? fmt(value, 'degC', 3) : 'no data');
 
+const hottest = (p) => (typeof p.top === 'number' && p.top > p.high ? `${tempText(p.top)} at the peak` : tempText(p.high));
+
 function resultLine(heat) {
   const parts = (heat.parts || []).filter((p) => p.source !== 'none');
   if (heat.state === 'runaway') {
@@ -62,19 +64,20 @@ function resultLine(heat) {
     const p = parts.find((x) => x.state === 'too hot') || parts[0];
     if (p) {
       const lim = typeof p.limit === 'number' ? ` (limit ${tempText(p.limit)})` : '';
-      return `Too hot: ${p.ref}, ${tempText(p.high ?? p.low)}${lim}`;
+      return `Too hot: ${p.ref}, ${hottest(p)}${lim}`;
     }
     return 'Too hot';
   }
   if (heat.state === 'settled') {
     const p = parts.find((x) => typeof x.high === 'number');
-    return p ? `Settled. Hottest: ${p.ref}, ${tempText(p.high ?? p.low)}` : 'Settled';
+    return p ? `Settled. Hottest: ${p.ref}, ${hottest(p)}` : 'Settled';
   }
   return 'Not settled';
 }
 
 function rangeText(part) {
-  const { low, high, how } = part;
+  const { low, high, how, top } = part;
+  if (typeof top === 'number' && top - high >= 0.05) return `peak ${fmt(top, 'degC', 3)}`;
   if (typeof low !== 'number' || !Number.isFinite(low)) return 'no data';
   const hi = typeof high === 'number' && Number.isFinite(high) ? high : low;
   const base = Math.abs(hi - low) >= 0.05 ? `${fmt(low, '', 3)} to ${fmt(hi, 'degC', 3)}` : fmt(low, 'degC', 3);

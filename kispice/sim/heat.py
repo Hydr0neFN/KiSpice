@@ -24,6 +24,11 @@ if TYPE_CHECKING:
 CEILING = 250.0  # degC. The device models mean nothing above it, so the loop stops there
 STEPS = 60  # the most runs of the circuit in a loop
 SETTLED = 0.5  # K
+TURNS = 5  # the most new runs of a transient with new temperatures
+MOVED = 2.0  # K. A smaller change of a temperature needs no new run
+WARM = 5.0  # K above the ambient temperature from which a part without power can start to leak
+WORST = 500.0  # K/W from the junction to the board. No common package has more
+MOST_CELLS = 400000  # with a typed cell size
 COLUMNS, SMALL, VISIBLE = 40, 1e-3, 1e-2  # the most parts whose power can change the board in the loop, the power in W from which a part counts, and from which a change gets a note
 AIR = {"upright": (1.42, 1.42), "flat": (1.32, 0.59)}  # the factor of the free convection for the top and the bottom face
 WAY = "pads"
@@ -32,7 +37,7 @@ LIMITS = {"R": 155.0, "D": 150.0, "Q": 150.0}  # degC, typical for the letters o
 IC_LIMIT = 125.0
 BOUNDS = {"ambient": (-100.0, CEILING), "h": (0.1, 1e5), "copper": (1.0, 1000.0), "thickness": (0.1, 10.0),  # degC, W/m2K, um and mm
           "power": (0.0, 1e6), "ja": (0.0, 1e6), "jb": (0.0, 1e6), "jc": (0.0, 1e6), "limit": (-100.0, 1000.0), "tc": (-1.0, 1.0)}
-SILENT = {"connector", "dnp", "open", "excluded", "jumper", "testpoint"}  # the kinds of parts that take no power
+SILENT = {"connector", "dnp", "open", "jumper", "testpoint"}  # the kinds of parts that take no power
 
 Progress = Callable[[str, float], None]
 
@@ -58,10 +63,11 @@ class PartHeat:
     state: str = "no data"  # ok, near limit, too hot, runaway, none (takes no power) or no data
     acts: str = ""
     notes: List[str] = field(default_factory=list)
+    blind: bool = False  # only the board under the part is known, and the junction can be above the limit
 
     @property
     def margin(self) -> Optional[float]:
-        return None if self.high is None or self.limit is None else self.limit - max(self.high, self.top or self.high)
+        return None if self.high is None or self.limit is None or self.blind else self.limit - max(self.high, self.top or self.high)
 
 
 @dataclass
@@ -73,6 +79,7 @@ class HeatResult:
     ambient: float
     notes: List[str] = field(default_factory=list)
     unknown: List[str] = field(default_factory=list)
+    blind: List[str] = field(default_factory=list)  # the parts whose junction can be too hot, but nobody knows
     runs: int = 0
     gain: float = 0.0
     grid: Optional[Grid] = None
@@ -92,8 +99,8 @@ class HeatResult:
             row = asdict(p)
             row.update(margin=p.margin, curve=_short(p.curve, points) if p.curve[0] else None)
             parts.append(row)
-        parts.sort(key=lambda r: (r["source"] == "none", -(r["top"] or r["high"] or -1e9), r["ref"]))
-        out = {k: getattr(self, k) for k in ("state", "ambient", "notes", "unknown", "runs", "gain", "window")}
+        parts.sort(key=lambda r: (r["source"] == "none", r["state"] != "runaway", -(r["top"] or r["high"] or -1e9), r["ref"]))
+        out = {k: getattr(self, k) for k in ("state", "ambient", "notes", "unknown", "blind", "runs", "gain", "window")}
         g, faces = self.grid, self.faces()
         values = [v for face in faces for v in face if v is not None]
         out["parts"] = parts
@@ -256,6 +263,11 @@ class HeatStudy:
 
     # ---- paths of the heat ---------------------------------------------------------------------------------------------------
 
+    def _standing(self, ref: str) -> bool:
+        """True for a part that stands in the air. It gives no heat to the board."""
+        known = typical(self.design.components[ref].footprint)
+        return known is not None and known.ja is not None and "free air" in known.ja.note
+
     def _path(self, ref: str, on_board: bool) -> Tuple[str, Optional[Range], str]:
         """Return the way from the part to the reference (board or air), its thermal resistance and what it is based on."""
         own, known = self.own.get(ref, {}), typical(self.design.components[ref].footprint)
@@ -267,8 +279,12 @@ class HeatStudy:
             k = self._number(value, 0.0)
             return Range(k, k, "typed")
 
+        standing = self._standing(ref)
+        on_board = on_board and not standing
         # A part with an exposed pad or a tab gives its heat to the board there. RthJB then counts a part of the board twice.
-        order = (("jc", "RthJC"), ("jb", "RthJB")) if known is not None and known.jc else (("jb", "RthJB"), ("jc", "RthJC"))
+        order = (("jb", "RthJB"), ("jc", "RthJC"))
+        if known is not None:
+            order = order[::-1] if known.jc else order[:1]
         if on_board:
             for key, name in order:
                 found = mine(key)
@@ -280,13 +296,12 @@ class HeatStudy:
         found = mine("ja")
         if found:
             return "air", found, "RthJA typed"
-        standing = known is not None and "free air" in (known.ja.note if known.ja else "")
-        if known is not None and on_board and not standing:
+        if known is not None and on_board:
             for key, name in order:
                 value: Optional[Range] = getattr(known, key)
                 if value:
                     return "board", value, "typical %s, %s: %s" % (name, known.package, value.source)
-        if on_board and not standing:
+        if on_board:
             return "board", None, "board under the part"
         if known is not None and known.ja:
             return "air", known.ja, "typical RthJA, %s: %s" % (known.package, known.ja.source)
@@ -323,6 +338,8 @@ class HeatStudy:
             return None
         cell = self.setting.get("cell")
         size = Grid.auto_cell(board) if cell in (None, "", "auto") else float(cell)
+        if cell not in (None, "", "auto") and Grid.cells(board, size) > MOST_CELLS:
+            raise ValueError("heat: a cell of %g mm gives too many cells for this board. Choose a larger cell" % size)
         given = {k: None if self.setting.get(k) in (None, "") else self._number(self.setting[k], 0.0) for k in ("copper", "thickness")}
         self.board, self.settings = board, Settings(cell=size, copper=None if given["copper"] is None else given["copper"] / 1000, thickness=given["thickness"])
         return Grid(board, self.settings, lambda x: self.tell("Copper of the board", 0.05 + 0.1 * x), self.cancel)
@@ -336,24 +353,25 @@ class HeatStudy:
             except GridError:
                 sources[ref] = False
         paths = {ref: self._path(ref, on) for ref, on in sources.items()}
-        self.on_board = [r for r, on in sources.items() if on and not (paths[r][0] == "air" and "free air" in _note(paths[r][1]))]
+        self.on_board = [r for r, on in sources.items() if on and not self._standing(r)]
         top, bottom = self._faces()
         base = self._solve(grid, power, top, bottom, None)
         loop = Loop("settled", [], [], 0.0, 0)
-        acting = sorted((r for r, why in self.acts.items() if not why and power.get(r, 0.0) >= SMALL and paths[r][0]), key=lambda r: -power[r])
+        hot = {ref: self._at(ref, paths[ref], grid, base, power) for ref in paths}
+        able = [r for r, why in self.acts.items() if not why and r in power and paths[r][0]]
+        acting = [r for r in able if power[r] >= SMALL]
+        leaky = [r for r in able if power[r] < SMALL and (hot[r] or self.ambient) - self.ambient > WARM]
+        if leaky and self.bench["analysis"]["type"] != "tran":  # does the heat of the other parts wake them up?
+            self.tell("Circuit at the new temperatures", 0.45)
+            warm = self._power(self._circuit(_known(hot, self.ambient)))
+            leaky = [r for r in leaky if warm.get(r, 0.0) >= SMALL]
+        acting = sorted(acting + leaky, key=lambda r: -power[r])
         if len(acting) > COLUMNS:
             self.notes.append("The heat acts on %d parts. The loop uses the %d with the most power." % (len(acting), COLUMNS))
             acting = acting[:COLUMNS]
-        hot = {ref: self._at(ref, paths[ref], grid, base, power) for ref in paths}
         if self.bench["analysis"]["type"] == "tran":
             if acting:
-                self.tell("Transient with the new temperatures", 0.6)
-                again = self._power(self._circuit(_known(hot, self.ambient)))
-                moved = [r for r in acting if max(again.get(r, 0.0), power[r]) >= VISIBLE and abs(again.get(r, 0.0) - power[r]) > 0.1 * power[r]]
-                if moved:
-                    self.notes.append("The power of %s moved by more than 10 %% when the parts got warm. The table shows the second run." % ", ".join(moved[:6]))
-                power = again
-                base = self._solve(grid, power, top, bottom, base)
+                loop, power, base = self._again(acting, power, paths, grid, base, top, bottom, hot)
         elif acting:
             for turn in range(2):
                 loop, power = self._loop(acting, power, paths, grid, base, top, bottom, hot)
@@ -365,6 +383,31 @@ class HeatStudy:
                 if all(abs((hot[r] or 0.0) - before[r]) <= 2.0 for r in acting):
                     break
         return self._answer(loop, power, paths, grid, base, top, bottom, dict(zip(acting, loop.rise)))
+
+    def _again(self, acting: Sequence[str], power: Dict[str, float], paths: Mapping[str, Tuple[str, Optional[Range], str]], grid: Optional[Grid], base: Optional[thermal.Field],
+               top: thermal.HFunc, bottom: thermal.HFunc, hot: Dict[str, Optional[float]]) -> Tuple[Loop, Dict[str, float], Optional[thermal.Field]]:
+        """Run the transient again with the new temperatures until they stay."""
+        cold, step, state = power, 0.0, "not settled"
+        for turn in range(TURNS):
+            self.tell("Transient with the new temperatures, run %d" % (turn + 2), 0.6)
+            power = self._power(self._circuit(_known(hot, self.ambient)))
+            base = self._solve(grid, power, top, bottom, base)
+            new = {ref: self._at(ref, paths[ref], grid, base, power) for ref in paths}
+            last, step = step, max(abs((new[r] or self.ambient) - (hot[r] or self.ambient)) for r in acting)
+            hot = new
+            if step <= MOVED:
+                state = "settled"
+                break
+            if max(hot[r] or self.ambient for r in acting) > CEILING:
+                state = "runaway" if turn and step >= last else "too hot"
+                if state == "runaway" or turn:
+                    break
+        moved = [r for r in acting if max(cold.get(r, 0.0), power.get(r, 0.0)) >= VISIBLE and abs(cold.get(r, 0.0) - power.get(r, 0.0)) > 0.1 * power.get(r, 0.0)]
+        if moved:
+            self.notes.append("The power of %s moved by more than 10 %% when the parts got warm. The table shows the last run." % ", ".join(moved[:6]))
+        if state == "not settled":
+            self.notes.append("The temperatures still changed by %.0f K after %d runs of the transient." % (step, TURNS + 1))
+        return Loop(state, [hot[r] or self.ambient for r in acting], [power.get(r, 0.0) for r in acting], 0.0, self.runs), power, base
 
     def _solve(self, grid: Optional[Grid], power: Mapping[str, float], top: thermal.HFunc, bottom: thermal.HFunc, last: Optional[thermal.Field]) -> Optional[thermal.Field]:
         if grid is None:
@@ -425,11 +468,12 @@ class HeatStudy:
                 base: Optional[thermal.Field], top: thermal.HFunc, bottom: thermal.HFunc, looped: Mapping[str, float]) -> HeatResult:
         parts: Dict[str, PartHeat] = {}
         failed = loop.state != "settled"
+        away = {r for r, t in looped.items() if t > CEILING or t == max(looped.values())} if loop.state == "runaway" else set()
         for ref, comp in self.design.components.items():
             m, own = self.models.get(ref), self.own.get(ref, {})
             p = parts[ref] = PartHeat(ref, basis=paths[ref][2], acts=self.acts.get(ref, "the part has no model"))
             p.power, p.source = power.get(ref), "typed" if ref in self.typed else "simulation" if ref in power else "unknown"
-            if p.power is None and m is not None and m.kind in SILENT:
+            if p.power is None and m is not None and (m.kind in SILENT or m.kind == "excluded" and len(comp.pins) < 2):
                 p.source = "none"
             way, k, _ = paths[ref]
             p.typical = k is not None and k.source != "typed"
@@ -441,24 +485,32 @@ class HeatStudy:
             p.how = "" if p.high is None else "junction" if k is not None else "board"
             p.limit_typical = own.get("limit") in (None, "")
             p.limit = self._number(own.get("limit"), LIMITS.get(comp.prefix, IC_LIMIT))
-            p.peak = self.peaks.get(ref)
+            p.peak = None if ref in self.typed else self.peaks.get(ref)
             if ref in self.waves and p.high is not None and ref not in self.typed:
                 self._curve(p, ref)
             elif p.peak is not None and p.power and p.peak > 3 * p.power and p.power >= SMALL:
                 p.notes.append("The peak power is %.0f times the mean. The junction can be hotter than shown for a short time." % (p.peak / p.power))
             if p.how == "board" and (p.power or 0.0) >= SMALL:
                 p.notes.append("This is the board under the part. The junction is hotter. Enter RthJB.")
+                p.blind = 0 <= (p.margin or 0.0) < WORST * (p.power or 0.0)
+            if self._standing(ref) and (ref in self.networks or any(own.get(key) not in (None, "") for key in ("jb", "jc"))):
+                p.notes.append("This part stands in the air, so its temperature comes from RthJA. RthJB and RthJC do not count here.")
+            elif way == "board" and own.get("jc") not in (None, "") and "RthJC" not in p.basis:
+                p.notes.append("RthJC does not count here: this package gives its heat to the board through its pins. Enter RthJB.")
             if p.source == "none":
                 p.state = "none"
             if p.source == "unknown":
                 p.notes.append("The power is unknown. Enter it.")
-            elif loop.state == "runaway" and ref in looped:
+            elif ref in away:
                 p.state = "runaway"
             elif p.margin is not None and p.source != "none":
                 p.state = "too hot" if p.margin < 0 else "near limit" if p.margin < NEAR else "ok"
         unknown = sorted(r for r, p in parts.items() if p.source == "unknown")
         if unknown:
             self.notes.append("Partial result: %d parts have an unknown power." % len(unknown))
+        blind = sorted(r for r, p in parts.items() if p.blind)
+        if blind:
+            self.notes.append("The junction of %s can be too hot: only the board under it is known. Enter RthJB." % ", ".join(blind[:6]))
         if loop.trouble:
             self.notes.append("The circuit stopped in the loop: %s" % loop.trouble)
         if grid is not None and base is not None:
@@ -468,7 +520,7 @@ class HeatStudy:
             self._second(grid, base, power, top, bottom)
         state = loop.state if failed else "too hot" if any(p.state == "too hot" for p in parts.values()) else "settled"
         self.tell("Done", 1.0)
-        return HeatResult(state, parts, self.ambient, self.notes, unknown, self.runs, loop.gain, grid, base, self.window)
+        return HeatResult(state, parts, self.ambient, self.notes, unknown, blind, self.runs, loop.gain, grid, base, self.window)
 
     def _curve(self, p: PartHeat, ref: str) -> None:
         """Work out the temperature of the junction over the time. The run counts as a part of a longer, steady operation: its mean is already in p.high."""
@@ -492,10 +544,6 @@ class HeatStudy:
                 bad.append(ref)
         if bad:
             self.notes.append("The temperature at %s depends on the cell size. Choose a smaller cell." % ", ".join(bad[:6]))
-
-
-def _note(k: Optional[Range]) -> str:
-    return k.note if k else ""
 
 
 def _known(hot: Mapping[str, Optional[float]], ambient: float) -> Dict[str, float]:

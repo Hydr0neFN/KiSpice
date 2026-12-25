@@ -195,6 +195,71 @@ class Study(unittest.TestCase):
                 want = k * (p.peak - p.power) if swing else 0.0
                 self.assertAlmostEqual(p.top - p.high, want, delta=0.05 * abs(want) + 1e-2, msg="%s %g" % (ref, tau))
 
+    def swap(self, p, ref, footprint):
+        """Change the package in the design only: the pads on the board stay."""
+        p.design.components[ref].footprint = footprint
+        return HeatStudy(self.sim, p)
+
+    def with_law(self, heat, laws, analysis=None):
+        """Run a study in which laws give the power of some parts for a temperature."""
+        study = HeatStudy(self.sim, self.project(heat, analysis))
+        plain = study._circuit
+        def circuit(t):
+            out = plain(t)
+            study.acts.update({ref: "" for ref in laws})
+            return {**out, **{ref: law(t.get(ref, study.ambient)) for ref, law in laws.items()}}
+        study._circuit = circuit
+        return study.run()
+
+    def test_only_the_board_under_a_hot_part_is_not_an_ok(self):
+        _, r = self.run_study({"cell": 1.0, "parts": {"Q1": {"power": 0.5}}})
+        q1 = r.parts["Q1"]
+        self.assertEqual((q1.how, q1.state, q1.margin, r.blind), ("board", "no data", None, ["Q1"]))
+        _, r = self.run_study({"cell": 1.0, "parts": {"Q1": {"power": 0.002}}})
+        self.assertEqual((r.parts["Q1"].state, r.blind), ("ok", []))
+
+    def test_a_part_that_stands_in_the_air_does_not_heat_the_board(self):
+        for own in ({}, {"jc": 1}, {"ja": 62}, {"pairs": [[1, 0.01]]}):
+            p = self.project({"cell": 1.0, "ambient": 25, "parts": {"U1": dict(own, power=1)}})
+            r = self.swap(p, "U1", "Package_TO_SOT_THT:TO-220-3_Vertical").run()
+            self.assertGreater(r.parts["U1"].high, 80, own)
+            self.assertLess(r.parts["U2"].board, 30, own)
+            self.assertEqual(any("stands in the air" in n for n in r.parts["U1"].notes), bool(own) and "ja" not in own)
+
+    def test_rthjc_does_not_count_for_a_package_without_a_pad(self):
+        plain, typed = (self.run_study({"cell": 1.0, "parts": {"U2": dict(more, power=0.5)}})[1].parts["U2"] for more in ({}, {"jc": 15}))
+        self.assertAlmostEqual(plain.high, typed.high, places=6)
+        self.assertTrue(any("RthJC does not count" in n for n in typed.notes))
+
+    def test_a_transient_that_runs_away_is_not_settled(self):
+        heat = {"cell": 1.0, "ambient": 25, "parts": {"U1": {"jc": 34}}}
+        r = self.with_law(heat, {"U1": lambda t: 0.2 * 2 ** ((t - 25) / 10)}, {"type": "tran", "stop": 1e-3})
+        self.assertIn(r.state, ("runaway", "not settled", "too hot"))
+        r = self.with_law(heat, {"U1": lambda t: 0.2 * 1.002 ** (t - 25)}, {"type": "tran", "stop": 1e-3})
+        self.assertEqual(r.state, "settled")
+
+    def test_a_runaway_names_the_part_that_runs_away(self):
+        r = self.with_law({"cell": 1.0, "ambient": 25}, {"U1": lambda t: 0.5 * 2 ** ((t - 25) / 8), "R1": lambda t: 0.02})
+        self.assertEqual((r.state, r.parts["U1"].state, r.answer()["parts"][0]["ref"]), ("runaway", "runaway", "U1"))
+        self.assertNotEqual(r.parts["R1"].state, "runaway")
+
+    def test_a_part_that_leaks_only_when_it_is_hot(self):
+        r = self.with_law({"cell": 1.0, "ambient": 25, "parts": {"U1": {"power": 3}}}, {"Q1": lambda t: 0.9e-3 * 2 ** ((t - 25) / 10)})
+        self.assertGreater(r.parts["Q1"].power, 5e-3)
+
+    def test_an_ic_that_the_simulation_leaves_out_has_an_unknown_power(self):
+        p = self.project({"cell": 1.0})
+        study = HeatStudy(self.sim, p)
+        plain, model = study._circuit, study.models["U1"]
+        study.models = {**study.models, "U1": study.models["H1"]}
+        study._circuit = lambda t: {k: v for k, v in plain(t).items() if k != "U1"}
+        r = study.run()
+        self.assertEqual((r.parts["U1"].source, r.parts["H1"].source, model.kind != "excluded"), ("unknown", "none", True))
+
+    def test_too_many_cells_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "too many cells"):
+            self.run_study({"cell": 0.1})
+
     def test_a_power_that_nobody_knows_stays_unknown(self):
         p = self.project({"cell": 1.0})
         study = HeatStudy(self.sim, p)

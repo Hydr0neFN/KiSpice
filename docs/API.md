@@ -43,7 +43,7 @@ What a bench can hold, with the default values.
 
 ```json
 {
-  "version": "0.2.0", "root": "/home/me/sensor-board/sensor-board.kicad_sch",
+  "version": "0.3.0", "root": "/home/me/sensor-board/sensor-board.kicad_sch",
   "sources": {"psu": {"volts": 5.0, "limit": 1.0, "rout": 0.01, "ramp": 0.0}, "...": "2 more"},
   "loads": {"r": {"ohms": 100.0}, "...": "2 more"}, "instruments": {"dmm": "Multimeter, 10 Mohm", "...": "2 more"},
   "shapes": ["dc", "sine", "square", "triangle", "pwl", "csv"],
@@ -505,7 +505,7 @@ Compares `bench.readings` with all single faults. `next` tells where to measure 
 `copper` (um), `thickness` (mm) and `parts`: `{REF: {"power", "ja", "jb", "jc", "limit", "tc", "pairs"}}` in W, K/W, degC, 1/K and pairs of K/W and seconds. All are optional. A change of them does
 not make older runs out of date.
 
-- `POST /api/heat` starts a job of the kind `heat` for `bench.analysis`. Its result has `state`, `notes`, `unknown` and `runs`.
+- `POST /api/heat` starts a job of the kind `heat` for `bench.analysis`. Its result has `state`, `notes`, `unknown`, `blind` and `runs`. `unknown` lists the parts without a known power, `blind` the parts whose junction can be too hot while only the board under them is known.
 - `GET /api/heat` returns the last study, or `{"ready": false}`. `stale` is true when the bench or the board changed after it.
 - `POST /api/heat/network {"text": "0.5 1m; 2 100m"}` returns `{"pairs": [[0.5, 0.001], [2.0, 0.1]]}`. The text can also be a PLECS XML file.
 
@@ -515,7 +515,7 @@ is `simulation`, `typed`, `unknown` or `none`. `low` and `high` differ when the 
 
 ```json
 {
-  "ready": true, "stale": false, "state": "settled", "ambient": 27.0, "notes": [], "unknown": [], "runs": 3, "gain": 0.0,
+  "ready": true, "stale": false, "state": "settled", "ambient": 27.0, "notes": [], "unknown": [], "blind": [], "runs": 3, "gain": 0.0,
   "window": "at the operating point",
   "parts": [
     {

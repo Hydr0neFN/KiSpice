@@ -55,3 +55,15 @@ await bench('picture 3: find a fault on the board', async (t) => {
   });
   await save(t, 'debug');
 }, size);
+
+await bench('picture 4: the temperature', async (t) => {
+  await inPage(t.page, async (c) => {
+    c.setView('pcb');
+    c.openTab('heat');
+    await c.editBench((b) => { b.heat = { parts: { U1: { power: 1 } } }; });
+  });
+  await t.page.evaluate(() => [...document.querySelectorAll('#tab-heat button')].find((b) => b.textContent === 'Work out temperatures').click());
+  await t.until(() => import('/js/core.js').then((c) => c.app.heat.ready && !c.app.heat.stale));
+  await inPage(t.page, (c) => c.setHeatMap(true));
+  await save(t, 'heat');
+}, size);
