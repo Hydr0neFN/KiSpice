@@ -947,18 +947,21 @@ class Session:
         return same
 
     def check_files(self) -> None:
-        """Read the schematic, the PCB or the bench again when another program changed it."""
+        """Read the schematic, the files of its models, the PCB or the bench again when another program changed it."""
         p = self.project
-        if p.changed():
-            mark = p.mark()
+        drawn, others = p.changed(), p.changed_files()
+        if drawn or others:
+            mark = p.mark() + kicad.fingerprint(others)
             if mark != self._bad and self._settled("schematic", mark):
+                names = [f.name for f in others]
+                what = "The schematic" if drawn else "The file %s" % names[0] if len(names) == 1 else "The files %s%s" % (", ".join(names[:3]), "" if len(names) < 4 else " and %d more" % (len(names) - 3))
                 try:
                     self._design_changed()
                     self._bad = ""
-                    self.note("info", "The schematic changed. KiSpice read it again.")
+                    self.note("info", "%s changed. KiSpice read the circuit again." % what)
                 except USER_ERRORS as exc:
                     self._bad = mark
-                    self.note("error", "KiSpice cannot read the changed schematic: %s" % _text(exc))
+                    self.note("error", "%s changed, and KiSpice cannot read the circuit: %s" % (what, _text(exc)))
         mark = kicad.fingerprint([p.board_path])
         if mark != self._board_mark and self._settled("board", mark):
             self._board_mark = mark

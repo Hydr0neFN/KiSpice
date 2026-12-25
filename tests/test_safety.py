@@ -10,7 +10,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from kispice import kicad, safety
+from tests import ngrun
+from kispice import safety
 from kispice.ngspice.deck import Deck
 from kispice.ngspice.engine import EngineError, Worker
 from kispice.project import Project
@@ -18,10 +19,7 @@ from kispice.sim.analysis import Simulator
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 
-try:
-    KICAD = kicad.find()
-except kicad.KiCadError:
-    KICAD = None
+KICAD = ngrun.installed()
 
 GOOD = """
 R1 a b 4.7k
@@ -307,10 +305,10 @@ class Attacks(unittest.TestCase):
         project.bench["parts"]["R1"] = {"model": {"type": "spice", "text": "R1 {1} {2} 1k\n.control\nshell %s\n.endc" % self.program}}
         project.apply_bench()
         self.run_op(project)
-        project.bench["parts"]["R1"] = {"model": {"type": "spice", "text": "R1 {1} {2} 1k\n" + self.process[1]}}
+        project.bench["parts"]["R1"] = {"model": {"type": "spice", "text": "\n".join(["R1 {1} {2} 1k"] + self.process)}}
         project.apply_bench()
-        with self.assertRaisesRegex(EngineError, "d_process can start a program"):
-            self.run_op(project)
+        self.assertIn("model type D_PROCESS", project.models["R1"].issue)
+        self.run_op(project)
 
 
 if __name__ == "__main__":

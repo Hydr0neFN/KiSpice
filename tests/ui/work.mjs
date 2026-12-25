@@ -6,14 +6,9 @@ const assert = (ok, message) => {
 };
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
-await bench('work', async ({ page, until, api, click, forgive }) => {
+await bench('work', async ({ page, until, api, click, fill, forgive }) => {
   const core = (fn, ...args) => page.evaluate(new Function('args', `return import('/js/core.js').then((core) => (${fn})(core, ...args))`), args);
   const press = (text) => click(`#tab-tune button::-p-text(${text})`);
-  const fill = async (selector, text) => {
-    await click(selector);
-    await page.$eval(selector, (e) => e.select());
-    await page.type(selector, text);
-  };
 
   await core((c) => c.editBench((b) => {
     b.sources.push({ id: 'SIG1', type: 'generator', plus: '/SENSE_IN', minus: '', shape: 'sine', offset: 0.2, amplitude: 0.05, frequency: 100, on: true });

@@ -80,15 +80,15 @@ def join_lines(text: str) -> List[str]:
     return out
 
 
-def safe_lines(text: str) -> Tuple[List[str], List[str]]:
-    """Return the lines of a model text that define a circuit, and the lines that were removed."""
+def safe_lines(text: str, more: Iterable[str] = ()) -> Tuple[List[str], List[str]]:
+    """Return the lines of a model text that define a circuit, and the lines that were removed. more holds other statements to keep."""
     keep: List[str] = []
     dropped: List[str] = []
     control = False
     for line in join_lines(text):
         word = line.split(None, 1)[0].lower()
         control = control or word.startswith(".control")
-        if control or not (word in MODEL_WORDS or re.match(r"[a-z]", word)):
+        if control or not (word in MODEL_WORDS or word in more or re.match(r"[a-z]", word)):
             dropped.append(line[:80])
         else:
             keep.append(line)

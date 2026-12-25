@@ -452,7 +452,7 @@ def _reversed_supplies(project: Project, point: Optional["Point"]) -> List[Dict[
     volts = point.voltages if point is not None else benchmod.supply_voltages(project.design, project.models, project.bench)
     out = []
     for ref, m in project.models.items():
-        if m.write is None or m.kind not in ("opamp", "comparator", "timer", "kicad", "file", "ltspice"):
+        if m.write is None or m.kind not in ("opamp", "comparator", "timer", "kicad", "file", "ltspice", "spice"):
             continue
         comp = project.design.components[ref]
         vp, vn = supply_pins(comp)

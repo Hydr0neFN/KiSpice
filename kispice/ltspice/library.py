@@ -100,14 +100,15 @@ class Symbol:
 
 
 class Extract:
-    """The definitions a name needs, dependencies first."""
+    """The definitions a name needs, dependencies first. files are the files that were read, and the places at which the missing ones can come."""
 
-    __slots__ = ("defs", "missing", "globals")
+    __slots__ = ("defs", "missing", "globals", "files")
 
     def __init__(self) -> None:
         self.defs: List[Definition] = []
         self.missing: List[str] = []
         self.globals: List[str] = []
+        self.files: List[str] = []
 
 
 def decode(data: bytes) -> Tuple[str, str]:
@@ -611,19 +612,26 @@ class LtIndex:
         return [self.entries[row[3]] for row in ranked[:limit]]
 
 
-def find_file(target: str, base: str, search_dirs: Sequence) -> Optional[str]:
+def _places(target: str, base: str, search_dirs: Sequence) -> List[Tuple[str, List[str]]]:
+    """Return where LTspice looks for a file: folders, each with the parts of the path in it."""
     parts = [p for p in re.split(r"[\\/]+", target) if p not in ("", ".")]
-    if not parts:
-        return None
-    if re.match(r"^([A-Za-z]:)?[\\/]", target) and os.path.isfile(target):
-        return target
     folders = ([os.path.dirname(base)] if base else []) + [str(d) for d in search_dirs]
-    for folder in folders:
-        for tail in (parts, parts[-1:]):
-            path = _walk_nocase(folder, tail)
-            if path:
-                return path
-    return None
+    return [(folder, tail) for folder in folders for tail in (parts, parts[-1:])] if parts else []
+
+
+def _is_full(target: str) -> bool:
+    return re.match(r"^([A-Za-z]:)?[\\/]", target) is not None
+
+
+def find_file(target: str, base: str, search_dirs: Sequence) -> Optional[str]:
+    if _is_full(target) and os.path.isfile(target):
+        return target
+    return next(filter(None, (_walk_nocase(folder, tail) for folder, tail in _places(target, base, search_dirs))), None)
+
+
+def expected(target: str, base: str, search_dirs: Sequence) -> List[str]:
+    """Return the paths at which a missing file can come."""
+    return ([target] if _is_full(target) else []) + list(dict.fromkeys(os.path.join(folder, *tail) for folder, tail in _places(target, base, search_dirs)))
 
 
 def _walk_nocase(folder: str, parts: Sequence[str]) -> Optional[str]:
@@ -670,11 +678,13 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
     result = Extract()
     pool: List[LibFile] = list(files)
     known = {f.path for f in pool}
+    lost: List[str] = []
     done: Dict[str, bool] = {}
 
     def include(target: str, base: str) -> None:
         path = find_file(target, base, search_dirs)
         if path is None:
+            lost.extend(expected(target, base, search_dirs))
             if target not in result.missing:
                 result.missing.append(target)
         elif path not in known:
@@ -683,6 +693,7 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
             if lib.status == "text":
                 pool.append(lib)
             else:
+                lost.append(path)
                 result.missing.append("%s (%s)" % (target, lib.status))
 
     def lookup(key: str) -> Optional[Definition]:
@@ -745,4 +756,5 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
     for lib in pool:
         if lib.path in used or not lib.path:
             result.globals.extend(g for g in lib.globals if g not in result.globals)
+    result.files = list(dict.fromkeys([lib.path for lib in pool if lib.path] + lost))
     return result

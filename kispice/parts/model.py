@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..kicad.design import Component, Pin
@@ -63,6 +64,7 @@ class Model:
     limits: Dict[str, float] = field(default_factory=dict)
     mapping: Optional[Dict[str, Any]] = None
     count: int = 1  # the equal parts in parallel that the symbol stands for. The params are those of one part.
+    files: List[Path] = field(default_factory=list)  # the text of the model comes from them. A missing file counts too
 
     def p(self, name: str) -> float:
         return self.params[name].value

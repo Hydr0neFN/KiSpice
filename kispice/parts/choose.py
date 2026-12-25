@@ -67,38 +67,6 @@ def _stub(comp: Component, amps: float) -> Model:
     return m
 
 
-def _user_text(comp: Component, text: str) -> Model:
-    """SPICE lines of the user. {1} or {VCC} stands for a pin, other names in braces are internal nodes."""
-    from ..safety import safe_lines
-
-    m = Model(comp.ref, "spice", "user", "SPICE lines of the bench")
-    lines, dropped = safe_lines(text)
-    m.notes += ["Removed: %s" % d for d in dropped]
-    by_name: Dict[str, str] = {}
-    for p in comp.pins.values():
-        by_name.setdefault(norm(p.name), p.number)
-
-    def write(w: Writer, mm: Model) -> None:
-        def node(match: "re.Match[str]") -> str:
-            key = match.group(1).strip()
-            if key in comp.pins:
-                return w.node(key)
-            if norm(key) in by_name:
-                return w.node(by_name[norm(key)])
-            return w.local(re.sub(r"\W+", "_", key.lower()))
-
-        for line in lines:
-            head, _, rest = line.partition(" ")
-            rest = re.sub(r"\{([^{}=*/+]+)\}", node, rest)
-            if head.startswith("."):
-                w.lines.append("%s %s" % (head, rest))
-            else:
-                w.lines.append("%s_%s_%s %s" % (head[0], w.tag, head[1:], rest))
-
-    m.write = write
-    return m
-
-
 def _switch(comp: Component, state: str) -> Model:
     text = " ".join((comp.part, comp.description)).lower()
     name = comp.part.upper()
@@ -368,9 +336,7 @@ def _choose(comp: Component, override: Dict[str, Any], context: Context) -> Mode
         return discrete.short(comp, "Short circuit (set in the bench)", [ends], origin="user") if ends else open_model(comp, "Only a part with two terminals can be a short circuit.", "short", True)
     if kind == "stub":
         return _stub(comp, parse_number(spec.get("amps", 0.0)))
-    if kind == "spice":
-        return _user_text(comp, str(spec.get("text", "")))
-    if kind in ("file", "ltspice"):
+    if kind in ("file", "ltspice", "spice"):
         if context.bind is None:
             return open_model(comp, "Model files are not available here.", kind, True)
         return context.bind(comp, spec)

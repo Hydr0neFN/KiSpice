@@ -44,6 +44,7 @@ class Project:
         self._board: Optional[Board] = None
         self._board_mark = ""
         self._mark = ""
+        self._seen: Dict[Path, Optional[Tuple[int, int]]] = {}  # the other files of the circuit, with the size and the time that they had when KiSpice read them
         self.bench_path = benchmod.path_for(self.root)
         self.bench = benchmod.empty()
         self.bench_is_new = True
@@ -74,10 +75,23 @@ class Project:
         """Return a text that changes with the files of the schematic and with the settings of the project."""
         return kicad.fingerprint(self.schematic.files, json.dumps(project_settings(self.root), sort_keys=True))
 
-    def reload(self) -> bool:
-        """Read the schematic again when a file changed. Return True when it did."""
+    def other_files(self) -> List[Path]:
+        """Return the files that the circuit comes from beside the schematic: models, .asc files and tables. A missing file counts too, because it can come later."""
+        out = self.netlist.files + (self.imported.files() if self.imported else [])
+        out += [self.folder / (b.name.rsplit("/", 1)[-1] + ".asy") for page in self.schematic.pages for b in page.blocks]
+        out += [path for m in self.models.values() for path in m.files]
+        out += [self.folder / item["file"] for item in self.bench["sources"] if item.get("shape") == "csv" and item.get("file")]
+        return list(dict.fromkeys(out))
+
+    def changed_files(self) -> List[Path]:
+        """Return the other files of the circuit that are not the ones that KiSpice read."""
         with self.lock:
-            if self._mark and not self.changed():
+            return [path for path in self.other_files() if kicad.file_stat(path) != self._seen.get(path)]
+
+    def reload(self) -> bool:
+        """Read the schematic and the files of the models again when one of them changed. Return True when it did."""
+        with self.lock:
+            if self._mark and not self.changed() and not self.changed_files():
                 return False
             settings = project_settings(self.root)  # before the sheets are read, so a save during the reload is noticed
             schematic = Schematic(self.root, settings)
@@ -88,7 +102,7 @@ class Project:
             notes = restore_blocks(schematic, design, self.root, LTSPICE)
             schematic.attach(design)
             self.schematic, self.exports, self.design = schematic, exports, design
-            self._mark = read_mark
+            self._mark, self._seen = read_mark, {}
             self.notes = list(schematic.warnings) + notes
             self.netlist, self.library, self.imported = KicadNetlist(), [], None
             own = [c for c in design.components.values() if not is_imported(c)]
@@ -96,14 +110,17 @@ class Project:
                 self.imported = Imported(design, schematic.pages, self.root, LTSPICE)
                 self.notes += self.imported.notes
             if any(c.explicit_model() for c in own) or self.imported is None and self._has_directives():
+                names = dict.fromkeys(c.fields.get("Sim.Library", "").strip() for c in own)
+                files = [self.folder / name for name in names if name and not re.search(r"\$|://", name)]
                 try:
-                    self.netlist = read_netlist(exports.spice(), design)
+                    self.netlist = read_netlist(exports.spice(files), design)
                     if self.imported:  # it reads the texts itself
                         parts = {ref: p for ref, p in self.netlist.parts.items() if not is_imported(design.components[ref])}
                         self.netlist = KicadNetlist(parts, self.netlist.models, self.netlist.includes, self.netlist.params)
                     self._check_library()
                 except kicad.KiCadError as exc:
                     self.notes.append("KiCad cannot write the SPICE netlist, so KiSpice uses its own models. %s" % exc)
+                self.netlist.files += files
             before, self.given = self.given, self._given()
             self._follow(before)
             return True
@@ -252,6 +269,7 @@ class Project:
                 self.notes.append("The ground net of the bench does not exist: %s" % exc.args[0])
                 self.design.set_ground()
             self.models = self.choose_models(self.bench)
+            self._seen = {path: self._seen[path] if path in self._seen else kicad.file_stat(path) for path in self.other_files()}
 
     def set_bench(self, raw: Dict[str, Any], save: bool = True) -> None:
         """Replace the bench."""
@@ -259,7 +277,7 @@ class Project:
         with self.lock:
             old = self.bench
             old_is_new = self.bench_is_new
-            old_models = self.models
+            old_models, old_seen = self.models, self._seen
             old_ground = self.design.ground
             old_notes = list(self.notes)
             self.bench = new
@@ -271,7 +289,7 @@ class Project:
             except Exception:
                 self.bench = old
                 self.bench_is_new = old_is_new
-                self.models = old_models
+                self.models, self._seen = old_models, old_seen
                 self.design.set_ground(old_ground)
                 self.notes = old_notes
                 raise

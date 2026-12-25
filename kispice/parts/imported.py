@@ -313,6 +313,7 @@ class Imported:
         self.refs = {ref.lower(): ref for ref in design.components}
         self.places: List[Place] = []
         self._place_of: Dict[str, Place] = {}
+        self._files: Set[Path] = set()
         self._find_places(pages)
         self.first = self.places[0]
         self._read_sheets()
@@ -347,6 +348,7 @@ class Imported:
         self.words = set(re.findall(r"[a-z_]\w*", "\n".join(lines + used + [self.line(c).tail for c in self.parts.values()]).lower()))
         for target in dict.fromkeys(target for p in self.places for target in p.lib.includes):
             if library.find_file(target, str(root), self.folders()) is None:
+                self._files.update(map(Path, library.expected(target, str(root), self.folders())))
                 self.notes.append("KiSpice cannot find the file %s that the schematic includes. Put it into the folder of the project." % target)
         out = list(dict.fromkeys(line for p in self.places for line in p.texts.dropped))
         if out:
@@ -605,7 +607,13 @@ class Imported:
             got = library.extract(name, pool + [_DEFAULTS], self.folders())
         if set(got.missing) <= {target for lib in pool for target in lib.includes}:  # a file is missing, but nothing from it
             got.missing = []
+        self._files.update(map(Path, got.files))
         return got
+
+    def files(self) -> List[Path]:
+        """Return the .asc files of the project, and the files of the models that were used until now. A missing file counts too, because it can come later."""
+        folder = self.root.parent
+        return sorted(self._files | {folder / (p.page.file.stem + ".asc") for p in self.places} | set(folder.glob("*.asc")))
 
     def at(self, known: Dict[str, float], temperature: float) -> "Setting":
         """Return the schematic with the variables of a bench."""

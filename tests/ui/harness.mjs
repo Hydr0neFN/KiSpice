@@ -1,7 +1,7 @@
 // Opens KiSpice in a real browser for the page tests. It needs KiCad, Chrome or Chromium, and puppeteer-core.
 //
 //   import { bench } from './harness.mjs';
-//   await bench('views', async ({ page, shot, until, api, click }) => { ... });
+//   await bench('views', async ({ page, shot, until, api, click, fill }) => { ... });
 //
 // bench() starts the server on a copy of examples/sensor-board, runs the scenario and ends with status 1 on an error.
 // Options: {theme: 'light' | 'dark', width, height, project, keepBench}. Pictures go to build/ui/NAME.png.
@@ -102,9 +102,15 @@ export async function bench(name, scenario, { theme = 'light', width = 1440, hei
         }
       }
     };
+    /** Replace the text of a field: click, select all, type. The keys go to the field with the focus, also after a new drawing. */
+    const fill = async (selector, text) => {
+      await click(selector);
+      await page.$eval(selector, (field) => field.select());
+      await page.keyboard.type(text);
+    };
     /** Forget the errors that a scenario makes on purpose. */
     const forgive = () => errors.splice(0);
-    await scenario({ page, shot, until, api, click, server, forgive });
+    await scenario({ page, shot, until, api, click, fill, server, forgive });
   } catch (error) {
     errors.push(`scenario: ${error.stack || error}`);
     if (/Traceback/.test(server.output())) errors.push(server.output());

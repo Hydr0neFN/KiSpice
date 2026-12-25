@@ -118,7 +118,7 @@ def spreads(project: Project, refs: Optional[Sequence[str]] = None) -> Tuple[Lis
             out.append(("%s.%s" % (ref, name), m.p(name), number(tolerance), True))
         if m.limits.get("vos_max") and "Vos" in m.params:
             out.append(("%s.Vos" % ref, m.p("Vos"), m.limits["vos_max"], False))
-        elif tolerance is None and m.origin in ("kicad", "file", "ltspice"):
+        elif tolerance is None and m.kind in ("kicad", "file", "ltspice", "spice"):
             fixed.append(ref)
     return [s for s in out if s[2] > 0], fixed
 

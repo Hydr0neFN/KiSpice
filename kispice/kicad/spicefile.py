@@ -36,6 +36,7 @@ class KicadNetlist:
     analyses: List[str] = field(default_factory=list)
     other: List[str] = field(default_factory=list)
     dropped: List[str] = field(default_factory=list)  # what KiSpice leaves out, for the user
+    files: List[Path] = field(default_factory=list)  # the model files of the schematic. A missing file counts too
 
 
 def spice_net_name(net: str) -> str:

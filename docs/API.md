@@ -105,11 +105,11 @@ The design, the bench and the models.
 - `unpowered` lists supply nets that nothing drives: `{"net", "pins", "volts", "modelled"}`. `suggested` is the number of supplies that
   `POST /api/supplies` can add.
 - `tunables`: the values of the sliders for the temperature, the variables, the sources and the loads. `raw` is the text of the user, `value` the number.
-- `parts[].origin`: `ideal` (R, L, C), `generic` (typical numbers of KiSpice), `kicad` (model of the schematic), `file`, `ltspice`, `user` (SPICE lines of the
+- `parts[].origin`: `ideal` (R, L, C), `generic` (typical numbers of KiSpice), `kicad` (model of the schematic), `file`, `ltspice`, `user` (SPICE text of the
   bench), `stub` (supply current only) or `open`.
 - `parts[].issue`: a problem that the user must solve. `states` and `state`: switches and jumpers. `first`: the pin where the current of `I(REF)` goes in.
 - `parts[].params`: the values to tune. `set` is true when the bench holds an own value.
-- `parts[].mapping`, for model files: `{"pins": names of the model pins, "rows": [[KiCad pin numbers], ...], "guess": true}` with one row for each instance.
+- `parts[].mapping`, for a model with its own pin names: `{"pins": names of the model pins, "rows": [[KiCad pin numbers], ...], "guess": true}` with one row for each instance.
 
 ### GET /api/op
 
@@ -296,11 +296,11 @@ One number for each measurement and step.
 |---|---|
 | `{"type": "ltspice", "name": "LT1001"}` | a model of the LTspice library of the user |
 | `{"type": "file", "path": "...", "name": "..."}` | a model file |
-| `{"type": "spice", "text": "..."}` | SPICE lines; `{1}` or `{VCC}` stands for a pin |
+| `{"type": "spice", "text": "..."}` | a `.model` line, a `.subckt`, or lines in which `{1}` or `{VCC}` is a pin of the part |
 | `{"type": "open"}`, `{"type": "short"}` | no part, or a wire |
 | `{"type": "stub", "amps": 0.02}` | the supply current only |
 
-`pins` in a model can hold the pin table: rows of KiCad pin numbers.
+`pins` in the first three can hold the pin table: rows of KiCad pin numbers. KiSpice translates all three, see [LTspice and other model files](LTSPICE.md).
 
 The bench of the example:
 

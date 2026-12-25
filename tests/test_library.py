@@ -180,6 +180,15 @@ class LibraryTest(unittest.TestCase):
         got = library.extract("top", [library.load(path)], [str(self.root / "sub")])
         self.assertEqual((got.defs[-1].name.lower(), len(got.defs), got.missing), ("top", 4, []))
 
+    def test_a_change_of_an_included_file_is_seen(self):
+        path = self.root / "top.lib"
+        path.write_text(".include part.lib\n.subckt top a b\nX1 a b part\n.ends\n")
+        self.assertIn("The model needs part", read_model(path, "").problem)
+        for ohms in ("1000", "22000"):
+            (self.root / "part.lib").write_text(".subckt part a b\nR1 a b %s\n.ends\n" % ohms)
+            found = read_model(path, "top")
+            self.assertEqual((found.problem, [ln for ln in found.block.lines if ln[0] == "R"]), ("", ["R1 a b %s" % ohms]))
+
 
 class EmptyFile(unittest.TestCase):
     def test_a_file_without_a_model(self):

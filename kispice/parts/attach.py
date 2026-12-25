@@ -8,12 +8,12 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
-from ..kicad import cache_dir
+from ..kicad import cache_dir, fingerprint
 from ..kicad.design import Component
 from ..kicad.spicefile import KicadNetlist, KicadPart
 from ..ltspice import library
-from ..ltspice.translate import LOGIC_SUPPLY, NOTES, needs_device, number, param_name, safe_name, translate
-from ..safety import first_fault, full_paths, safe_lines
+from ..ltspice.translate import ANALYSES, LOGIC_SUPPLY, NOTES, needs_device, number, param_name, safe_name, translate
+from ..safety import first_fault, full_paths, normalize, safe_lines
 from . import ics
 from .model import Block, Model, Param, Writer, norm, num, open_model
 
@@ -36,6 +36,8 @@ _SAME = [
     {"D", "DRAIN"}, {"G", "GATE"}, {"S", "SOURCE"}, {"REF", "VREF", "R"},
 ]
 _BOYLE = ("IN+", "IN-", "V+", "V-", "OUT")
+_BRACES = re.compile(r"\{([^{}]+)\}")
+_TITLES = {"ltspice": "LTspice model", "file": "File model", "spice": "SPICE text"}
 
 
 @dataclass
@@ -50,6 +52,8 @@ class Found:
     notes: List[str] = field(default_factory=list)
     problem: str = ""
     path: str = ""
+    files: List[Path] = field(default_factory=list)  # the text comes from them. A missing file counts too, because it can come later
+    whole: bool = True  # False when a file or a model is missing
     order_is_guess: bool = False
     idle: List[str] = field(default_factory=list)  # the parameters of .model lines that have no effect
     tuned: Optional[Callable[[Dict[str, float]], Block]] = None  # returns a .model line with other values. A subcircuit gets them from its element line
@@ -134,7 +138,18 @@ class LtspiceLibrary:
         return found
 
 
-_files: Dict[Tuple[str, ...], Tuple[Tuple[int, int], Found]] = {}
+_known: Dict[Tuple[str, ...], Tuple[Found, str]] = {}  # the models that were read, and the state of their files
+
+
+def _keep(key: Tuple[str, ...], read: Callable[[], Found]) -> Found:
+    """Return a model. Read it only when it is new, or when one of its files changed."""
+    old = _known.get(key)
+    if old and old[1] == fingerprint(old[0].files):
+        return old[0]
+    found = read()
+    if found.whole:
+        _known[key] = found, fingerprint(found.files)
+    return found
 
 
 def list_models(path: Path) -> List[Dict[str, Any]]:
@@ -146,26 +161,33 @@ def list_models(path: Path) -> List[Dict[str, Any]]:
 def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Optional[Part] = None) -> Found:
     """Read one model with everything it needs, and translate it to ngspice. A part gives it the pins and the parameters of a symbol."""
     key = (str(path), name.lower(), part.name.lower() if part else "")
-    try:
-        st = path.stat()
-    except OSError as exc:
-        raise LookupError("The model file %s cannot be read: %s" % (path.name, exc.strerror)) from exc
-    mark = (st.st_mtime_ns, st.st_size)
-    if key in _files and _files[key][0] == mark:
-        return _files[key][1]
-    lib = library.load(path)
-    if lib.status != "text":
-        raise LookupError("The model file %s is %s." % (path.name, lib.status))
-    if not name:
-        subs = [d for d in lib.defs.values() if d.kind == "subckt"] or list(lib.defs.values())
-        if not subs:
+
+    def read() -> Found:
+        lib = library.load(path)
+        if lib.status != "text":
+            raise LookupError("The model file %s is %s." % (path.name, lib.status))
+        names = [name] if name else outer_models(lib)
+        if not names:
             raise LookupError("The file %s holds no model." % path.name)
-        if len(subs) != 1:
-            raise LookupError("The file %s holds %d models. Choose one of them." % (path.name, len(subs)))
-        name = subs[0].name
-    main = lib.defs.get(name.lower())
-    if main is None:
-        raise LookupError("The file %s has no model %r." % (path.name, name))
+        if len(names) != 1:
+            raise LookupError("The file %s holds %d models. Choose one of them." % (path.name, len(names)))
+        if names[0].lower() not in lib.defs:
+            raise LookupError("The file %s has no model %r." % (path.name, name))
+        return _take(lib, names[0], path, folders, part, "|".join(key), lambda: library.read_text(path)[0])
+
+    return _keep(key, read)
+
+
+def outer_models(lib: library.LibFile) -> List[str]:
+    """Return the names of the subcircuits that no other subcircuit of the text uses. A text without a subcircuit gives the names of its .model lines."""
+    subs = [d for d in lib.defs.values() if d.kind == "subckt"]
+    inner = {n.lower() for d in subs for line in d.lines[1:] if line[0] != "." for n in library.references(line)[1]}
+    return [d.name for d in subs if d.name.lower() not in inner] if subs else [d.name for d in lib.defs.values()]
+
+
+def _take(lib: library.LibFile, name: str, path: Path, folders: Sequence[Path], part: Optional[Part], key: str, text: Callable[[], str]) -> Found:
+    """Translate one model of a text. path is the place of the text, and text() returns it with its comments."""
+    main = lib.defs[name.lower()]
     letter = "X" if main.kind == "subckt" else _LETTER.get(main.mtype.lower(), "")
     pins = list(main.pins) if letter == "X" else list(_MODEL_PINS.get(letter, []))
     notes = []
@@ -186,12 +208,13 @@ def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Option
             files[0].defs[main.name.lower()] = main
         pins = [drawn[i] for i in sorted(drawn)]
     got = library.extract(main.name, files, [path.parent] + list(folders))
-    found = finish(got, Found(part.name if part else title, letter, pins, Block("|".join(key), "", []), dict((main if source.kind == "subckt" else source).params), notes, path=str(path)))
+    found = finish(got, Found(part.name if part else title, letter, pins, Block(key, "", []), dict((main if source.kind == "subckt" else source).params), notes,
+                              path=str(path), files=[Path(p) for p in got.files], whole=not got.missing))
     if source.kind == "model":
         found.params = {k: v for k, v in found.params.items() if k not in NOTES and k not in found.idle}
         found.tuned = lambda values: _tuned(got, source, found, values)
     if letter == "X" and not part and all(p.isdigit() for p in pins):
-        named = _pin_comment(path, main.line, len(pins))
+        named = _pin_comment(text(), main.line, len(pins))
         found.order_is_guess = named is None
         if named:
             found.pins = named
@@ -199,8 +222,60 @@ def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Option
             found.pins = list(_BOYLE)
     if not letter and not got.missing:
         found.problem = "KiSpice cannot use a model of the type %s." % main.mtype
-    _files[key] = (mark, found)
     return found
+
+
+def read_own_text(comp: Component, text: str, folder: Path, folders: Sequence[Path] = ()) -> Tuple[Found, List[str]]:
+    """Translate the SPICE text that the user wrote for a part. Return the model, and the pins of the part when the text names them.
+
+    The text holds lines in which {1} or {VCC} is a pin of the part. Or it holds one model, as a file does: then the list of the pins is empty.
+    """
+    lines = [line for _, line in library.logical_lines(normalize(text))]
+    known = {word for word in (line.split(None, 1)[0].lower() for line in lines) if word[0] == "."} - ANALYSES  # translate() names the others
+    lines, dropped = safe_lines("\n".join(lines), known | {".lib", ".inc", ".include"})
+    numbers = {norm(p.name): p.number for p in reversed(list(comp.pins.values()))}
+    numbers.update((n.upper(), n) for n in comp.pins)
+    values = {n.lower() for line in lines if line.lower().startswith(".param") for n in re.findall(r"([A-Za-z_]\w*)\s*=", line)}
+    nodes: Dict[str, str] = {}
+    strange: List[str] = []
+
+    def node(match: "re.Match[str]") -> str:
+        key = match.group(1).strip()
+        pin = numbers.get(norm(key))
+        if key.strip("+-").lower() in values or pin is None:
+            if key.strip("+-").lower() not in values and re.fullmatch(r"[+-]?[A-Za-z_]\w*[+-]?", key):
+                strange.append(key)
+            return match.group()
+        return nodes.setdefault(pin, "pin_" + re.sub(r"\W", lambda m: "_%d_" % ord(m.group()), pin))
+
+    depth, elements = 0, 0
+    for i, line in enumerate(lines):
+        word = line.split(None, 1)[0].lower()
+        depth += (word == ".subckt") - (word == ".ends")
+        if depth == 0 and (word[0] != "." or word in (".ic", ".nodeset")):
+            elements += word[0] != "."
+            lines[i] = _BRACES.sub(node, line)
+    if elements and strange:
+        raise LookupError("The part has no pin %s." % ", ".join(sorted(set(strange))))
+    pin = min(comp.pins, key=lambda n: (len(n), n), default="1")
+    if elements and not nodes:
+        raise LookupError("No line of the text is on a pin of the part. Write {%s} for the pin %s." % (pin, pin))
+    if elements:
+        lines = [".subckt own_text " + " ".join(nodes.values())] + lines + [".ends"]
+    path = folder / "text"
+    key = (str(path), "\n".join(lines), text)
+
+    def read() -> Found:
+        lib = library.parse_text(key[1], str(path))
+        names = outer_models(lib)
+        if not names:
+            raise LookupError("The text has no model, and no line of a circuit such as R1 {%s} 0 1k." % pin)
+        if len(names) != 1:
+            raise LookupError("The text has the models %s. Write a line that uses one of them, for example X1 {%s} 0 %s." % (", ".join(names[:4]), pin, names[0]))
+        return _take(lib, names[0], path, folders, None, "|".join(key), lambda: text)
+
+    found = _keep(key, read)
+    return replace(found, notes=["Removed: %s" % d for d in dropped] + found.notes, files=[f for f in found.files if f != path]), list(nodes)
 
 
 def _tuned(got: library.Extract, source: library.Definition, found: Found, values: Dict[str, float]) -> Block:
@@ -259,10 +334,9 @@ def shell(part: Part, model: library.Definition, lib: library.LibFile) -> librar
     return library.Definition(name, "subckt", "", "", 0, pins, dict(values.values()), [head, call] + leaks + [".ends " + name])
 
 
-def _pin_comment(path: Path, line: int, count: int) -> Optional[List[str]]:
+def _pin_comment(text: str, line: int, count: int) -> Optional[List[str]]:
     """Read pin names from the comment of a vendor file: 'PINOUT ORDER +IN -IN +V -V OUT', or the 'connections:' table of Boyle models."""
-    text = library.read_text(path)[0].splitlines()
-    near = text[max(0, line - 25): line + 15]
+    near = text.splitlines()[max(0, line - 25): line + 15]
     for raw in near:
         m = re.search(r"(?:pin\s*out\s*order|node\s*assignments?|pin\s*order|pins?)\s*[:=]?\s+(.+)$", raw.lstrip("*").strip(), re.I)
         if m:
@@ -350,7 +424,8 @@ def guess_pins(comp: Component, pins: Sequence[str]) -> List[List[str]]:
         rows = [r for r in rows if all(r)]
         if rows:
             return rows
-    return [_assign(pins, comp, comp.pins)]
+    row = _assign(pins, comp, comp.pins)
+    return [row if any(row) or not all(p in comp.pins for p in pins) else list(pins)]  # the last way: the same numbers
 
 
 def _role(pin: str) -> str:
@@ -362,25 +437,33 @@ def _role(pin: str) -> str:
 
 
 def bind(comp: Component, spec: Dict[str, Any], folder: Path, ltspice: LtspiceLibrary) -> Model:
-    """Return the model of a part that uses a model file or the LTspice library."""
-    kind = spec["type"]
+    """Return the model of a part that uses a model file, the LTspice library or SPICE text of the user."""
+    kind, own, files = spec["type"], [], []
     try:
-        if kind == "ltspice":
+        if kind == "spice":
+            place = ltspice.folder
+            found, own = read_own_text(comp, str(spec.get("text") or ""), folder, [place / "sub", place / "cmp", place] if place else [])
+        elif kind == "ltspice":
             found = ltspice.find(str(spec.get("name") or comp.value))
         else:
-            path = Path(str(spec.get("path") or ""))
-            found = read_model(path if path.is_absolute() else folder / path, str(spec.get("name") or ""))
-    except LookupError as exc:
-        return open_model(comp, str(exc), kind, True, "Model file")
-    except (OSError, ValueError, RecursionError) as exc:
-        return open_model(comp, "KiSpice cannot read this model: %s" % exc, kind, True, "Model file")
+            path = folder / str(spec.get("path") or "")
+            files = [path] if path != folder else []
+            found = read_model(path, str(spec.get("name") or ""))
+    except (LookupError, OSError, ValueError, RecursionError) as exc:
+        m = open_model(comp, str(exc) if isinstance(exc, LookupError) else "KiSpice cannot read this model: %s" % exc, kind, True, _TITLES[kind])
+        m.files = files
+        return m
+    if own:
+        m = connect(comp, found, [own], kind)
+        m.title, m.mapping = _TITLES[kind], None  # the text names the pins
+        return m
     rows = [[str(p) for p in row] for row in spec.get("pins") or []]
     return connect(comp, found, rows or guess_pins(comp, found.pins), kind, not rows)
 
 
 def connect(comp: Component, found: Found, rows: List[List[str]], kind: str, guess: bool = False) -> Model:
     """Return the model of a part. Each row holds the pins of the part for one instance of the model, in the pin order of the model."""
-    m = Model(comp.ref, kind, kind, "%s model %s" % ("LTspice" if kind == "ltspice" else "File", found.name), notes=list(found.notes))
+    m = Model(comp.ref, kind, "user" if kind == "spice" else kind, "%s %s" % (_TITLES[kind], found.name), notes=list(found.notes), files=list(found.files))
     m.mapping = {"pins": found.pins, "rows": rows, "guess": guess}
     if found.problem:
         m.issue = found.problem
@@ -393,7 +476,7 @@ def connect(comp: Component, found: Found, rows: List[List[str]], kind: str, gue
     if open_pins:
         m.issue = "These pins of the model have no pin of the part: %s. Set them in the pin table." % ", ".join(open_pins)
     elif found.order_is_guess and guess:
-        m.issue = "The model file has pin numbers without names. Check the pin table."
+        m.issue = "The model has pin numbers without names. Check the pin table."
     for name, text in found.params.items():
         v = number(text)
         if v is None:
@@ -424,15 +507,17 @@ def _is_vdmos(block: Block) -> bool:
 # ---- models of the schematic -----------------------------------------------------------------------------------------------------
 
 def schematic_models(netlist: KicadNetlist, folder: Path) -> Tuple[List[str], Dict[str, str]]:
-    """Return the text of the models that the schematic uses, and why KiSpice does not use the models of some parts.
+    """Return the text of the models that the schematic uses, and why KiSpice does not use the models of some parts. Add the model files to netlist.files.
 
     The text is for ngspice already, so it is not translated. Statements that do not define a circuit are removed.
     """
     own = library.parse_text("\n".join(netlist.models))
     files = [own]
     for p in netlist.includes:
+        path = folder / Path(p).expanduser()
+        netlist.files.append(path)
         try:
-            files.append(library.load(folder / Path(p).expanduser()))
+            files.append(library.load(path))
         except ValueError as exc:
             netlist.dropped.append(".include %s (%s)" % (p, str(exc).rstrip(".")))
     lines: List[str] = []
@@ -460,6 +545,7 @@ def schematic_models(netlist: KicadNetlist, folder: Path) -> Tuple[List[str], Di
             continue
         name = next((n for n in names if any(n.lower() in f.defs for f in files)), "")
         got = library.extract(name, files, []) if name else None
+        netlist.files += [Path(f) for f in got.files] if got else []
         if got is None or got.missing:
             missing[ref] = "the schematic uses the model %s, and its text was not found." % ", ".join(got.missing if got else names[:1])
             continue

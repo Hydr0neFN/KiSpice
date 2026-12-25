@@ -213,16 +213,26 @@ const overlays = async ({ page, shot, until }) => {
   await page.mouse.move((label.x1 + label.x2) / 2, (label.y1 + label.y2) / 2);
   await until(() => import('/js/core.js').then((c) => c.app.hover?.net === '/SENSE_F'));
 
+  /** A new result can move the sheet between two questions to the page, so ask again for a second. */
+  const soon = async (test, message) => {
+    for (let tries = 0; !(await test()); tries++) {
+      assert(tries < 20, message);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
+
   // The value on the bench covers the value of the schematic. A part that is out has a word.
   await edit((b) => { b.parts.R4 = { params: { R: 75e3 } }; });
   await until(() => document.querySelector('#sheet .view-chip.own-value')?.textContent === '75k');
-  ({ texts, symbols } = await drawn());
-  const r4 = symbols.find((s) => s.text === 'R4');
-  const written = texts.filter((t) => t.text === '100k').sort((a, b) => Math.hypot(a.x1 - r4.x1, a.y1 - r4.y1) - Math.hypot(b.x1 - r4.x1, b.y1 - r4.y1))[0];
-  assert(cross((await boxes('#sheet .view-chip.own-value'))[0], written), 'The value 75k is not on the value of R4');
+  await soon(async () => {
+    ({ texts, symbols } = await drawn());
+    const r4 = symbols.find((s) => s.text === 'R4');
+    const written = texts.filter((t) => t.text === '100k').sort((a, b) => Math.hypot(a.x1 - r4.x1, a.y1 - r4.y1) - Math.hypot(b.x1 - r4.x1, b.y1 - r4.y1))[0];
+    return cross((await boxes('#sheet .view-chip.own-value'))[0], written);
+  }, 'The value 75k is not on the value of R4');
   await edit((b) => { b.parts.R4 = { model: { type: 'open' } }; });
   await until(() => document.querySelector('#sheet .view-chip.own-value')?.textContent === 'open');
-  assert(cross((await boxes('#sheet .view-chip.own-value'))[0], (await drawn()).symbols.find((s) => s.text === 'R4')), 'The word open is not on R4');
+  await soon(async () => cross((await boxes('#sheet .view-chip.own-value'))[0], (await drawn()).symbols.find((s) => s.text === 'R4')), 'The word open is not on R4');
 
   // A new source is visible in the first view, also beside the PCB
   await edit((b) => { b.sources.push({ id: 'SIG1', type: 'generator', shape: 'sine', plus: '/SENSE_IN', minus: 'GND', amplitude: 0.1, frequency: 1000 }); });

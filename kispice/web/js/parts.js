@@ -416,12 +416,12 @@ function renderModelSection(part) {
   } else if (modelMode === 'spice') {
     const area = h('textarea', {
       rows: 4,
-      placeholder: '.subckt x 1 2\nR1 1 2 2k\n.ends',
+      placeholder: `R1 {${part.pins[0]?.num ?? 1}} {${part.pins[1]?.num ?? 2}} 2k`,
       'aria-label': 'SPICE text',
       value: spiceDraft,
       oninput: (e) => { spiceDraft = e.target.value; },
     });
-    body.push(area, h('div', { class: 'model-actions' },
+    body.push(area, h('p', { class: 'hint' }, 'Write {1} or {VCC} for a pin of the part, or paste a whole .subckt or .model.'), h('div', { class: 'model-actions' },
       h('button', { class: 'btn small primary', type: 'button', onclick: () => applyPartModel(part, { type: 'spice', text: spiceDraft }) }, 'Use this text')));
   } else if (modelMode === 'open') {
     body.push(h('div', { class: 'model-actions' },
