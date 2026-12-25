@@ -1,0 +1,122 @@
+# KiSpice
+
+[English](README.md) | 繁體中文
+
+KiCad 專案用的虛擬工作台。現成的電路圖不用改就能上電模擬，點一下 net 就能看電壓和波形，電路圖和 PCB 上都可以量測。
+
+![KiSpice 裡的範例電路板：電路圖上標出電壓，電表讀到 V(/OUT)，下方是波形](docs/images/probe.png)
+
+KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號源也要畫進電路圖。一般產品的電路圖，通常兩樣都沒有。
+這種電路圖，KiSpice 可以直接讀。電源、訊號和探棒都放在工作台（bench）上，存在 KiSpice 自己的檔案裡。每顆元件會自動配上模型，配不到的就當成開路，並且標示出來。
+模擬用的是 KiCad 內附的 ngspice，全部在你自己的電腦上跑。
+
+## 功能
+
+- **量測。** 滑鼠移到 net、接腳或元件上，就看得到電壓、電流或功率，點一下就畫成波形。放上第二支探棒，可以量兩條 net 之間的電壓。
+- **供電。** 在 net 上接電源供應器（可以設限流）、電池、訊號產生器或負載。電表和示波器探棒跟真的一樣，接上去就會影響電路。
+- **調整參數。** 拉動滑桿，結果馬上跟著變。可以做參數掃描、由目標值反推元件值、換成 E 系列的標準值，再寫回電路圖。
+  一個變數可以同時連動好幾個值。用蒙地卡羅分析和靈敏度排序，可以看出元件公差的影響有多大。
+- **使用 LTspice 的模型。** 直接搜尋你電腦上的 LTspice 元件庫，IC 也找得到。KiSpice 會把模型轉成 ngspice 看得懂的寫法，再對應到你電路圖上那顆元件的接腳。
+  元件廠商提供的 SPICE 檔也能用，還可以從模型產生 KiCad 符號。
+- **實體電路板除錯。** PCB 的銅箔上會標出應該量到的電壓。把三用電表量到的值填進去，KiSpice 就會列出可能的故障，並建議下一步該量哪裡。
+- **檢查規格。** 可以替量測值設上下限，在網頁上或 CI 裡檢查。元件的電壓、電流或功率太高時，KiSpice 會警告。
+
+![Tune：C6 用七個值做 AC 掃描，右邊是滑桿](docs/images/tune.png)
+
+![Debug：板子上有兩個讀值不對，判斷結果是 R3 開路](docs/images/debug.png)
+
+## 安裝
+
+需要 KiCad 9.0.1 以上。LTspice 不一定要裝。如果是 Ubuntu 24.04 或 Debian 13，還要執行 `sudo apt install ngspice`，邏輯閘和一部分模型才跑得起來。
+
+### 安裝到 KiCad 工具列
+
+1. 到[最新版本](https://github.com/Hydr0neFN/KiSpice/releases/latest)的頁面下載 `KiSpice-VERSION-kicad.zip`。
+2. 在 KiCad 主視窗打開**擴展內容管理員**（Plugin and Content Manager），按**從檔案安裝...**（Install from File...），選剛才下載的 zip 檔。
+3. 到**設定 > 偏好設定... > 外掛程式**（Preferences > Preferences... > Plugins；macOS 在 **KiCad > 設定...** 裡），勾選**啟用 KiCad API**（Enable KiCad API）。
+4. 重新開啟 KiCad，再打開電路圖或 PCB，按鈕就在上方的工具列。第一次使用時，KiCad 需要連網建立執行環境，大約要一分鐘。
+
+![KiCad 10 的 PCB 編輯器裡的按鈕](docs/images/button.png)
+
+按下去就會在瀏覽器打開 KiSpice。PCB 編輯器開著的時候，在 KiCad 選了哪顆元件，KiSpice 也會跟著選；從 KiSpice 也能選取 KiCad 裡的元件和 net。
+
+### 在終端機使用
+
+需要 Python 3.9 以上，不用另外裝套件。
+
+```
+pip install git+https://github.com/Hydr0neFN/KiSpice
+kispice doctor                 # 檢查有沒有裝好
+kispice open path/to/project
+```
+
+## 快速上手
+
+```
+git clone https://github.com/Hydr0neFN/KiSpice
+cd KiSpice
+python3 -m kispice open examples/sensor-board
+```
+
+這個範例是一塊小的感測器板。工作台上已經接好 12 V 輸入，感測器接頭也給了 100 Hz 的訊號。介面目前只有英文。
+
+1. 按 **Run**，再點一條 net，就會畫出它的波形。
+2. 按 **I** 鍵，滑鼠移到元件上就會顯示電流。按 **V** 鍵切回電壓。
+3. 打開 **Tune**，開啟 **Live**，然後拉動 R4。放大器的增益會即時跟著變。
+4. 打開 **Debug** 和 PCB，在 `AMP_OUT` 和 `OUT` 都填 0.2 V，再按 **Find the fault**。
+
+用在自己的專案時，在 net 上按右鍵就能接電源。按 **?** 鍵會列出所有快速鍵。
+用 KiCad 的時候，KiSpice 可以一直開著。電路圖、PCB 或模型檔只要有更新，KiSpice 幾秒內就會重新讀取，並把之前的結果標成過期。
+
+## 模型
+
+| 元件 | 模型 |
+|---|---|
+| R、C、L、保險絲、磁珠、跳線、開關 | 理想元件，數值照電路圖。寫成 `10uF 16V` 或 `4k7 1%` 也看得懂 |
+| 二極體、LED、電晶體、運算放大器、比較器、線性穩壓器 | 通用模型，用典型值。常見型號的參數取自 [datasheet](docs/PART-DATA.md) |
+| 電路圖裡已經填了模擬欄位的元件 | 照欄位指定的模型 |
+| 你自己指定模型的元件（哪一種都可以） | LTspice 元件庫的模型、SPICE 檔、自己寫的 SPICE 語法，或當成定電流負載 |
+| 其他 IC | 當成開路。KiSpice 會標示出來，不會自己編一個模型 |
+
+LTspice 26 的元件庫有 9,967 個模型，KiSpice 可以用其中 5,702 個。其餘的幾乎都是編譯過或加密的，例如 LT1013。這些模型只有 LTspice 自己能跑，KiSpice 也不會去解密。
+LTspice 的電路圖（`.asc`）也能跑：[先匯入 KiCad](docs/LTSPICE.md#an-ltspice-schematic)，KiSpice 會直接沿用原本的訊號源和分析設定。
+
+## 結果準不準
+
+- 模型有多準，結果就有多準。KiSpice 會標出每個模型的來源。檢查規格時，只要用到通用模型，就會顯示「unverified」，不會顯示「pass」。
+- 同樣的電路用 LTspice 26 和 KiSpice 各跑一次：工作點 390 個裡有 387 個、暫態分析 101 個裡有 95 個，兩邊差距不到 2%。
+  另外把 LTspice 內附的 198 張範例電路圖匯入 KiCad 比對工作點，KiSpice 有 176 張和 LTspice 一致，KiCad 的模擬器則是 18 張。不一致的都列在[比較結果](docs/LTSPICE.md#compared-with-ltspice)裡。
+- 浮接的 net 沒有確定的電壓，KiSpice 就不顯示數字。ngspice 算出來的電壓如果有效位數不足，KiSpice 也會警告。這兩種狀況 ngspice 本身都不會提醒你。
+
+## 限制
+
+- 能做的分析有工作點、暫態、AC 和 DC 掃描。要跑雜訊、S 參數或自己的 ngspice 指令，請用 KiCad 的模擬器。
+- 切換式穩壓器和微控制器沒有通用模型。可以在穩壓器的輸出端接一組電源代替，或自己指定模型。
+- 銅箔當作理想導體，不考慮走線電阻、串音和電磁效應。
+- 每個專案都要有一條接地的 net。
+
+## 安全性
+
+SPICE 檔裡可能夾帶指令，讓 ngspice 執行你電腦上的程式。KiSpice 會先檢查每一行，認不得的就擋下來，不會交給 ngspice，所以別人的專案也可以放心打開。
+網頁只開放本機使用：伺服器只監聽 127.0.0.1，而且要有 token 才連得上。KiSpice 不會把任何東西傳到網路上。
+
+## 命令列
+
+```
+kispice check                                    # 檢查工作台設定的上下限，exit code 可以給 CI 用，--junit FILE 會產生報告
+kispice op                                       # 印出工作點
+kispice run --ac 10 10k --measure "bw(V(/OUT))"
+kispice run --set R4=47k --measure "pp(V(/OUT))"
+kispice search ADP7102                           # 搜尋 LTspice 元件庫
+kispice import model.lib                         # 從模型產生 KiCad 符號
+```
+
+## 文件（英文）
+
+- [LTspice 和其他模型檔](docs/LTSPICE.md)：哪些能用、怎麼匯入電路圖、跟 LTspice 比較的結果
+- [KiSpice 怎麼運作](docs/ARCHITECTURE.md)：有哪些模組、一次模擬從頭到尾的流程、測試
+- [HTTP API](docs/API.md)、[網頁介面](docs/PAGE.md)、[元件資料的來源](docs/PART-DATA.md)
+
+## 授權
+
+[Apache-2.0](LICENSE)，附 [NOTICE](NOTICE)。字型 Barlow Semi Condensed 採用 [SIL Open Font License](kispice/web/fonts/OFL.txt)。KiSpice 裡沒有任何 LTspice 或元件廠商的模型。

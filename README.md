@@ -1,0 +1,123 @@
+# KiSpice
+
+English | [繁體中文](README.zh-TW.md)
+
+A virtual test bench for KiCad projects. Give power to the schematic that you have, click a net, and read what it does, on the schematic and on the PCB.
+
+![The example board in KiSpice: voltages on the schematic, a meter that reads V(/OUT), and a plot](docs/images/probe.png)
+
+KiCad has a simulator, but it needs a model on each part and the sources drawn in the schematic. The schematic of a product has neither.
+KiSpice reads this schematic as it is. Supplies, signals and probes are on a bench that KiSpice keeps in its own file, and each part gets a model or stays open with a note.
+The simulation runs in the ngspice library of your KiCad, on your computer.
+
+## What it does
+
+- **Measure.** Point at a net, a pin or a part to read voltage, current or power. Click to plot it. A second lead gives the voltage between two nets.
+- **Give power.** Attach a supply with a current limit, a battery, a signal generator or a load to a net. Meters and oscilloscope probes load the circuit as the real ones do.
+- **Tune.** Move a slider and see the result at once. Sweep a value, find the value that gives a result, take it from an E-series, and write it back to the schematic.
+  Variables move several values together. Monte Carlo and a sensitivity list show what the tolerances do.
+- **Use LTspice models.** Search the library of your LTspice installation, also for ICs. KiSpice translates the model for ngspice and connects it to the pins of your part. SPICE files of
+  part makers work too, and KiSpice can make a KiCad symbol from a model.
+- **Debug the real board.** The PCB shows the expected voltage on the copper. Type what your multimeter reads, and KiSpice names the faults that fit and the next point to measure.
+- **Check.** Set limits for a measurement and test them in the page or in CI. KiSpice warns when a part gets too much voltage, current or power.
+
+![Tune: seven values of C6 in an AC sweep, and the sliders](docs/images/tune.png)
+
+![Debug: two wrong readings on the board, and the answer: R3 is open](docs/images/debug.png)
+
+## Install
+
+You need KiCad 9.0.1 or later. LTspice is optional. On Ubuntu 24.04 and Debian 13, logic gates and some models also need `sudo apt install ngspice`.
+
+### As a button in KiCad
+
+1. Get `KiSpice-VERSION-kicad.zip` from the [latest release](https://github.com/Hydr0neFN/KiSpice/releases/latest).
+2. In the first window of KiCad, open **Plugin and Content Manager**, click **Install from File...** and choose the zip file.
+3. In **Preferences > Preferences... > Plugins** (macOS: **KiCad > Settings... > Plugins**), switch on **Enable KiCad API**.
+4. Start KiCad again and open your schematic or your PCB. The button is in the toolbar at the top. The first time, KiCad needs an internet connection and about a minute to prepare it.
+
+![The button in the PCB editor of KiCad 10](docs/images/button.png)
+
+A click opens KiSpice in your browser. With the PCB editor open, a part that you select in KiCad is also selected in KiSpice, and KiSpice can select parts and nets in KiCad.
+
+### In a terminal
+
+You need Python 3.9 or later. KiSpice uses no other package.
+
+```
+pip install git+https://github.com/Hydr0neFN/KiSpice
+kispice doctor                 # test the installation
+kispice open path/to/project
+```
+
+## First steps
+
+```
+git clone https://github.com/Hydr0neFN/KiSpice
+cd KiSpice
+python3 -m kispice open examples/sensor-board
+```
+
+The example is a small sensor board. Its bench has 12 V at the input and a 100 Hz signal at the sensor connector.
+
+1. Click **Run**. Then click a net to put it into the plot.
+2. Press **I** and point at a part to read its current. **V** goes back to voltage.
+3. Open **Tune**, switch on **Live** and move R4. The gain of the amplifier changes while you move.
+4. Open **Debug** and the PCB. Type 0.2 V for `AMP_OUT` and for `OUT`, and click **Find the fault**.
+
+In your own project, right-click a net to attach a supply. The key **?** shows all keys.
+Leave KiSpice open while you work in KiCad. When you save the schematic, the PCB or a model file, KiSpice reads it again in a few seconds and marks the older results as out of date.
+
+## Models
+
+| Part | Model |
+|---|---|
+| R, C, L, fuse, ferrite, jumper, switch | ideal, with the value of the schematic. `10uF 16V` or `4k7 1%` is fine |
+| Diode, LED, transistor, op-amp, comparator, linear regulator | generic, with typical numbers. For common types the numbers come from [data sheets](docs/PART-DATA.md) |
+| A part with simulation fields in the schematic | the model of these fields |
+| Any part, when you choose it | a model of your LTspice library, a SPICE file, your own SPICE text, or a constant supply current |
+| All other ICs | open. KiSpice says so and does not invent a model |
+
+KiSpice can use 5,702 of the 9,967 models in the library of LTspice 26. Nearly all others are compiled or encrypted (LT1013 is one of them): only LTspice can run them, and KiSpice does
+not decrypt them. An LTspice schematic (`.asc`) runs too: [import it in KiCad](docs/LTSPICE.md#an-ltspice-schematic), and KiSpice takes its sources and its analysis.
+
+## How good are the results
+
+- A result is as good as its models. KiSpice shows where each model comes from. A check that depends on a generic model says "unverified", not "pass".
+- The same circuits ran in LTspice 26 and in KiSpice: 387 of 390 operating points and 95 of 101 transients are the same within 2 %.
+  Of 198 example schematics of LTspice, 176 have the same operating point after the import, and 18 in the simulator of KiCad. [The comparison](docs/LTSPICE.md#compared-with-ltspice) names the
+  others.
+- KiSpice shows no voltage for a net that floats, and warns when ngspice lost the digits of a voltage. ngspice reports neither.
+
+## Limits
+
+- Analyses: operating point, transient, AC and DC sweep. For noise, S-parameters or your own ngspice commands, use the simulator of KiCad.
+- Switching regulators and microcontrollers have no generic model. Put a supply on the output of the regulator, or choose a model.
+- The copper is ideal: no track resistance, no crosstalk, no fields.
+- Each project needs one ground net.
+
+## Safety
+
+A simulation file can start a program in ngspice. KiSpice tests each line before ngspice gets it and refuses what it does not know, so you can open the project of another person.
+The page is only for your computer: the server listens on 127.0.0.1 and needs a token. KiSpice sends nothing to the internet.
+
+## Command line
+
+```
+kispice check                                    # test the limits of the bench: exit code for CI, --junit FILE for a report
+kispice op                                       # print the operating point
+kispice run --ac 10 10k --measure "bw(V(/OUT))"
+kispice run --set R4=47k --measure "pp(V(/OUT))"
+kispice search ADP7102                           # search the LTspice library
+kispice import model.lib                         # make a KiCad symbol from a model
+```
+
+## Documents
+
+- [LTspice and other model files](docs/LTSPICE.md): what works, how to import a schematic, the comparison with LTspice
+- [How KiSpice works](docs/ARCHITECTURE.md): the modules, a run from start to end, the tests
+- [HTTP API](docs/API.md), [the page](docs/PAGE.md), [sources of the part data](docs/PART-DATA.md)
+
+## License
+
+[Apache-2.0](LICENSE), with a [NOTICE](NOTICE). The font Barlow Semi Condensed has the [SIL Open Font License](kispice/web/fonts/OFL.txt). KiSpice contains no model of LTspice or of a part maker.

@@ -32,12 +32,14 @@ flowchart TD
 | | `sexpr.py`, `design.py`, `schematic.py`, `board.py` | the KiCad files: parts and nets, click targets, copper |
 | | `spicefile.py` | the parts with `Sim.*` fields, from the SPICE netlist of KiCad |
 | | `writeback.py`, `link.py` | write values into the schematic; talk to the PCB editor |
-| `kispice.ltspice` | `library.py`, `translate.py` | find and read LTspice models; translate them to ngspice |
+| `kispice.ltspice` | `library.py`, `translate.py` | find and read LTspice models; [translate them to ngspice](LTSPICE.md) |
+| | `schematic.py` | read an LTspice schematic (`.asc`) |
 | | `symgen.py` | make a KiCad symbol from a model |
 | `kispice.parts` | `choose.py` | choose a model for each part |
 | | `model.py`, `discrete.py`, `ics.py` | the generic models: passives, diodes, transistors, amplifiers, regulators |
 | | `partdb.py` | typical data of common parts, see [the sources](PART-DATA.md) |
 | | `attach.py` | connect a model file to the pins of a part |
+| | `imported.py` | the parts and texts of an LTspice schematic that KiCad imported |
 | `kispice.ngspice` | `deck.py` | write the circuit for ngspice |
 | | `engine.py`, `worker.py` | start the worker processes and read their results |
 | `kispice.sim` | `analysis.py` | run an analysis, and test its result |
@@ -53,7 +55,7 @@ the Plugin and Content Manager.
 - Net names are KiCad names. A pin is `REF.NUMBER`, for example `U1.3`.
 - A current is positive into the pin. `I(R1)` flows from pin 1 to pin 2. `P(X)` is the power that the part X takes.
 - Values are SI numbers. In a text, `M` is mega and `m` is milli: `"4.7k"`, `"100n"`, `"1M"`.
-- Each model has an origin: `ideal` (R, L, C), `generic` (typical numbers of KiSpice), `kicad` (fields of the schematic), `file`, `ltspice`, `user` (SPICE lines
+- Each model has an origin: `ideal` (R, L, C), `generic` (typical numbers of KiSpice), `kicad` (fields of the schematic), `file`, `ltspice`, `user` (SPICE text
   of the bench), `stub` (supply current only) or `open` (no model).
 
 ## A run
@@ -64,6 +66,12 @@ the Plugin and Content Manager.
 4. A worker process runs the circuit. When it hangs or ends, only this process is lost.
 5. When ngspice stops, the run starts again with more robust settings: `LADDER` and `TRAN_LADDER` in `analysis.py`. A result that needs more capacitance
    inside the models has a warning.
+
+## When a file changes
+
+An open project looks at its files once a second (`Session.check_files()`): the schematic, the PCB, the bench, and each other file that the circuit comes from (`Project.other_files()`),
+such as model files, tables of a signal and `.asc` files. A change counts when two looks find the same file, so KiSpice does not read a file that another program still writes.
+It reads the circuit again, names the file, and the older results are out of date. A missing file counts too, because it can come later.
 
 ## When a result is wrong
 
