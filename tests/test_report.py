@@ -274,6 +274,7 @@ class ReportTests(unittest.TestCase):
         with mock.patch.object(report, "doctor_rows", return_value=[(True, "kicad-cli", "ok")]):
             parts = report.build(proj)
         self.assertIn("U1 failed to build", parts["deck.cir"])
+        self.assertIn("message left out", parts["deck.cir"])
         self.assertIn("R1 a 0 1k", parts["deck.cir"])
 
     def test_cleaning_hides_user_home_project_host_and_token(self):
@@ -415,6 +416,265 @@ class ReportTests(unittest.TestCase):
     def test_an_underscore_ends_a_name(self):
         with mock.patch.object(report, "_safe_users", return_value=["zora"]), mock.patch.object(report, "_safe_hosts", return_value=["studio"]):
             self.assertEqual(report.Cleaner().clean("zora_board studio_1 zora2 azora"), "<user>_board <host>_1 zora2 azora")
+
+    def test_unicode_nfc_nfd_and_url_encoded_forms(self):
+        import unicodedata as U
+
+        nfc_proj = U.normalize("NFC", "/Volumes/資料碟/Zoé Büro/board")
+        nfd_proj = U.normalize("NFD", nfc_proj)
+        nfc_user = U.normalize("NFC", "zoé.müller")
+        nfd_user = U.normalize("NFD", nfc_user)
+        nfc_host = U.normalize("NFC", "bürobox")
+        nfd_host = U.normalize("NFD", nfc_host)
+        with (
+            mock.patch.object(report, "_safe_home_paths", return_value=[U.normalize("NFC", "/Users/" + nfc_user)]),
+            mock.patch.object(report, "_safe_users", return_value=[nfc_user]),
+            mock.patch.object(report, "_safe_hosts", return_value=[nfc_host]),
+        ):
+            cleaner = report.Cleaner(Path(nfc_proj))
+            for sample in (nfc_proj, nfd_proj, quote(nfc_proj, safe="/"), quote(nfd_proj, safe="/")):
+                self.assertEqual(cleaner.clean(sample), "<project>")
+            self.assertEqual(cleaner.clean(nfd_user), "<user>")
+            self.assertEqual(cleaner.clean(quote(nfd_user, safe="")), "<user>")
+            self.assertEqual(cleaner.clean(nfd_host), "<host>")
+            self.assertEqual(cleaner.clean(quote(nfd_host, safe="")), "<host>")
+
+    def test_url_escape_left_border_and_format_words(self):
+        with (
+            mock.patch.object(report, "_safe_home_paths", return_value=["/home/kicad"]),
+            mock.patch.object(report, "_safe_users", return_value=["ZoraUser", "kicad", "kispice", "ngspice", "spice"]),
+            mock.patch.object(report, "_safe_hosts", return_value=["zorauser", "kicad"]),
+        ):
+            cleaner = report.Cleaner()
+            self.assertEqual(cleaner.clean("%5CZoraUser %2Fzorauser"), "%5C<user> %2F<user>")
+            self.assertEqual(cleaner.clean("board.kicad_sch kispice ngspice spice"), "board.kicad_sch kispice ngspice spice")
+            self.assertEqual(cleaner.clean("/home/kicad/proj/board.kicad_sch"), "<home>/proj/board.kicad_sch")
+
+    def test_windows_prefix_short_and_long_paths_and_short_home_user(self):
+        self.assertEqual(report._strip_win_prefix(r"\\?\C:\Users\runneradmin\proj"), r"C:\Users\runneradmin\proj")
+        self.assertEqual(report._strip_win_prefix(r"\\?\UNC\server\share\proj"), r"\\server\share\proj")
+        with (
+            mock.patch.object(report, "_safe_home_paths", return_value=[r"C:\Users\RUNNER~1"]),
+            mock.patch.object(report, "_safe_users", return_value=["runneradmin", "RUNNER~1"]),
+            mock.patch.object(report, "_safe_hosts", return_value=[]),
+        ):
+            cleaner = report.Cleaner()
+            self.assertEqual(cleaner.clean(r"C:\Users\RUNNER~1\AppData\x"), r"<home>\AppData\x")
+            self.assertEqual(cleaner.clean("owner RUNNER~1"), "owner <user>")
+        with (
+            mock.patch.object(report.sys, "platform", "win32"),
+            mock.patch.object(report, "_win_path_forms", return_value=[r"C:\Users\RUNNER~1"]),
+            mock.patch.object(report, "_safe_home_paths", return_value=[r"C:\Users\runneradmin"]),
+            mock.patch.object(report, "_safe_users", return_value=["runneradmin"]),
+            mock.patch.object(report, "_safe_hosts", return_value=[]),
+            mock.patch.object(report, "_win_short_path", return_value=r"C:\Users\RUNNER~1"),
+        ):
+            cleaner = report.Cleaner()
+            self.assertEqual(cleaner.clean(r"\\?\C:\Users\RUNNER~1\x"), r"<home>\x")
+            self.assertEqual(cleaner.clean(r"C:\Users\RUNNER~1\x"), r"<home>\x")
+            self.assertEqual(cleaner.clean(r"C:\Users\runneradmin\x"), r"<home>\x")
+        with mock.patch.object(report, "_win_short_path", return_value=r"C:\Users\RUNNER~1"):
+            with mock.patch.object(report, "_safe_home_paths", return_value=[r"C:\Users\runneradmin"]):
+                self.assertIn("RUNNER~1", report._short_home_users())
+
+    def test_reduces_other_absolute_paths_and_keeps_program_and_net_names(self):
+        with (
+            mock.patch.object(report, "_safe_home_paths", return_value=[]),
+            mock.patch.object(report, "_safe_users", return_value=[]),
+            mock.patch.object(report, "_safe_hosts", return_value=[]),
+        ):
+            cleaner = report.Cleaner()
+            self.assertEqual(cleaner.clean('"/Volumes/Work/ACME Secret/libs/x.lib"'), '"<path>/x.lib"')
+            self.assertEqual(cleaner.clean("C:/Users/alice.wang/libs/x.lib"), "<path>/x.lib")
+            self.assertEqual(cleaner.clean(r"C:\Users\alice\My Libs\x.step"), "<path>/x.step")
+            self.assertEqual(cleaner.clean(r"C:\\Users\\alice\\x.step"), "<path>/x.step")
+            self.assertEqual(cleaner.clean(r"\\server\share\dir\x.lib"), "<path>/x.lib")
+            self.assertEqual(cleaner.clean("file:///Volumes/Work/ACME/x.lib"), "file://<path>/x.lib")
+            self.assertEqual(cleaner.clean("/tmp/secret dir/a.lib"), "<path>/a.lib")
+            self.assertEqual(cleaner.clean("/var/folders/ab/cd/x"), "<path>/x")
+            self.assertEqual(cleaner.clean("/Applications/KiCad/KiCad.app"), "/Applications/KiCad/KiCad.app")
+            self.assertEqual(cleaner.clean("/usr/local/bin/ngspice"), "/usr/local/bin/ngspice")
+            self.assertEqual(cleaner.clean("/opt/homebrew/bin/ngspice"), "/opt/homebrew/bin/ngspice")
+            self.assertEqual(cleaner.clean("/Library/Application Support/kicad"), "/Library/Application Support/kicad")
+            self.assertEqual(cleaner.clean(r"C:\Program Files\KiCad\bin\kicad-cli.exe"), r"C:\Program Files\KiCad\bin\kicad-cli.exe")
+            self.assertEqual(cleaner.clean("<home>/libs/x.lib <project>/x.lib"), "<home>/libs/x.lib <project>/x.lib")
+            self.assertEqual(cleaner.clean("/VIN /Sheet1/OUT Device:R https://example.org/tmp/a"), "/VIN /Sheet1/OUT Device:R https://example.org/tmp/a")
+
+    def test_getfqdn_timeout_and_cache(self):
+        import time
+
+        report._fqdn_cache.clear()
+        calls = []
+
+        def slow_fqdn():
+            calls.append(1)
+            time.sleep(3.0)
+            return "slow.example"
+
+        with mock.patch("socket.gethostname", return_value="timeout-host-1"), mock.patch("socket.getfqdn", side_effect=slow_fqdn):
+            t0 = time.monotonic()
+            self.assertEqual(report._cached_fqdn("timeout-host-1"), "")
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 2.0)
+            # Second call is cached and instant.
+            t1 = time.monotonic()
+            self.assertEqual(report._cached_fqdn("timeout-host-1"), "")
+            self.assertLess(time.monotonic() - t1, 0.1)
+            self.assertEqual(len(calls), 1)
+
+    def test_bench_json_omits_model_text_without_mutating_live_bench(self):
+        own = ".subckt MKOWN a b\nR_CANOWN a b 12.345k\n.ends"
+        ibis_text = "[IBIS Ver] 3.2\n[Component] SECRET_CHIP\n"
+        ts_text = "# GHz S MA R 50\n1.0 0.5 0\n"
+        live = {
+            "kispice": 1,
+            "sources": [],
+            "parts": {
+                "R1": {"model": {"type": "spice", "text": own, "pins": [["1", "2"]]}},
+                "U1": {"model": {"type": "ibis", "text": ibis_text}},
+            },
+            "models": [{"match": {}, "model": {"type": "touchstone", "text": ts_text}}],
+            "note": "plain note",
+        }
+        snapshot = json.loads(json.dumps(live))
+        proj = SimpleNamespace(lock=threading.RLock(), bench=live)
+        redacted = json.loads(report._bench_txt(proj, "", models=False))
+        self.assertEqual(live, snapshot)  # live bench untouched
+        self.assertNotIn("CANOWN", json.dumps(redacted))
+        self.assertNotIn("[IBIS Ver]", json.dumps(redacted))
+        self.assertNotIn("GHz S MA", json.dumps(redacted))
+        self.assertEqual(redacted["parts"]["R1"]["model"]["text"]["omitted"], "MKOWN")
+        self.assertEqual(redacted["parts"]["R1"]["model"]["text"]["sha256"], hashlib.sha256(own.encode("utf-8")).hexdigest())
+        self.assertEqual(redacted["parts"]["U1"]["model"]["text"]["omitted"], "SECRET_CHIP")
+        self.assertEqual(redacted["models"][0]["model"]["text"]["omitted"], "touchstone")
+        self.assertEqual(redacted["note"], "plain note")
+        included = json.loads(report._bench_txt(proj, "", models=True))
+        self.assertIn("CANOWN", json.dumps(included))
+
+        plain = {"kispice": 1, "sources": [], "note": "no models"}
+        self.assertEqual(json.loads(report._bench_txt(SimpleNamespace(lock=threading.RLock(), bench=plain), "", models=False)), plain)
+
+    def test_ngspice_txt_filters_lines_and_masks_subcircuit_names(self):
+        log.ngspice(
+            [
+                "stderr Error on line 39 or its substitute: d_canq a b canqm",
+                "stderr r.x_r1.r_canq s_r1_1 d2_a inf",
+                "stderr Error: circuit not parsed.",
+                "stderr doAnalyses: OP:  Timestep too small; trouble with x_r1:s_canq_m-instance s.x_r1.s_canq",
+                "stderr Fatal error: k.x_r1.k_canq: coupling to non-existent inductor l.x_r1.l1.",
+                "stdout No. of Data Rows : 1",
+                "stderr d_canq a b canqm",
+            ],
+            error="bad model line R_CANQ a b 1k",
+            ok=False,
+            stage="run",
+        )
+        session = SimpleNamespace(
+            op={"log": ["stderr m.x_r1.m_canq a b c d", "Note: Starting dynamic gmin stepping"]},
+            jobs={"j1": SimpleNamespace(id="j1", title="OP", status="failed", log=["stderr SECRET_JOB_LINE", "Warning: singular matrix: check node x_r1.n1"])},
+        )
+        filtered = report._ngspice_txt(session, models=False)
+        self.assertNotIn("canq", filtered.lower())
+        self.assertNotIn("SECRET_JOB_LINE", filtered)
+        self.assertIn("Error on line 39 or its substitute:", filtered)
+        self.assertIn("Error: circuit not parsed.", filtered)
+        self.assertIn("Timestep too small; trouble with <inside a model>", filtered)
+        self.assertIn("Fatal error: <inside a model>: coupling to non-existent inductor <inside a model>.", filtered)
+        self.assertIn("No. of Data Rows : 1", filtered)
+        self.assertIn("left out: they can quote a model", filtered)
+        self.assertIn("(error left out: it can quote a model)", filtered)
+        self.assertIn("check node <inside a model>", filtered)
+
+        raw = report._ngspice_txt(session, models=True)
+        self.assertIn("canq", raw.lower())
+        self.assertIn("SECRET_JOB_LINE", raw)
+
+    def test_try_circuit_and_log_filter_external_model_lines(self):
+        fake_proj = SimpleNamespace(lock=threading.RLock(), bench={}, library=["R_SECRET_CANARY a b 12.345k"])
+        with mock.patch.object(report, "Simulator"), mock.patch.object(
+            report, "operating_point", side_effect=ValueError("ngspice did not find an operating point. ngspice says: Fatal error: k.x_r1.k_canq: coupling to non-existent inductor l.x_r1.l1.")
+        ):
+            report.try_circuit(fake_proj)
+        self.assertIn("operating point failed, see ngspice.txt", log.text())
+        self.assertNotIn("canq", log.text().lower())
+        self.assertIn("<inside a model>", log.text())
+
+        log.note("leaked line:   r_secret_canary   a   b   12.345k  ")
+        log.note("safe diagnostic line")
+        forbidden = report._external_model_lines(fake_proj, None)
+        cleaned = report._filter_log_txt(log.text(), forbidden)
+        self.assertNotIn("r_secret_canary", cleaned.lower())
+        self.assertIn("safe diagnostic line", cleaned)
+        self.assertIn("left out: they can quote a model", cleaned)
+
+    def test_deck_omits_top_level_external_lines(self):
+        builder = Builder(
+            Design("t"),
+            {},
+            benchmod.empty(),
+            library=[
+                ".param CANPAR=1.2345",
+                ".func canfun(x) {x*6.789}",
+                ".SUBCKT MKD K A",
+                "R_CANSUB K A {CANPAR*1k}",
+                ".ends MKD",
+            ],
+        )
+        builder.deck.lines += builder.library
+        builder._record_library()
+        omitted = report.redact_deck(builder.deck, include_models=False)
+        self.assertNotIn("CANPAR", omitted)
+        self.assertNotIn("canfun", omitted)
+        self.assertNotIn("CANSUB", omitted)
+        self.assertIn("* omitted 2 lines of model files", omitted)
+        # Simulator deck stays unchanged.
+        worker_text = "\n".join(builder.deck.to_worker())
+        self.assertIn("CANPAR", worker_text)
+        self.assertIn("canfun", worker_text)
+        # With models=True everything stays.
+        included = report.redact_deck(builder.deck, include_models=True)
+        self.assertIn("CANPAR", included)
+        self.assertIn("canfun", included)
+
+    def test_kicad_sch_and_pcb_redaction_keeps_valid_sexp(self):
+        from kispice.kicad import sexpr
+
+        sch = (
+            '(kicad_sch (version 20230121)\n'
+            '  (text ".model CANSCH D(Is=1.2345n)" (at 10 10 0))\n'
+            '  (text ".subckt MKS a b\\nR1 a b 1k\\n.ends" (at 10 20 0))\n'
+            '  (text "plain note" (at 10 30 0))\n'
+            '  (symbol (lib_id "Device:D")\n'
+            '    (property "Sim.Params" "Is=1n" (at 0 0 0))\n'
+            '    (property "CustomModel" ".model BAD D(Is=2n)" (at 0 0 0))\n'
+            '  )\n'
+            '  (embedded_files (file (name "secret.lib") (data "AAA")))\n'
+            ')\n'
+        )
+        out_sch = report._redact_kicad_sexp(sch, is_sch=True)
+        sexpr.parse(out_sch)  # must stay valid
+        self.assertNotIn("CANSCH", out_sch)
+        self.assertNotIn("MKS", out_sch)
+        self.assertNotIn("BAD", out_sch)
+        self.assertNotIn("embedded_files", out_sch)
+        self.assertNotIn("secret.lib", out_sch)
+        self.assertIn("omitted model text", out_sch)
+        self.assertIn("plain note", out_sch)
+        self.assertIn('property "Sim.Params" "Is=1n"', out_sch)
+
+        pcb = '(kicad_pcb (general) (embedded_files (file (name "secret.pdf") (data "BBB"))))\n'
+        out_pcb = report._redact_kicad_sexp(pcb, is_sch=False)
+        sexpr.parse(out_pcb)
+        self.assertNotIn("embedded_files", out_pcb)
+        self.assertNotIn("secret.pdf", out_pcb)
+
+    def test_doctor_trial_run_is_not_recorded_in_log_ngspice(self):
+        fake_result = SimpleNamespace(plots=[SimpleNamespace(scalar=lambda n: 2.5)], close=lambda: None)
+        fake_worker = SimpleNamespace(run=mock.Mock(return_value=fake_result), stop=mock.Mock())
+        with mock.patch("kispice.ngspice.engine.Worker", return_value=fake_worker):
+            self.assertEqual(report._trial(SimpleNamespace()), 2.5)
+        self.assertEqual(fake_worker.run.call_args.kwargs.get("record"), False)
+        self.assertEqual(log.ngspice_runs(), [])
 
     def test_cli_report_zip_show_and_force(self):
         tmp = Path(tempfile.mkdtemp(prefix="kispice-cli-report-"))
@@ -586,6 +846,14 @@ class AcceptanceTests(unittest.TestCase):
                 srv.add((method, re.sub(r"\([^)]+\)", "{x}", pat)))
         self.assertEqual(sorted(doc - srv), [], "routes in docs/API.md but not in server")
         self.assertEqual(sorted(srv - doc), [], "routes in server but not in docs/API.md")
+
+    def test_home_of_another_user_and_a_broken_schematic_stay_out(self) -> None:
+        for path in ("/Users/alice.wang", "/home/alice.wang", "C:\\Users\\alice.wang", "C:/Users/alice.wang", "file:///Users/alice.wang"):
+            with self.subTest(path=path):
+                self.assertNotIn("alice", report._reduce_other_paths("dir=%s" % path))
+        broken = '(kicad_sch (text ".model CANSCH D(Is=1.2345n)"'
+        self.assertNotIn("CANSCH", report._redact_kicad_sexp(broken, is_sch=True))
+
 
 
 if __name__ == "__main__":

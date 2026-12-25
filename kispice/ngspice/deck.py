@@ -16,7 +16,7 @@ from ..kicad.design import Component, Design
 from ..kicad.spicefile import KicadNetlist, spice_net_name
 from ..ltspice.translate import number as spice_number
 from ..parts.model import Block, Model, Writer, num, rise, sink, smooth_positive
-from ..safety import check_deck, check_file, full_paths, join_lines
+from ..safety import check_deck, check_file, full_paths, join_lines, normalize
 from ..values import net_voltage, with_unit
 from .warm import Heat, Warmer
 
@@ -135,6 +135,7 @@ class Deck:
     left_out: List[str] = field(default_factory=list)  # bench devices that are not in the circuit
     sweep: str = ""
     external: Dict[str, Tuple[str, str, str]] = field(default_factory=dict)  # deck name -> (model name, file name, sha256)
+    external_lines: List[str] = field(default_factory=list)  # normalized top-level lines from external model files
 
     def text(self) -> str:
         """Return a deck that ngspice can run alone. It holds only lines that KiSpice gives to ngspice, so a user can run it without risk."""
@@ -203,14 +204,31 @@ class Builder:
         """Add model text once, under a name that no other model has. Return the name."""
         if block.key not in self.blocks:
             name = "k%d_%s" % (len(self.blocks) + 1, re.sub(r"[^a-z0-9]+", "_", block.name.lower()))
-            self.deck.lines += block.renamed(name)
+            renamed = block.renamed(name)
+            self.deck.lines += renamed
             self.blocks[block.key] = name
             model = self._model
             if model is None or model.origin != "kicad" or model.files or not _OWN.match(block.name):
                 digest = hashlib.sha256("\n".join(block.lines).encode("utf-8")).hexdigest()
                 file_name = model.files[0].name if model is not None and model.files else ""
                 self.deck.external[name.lower()] = (block.name, file_name, digest)
+                self._mark_external_top(renamed)
         return self.blocks[block.key]
+
+    def _mark_external_top(self, raw_lines: Iterable[str]) -> None:
+        """Record top-level lines outside .subckt/.model blocks as external model lines."""
+        joined = join_lines(normalize("\n".join(raw_lines)))
+        depth = 0
+        for line in joined:
+            low = line.lower()
+            if low.startswith(".subckt "):
+                depth += 1
+            elif low.startswith(".ends"):
+                if depth > 0:
+                    depth -= 1
+            elif depth == 0 and not low.startswith(".model "):
+                expanded = full_paths(line, self.folder) if self.folder is not None else line
+                self.deck.external_lines.append(" ".join(expanded.lower().split()))
 
     def _writer(self, ref: str, tag: str, node: Callable[[str], str], lines: List[str]) -> Writer:
         w = Writer(ref, tag, node, lines, self._use)
@@ -439,11 +457,11 @@ class Builder:
     # ---- text of the schematic -------------------------------------------------------------------------------------------------
 
     def _record_library(self) -> None:
-        """Record the .subckt and .model definitions that KiCad gave. Nobody can tell which of them a part maker wrote, so all of them count."""
+        """Record the .subckt, .model and top-level lines that KiCad gave. Nobody can tell which of them a part maker wrote, so all of them count."""
         file_name = ", ".join(Path(p).name for p in self.netlist.includes)
         depth, start, current = 0, -1, ""
-        for i, raw in enumerate(self.library):
-            line = raw.strip()
+        joined = join_lines(normalize("\n".join(self.library)))
+        for i, line in enumerate(joined):
             low = line.lower()
             if low.startswith(".subckt "):
                 if depth == 0:
@@ -454,15 +472,18 @@ class Builder:
                 if depth > 0:
                     depth -= 1
                     if depth == 0 and current:
-                        digest = hashlib.sha256("\n".join(self.library[start:i + 1]).encode("utf-8")).hexdigest()
+                        digest = hashlib.sha256("\n".join(joined[start:i + 1]).encode("utf-8")).hexdigest()
                         self.deck.external[current.lower()] = (current, file_name, digest)
                         current = ""
             elif depth == 0 and low.startswith(".model "):
                 parts = line.split()
                 if len(parts) > 1:
                     name = parts[1].split("(")[0]
-                    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+                    digest = hashlib.sha256(line.encode("utf-8")).hexdigest()
                     self.deck.external[name.lower()] = (name, file_name, digest)
+            elif depth == 0:
+                expanded = full_paths(line, self.folder) if self.folder is not None else line
+                self.deck.external_lines.append(" ".join(expanded.lower().split()))
 
     def _schematic_text(self) -> None:
         """Add the parameters, initial conditions and couplings of the schematic with our node names."""

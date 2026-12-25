@@ -119,6 +119,90 @@ class FromReport(unittest.TestCase):
         self.assertIn("--files", done.stderr)
         self.assertIn("--models", done.stderr)
 
+    def test_allows_report_build_names_including_cleaned_user(self) -> None:
+        archive = _write_zip(self.tmp / "full.zip", [
+            ("report.txt", b"ok\n", 0o100644),
+            ("log.txt", b"ok\n", 0o100644),
+            ("deck.cir", GOOD_DECK.encode("utf-8"), 0o100644),
+            ("ngspice.txt", b"ok\n", 0o100644),
+            ("bench.json", b"{}\n", 0o100644),
+            ("files/error.txt", b"err\n", 0o100644),
+            ("files/sub/<user>-board.kicad_sch", b"(kicad_sch)\n", 0o100644),
+            ("files/board.kicad_pcb", b"(kicad_pcb)\n", 0o100644),
+            ("files/board.kicad_pro", b"{}\n", 0o100644),
+        ])
+        out = from_report.import_report(archive, "full-case", dest_root=self.dest)
+        self.assertTrue((out / "files" / "sub" / "<user>-board.kicad_sch").is_file())
+        self.assertTrue((out / "files" / "error.txt").is_file())
+
+    def test_refuses_unexpected_hidden_colon_ctrl_win_device_and_trailing(self) -> None:
+        bad_names = [
+            ".git/config",
+            "files/.hidden.kicad_sch",
+            "files/a.txt:ads",
+            "files/C:/x.kicad_sch",
+            "files/a\x1bb.kicad_sch",
+            "files/NUL",
+            "files/nul.kicad_sch",
+            "files/CON.kicad_pro",
+            "files/AUX.kicad_pcb",
+            "files/PRN.kicad_sch",
+            "files/COM1.kicad_sch",
+            "files/LPT9.kicad_pro",
+            "files/dot. ",
+            "files/other.txt",
+            "extra.txt",
+            "DECK.CIR",
+        ]
+        for idx, bad in enumerate(bad_names):
+            with self.subTest(name=bad):
+                archive = _write_zip(self.tmp / ("bad-%d.zip" % idx), [
+                    ("deck.cir", GOOD_DECK.encode("utf-8"), 0o100644),
+                    (bad, b"x", 0o100644),
+                ])
+                case = "bad-name-%d" % idx
+                with self.assertRaises(from_report.ReportError):
+                    from_report.import_report(archive, case, dest_root=self.dest)
+                self.assertFalse((self.dest / case).exists())
+                self.assertEqual(list(self.dest.glob(".report-*")) if self.dest.exists() else [], [])
+
+    def test_refuses_too_many_entries(self) -> None:
+        entries = [("deck.cir", GOOD_DECK.encode("utf-8"), 0o100644)]
+        entries.extend(("files/s%d.kicad_sch" % i, b"", 0o100644) for i in range(from_report.MAX_ENTRIES))
+        archive = _write_zip(self.tmp / "many.zip", entries)
+        with self.assertRaises(from_report.ReportError):
+            from_report.import_report(archive, "many-case", dest_root=self.dest)
+        self.assertFalse((self.dest / "many-case").exists())
+
+    def test_refuses_case_insensitive_duplicates_and_file_dir_clash(self) -> None:
+        dup = _write_zip(self.tmp / "dup.zip", [
+            ("files/Board.kicad_sch", b"(kicad_sch)\n", 0o100644),
+            ("files/board.kicad_sch", b"(kicad_sch)\n", 0o100644),
+        ])
+        with self.assertRaises(from_report.ReportError):
+            from_report.import_report(dup, "dup-case", dest_root=self.dest)
+        self.assertFalse((self.dest / "dup-case").exists())
+
+        clash = _write_zip(self.tmp / "clash.zip", [
+            ("files/sub.kicad_sch", b"x", 0o100644),
+            ("files/sub.kicad_sch/inner.kicad_sch", b"y", 0o100644),
+        ])
+        with self.assertRaises(from_report.ReportError):
+            from_report.import_report(clash, "clash-case", dest_root=self.dest)
+        self.assertFalse((self.dest / "clash-case").exists())
+
+    def test_refuses_omitted_models_in_bench_json(self) -> None:
+        bench = b'{"parts": {"R1": {"model": {"type": "spice", "text": {"omitted": "MKOWN", "sha256": "abcd"}}}}}\n'
+        archive = _write_zip(self.tmp / "bench-omitted.zip", [
+            ("deck.cir", GOOD_DECK.encode("utf-8"), 0o100644),
+            ("bench.json", bench, 0o100644),
+        ])
+        with self.assertRaises(from_report.ReportError) as ctx:
+            from_report.import_report(archive, "bench-missing", dest_root=self.dest)
+        self.assertIn("MKOWN", str(ctx.exception))
+        self.assertIn("--models", str(ctx.exception))
+        self.assertFalse((self.dest / "bench-missing").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -55,10 +55,12 @@ python3 tests/from_report.py REPORT.zip NAME
 python3 -m unittest tests.test_reports
 ```
 
-`from_report.py` unpacks the zip into `tests/reports/NAME/`. It refuses absolute
-paths, `..`, links, archives over 20 MB unpacked, and reports whose `deck.cir`
-has `* omitted model` lines. If models are missing, ask for a report made with
-`--files` or `--models`.
+`from_report.py` unpacks the zip into `tests/reports/NAME/`. It accepts only
+the names that `report.build()` writes (at most 500 entries, no hidden names,
+colons, control characters, Windows device names or duplicate case-insensitive
+names), refuses absolute paths, `..`, links and archives over 20 MB unpacked,
+and refuses reports whose `deck.cir` or `bench.json` omits models. If models
+are missing, ask for a report made with `--files` or `--models`.
 
 ## Licence
 

@@ -7,6 +7,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -15,14 +16,22 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import List, Tuple
+from typing import Any, List, Set, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 REPORTS_DIR = Path(__file__).resolve().parent / "reports"
 MAX_UNPACKED = 20 * 1024 * 1024  # 20 MB
+MAX_ENTRIES = 500
 _CHUNK = 64 * 1024
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_ALLOWED_FILES = frozenset({"report.txt", "log.txt", "deck.cir", "ngspice.txt", "bench.json", "files/error.txt"})
+_ALLOWED_SUFFIXES = (".kicad_sch", ".kicad_pcb", ".kicad_pro")
+_WIN_DEVICES = frozenset(
+    {"NUL", "CON", "AUX", "PRN"}
+    | {"COM%d" % i for i in range(1, 10)}
+    | {"LPT%d" % i for i in range(1, 10)}
+)
 
 
 class ReportError(ValueError):
@@ -35,9 +44,18 @@ def _validate_name(name: str) -> str:
     return name
 
 
+def _has_control(text: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
+def _is_win_device(part: str) -> bool:
+    stem = part.split(".", 1)[0].rstrip(" ").upper()
+    return stem in _WIN_DEVICES
+
+
 def _validate_entry_path(raw: str) -> str:
-    if not raw or "\x00" in raw:
-        raise ReportError("Refused empty or invalid path in zip: %r" % (raw,))
+    if not raw or "\x00" in raw or _has_control(raw):
+        raise ReportError("Refused invalid path in zip: %r" % (raw,))
     if raw.startswith("/") or raw.startswith("\\") or _DRIVE_RE.match(raw):
         raise ReportError("Refused absolute path in zip: %s" % raw)
     if PurePosixPath(raw).is_absolute() or PureWindowsPath(raw).is_absolute():
@@ -45,7 +63,32 @@ def _validate_entry_path(raw: str) -> str:
     parts = raw.replace("\\", "/").split("/")
     if any(part == ".." for part in parts):
         raise ReportError("Refused parent path ('..') in zip: %s" % raw)
-    return "/".join(part for part in parts if part and part != ".")
+    clean_parts = [part for part in parts if part and part != "."]
+    for part in clean_parts:
+        if part.startswith("."):
+            raise ReportError("Refused hidden path component in zip: %s" % raw)
+        if ":" in part:
+            raise ReportError("Refused colon in zip path: %s" % raw)
+        if part.endswith((" ", ".")):
+            raise ReportError("Refused trailing space or dot in zip path: %s" % raw)
+        if _is_win_device(part):
+            raise ReportError("Refused Windows device name in zip: %s" % raw)
+    return "/".join(clean_parts)
+
+
+def _is_allowed_file(rel: str) -> bool:
+    if rel in _ALLOWED_FILES:
+        return True
+    parts = rel.split("/")
+    if parts[0] == "files" and len(parts) >= 2:
+        return parts[-1].lower().endswith(_ALLOWED_SUFFIXES)
+    return False
+
+
+def _is_allowed_dir(rel: str) -> bool:
+    if not rel:
+        return False
+    return rel == "files" or rel.startswith("files/")
 
 
 def _is_link(info: zipfile.ZipInfo) -> bool:
@@ -69,18 +112,68 @@ def find_omitted_models(deck_text: str) -> List[str]:
     return out
 
 
+def find_omitted_bench_models(bench_text: str) -> List[str]:
+    """Return descriptions of omitted model entries found in bench.json."""
+    try:
+        data = json.loads(bench_text)
+    except ValueError:
+        return []
+    out: List[str] = []
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, dict):
+            if "omitted" in obj and "sha256" in obj and isinstance(obj["omitted"], str):
+                out.append("bench.json omitted model %s (sha256: %s)" % (obj["omitted"], obj["sha256"]))
+                return
+            for value in obj.values():
+                _walk(value)
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item)
+
+    _walk(data)
+    return out
+
+
+def _read_entry(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> str:
+    raw_parts: List[bytes] = []
+    size = 0
+    with zf.open(info, "r") as stream:
+        while True:
+            chunk = stream.read(_CHUNK)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > MAX_UNPACKED:
+                raise ReportError("Refused zip: unpacked size exceeds 20 MB limit.")
+            raw_parts.append(chunk)
+    return b"".join(raw_parts).decode("utf-8", "replace")
+
+
 def _inspect_zip(zf: zipfile.ZipFile) -> Tuple[List[Tuple[zipfile.ZipInfo, str]], List[str]]:
+    infos = zf.infolist()
+    if len(infos) > MAX_ENTRIES:
+        raise ReportError("Refused zip: more than %d entries." % MAX_ENTRIES)
+
     entries: List[Tuple[zipfile.ZipInfo, str]] = []
+    seen_lower: Set[str] = set()
+    file_lowers: Set[str] = set()
+    dir_lowers: Set[str] = set()
     total_header = 0
     deck_info: zipfile.ZipInfo | None = None
+    bench_info: zipfile.ZipInfo | None = None
 
-    for info in zf.infolist():
+    for info in infos:
         if _is_link(info):
             raise ReportError("Refused link in zip: %s" % info.filename)
         if _is_special(info):
             raise ReportError("Refused special file in zip: %s" % info.filename)
         rel = _validate_entry_path(info.filename)
         if info.is_dir():
+            if rel and not _is_allowed_dir(rel):
+                raise ReportError("Refused unexpected folder in zip: %s" % info.filename)
+            if rel:
+                dir_lowers.add(rel.lower())
             continue
         if not rel:
             raise ReportError("Refused empty file path in zip: %r" % (info.filename,))
@@ -89,24 +182,31 @@ def _inspect_zip(zf: zipfile.ZipFile) -> Tuple[List[Tuple[zipfile.ZipInfo, str]]
         total_header += info.file_size
         if total_header > MAX_UNPACKED:
             raise ReportError("Refused zip: unpacked size exceeds 20 MB limit.")
+        if not _is_allowed_file(rel):
+            raise ReportError("Refused unexpected file in zip: %s" % info.filename)
+        low = rel.lower()
+        if low in seen_lower:
+            raise ReportError("Refused duplicate entry in zip: %s" % rel)
+        seen_lower.add(low)
+        file_lowers.add(low)
+        parts = low.split("/")
+        for i in range(1, len(parts)):
+            dir_lowers.add("/".join(parts[:i]))
         entries.append((info, rel))
-        if rel.lower() == "deck.cir":
+        if low == "deck.cir":
             deck_info = info
+        elif low == "bench.json":
+            bench_info = info
+
+    overlap = file_lowers & dir_lowers
+    if overlap:
+        raise ReportError("Refused conflicting file and folder name in zip: %s" % sorted(overlap)[0])
 
     omitted: List[str] = []
     if deck_info is not None:
-        raw_parts: List[bytes] = []
-        size = 0
-        with zf.open(deck_info, "r") as stream:
-            while True:
-                chunk = stream.read(_CHUNK)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > MAX_UNPACKED:
-                    raise ReportError("Refused zip: unpacked size exceeds 20 MB limit.")
-                raw_parts.append(chunk)
-        omitted = find_omitted_models(b"".join(raw_parts).decode("utf-8", "replace"))
+        omitted.extend(find_omitted_models(_read_entry(zf, deck_info)))
+    if bench_info is not None:
+        omitted.extend(find_omitted_bench_models(_read_entry(zf, bench_info)))
     return entries, omitted
 
 

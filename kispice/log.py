@@ -82,6 +82,12 @@ def ngspice(output: Sequence[str], error: str = "", ok: bool = True, stage: str 
         _runs.append((stamp, bool(ok), stage, error, kept))
 
 
+def ngspice_runs() -> List[Tuple[str, bool, str, str, List[str]]]:
+    """Return a copy of the kept ngspice runs as (time, ok, stage, error, lines)."""
+    with _lock:
+        return [(stamp, ok, stage, error, list(kept)) for stamp, ok, stage, error, kept in _runs]
+
+
 def ngspice_text() -> str:
     """Return the messages of the last ngspice runs as one text."""
     with _lock:
