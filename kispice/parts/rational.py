@@ -18,6 +18,8 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 Column = List[float]
 GOAL = 1e-3  # the weighted error of a good fit
+_OUTSIDE = 0.01  # how much a change outside the samples counts, against one at a sample
+_SEARCH = 12  # the responses that the search of the poles uses: an 8 port has 36 or 64, and it would take minutes
 
 
 @dataclass
@@ -103,6 +105,7 @@ class _Data:
     def __init__(self, omega: Sequence[float], responses: Sequence[Sequence[complex]], weights: Sequence[Sequence[float]], rise: bool, still: bool, floor: float):
         self.s = [1j * w for w in omega]
         self.responses, self.weights, self.rise, self.still = responses, weights, rise, still
+        self.search = _strongest(responses, _SEARCH) if len(responses) > _SEARCH and all(w is weights[0] for w in weights) else responses
         self.unit = max(omega)
         self.low = floor * min(w for w in omega if w > 0)
 
@@ -118,6 +121,21 @@ class _Data:
         return [_real([w * v for w, v in zip(weight, col)]) for col in used]
 
 
+def _strongest(responses: Sequence[Sequence[complex]], most: int) -> List[List[complex]]:
+    """Return a few sums of many responses that hold nearly all of them. The poles are the same, and so is the best place for them."""
+    left = [_real(h) for h in responses]
+    factors: List[Column] = []
+    for _ in range(most):
+        size, col = max((_dot(c, c), c) for c in left)
+        if size > 0:
+            unit = [x / math.sqrt(size) for x in col]
+            factors.append([_dot(unit, c) for c in left])
+            left = [[x - k * y for x, y in zip(c, unit)] for k, c in zip(factors[-1], left)]
+    rows: List[Column] = []
+    _orthonormal(factors, rows, 2)
+    return [[sum(map(mul, row, at)) for at in zip(*responses)] for row in rows]
+
+
 def _relocate(data: _Data, poles: List[complex]) -> List[complex]:
     """Return better poles: the zeros of a function sigma for which sigma * H has the old poles."""
     table = data.columns(poles)
@@ -126,7 +144,7 @@ def _relocate(data: _Data, poles: List[complex]) -> List[complex]:
     stacked: List[Column] = [[] for _ in inner]
     shared: Dict[int, List[Column]] = {}
     scale = 0.0
-    for h, weight in zip(data.responses, data.weights):
+    for h, weight in zip(data.search, data.weights):
         if id(weight) not in shared:
             q: List[Column] = []
             _orthonormal(data.base(table, weight), q)
@@ -420,25 +438,49 @@ def singular(matrix: Sequence[Sequence[complex]]) -> List[Tuple[float, List[comp
     return sorted(out, key=lambda t: -t[0])
 
 
-def make_bounded(model: Fit, triangles: List[List[Column]], data: _Data, place: Callable[[int, int], int], ports: int, limit: float = 1 - 1e-6) -> float:
+def _below(matrix: Sequence[Sequence[complex]], limit: float) -> bool:
+    """Tell if no singular value of a matrix M is above the limit: then limit^2 - M' M has a triangle (method of Cholesky). This takes a small part of the time of singular()."""
+    columns = list(zip(*matrix))
+    others = [[v.conjugate() for v in col] for col in columns]
+    triangle: List[List[complex]] = []
+    for i, col in enumerate(columns):
+        row: List[complex] = []
+        for j, done in enumerate(triangle):
+            row.append(-(sum(map(mul, columns[j], others[i])) + sum(map(mul, row, done))) / done[j])
+        rest = limit ** 2 - sum(abs(v) ** 2 for v in col) - sum(abs(v) ** 2 for v in row)
+        if rest <= 0:
+            return False
+        triangle.append([v.conjugate() for v in row] + [complex(math.sqrt(rest))])
+    return True
+
+
+def make_bounded(model: Fit, data: _Data, place: Callable[[int, int], int], ports: int, limit: float = 1 - 1e-6) -> float:
     """Correct S-parameters so that no port gives more power than the others take. Return the factor that was needed in the end, 1 for none."""
     grid = [0.0] + _grid([s.imag for s in data.s], model.poles)
     terms = [_terms(model.poles, 1j * w) for w in grid]
+    # A change must also be small where the file has no data. Without this condition, a repair at one frequency there makes a larger error at the next one.
+    rows = [_terms(model.poles, s)[:-1] for s in data.s] + [[_OUTSIDE * v for v in line[:-1]] for line in terms]
+    triangles = [_orthonormal([_real(col) for col in zip(*rows)], [], 2, 1e-9)] * len(model.rows)
 
-    def matrices() -> List[List[List[complex]]]:
+    def look() -> List[List[Tuple[float, List[complex], List[complex]]]]:
+        """Return the singular values for each frequency at which one is above the limit, and nothing for the others."""
         values = [[complex(sum(map(mul, row, line))) for row in model.rows] for line in terms]
-        return [[[at[place(i, j)] for j in range(ports)] for i in range(ports)] for at in values]
+        found = [[[at[place(i, j)] for j in range(ports)] for i in range(ports)] for at in values]
+        return [[] if _below(m, limit + 1e-9) else singular(m) for m in found]
 
-    top = 1.0
+    tops: List[float] = []
     for turn in range(40):
-        found = [singular(m) for m in matrices()]
-        top = max(f[0][0] for f in found)
-        if top <= limit + 1e-9:
+        found = look()
+        if not any(found):
             return 1.0
+        tops.append(max(f[0][0] for f in found if f) - limit)
+        if turn > 7 and (min(tops) > 1 or min(tops[-8:]) > 0.5 * min(tops[:-8])):
+            break  # some files hold numbers that no passive part has
         wanted = []
         margin = min(2e-6 * 2.0 ** turn, 1e-3)
         for rank in range(ports):
-            for i in _dips([-f[rank][0] for f in found], -limit):
+            sizes = [f[rank][0] if f else 0.0 for f in found]
+            for i in (i for i, size in enumerate(sizes) if size > limit and size >= max(sizes[max(i - 1, 0):i + 2])):
                 value, left, right = found[i][rank]
                 parts: Dict[int, Column] = {}
                 for a in range(ports):
@@ -449,11 +491,10 @@ def make_bounded(model: Fit, triangles: List[List[Column]], data: _Data, place: 
                         parts[q] = [x + y for x, y in zip(parts[q], col)] if q in parts else col
                 wanted.append((parts, limit - margin - value))
         _correct(model.rows, triangles, data, wanted)
-    top = max(singular(m)[0][0] for m in matrices())
+    top = max([f[0][0] for f in look() if f] + [limit])
     if top > limit:
         model.rows[:] = [[v * limit / top for v in row] for row in model.rows]
-        return limit / top
-    return 1.0
+    return limit / top
 
 
 # ---- circuits --------------------------------------------------------------------------------------------------------------------

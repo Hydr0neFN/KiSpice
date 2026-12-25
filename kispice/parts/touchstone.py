@@ -542,7 +542,7 @@ def _ports(net: Network, name: str, passive: bool = False) -> Circuit:
     if guess:
         omega, rows = [0.0] + omega, [_at_dc(omega, rows)] + rows
     weight = [1.0] * len(omega)
-    fitted, triangles, data = rational.fit(omega, [list(c) for c in zip(*rows)], [weight] * count, most=40, floor=_FLOOR[not first])
+    fitted, _, data = rational.fit(omega, [list(c) for c in zip(*rows)], [weight] * count, most=40, floor=_FLOOR[not first])
     notes = []
     gain = max(rational.singular(m)[0][0] for m in net.s)
     if gain > 1.1 and not passive and (n == 1 or not equal):
@@ -550,7 +550,7 @@ def _ports(net: Network, name: str, passive: bool = False) -> Circuit:
     else:
         if gain > 1.01 and not passive:
             notes.append("The file has a small gain (up to %.3g), but the part is passive. The model has no gain." % gain)
-        rational.make_bounded(fitted, triangles, data, lambda i, j: place[i, j], n)
+        rational.make_bounded(fitted, data, lambda i, j: place[i, j], n)
     if first > 0.02 * omega[-1]:
         notes.append("The data of the file starts at %s. What the model does at DC and in a transient is a guess." % _frequency(first))
     pins = [str(i + 1) for i in range(n)]

@@ -61,6 +61,7 @@ KiCad and runs them as they are. For the chips on your board, use the file as th
   14 % too early at TD = 20 ns. A pulse of 0.3 TD gives no output at all.
 - A DC sweep of a Schmitt trigger switches at VT_UP in both directions. A slow triangle in a transient shows both voltages.
 - At the operating point, an oscillator stands still between the two levels. The supply current there is not real.
+- The logic of an output has up to 2000 characters.
 - KiSpice does not use pre-emphasis (`[Driver Schedule]`), `[External Model]`, submodels other than clamps, and elements between two pins (`[Series Pin Mapping]`). The part has a note when
   its file has one of them. It also does not use `[Package Model]` and AMI models.
 - The package is one resistor, one inductor and one capacitor for each pin. The supply pins have only the resistor, because the file does not tell how they share the current.

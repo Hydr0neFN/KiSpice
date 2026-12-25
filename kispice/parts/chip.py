@@ -5,11 +5,11 @@ An IBIS file has only the electrical side of the pins. What a chip does comes fr
 
 from __future__ import annotations
 
-import itertools
 import re
+import sys
 import zlib
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from ..kicad.design import Component, is_ground_name
 from ..kicad.design import Pin as PartPin
@@ -38,6 +38,7 @@ _INVERTED = re.compile(r"^[~/!\\]|~\{|[#/\\]$")  # the signs of an inverted pin,
 _SUPPLY_TYPES = ("power_in", "power_out")  # the kinds of a pin in KiCad
 _OUTPUT_TYPES = ("output", "tri_state", "open_collector", "open_emitter")
 _SIGNAL_TYPES = _OUTPUT_TYPES + ("input", "bidirectional")
+_LONGEST = 2000  # the characters that the logic of an output can have
 
 
 class Place(NamedTuple):
@@ -122,35 +123,46 @@ def _comparable(raw: Mapping[str, str]) -> Dict[str, str]:
     return {n: name + "~" if name and name in twins and _INVERTED.search(raw[n]) else name for n, name in plain.items()}
 
 
-def _counts(names: Iterable[str]) -> Dict[Tuple[str, int], Set[int]]:
-    """Return the numbers at each place of the names: OUT0+ to OUT3+ give ("OUT#+", 0) with 0 to 3."""
-    out: Dict[Tuple[str, int], Set[int]] = {}
-    for name in names:
-        bus = _COUNT.sub("#", name)
-        for i, number in enumerate(_COUNT.findall(name)):
-            out.setdefault((bus, i), set()).add(int(number))
-    return out
+class _Names:
+    """The names of the pins of a chip or of a part. bus has each name with # for its numbers, and counts has the numbers: OUT0+ to OUT3+ give ("OUT#+", 0) with 0 to 3."""
+
+    def __init__(self, raw: Mapping[str, str]) -> None:
+        self.full = _comparable(raw)
+        self.short = {n: name.replace(".", "") for n, name in self.full.items()}
+        self.bus = {n: sys.intern(_COUNT.sub("#", name)) for n, name in self.full.items()}  # one object for equal names: a name can have 480000 characters and 240000 numbers
+        self.counts: Dict[Tuple[str, int], Set[int]] = {}
+        for n, name in self.full.items():
+            for i, number in enumerate(_COUNT.findall(name)):
+                self.counts.setdefault((self.bus[n], i), set()).add(int(number))
+
+    def without(self, odd: Set[Tuple[str, int]]) -> Dict[str, str]:
+        """Return the names with # in the place of the odd numbers."""
+        def change(n: str) -> str:
+            places = iter([(self.bus[n], i) in odd for i in range(self.bus[n].count("#"))])
+            return _COUNT.sub(lambda m: "#" if next(places) else m.group(), self.full[n]).replace(".", "")
+
+        buses = {bus for bus, _ in odd}
+        return {n: change(n) if self.bus[n] in buses else name for n, name in self.short.items()} if odd else self.short
+
+
+def _names_of(comp: Component) -> _Names:
+    return _Names({n: _label(p) for n, p in comp.pins.items()})
 
 
 class _Look:
-    """Compares the pins of a chip with the pins of a part, by their kinds and by their names."""
+    """Compares the pins of a chip with the pins of a part, by their kinds and by their names. mine has the names of the part: a file can have thousands of chips."""
 
-    def __init__(self, file: ibis.File, chip: ibis.Chip, comp: Component) -> None:
+    def __init__(self, file: ibis.File, chip: ibis.Chip, comp: Component, mine: _Names) -> None:
         self.file, self.chip, self.comp = file, chip, comp
-        its, mine = _comparable({n: p.signal for n, p in chip.pins.items()}), _comparable({n: _label(p) for n, p in comp.pins.items()})
+        its = _Names({n: p.signal for n, p in chip.pins.items()})
         # Many files count a bus from 1, where KiCad counts it from 0. Then the number in a name does not tell which pin it is.
-        a, b = _counts(its.values()), _counts(mine.values())
-        self.odd = {bus for bus in a if bus in b and a[bus] - b[bus] and b[bus] - a[bus] and abs(min(a[bus]) - min(b[bus])) == 1}
-        self.its, self.mine = ({n: self._short(name) for n, name in names.items()} for names in (its, mine))
+        a, b = its.counts, mine.counts
+        odd = {bus for bus in a if bus in b and a[bus] - b[bus] and b[bus] - a[bus] and abs(min(a[bus]) - min(b[bus])) == 1}
+        self.its, self.mine = its.without(odd), mine.without(odd)
         self.where: Dict[str, List[str]] = {}  # the pins of the chip with each name
         for n, name in self.its.items():
             if name:
                 self.where.setdefault(name, []).append(n)
-
-    def _short(self, name: str) -> str:
-        """Write # in the place of each number that the two sides count in another way."""
-        bus, place = _COUNT.sub("#", name), itertools.count()
-        return _COUNT.sub(lambda m: "#" if (bus, next(place)) in self.odd else m.group(), name).replace(".", "")
 
     def cost(self, n: str, q: str) -> int:
         """Tell how much the pin n of the part and the pin q of the chip disagree: 3 for a supply, 1 for the direction, and 1 for the name."""
@@ -183,19 +195,21 @@ class _Look:
 
 def best_chip(file: ibis.File, comp: Component) -> ibis.Chip:
     """Return the chip of a file whose pins fit a part best. A file often has one chip for each package."""
+    mine = _names_of(comp)
+
     def score(chip: ibis.Chip) -> int:
-        look = _Look(file, chip, comp)
-        return sum(1 + 2 * (look.its[n] == look.mine[n]) - 2 * look.cost(n, n) if n in chip.pins else -1 for n in comp.pins) - abs(len(chip.pins) - len(comp.pins))
+        look, same = _Look(file, chip, comp, mine), [n for n in chip.pins if n in comp.pins]
+        return sum(1 + 2 * (look.its[n] == look.mine[n]) - 2 * look.cost(n, n) for n in same) - (len(comp.pins) - len(same)) - abs(len(chip.pins) - len(comp.pins))
 
-    return max(file.chips.values(), key=score)
+    return max(file.chips.values(), key=score) if len(file.chips) > 1 else next(iter(file.chips.values()))
 
 
-def match(file: ibis.File, chip: ibis.Chip, comp: Component, given: Mapping[str, str]) -> Tuple[Dict[str, str], bool, List[str]]:
+def match(file: ibis.File, chip: ibis.Chip, comp: Component, given: Mapping[str, str], mine: Optional[_Names] = None) -> Tuple[Dict[str, str], bool, List[str]]:
     """Return the pin of the chip for each pin of the part, or "". Tell if the numbers of the pins decide, and which connected pins do not agree.
 
     The names decide when they fit better, for example because the file is for another package.
     """
-    look = _Look(file, chip, comp)
+    look = _Look(file, chip, comp, mine or _names_of(comp))
     free = [n for n, p in comp.pins.items() if n not in given and _connected(p)]
     numbers, names = {n: n if n in chip.pins else "" for n in comp.pins}, look.by_name()
     fits = any(numbers.values()) and not any(numbers[n] and n not in given and _supply_mismatch(chip.pins[n], p) for n, p in comp.pins.items())
@@ -220,10 +234,17 @@ def lost_pins(chip: ibis.Chip, comp: Component, pins: Mapping[str, str]) -> List
     return [n for n, p in comp.pins.items() if _connected(p) and not pins[n] and p.net not in rails]
 
 
-def pins_fit(file: ibis.File, chip: ibis.Chip, comp: Component) -> bool:
-    """Tell if the pin numbers fit: the chip has each connected pin of the part, the part has each pin that the chip uses, and no pin disagrees."""
-    pins, fits, odd = match(file, chip, comp, {})
-    return fits and not odd and not lost_pins(chip, comp, pins) and all(n in comp.pins for n, p in chip.pins.items() if p.model.upper() != "NC")
+def fitting(file: ibis.File, comp: Component) -> List[str]:
+    """Return the chips whose pin numbers fit: the chip has each connected pin of the part, the part has each pin that the chip uses, and no pin disagrees."""
+    mine = _names_of(comp)
+
+    def fits(chip: ibis.Chip) -> bool:
+        if not all(n in comp.pins for n, p in chip.pins.items() if p.model.upper() != "NC") or lost_pins(chip, comp, {n: n if n in chip.pins else "" for n in comp.pins}):
+            return False
+        _, decide, odd = match(file, chip, comp, {}, mine)
+        return decide and not odd
+
+    return [name for name, chip in file.chips.items() if fits(chip)]
 
 
 # ---- logic -----------------------------------------------------------------------------------------------------------------------
@@ -263,6 +284,8 @@ def translate(text: str, level: Callable[[str], str]) -> Tuple[str, str]:
 
     The operators are ! (not), & (and), ^ (one of both) and | (or), with brackets. level gives the text for a pin.
     """
+    if len(text) > _LONGEST:
+        raise LookupError("The logic of a pin has %d characters. KiSpice reads up to %d." % (len(text), _LONGEST))
     words = re.findall(r"[!&|^()]|[^\s!&|^()]+", text)
 
     def part(depth: int) -> str:
@@ -652,8 +675,8 @@ class _Circuit:
             return Drive(text)
         try:
             return Drive("logic", *translate(text, lambda word: self._level(word, n)))
-        except LookupError as exc:
-            raise Wrong(str(exc), "states", n) from None
+        except (LookupError, RecursionError) as exc:
+            raise Wrong(str(exc) if isinstance(exc, LookupError) else "The logic of the pin %s has too many brackets." % n, "states", n) from None
 
     def _find(self, word: str, user: str) -> str:
         """Return the pin of the part for a number or a name in the logic of an output. A number counts before a name.

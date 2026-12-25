@@ -1234,7 +1234,7 @@ class Binding(Files):
             with self.subTest("same", kind=kind):
                 p = self.put("f1_same_%s.ibs" % kind, ibs_text(component="SN74LVC1G08", pins=same_pins, models=models))
                 m = self.bind_ibis(comp, p, volts={"n4": 3.3})
-                self.assertTrue(chip.pins_fit(ibis.read(p), ibis.read(p).chips["SN74LVC1G08"], comp))
+                self.assertEqual(chip.fitting(ibis.read(p), comp), ["SN74LVC1G08"])
                 self.assertTrue(m.mapping["chip"]["fits"])
                 self.assertEqual(m.mapping["chip"]["pins"], [])
                 self.assertFalse(any("compare the table" in n.lower() for n in m.notes), m.notes)
@@ -1245,7 +1245,7 @@ class Binding(Files):
                 with self.subTest(label, kind=kind):
                     p = self.put("f1_%s_%s.ibs" % (label.replace(" ", "_"), kind), ibs_text(component="SN74LVC1G08", pins=file_pins, models=models))
                     m = self.bind_ibis(comp, p, volts={"n4": 3.3})
-                    self.assertFalse(chip.pins_fit(ibis.read(p), ibis.read(p).chips["SN74LVC1G08"], comp))
+                    self.assertEqual(chip.fitting(ibis.read(p), comp), [])
                     self.assertFalse(m.mapping["chip"]["fits"])
                     self.assertEqual({r["pin"]: r["chip"] for r in m.mapping["chip"]["rows"]}, want_map)
                     self.assertTrue(any("used their names" in n for n in m.notes), m.notes)
@@ -1261,16 +1261,15 @@ class Binding(Files):
         noname.pins["2"].net, noname.pins["3"].net = "VCC", "GND"
         swap_p = self.put("f1_noname.ibs", ibs_text(component="SWAP", pins=[("1", "A", "IN33"), ("2", "GND", "GND"), ("3", "VCC", "POWER")], models=models))
         m_nn = self.bind_ibis(noname, swap_p)
-        self.assertFalse(chip.pins_fit(ibis.read(swap_p), ibis.read(swap_p).chips["SWAP"], noname))
+        self.assertEqual(chip.fitting(ibis.read(swap_p), noname), [])
         self.assertIn("no pin for 2, 3", m_nn.issue)
         # 20-pin chip where one part pin is output and its buffer is input: by number, with note.
         pins20 = [(str(i), "P%d" % i, "IN33") for i in range(1, 19)] + [("19", "GND", "GND"), ("20", "VCC", "POWER")]
         p20 = self.put("f1_20.ibs", ibs_text(component="C20", pins=pins20, models=models))
         types20 = ["output"] + ["input"] * 17 + ["power_in", "power_in"]
         c20 = part(["P%d" % i for i in range(1, 19)] + ["GND", "VCC"], types20)
-        parsed20 = ibis.read(p20)
         m20 = self.bind_ibis(c20, p20, volts={"n19": 3.3})
-        self.assertFalse(chip.pins_fit(parsed20, parsed20.chips["C20"], c20))
+        self.assertEqual(chip.fitting(ibis.read(p20), c20), [])
         self.assertEqual([r["chip"] for r in m20.mapping["chip"]["rows"] if r["pin"] == "1"], ["1"])
         note20 = [n for n in m20.notes if "compare the table with the data sheet" in n.lower()]
         self.assertEqual(len(note20), 1, m20.notes)
@@ -1282,7 +1281,7 @@ class Binding(Files):
         p_mcu = self.put("f1_mcu.ibs", ibs_text(component="MCU", pins=[("1", "PA0", "IN33"), ("2", "GND", "GND"), ("3", "VCC", "POWER")], models=models))
         c_mcu = part(["PA0/WKUP", "GND", "VCC"], ["input", "power_in", "power_in"])
         m_mcu = self.bind_ibis(c_mcu, p_mcu, volts={"n2": 3.3})
-        self.assertTrue(chip.pins_fit(ibis.read(p_mcu), ibis.read(p_mcu).chips["MCU"], c_mcu))
+        self.assertEqual(chip.fitting(ibis.read(p_mcu), c_mcu), ["MCU"])
         self.assertTrue(m_mcu.mapping["chip"]["fits"])
         self.assertFalse(any("compare the table" in n.lower() for n in m_mcu.notes), m_mcu.notes)
 
@@ -1343,6 +1342,36 @@ class Binding(Files):
                 start = time.perf_counter()
                 m = self.bind_ibis(part("A B GND Y VCC".split(), ["input", "input", "power_in", "output", "power_in"]), path, volts={"n4": 3.3})
                 self.assertEqual(m.issue, "")
+                self.assertLess(time.perf_counter() - start, 3)
+
+    def test_a_large_file_takes_a_short_time(self):
+        """The time must not grow with the product of two numbers, such as the chips of the file and the pins of the part."""
+        ends, models = [("1", "GND", "GND"), ("2", "VCC", "POWER")], {"IO33": _simple_model()}
+        chips = "\n".join("[Component] C%d\n[Manufacturer] M\n[Pin] signal_name model_name\n1 GND GND\n2 VCC POWER\n3 IO%d IO33" % (i, i % 900 + 1) for i in range(3000))
+        buffers_ = {"Buffers": [("M%d" % i, "") for i in range(30000)] + [("IO33", "")]}
+        bus, long = ["IO%d" % i for i in range(900)], ["%dA" % i * 100000 for i in range(3)]
+        for what, ours, theirs, model, more in (
+            ("chips", bus, bus, "IO33", {"extra_components": chips}),
+            ("buffers", bus, bus, "BUFFERS", {"selectors": buffers_}),
+            ("numbers in a name", long[:2], long[1:], "IO33", {}),
+        ):
+            with self.subTest(what):
+                pins = ends + [(str(i), name, model) for i, name in enumerate(theirs, 3)]
+                path = self.put("large.ibs", ibs_text(component="ALL", pins=pins, models=models, **more))
+                comp = part(["GND", "VCC"] + ours, ["power_in"] * 2 + ["bidirectional"] * len(ours))
+                start = time.perf_counter()
+                self.assertEqual([row["name"] for row in list_models(path, comp) if row["best"]], ["ALL"])
+                m = self.bind_ibis(comp, path, volts={"n2": 3.3})
+                self.assertEqual((m.issue, m.mapping["chip"]["name"], m.mapping["chip"]["fits"]), ("", "ALL", True))
+                self.assertLess(time.perf_counter() - start, 8)
+
+    def test_logic_that_is_too_long_is_refused(self):
+        path = self.put("logic.ibs", ibs_text(component="X", pins=[("1", "A", "IO33"), ("2", "Y", "IO33"), ("3", "GND", "GND"), ("4", "VCC", "POWER")], models={"IO33": _simple_model()}))
+        comp = part(["A", "Y", "GND", "VCC"], ["input", "output", "power_in", "power_in"])
+        for text, want in (("1&" * 200 + "1", ""), ("1&" * 200000 + "1", "The logic of a pin has 400001 characters. KiSpice reads up to 2000."), ("(" * 900 + "1" + ")" * 900, "The logic of the pin 2 has too many brackets.")):
+            with self.subTest(text[:9]):
+                start = time.perf_counter()
+                self.assertEqual(self.bind_ibis(comp, path, volts={"n4": 3.3}, states={"2": text}).issue, want)
                 self.assertLess(time.perf_counter() - start, 3)
 
     def test_two_buses_with_the_same_first_number_are_compared(self):

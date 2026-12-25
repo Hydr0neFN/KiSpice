@@ -9,13 +9,14 @@ import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple, TypeVar
 
 from ..ltspice.library import read_text
 from ..safety import check_file
 
 Three = Tuple[Optional[float], Optional[float], Optional[float]]  # the typical value, and those of the slow and of the fast chip
 Table = List[Tuple[float, Three]]
+_T = TypeVar("_T")
 
 SUFFIX = re.compile(r"\.(?:ibs|ibis)$", re.I)
 NO_BUFFER = ("POWER", "GND", "NC", "CIRCUITCALL", "TERMINATOR_NC")
@@ -95,47 +96,81 @@ class Buffer:
         return bool(self.tables.get("pulldown") or self.tables.get("pullup"))
 
 
+class Names(Dict[str, _T]):
+    """A table by name. When only the case of the letters differs, it is the same name too."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lower: Dict[str, str] = {}
+
+    def find(self, wanted: str) -> str:
+        """Return the name as the table writes it, or "". The table must be complete."""
+        if wanted in self:
+            return wanted
+        if not self._lower:
+            for name in self:
+                self._lower.setdefault(name.lower(), name)
+        return self._lower.get(wanted.lower(), "")
+
+
 @dataclass
 class File:
     """An IBIS file."""
 
     chips: Dict[str, Chip] = field(default_factory=dict)
-    selectors: Dict[str, List[Tuple[str, str]]] = field(default_factory=dict)  # the buffers that a pin can have, with a text for each
-    raw: Dict[str, List[Section]] = field(default_factory=dict)  # the text of each buffer
-    raw_extra: Dict[str, List[Section]] = field(default_factory=dict)  # the text of each submodel
-    known: Dict[str, Set[str]] = field(default_factory=dict)  # the kinds of buffers for each model of a pin
+    selectors: Names[List[Tuple[str, str]]] = field(default_factory=Names)  # the buffers that a pin can have, with a text for each
+    raw: Names[List[Section]] = field(default_factory=Names)  # the text of each buffer
+    raw_extra: Names[List[Section]] = field(default_factory=Names)  # the text of each submodel
+    known: Dict[Tuple[str, str], Any] = field(default_factory=dict)  # what was looked up before: a chip can have thousands of pins with one model
+
+    def _once(self, what: str, name: str, make: Callable[[], _T]) -> _T:
+        key = what, name
+        if key not in self.known:
+            self.known[key] = make()
+        return self.known[key]
+
+    def _group(self, model: str) -> Tuple[str, str]:
+        """Return the selector for the model name of a pin, and the buffer that the pin has itself. Some files give a pin one buffer of a selector."""
+        group = self.selectors.find(model)
+        if group:
+            return group, ""
+        name = self.raw.find(model)
+        first = self._once("first", "", lambda: {m: group for group, rows in reversed(list(self.selectors.items())) for m, _ in rows})
+        return first.get(name, "") if name else "", name
 
     def choices(self, model: str) -> List[Tuple[str, str]]:
         """Return the buffers for the model name of a pin. The first one is the usual one."""
-        name = _same_name(self.selectors, model)
-        if name:
-            return [(m, text) for m, text in self.selectors[name] if _same_name(self.raw, m)]
-        name = _same_name(self.raw, model)
-        for rows in self.selectors.values():  # some files give a pin one buffer of a selector
-            if name and name in (m for m, _ in rows):
-                return sorted(((m, text) for m, text in rows if _same_name(self.raw, m)), key=lambda row: row[0] != name)
-        return [(name, "")] if name else []
+        group, name = self._group(model)
+        if not group:
+            return [(name, "")] if name else []
+        rows = self._once("rows", group, lambda: [row for row in self.selectors[group] if self.raw.find(row[0])])
+        return sorted(rows, key=lambda row: row[0] != name) if name else rows
 
     def buffer(self, name: str) -> Buffer:
-        found = _same_name(self.raw, name)
+        found = self.raw.find(name)
         if not found:
             raise LookupError("The IBIS file has no model %r." % name)
         return _buffer(found, self.raw[found])
 
     def supply(self, name: str) -> Optional[float]:
         """Return the usual supply voltage of a buffer. It does not read the tables."""
-        texts = [" ".join([part.text] + part.lines) for part in self.raw[_same_name(self.raw, name)] if part.key == "voltage range"]
-        return _three(texts[0])[0] if texts else None
+        def read() -> Optional[float]:
+            texts = [" ".join([part.text] + part.lines) for part in self.raw[self.raw.find(name)] if part.key == "voltage range"]
+            return _three(texts[0])[0] if texts else None
+
+        return self._once("supply", name, read)
 
     def kinds(self, model: str) -> Set[str]:
         """Return the kinds of the buffers that a pin with this model can have, for example input or 3-state. It does not read the tables."""
-        if model not in self.known:
-            parts = [part for name, _ in self.choices(model) for part in self.raw[_same_name(self.raw, name)] if part.key == "model"]
-            self.known[model] = {_pairs(part.lines).get("model_type", "").strip().lower() for part in parts} - {""}
-        return self.known[model]
+        def read() -> Set[str]:
+            parts = [part for name in {self.raw.find(name) for name, _ in self.choices(model)} for part in self.raw[name] if part.key == "model"]
+            return {_pairs(part.lines).get("model_type", "").strip().lower() for part in parts} - {""}
+
+        group, name = self._group(model)
+        return self._once("kinds", group or name, read)
 
     def submodel(self, name: str) -> Optional[Buffer]:
-        found = _same_name(self.raw_extra, name)
+        found = self.raw_extra.find(name)
         return _buffer(found, self.raw_extra[found]) if found else None
 
 
@@ -157,13 +192,6 @@ def read(path: Path) -> File:
             _files.clear()
         _files[key] = found
     return found
-
-
-def _same_name(names: Iterable[str], wanted: str) -> str:
-    """Return the name that is wanted. When only the case of the letters differs, it is the same name too."""
-    if wanted in names:
-        return wanted
-    return next((n for n in names if n.lower() == wanted.lower()), "")
 
 
 def value(word: str) -> Optional[float]:

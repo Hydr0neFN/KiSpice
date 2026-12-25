@@ -172,7 +172,8 @@ def list_models(path: Path, comp: Optional[Component] = None) -> List[Dict[str, 
         return touchstone.choices(path)
     if ibis.is_ibis(path):
         file = ibis.read(path)
-        rows = [{"name": c.name, "kind": "chip", "mtype": "", "pins": [p.signal for p in c.pins.values()], "best": comp is not None and chip.pins_fit(file, c, comp)} for c in file.chips.values()]
+        best = set(chip.fitting(file, comp)) if comp is not None else set()
+        rows = [{"name": c.name, "kind": "chip", "mtype": "", "pins": [p.signal for p in c.pins.values()], "best": c.name in best} for c in file.chips.values()]
         return sorted(rows, key=lambda row: not row["best"])
     lib = library.load(path)
     return [{"name": d.name, "kind": d.kind, "mtype": d.mtype, "pins": d.pins} for d in lib.defs.values()]

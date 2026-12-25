@@ -284,6 +284,21 @@ class Circuits(Files):
         self.assertRegex(" ".join(made.notes), r"The file has more than a part between the two ports\. The model leaves out up to \d+(\.\d)? % of a signal\. Use the file as: all ports, and their common ground\.")
         self.assertEqual(touchstone.build(self.put("none.s2p", file_text(ends(1e-16), steps(1e6, 3e9, 201)))).notes[:0], [])
 
+    def test_two_lines_with_crosstalk(self):
+        """Four ports in one model that never gives energy: it follows the file in the whole band."""
+        def lines(f):
+            x = f / 1e10
+            loss, turns = math.exp(-0.25 * math.sqrt(x) - 0.35 * x), [cmath.exp(-J * f * t) for t in (0.193e-9, 0.207e-9, 0.2e-9)]
+            back = [x * (1 - (t * loss) ** 2) for t in turns]
+            through, far, near = [0.97 * loss * t for t in turns], [0.024j * x * loss * t for t in turns], 0.024 * back[2]
+            own = [0.084 * b * cmath.exp(-0.3j * x) for b in back]
+            return [own[0], near, through[0], far[1]], [near, own[1], far[0], through[1]], [through[0], far[0], own[0], near], [far[1], through[1], near, own[1]]
+        rows = ["%g " % f + "\n".join(" ".join("%.6g %.6g" % (s.real, s.imag) for s in map(complex, row)) for row in lines(f)) for f in (1e10 * i / 41 for i in range(1, 42))]
+        made = touchstone.build(self.put("pair.s4p", "# HZ S RI R 50\n" + "\n".join(rows)))
+        self.assertEqual((made.problem, [n for n in made.notes if "follows the file" in n]), ("", []))
+        self.assertLess(made.error, 0.04)
+        self.assertAlmostEqual(made.top / (2e10 * math.pi), 1, delta=0.001)
+
     @unittest.skipUnless(ngrun.available(), "needs ngspice")
     def test_a_small_gain_of_a_passive_part_goes_away(self):
         """A cable that was measured with 1.5 % too much: with this gain, each reflection makes the voltage larger."""
