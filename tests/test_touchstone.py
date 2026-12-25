@@ -63,9 +63,9 @@ def file_text(network, frequencies, digits=6, z0=50.0):
     return "\n".join(rows) + "\n"
 
 
-def s_text(values, frequencies):
+def s_text(values, frequencies, digits=8):
     """Return the text of a file. values gives S11, S21, S12 and S22 at a frequency."""
-    return "\n".join(["# HZ S RI R 50"] + ["%.9g %s" % (f, " ".join("%.8g %.8g" % (s.real, s.imag) for s in map(complex, values(f)))) for f in frequencies])
+    return "\n".join(["# HZ S RI R 50"] + ["%.*g %s" % (max(9, digits), f, " ".join("%.*g %.*g" % (digits, s.real, digits, s.imag) for s in map(complex, values(f)))) for f in frequencies])
 
 
 def bead(f):
@@ -312,6 +312,33 @@ class Circuits(Files):
             cells = [sum(x * y for x, y in zip(row, terms)) for row in made.fit.rows]
             top = max(top, rational.singular([[cells[0], cells[1]], [cells[-2], cells[-1]]])[0][0])
         self.assertLess(top, 1 + 1e-6)
+
+    def highest(self, made):
+        """Return the highest value of S-parameters with two ports, with many points at each pole."""
+        top = 0.0
+        for w in sorted({abs(abs(p.imag) + p.real * x / 8) for p in made.fit.poles for x in range(-160, 161)}):
+            terms = rational._terms(made.fit.poles, 1j * w)
+            cells = [sum(x * y for x, y in zip(row, terms)) for row in made.fit.rows]
+            top = max(top, rational.singular([[cells[0], cells[1]], [cells[-2], cells[-1]]])[0][0])
+        return top
+
+    def test_two_sharp_resonances_without_loss_give_no_energy(self):
+        """The corrections do not end for this file. Then all values get smaller until none is above 1."""
+        def tank(coil):
+            return shunt(lambda f: 1 / (1 / (J * f * coil) + J * f * 3.2e-12))
+        gap = series(lambda f: 1 / (J * f * 1.7e-15))
+        network = chain(gap, tank(9.9e-9), gap, tank(9.9e-9 * 1.0056), gap)
+        made = touchstone.build(self.put("tanks.s2p", s_text(lambda f: s_of(network(f)), [1.9e9 * i / 101 for i in range(1, 102)], 12)), "ports")
+        self.assertEqual(made.problem, "")
+        self.assertLess(self.highest(made), 1 + 1e-6)
+
+    def test_a_part_without_loss_keeps_its_model(self):
+        """The search between the points must not bend a model that follows the file."""
+        def part(f):
+            return 1 / (J * f * 2e-14 + 1 / (J * f * 1.3e-8 + 1 / (J * f * 3.3e-12)))
+        made = touchstone.build(self.put("part.s2p", s_text(lambda f: s_of(series(part)(f)), [1.5e9 * i / 101 for i in range(1, 102)], 12)), "series")
+        self.assertEqual(made.problem, "")
+        self.assertLess(made.error, 1e-3)
 
     @unittest.skipUnless(ngrun.available(), "needs ngspice")
     def test_a_small_gain_of_a_passive_part_goes_away(self):

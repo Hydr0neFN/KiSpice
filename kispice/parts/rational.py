@@ -337,6 +337,8 @@ def _between(grid: Sequence[float], poles: Sequence[complex], below: Callable[[f
             if growth < 1e-5 or below(a, limit - growth) and below(c, limit - growth):
                 continue
             b = 0.5 * (a + c)
+            if not a < b < c:  # the step is as small as a number can be
+                continue
             if not below(b, limit):
                 out.append(b)
                 break
@@ -411,10 +413,14 @@ def make_passive(model: Fit, triangles: List[List[Column]], data: _Data) -> bool
     def loss(line: List[complex]) -> float:
         return (_dot(row, [t.real for t in line]) - row[0]) / (abs(sum(map(mul, row, line))) + 1e-30)
 
+    clean: Column = []  # the factors when the grid had no fault for the first time
+    first = 0
     for turn in range(40):
         ratio = [loss(line) for line in terms]
         low = _dips(ratio, -1e-9)
         if not low:
+            if not clean:
+                clean, first = list(row), turn
             more = _between(grid, model.poles, lambda w, x: -loss(_terms(model.poles, 1j * w)) < x, 1e-9)
             if not more:
                 return True
@@ -425,7 +431,7 @@ def make_passive(model: Fit, triangles: List[List[Column]], data: _Data) -> bool
             low = _dips(ratio, -1e-9)
         size = [abs(sum(map(mul, row, line))) + 1e-30 for line in terms]
         keep = row[0]
-        margin = min(1e-5 * 2.0 ** turn, 3e-3)
+        margin = min(1e-5 * 2.0 ** (turn - first), 3e-3)
         wanted = []
         for i in low:
             line = [0.0] + real[i][1:-1] + [0.0]
@@ -433,8 +439,21 @@ def make_passive(model: Fit, triangles: List[List[Column]], data: _Data) -> bool
         _correct(model.rows, triangles, data, wanted)
         row = model.rows[0]
         row[0], row[-1] = keep, max(row[-1], 0.0)
-    size = [abs(sum(map(mul, row, line))) + 1e-30 for line in terms]
-    row[0] += max(0.0, *(-(_dot(row, line) - row[0]) for line in real))
+    if clean:  # what is left is small, and more turns can bend the model
+        row[:] = clean
+    lift = 0.0
+
+    def lacks(w: float) -> float:
+        line = _terms(model.poles, 1j * w)
+        return row[0] - _dot(row, [t.real for t in line])
+
+    for _ in range(60):
+        lift = max(lift, *map(lacks, grid))
+        more = _between(grid, model.poles, lambda w, x: lacks(w) - lift < x * abs(sum(map(mul, row, _terms(model.poles, 1j * w)))), 1e-9)
+        if not more:
+            break
+        grid = sorted(set(grid + more))
+    row[0] += lift
     return False
 
 
@@ -486,8 +505,8 @@ def _below(matrix: Sequence[Sequence[complex]], limit: float) -> bool:
     return True
 
 
-def make_bounded(model: Fit, data: _Data, place: Callable[[int, int], int], ports: int, limit: float = 1 - 1e-6) -> float:
-    """Correct S-parameters so that no port gives more power than the others take. Return the factor that was needed in the end, 1 for none."""
+def make_bounded(model: Fit, data: _Data, place: Callable[[int, int], int], ports: int, limit: float = 1 - 1e-6) -> None:
+    """Correct S-parameters so that no port gives more power than the others take."""
     grid = [0.0] + _grid([s.imag for s in data.s], model.poles)
     terms = [_terms(model.poles, 1j * w) for w in grid]
     # A change must also be small where the file has no data. Without this condition, a repair at one frequency there makes a larger error at the next one.
@@ -524,7 +543,7 @@ def make_bounded(model: Fit, data: _Data, place: Callable[[int, int], int], port
     for turn in range(40):
         found = look()
         if not any(found):
-            return 1.0
+            return
         tops.append(max(f[0][0] for f in found if f) - limit)
         if turn > 7 and (min(tops) > 1 or min(tops[-8:]) > 0.5 * min(tops[:-8]) and not 1e-3 < tops[-1] < 0.03):
             break  # some files hold numbers that no passive part has
@@ -543,14 +562,12 @@ def make_bounded(model: Fit, data: _Data, place: Callable[[int, int], int], port
                         parts[q] = [x + y for x, y in zip(parts[q], col)] if q in parts else col
                 wanted.append((parts, limit - margin - value))
         _correct(model.rows, triangles, data, wanted)
-    factor = 1.0
-    for _ in range(4):  # after the first time, look() also finds the frequencies between the points
-        top = max([f[0][0] for f in look() if f] + [limit])
-        if top == limit:
+    for _ in range(60):  # after the first time, look() also finds frequencies between the points, but not the highest value at once
+        found = look()
+        if not any(found):
             break
-        factor *= limit / top
+        top = max(f[0][0] for f in found if f)
         model.rows[:] = [[v * limit / top for v in row] for row in model.rows]
-    return factor
 
 
 # ---- circuits --------------------------------------------------------------------------------------------------------------------

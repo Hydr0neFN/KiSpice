@@ -467,11 +467,11 @@ def _branch(omega: List[float], z: List[complex], scatter: Sequence[float], name
     fitted, triangles, data = rational.fit(omega, [h], [weight], rise=True, still=blocks, floor=floor)
     if fitted.rows[0][-1] < 0 or fitted.rows[0][0] < 0:
         fitted, triangles, data = rational.fit(omega, [h], [weight], rise=fitted.rows[0][-1] >= 0, still=blocks or fitted.rows[0][0] < 0, floor=floor)
-    rational.make_passive(fitted, triangles, data)
+    alone = rational.make_passive(fitted, triangles, data)
     row = fitted.rows[0]
     notes, params = [], {}
     if not blocks:
-        row[0] = float("%.6g" % max(0.0, at_dc[0].real if at_dc else row[0]))
+        row[0] = float("%.6g" % max(0.0, at_dc[0].real if at_dc and alone else row[0]))
         params["RDC"] = num(row[0])
         if first > _LOW and not at_dc:
             notes.append("The data of the file starts at %s, so the DC resistance (RDC) is a guess. Set it to the value of the data sheet." % _frequency(first))
