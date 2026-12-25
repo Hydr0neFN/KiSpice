@@ -998,6 +998,11 @@ class Chips(Files):
         self.assertFalse(any("is measured at" in n for n in m.notes), m.notes)
 
 
+    def test_a_slow_chip_has_the_largest_capacitance(self):
+        path = self.put("corner.ibs", ibs_text(component="DRIVER", pins=[("1", "Y", "IO33")], models={"IO33": dict(_simple_model(), c_comp="5pF 4pF 6pF")}))
+        buffer = ibis.read(path).buffer("IO33")
+        self.assertEqual([buffers.prepare(buffer, corner).c_comp for corner in (buffers.TYPICAL, buffers.SLOW, buffers.FAST)], [5e-12, 6e-12, 4e-12])
+
     def test_the_corner_scales_the_currents_and_the_package(self):
         path = self.put("corner.ibs", ibs_text(component="DRIVER", package={"R_pkg": (5, 2, 10), "L_pkg": (0, 0, 0), "C_pkg": (0, 0, 0)}, pins=[("1", "Y", "IO33"), ("2", "GND", "GND"), ("3", "VCC", "POWER")]))
         comp = part(["Y", "GND", "VCC"], ["output", "power_in", "power_in"])
