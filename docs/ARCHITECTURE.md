@@ -57,6 +57,22 @@ flowchart TD
 The folder `plugin/` holds the button for KiCad: `open_kispice.py` asks KiCad for the open project and starts KiSpice. `python3 plugin/build.py` makes the package for
 the Plugin and Content Manager.
 
+## Layers
+
+A module imports only from its own layer and the layers above it in this table, and never in a circle. `tests/test_layers.py` reads this table and fails when a module breaks the rule or is not in it.
+
+| Layer | Modules |
+|---|---|
+| numbers and text | `kispice`, `values`, `safety`, `expr` |
+| files | `kicad`, `kicad.cli`, `kicad.sexpr`, `kicad.design`, `kicad.schematic`, `kicad.board`, `kicad.link`, `ltspice`, `ltspice.library`, `ltspice.schematic` |
+| models | `ltspice.translate`, `kicad.spicefile`, `parts`, `parts.*` |
+| engines | `bench`, `ngspice`, `ngspice.*`, `thermal`, `thermal.*` |
+| project | `project` |
+| work on a project | `sim`, `sim.*`, `kicad.writeback`, `ltspice.symgen` |
+| open project | `session` |
+| server | `server` |
+| command line | `__main__` |
+
 ## Names and signs
 
 - Net names are KiCad names. A pin is `REF.NUMBER`, for example `U1.3`.
