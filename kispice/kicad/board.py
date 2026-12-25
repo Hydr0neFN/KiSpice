@@ -81,6 +81,17 @@ def _pts(node: Optional[List[Any]]) -> List[Point]:
     return out
 
 
+def _physical_order(layers: List[str]) -> List[str]:
+    """Return copper layers in physical order: F.Cu, In1.Cu, In2.Cu ..., B.Cu."""
+    def key(name: str) -> Tuple[int, List[Any]]:
+        if name == "F.Cu":
+            return (0, [])
+        if name == "B.Cu":
+            return (2, [])
+        return (1, natural_key(name))
+    return sorted(layers, key=key)
+
+
 class Board:
     """The parts of a .kicad_pcb file that KiSpice draws and probes."""
 
@@ -91,15 +102,22 @@ class Board:
             raise ValueError("%s is not a KiCad board" % self.path.name)
         self._codes = {n[1]: n[2] for n in children(tree, "net") if len(n) > 2}
         self.layers: List[str] = [l[1] for l in (child(tree, "layers") or [])[1:] if type(l) is list and len(l) > 1 and str(l[1]).endswith(".Cu")]
+        self.stack: List[str] = _physical_order(self.layers or ["F.Cu", "B.Cu"])
+        self._stack_id: Dict[str, int] = {name: i for i, name in enumerate(self.stack)}
+        self.stackup: Dict[str, Any] = self._read_stackup(tree)
         self.nets: List[str] = []
         self._net_id: Dict[str, int] = {}
         self.tracks: List[List[Any]] = []
         self.arcs: List[List[Any]] = []
         self.vias: List[List[Any]] = []
+        self.via_layers: List[Tuple[int, int]] = []
         self.pads: List[Dict[str, Any]] = []
+        self.pad_layers: List[List[int]] = []
         self.zones: List[List[Any]] = []
+        self.unfilled: int = 0
         self.edges: List[List[Point]] = []
         self.silk: List[List[Any]] = []
+        self.copper: List[List[Any]] = []
         self.footprints: List[Dict[str, Any]] = []
         self.zones_cut = False
         for item in tree:
@@ -115,11 +133,16 @@ class Board:
             elif kind == "via":
                 at = numbers(child(item, "at"))
                 self.vias.append([self._net(item), _r(at[0]), _r(at[1]), float(value(item, "size", 0)), float(value(item, "drill", 0) or 0)])
+                vlayers = self._layer_indices((child(item, "layers") or [])[1:])
+                self.via_layers.append((vlayers[0], vlayers[-1]) if vlayers else (0, max(0, len(self.stack) - 1)))
             elif kind == "footprint" or kind == "module":
                 self._footprint(item)
             elif kind == "zone":
                 net = self._zone_net(item)
-                for poly in children(item, "filled_polygon"):
+                polys = children(item, "filled_polygon")
+                if not polys and child(item, "keepout") is None:
+                    self.unfilled += 1
+                for poly in polys:
                     pts = _pts(child(poly, "pts"))
                     max_zone_points -= len(pts)
                     if max_zone_points < 0:
@@ -129,6 +152,44 @@ class Board:
             elif kind.startswith("gr_"):
                 self._graphic(item, kind[3:], None)
         self.bbox = self._bounds()
+
+    def _layer_indices(self, names: Sequence[Any]) -> List[int]:
+        """Return sorted physical indexes for copper layer names."""
+        str_names = [str(n) for n in names]
+        if any(n.startswith("*") for n in str_names):
+            return list(range(len(self.stack)))
+        found = set()
+        for n in str_names:
+            if n == "F&B.Cu":
+                found.update(self._stack_id[k] for k in ("F.Cu", "B.Cu") if k in self._stack_id)
+            elif n in self._stack_id:
+                found.add(self._stack_id[n])
+        return sorted(found)
+
+    def _read_stackup(self, tree: List[Any]) -> Dict[str, Any]:
+        """Return copper and dielectric thicknesses in physical order."""
+        n = len(self.stack)
+        copper: List[float] = []
+        gaps: List[float] = []
+        gap = 0.0
+        node = child(child(tree, "setup"), "stackup")
+        if node is not None:
+            for layer in children(node, "layer"):
+                kind = str(value(layer, "type", "")).lower()
+                thick = sum(float(t[1]) for t in children(layer, "thickness") if len(t) > 1)
+                if kind == "copper":
+                    if copper:
+                        gaps.append(round(gap, 6))
+                        gap = 0.0
+                    copper.append(round(thick, 6))
+                elif copper:  # between two copper layers there is only dielectric; mask and silk come before the first or after the last
+                    gap += thick
+        if len(copper) == n and len(gaps) == max(0, n - 1):
+            return {"copper": copper, "gaps": gaps, "read": True}
+        total = float(value(child(tree, "general"), "thickness", 1.6) or 1.6)
+        cu = 0.035
+        each = max(0.0, (total - cu * n) / (n - 1)) if n > 1 else 0.0
+        return {"copper": [cu] * n, "gaps": [round(each, 6)] * max(0, n - 1), "read": False}
 
     def net_id(self, name: str) -> int:
         if name not in self._net_id:
@@ -151,14 +212,24 @@ class Board:
     def _flat(pts: List[Point]) -> List[float]:
         return [_r(v) for p in pts for v in p]
 
-    def _graphic(self, g: List[Any], kind: str, place) -> None:
+    def _graphic(self, g: List[Any], kind: str, place, fab: Optional[List[Point]] = None) -> None:
         layer = value(g, "layer") or ""
-        if layer not in ("Edge.Cuts", "F.SilkS", "B.SilkS"):
+        is_copper = layer.endswith(".Cu")
+        is_fab = fab is not None and layer in ("F.Fab", "B.Fab")
+        if layer not in ("Edge.Cuts", "F.SilkS", "B.SilkS") and not is_copper and not is_fab:
             return
         for line in _shape(kind, g):
             pts = [place(p) for p in line] if place else line
             if layer == "Edge.Cuts":
                 self.edges.append([(_r(x), _r(y)) for x, y in pts])
+            elif is_copper:
+                stroke = child(g, "stroke")
+                width = float(value(stroke, "width", 0) or 0) if stroke else float(value(g, "width", 0) or 0)
+                fill = value(g, "fill")
+                filled = 1 if fill in ("yes", "solid") or (fill is None and kind == "poly") else 0  # old files have no fill for a polygon
+                self.copper.append([layer, width, filled, self._flat(pts)])
+            elif is_fab:
+                fab.extend(pts)  # type: ignore[union-attr]
             else:
                 stroke = child(g, "stroke")
                 width = float(value(stroke, "width", 0) or 0) if stroke else float(value(g, "width", 0.12) or 0.12)
@@ -180,6 +251,7 @@ class Board:
             if t[1] == "reference" and not ref:
                 ref = t[2]
         side = "B" if value(fp, "layer") == "B.Cu" else "F"
+        fitted = not any("dnp" in a[1:] for a in children(fp, "attr"))
         corners: List[Point] = []
         for p in children(fp, "pad"):
             pat = numbers(child(p, "at")) + [0.0, 0.0, 0.0]
@@ -187,6 +259,7 @@ class Board:
             x, y = place(pat)
             layers = child(p, "layers") or []
             copper = [l for l in layers[1:] if l.endswith(".Cu")]
+            layer_idx = self._layer_indices(copper)
             on = "*" if any(l.startswith("*") or l == "F&B.Cu" for l in copper) or ("F.Cu" in copper and "B.Cu" in copper) else ("F" if "F.Cu" in copper else "B" if "B.Cu" in copper else "")
             pad: Dict[str, Any] = {"ref": ref, "num": p[1], "net": self._net(p), "x": _r(x), "y": _r(y), "w": size[0], "h": size[-1],
                                    "rot": pat[2] % 360, "shape": p[3], "side": on}
@@ -208,12 +281,20 @@ class Board:
                 pad["prims"] = polys
             if on:
                 self.pads.append(pad)
+                self.pad_layers.append(layer_idx)
             corners.append((x, y))
+        fab: List[Point] = []
         for g in fp:
             if type(g) is list and g and g[0].startswith("fp_") and g[0] != "fp_text":
-                self._graphic(g, g[0][3:], place)
+                self._graphic(g, g[0][3:], place, fab)
+        body: Optional[List[float]] = None
+        if fab:
+            all_pts = fab + corners
+            body = [_r(min(p[0] for p in all_pts)), _r(min(p[1] for p in all_pts)), _r(max(p[0] for p in all_pts)), _r(max(p[1] for p in all_pts))]
         xs, ys = [c[0] for c in corners] or [fx], [c[1] for c in corners] or [fy]
-        self.footprints.append({"ref": ref, "x": _r(fx), "y": _r(fy), "side": side, "box": [_r(min(xs) - 0.6), _r(min(ys) - 0.6), _r(max(xs) + 0.6), _r(max(ys) + 0.6)]})
+        self.footprints.append({"ref": ref, "x": _r(fx), "y": _r(fy), "side": side,
+                                "box": [_r(min(xs) - 0.6), _r(min(ys) - 0.6), _r(max(xs) + 0.6), _r(max(ys) + 0.6)],
+                                "body": body, "fitted": fitted})
 
     def _bounds(self) -> List[float]:
         pts = [p for e in self.edges for p in e] or [(p["x"], p["y"]) for p in self.pads] or [(0.0, 0.0), (100.0, 100.0)]
