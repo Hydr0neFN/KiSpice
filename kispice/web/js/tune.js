@@ -325,7 +325,7 @@ function effectsResult() {
   });
   return h('div', { class: 'study-result' },
     oldNote(effects),
-    worst && h('p', null, `Worst case: ${fmt(worst[0], unit, 3)} to ${fmt(worst[1], unit, 3)}. Nominal: ${fmt(result.nominal, unit, 3)}.`),
+    worst && h('p', null, `Worst case: ${fmt(worst[0], unit, 3)} to ${fmt(worst[1], unit, 3)}. Nominal: ${fmt(result.nominal, unit, 3)}. It assumes that the result only rises or only falls with each value.`),
     rows.length ? [h('p', { class: 'chart-name' }, `Change of ${result.expr} when the value is at the top of its tolerance.`), h('div', { class: 'chart-box' }, bars(rows, { unit }))]
       : h('p', { class: 'hint' }, 'No part with a tolerance has an effect on this measurement.'),
     good.length > rows.length && h('p', { class: 'hint' }, `${good.length - rows.length} more values have a smaller effect.`),

@@ -31,6 +31,7 @@ flowchart TD
 | | `api.py`, `terminal.py` | what the features share: reading a request; arguments, tables and exit codes of the commands |
 | | `session.py`, `report.py`, `server.py`, `web/` | an open project with its jobs and results; the problem report; the [HTTP API](API.md); the [page](PAGE.md) |
 | `kispice.features` | `studies.py`, `faults.py`, `heat.py`, `report.py` | one module for each feature: its part of the HTTP API, its commands and what it keeps for a session |
+| | `spectrum.py`, `noise.py`, `loop.py`, `balance.py` | spectrum, noise, loop gain and power balance routes and commands |
 | `kispice.kicad` | `cli.py` | find KiCad, run kicad-cli, keep its exports |
 | | `sexpr.py`, `design.py`, `schematic.py`, `board.py` | the KiCad files: parts and nets, click targets, copper |
 | | `spicefile.py` | the parts with `Sim.*` fields, from the SPICE netlist of KiCad |
@@ -49,6 +50,10 @@ flowchart TD
 | | `engine.py`, `worker.py` | start the worker processes and read their results |
 | `kispice.sim` | `analysis.py` | run an analysis, and test its result |
 | | `studies.py` | sweep, sensitivity, Monte Carlo, goal seek |
+| | `spectrum.py` | FFT spectrum of a transient trace |
+| | `noise.py` | noise analysis and per-part RMS shares |
+| | `loop.py` | Tian loop gain and stability margins |
+| | `balance.py` | power balance, losses and efficiency |
 | | `checks.py` | problems before a run, limits after it, parts under stress |
 | | `faults.py` | the list for the first power-on, and the fault finder |
 | | `heat.py` | the [temperature](HEAT.md) of each part: power, way of the heat, the loop between circuit and heat |

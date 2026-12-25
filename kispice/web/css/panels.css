@@ -209,3 +209,16 @@
 .heat-curve { margin-top: 4px; }
 .heat-curve .hint { margin-bottom: 2px; }
 .heat-show-all { margin-top: 6px; }
+
+/* ---- Analyze ---------------------------------------------------------------------------------------------------------------------- */
+
+.analyze-empty { margin-bottom: 8px; }
+.analyze-intro { margin-bottom: 6px; }
+.analyze-sub { margin-top: 6px; }
+.analyze-notes { margin-top: 6px; display: flex; flex-direction: column; gap: 4px; }
+.analyze-silent { margin-bottom: 6px; }
+.analyze-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(72px, 1fr)); gap: 6px; margin-top: 6px; padding: 6px 0; border-bottom: 1px solid var(--line-weak); }
+.analyze-metric { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.analyze-metric strong { font-size: 14px; font-weight: 600; }
+.analyze-table { margin-top: 6px; }
+.analyze-table td.analyze-check { width: 34px; }

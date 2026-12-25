@@ -18,7 +18,7 @@ TITLE = "* KiSpice"
 # What a model file may hold, and what a deck holds besides.
 MODEL_WORDS = frozenset(".subckt .ends .model .param .params .func .ic .nodeset .global .if .elseif .else .endif".split())
 DECK_WORDS = MODEL_WORDS | {".option", ".options", ".temp", ".save"}
-COMMANDS = ("op", "tran", "ac", "dc", "alter", "optran")
+COMMANDS = ("op", "tran", "ac", "dc", "noise", "alter", "optran")
 
 # Options that change the numbers of a simulation. ngspice takes any other name as a variable of its command language.
 OPTIONS = frozenset("""
@@ -47,7 +47,12 @@ _PART = re.compile(r"[a-z](?:%s)?(?=[ \t]|$)" % _NAME, re.A | re.I)
 _MODEL = re.compile(r"\.model[ \t]+%s[ \t]+(?:ako:[ \t]*%s[ \t]+)?([a-z]\w*)(?=[ \t(]|$)" % (_NAME, _NAME), re.A | re.I)
 _FILE = re.compile(r'(file[ \t]*=[ \t]*")([^"{}]+)"', re.I)
 _OPTION = re.compile(r"(\w+)(?:=[\w.+\-*/{}]*)?", re.A)
-_COMMAND = re.compile(r"(?:%s)(?: [\w .+\-=]*)?" % "|".join(COMMANDS), re.A)
+_COMMAND = re.compile(r"(?:%s)(?: [\w .+\-=]*)?" % "|".join(c for c in COMMANDS if c != "noise"), re.A)
+_NOISE_NUM = r"(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?"
+_NOISE_COMMAND = re.compile(
+    r"noise v\([a-z0-9_]+(?:,[a-z0-9_]+)?\) [vi][a-z0-9_]* (?:dec|oct|lin) [1-9]\d* %s %s(?: [1-9]\d*)?" % (_NOISE_NUM, _NOISE_NUM),
+    re.A,
+)
 
 
 class Refused(ValueError):
@@ -172,7 +177,7 @@ def check_deck(deck: Sequence[str]) -> List[str]:
 def check_commands(commands: Sequence[str]) -> List[str]:
     """Return the commands, or raise Refused."""
     for text in commands:
-        if not _COMMAND.fullmatch(text):
+        if not (_NOISE_COMMAND.fullmatch(text) if text.startswith("noise") else _COMMAND.fullmatch(text)):
             raise Refused("KiSpice does not run the command %r." % text[:100])
     return list(commands)
 

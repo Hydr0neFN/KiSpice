@@ -264,19 +264,20 @@ export function bars(rows, { unit = '', width = 320 } = {}) {
   }, children);
 }
 
-/** Line chart with optional log x axis, target dashed line and ring mark. */
-export function line(points, { xUnit = '', yUnit = '', log = false, mark = null, target = null, width = 320, height = 150 } = {}) {
+/** Line chart with optional log axes, dots, target dashed line, ring mark and custom y formatter. */
+export function line(points, { xUnit = '', yUnit = '', log = false, logY = false, dots = true, mark = null, target = null, yFormat = null, leftMargin = 50, width = 320, height = 150 } = {}) {
   const clean = (points || [])
-    .filter((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]) && (!log || p[0] > 0))
+    .filter((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]) && (!log || p[0] > 0) && (!logY || p[1] > 0))
     .slice()
     .sort((a, b) => a[0] - b[0]);
   if (!clean.length) return emptySvg(width, height, 'Empty line chart');
 
   const tx = (x) => (log ? Math.log10(x) : x);
+  const ty = (y) => (logY ? Math.log10(y) : y);
   const xs = clean.map((p) => tx(p[0]));
-  const ys = clean.map((p) => p[1]);
-  if (Number.isFinite(target)) ys.push(target);
-  if (mark && Number.isFinite(mark.y)) ys.push(mark.y);
+  const ys = clean.map((p) => ty(p[1]));
+  if (Number.isFinite(target) && (!logY || target > 0)) ys.push(ty(target));
+  if (mark && Number.isFinite(mark.y) && (!logY || mark.y > 0)) ys.push(ty(mark.y));
   if (mark && Number.isFinite(mark.x) && (!log || mark.x > 0)) xs.push(tx(mark.x));
 
   let xLo = Math.min(...xs);
@@ -299,17 +300,18 @@ export function line(points, { xUnit = '', yUnit = '', log = false, mark = null,
     yHi += pad;
   }
 
-  const ml = 50;
+  const ml = leftMargin;
   const mr = 10;
   const mt = 10;
   const mb = 22;
   const pw = Math.max(10, width - ml - mr);
   const ph = Math.max(10, height - mt - mb);
   const sx = (x) => ml + ((tx(x) - xLo) / (xHi - xLo)) * pw;
-  const sy = (y) => mt + ph - ((y - yLo) / (yHi - yLo)) * ph;
+  const sy = (y) => mt + ph - ((ty(y) - yLo) / (yHi - yLo)) * ph;
 
+  const formatY = yFormat || ((v) => fmt(v, yUnit, 3));
   const d = clean.map((p, i) => `${i === 0 ? 'M' : 'L'}${sx(p[0]).toFixed(2)},${sy(p[1]).toFixed(2)}`).join(' ');
-  const ariaLabel = `Line chart with ${clean.length} points${Number.isFinite(target) ? `, target ${fmt(target, yUnit, 3)}` : ''}`;
+  const ariaLabel = `Line chart with ${clean.length} points${Number.isFinite(target) ? `, target ${formatY(target)}` : ''}`;
 
   const children = [
     h('svg:line', { x1: ml, y1: mt, x2: ml, y2: mt + ph, stroke: 'var(--line)', 'stroke-width': 1 }),
@@ -317,21 +319,23 @@ export function line(points, { xUnit = '', yUnit = '', log = false, mark = null,
     h('svg:line', { x1: ml, y1: mt, x2: ml + pw, y2: mt, stroke: 'var(--line)', 'stroke-width': 0.5, opacity: '0.6' }),
   ];
 
-  if (Number.isFinite(target)) {
-    const ty = sy(target).toFixed(2);
+  if (Number.isFinite(target) && (!logY || target > 0)) {
+    const tyPx = sy(target).toFixed(2);
     children.push(h('svg:line', {
-      x1: ml, y1: ty, x2: ml + pw, y2: ty,
+      x1: ml, y1: tyPx, x2: ml + pw, y2: tyPx,
       stroke: 'var(--ink-2)', 'stroke-width': 1.2, 'stroke-dasharray': '4 3',
     }));
   }
 
   children.push(h('svg:path', { d, fill: 'none', stroke: 'var(--trace-1)', 'stroke-width': 1.5, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
 
-  for (const p of clean) {
-    children.push(h('svg:circle', { cx: sx(p[0]).toFixed(2), cy: sy(p[1]).toFixed(2), r: '2.2', fill: 'var(--trace-1)' }));
+  if (dots) {
+    for (const p of clean) {
+      children.push(h('svg:circle', { cx: sx(p[0]).toFixed(2), cy: sy(p[1]).toFixed(2), r: '2.2', fill: 'var(--trace-1)' }));
+    }
   }
 
-  if (mark && Number.isFinite(mark.x) && Number.isFinite(mark.y) && (!log || mark.x > 0)) {
+  if (mark && Number.isFinite(mark.x) && Number.isFinite(mark.y) && (!log || mark.x > 0) && (!logY || mark.y > 0)) {
     children.push(h('svg:circle', {
       cx: sx(mark.x).toFixed(2),
       cy: sy(mark.y).toFixed(2),
@@ -344,9 +348,11 @@ export function line(points, { xUnit = '', yUnit = '', log = false, mark = null,
 
   const rawXLo = log ? 10 ** xLo : xLo;
   const rawXHi = log ? 10 ** xHi : xHi;
+  const rawYLo = logY ? 10 ** yLo : yLo;
+  const rawYHi = logY ? 10 ** yHi : yHi;
   children.push(
-    h('svg:text', { x: ml - 5, y: mt + 4, 'text-anchor': 'end', 'dominant-baseline': 'middle', fill: 'var(--ink-2)' }, fmt(yHi, yUnit, 3)),
-    h('svg:text', { x: ml - 5, y: mt + ph, 'text-anchor': 'end', 'dominant-baseline': 'middle', fill: 'var(--ink-2)' }, fmt(yLo, yUnit, 3)),
+    h('svg:text', { x: ml - 5, y: mt + 4, 'text-anchor': 'end', 'dominant-baseline': 'middle', fill: 'var(--ink-2)' }, formatY(rawYHi)),
+    h('svg:text', { x: ml - 5, y: mt + ph, 'text-anchor': 'end', 'dominant-baseline': 'middle', fill: 'var(--ink-2)' }, formatY(rawYLo)),
     h('svg:text', { x: ml, y: height - 5, 'text-anchor': 'start', fill: 'var(--ink-2)' }, fmt(rawXLo, xUnit, 3)),
     h('svg:text', { x: ml + pw, y: height - 5, 'text-anchor': 'end', fill: 'var(--ink-2)' }, fmt(rawXHi, xUnit, 3)),
   );

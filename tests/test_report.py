@@ -12,6 +12,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 import types
 import unittest
 import zipfile
@@ -408,6 +409,11 @@ class ReportTests(unittest.TestCase):
                 out = report._redact_kicad_sexp("(kicad_sch %s)\n" % item)
                 self.assertNotRegex(out, "(?i)canary|1[.]2345")
                 sexpr.parse(out)
+        for item in ('(text "Model: %s")' % model, '(text "- %s")' % model, '(property "Value" "1k %s")' % model, '(symbol (property "Sim.Device" "R") (property "Sim.Params" "r=1k %s"))' % model,
+                     '(symbol (property "Sim.Device" "D") (property private "Sim.Params" "is=1.2345n"))', '(symbol (property private "Spice_Model" "D(Is=1.2345n)"))',
+                     '(symbol (property "Sim.Device" "D") (property "Sim.Params" "is=1.2345n") (property "sim.device" "R"))'):
+            with self.subTest(item=item):
+                self.assertNotRegex(report._redact_kicad_sexp("(kicad_sch %s)\n" % item), "CANARY|1[.]2345")
         self.assertNotIn("CANARY", report._redact_kicad_sexp('(kicad_sch) (text "%s")' % model))
         plain = '(kicad_sch (symbol (property "Sim.Device" "V") (property "Sim.Params" "dc=5")) (text "gain + 3 = 5"))\n'
         self.assertEqual(report._redact_kicad_sexp(plain), plain)
@@ -487,6 +493,20 @@ class ReportTests(unittest.TestCase):
             self.assertNotRegex(text, "CANARY|1.2345|1.777")
             self.assertIn("* omitted model", text)
             self.assertIn("R_r2 a b 1k\nR_r3 a b R={V(a)*2}", text)
+
+    def test_deck_omits_a_model_in_the_value_of_each_element(self):
+        for line in ("V_v1 a b D(Is=1.2345n)", "Q_q1 c b e NPN(Is=1.2345n)", "I_i1 a b .model CANARY D(Is=1.2345n)", "R_r1 a b 1k .model CANARY D(Is=1.2345n)", "C_c1 a b 1u D(Is=1.2345n)"):
+            self.assertNotRegex(report.redact_deck(Deck(title="t", lines=[line])), "CANARY|1.2345", line)
+        plain = ["V_v1 a b dc 5 ac 1 PWL(0 0 1 5) r=0", "V_v2 a b SIN(0 1 1k)", "R_r1 a b r={if(V(a)==1, 1, 2)}", "L_l1 a b 1u ic=0", "Q_q1 c b e q1_mod area=2", "B_b1 a b V=min(V(a), 1)"]
+        self.assertIn("\n".join(plain), report.redact_deck(Deck(title="t", lines=plain)))
+
+    def test_long_files_are_cleaned_in_a_short_time(self):
+        start = time.monotonic()
+        report._redact_kicad_sexp('(kicad_sch (text "%s"))' % ("\n" * 40000))
+        report.Cleaner().clean(" /data/" * 6000)
+        self.assertNotIn("alice", report.Cleaner().clean("/data/alice/" + "folder/" * 200 + "x.lib"))
+        report._redact_kicad_sexp("(kicad_sch %s)" % ('(property "Spice_Model" "D(Is=1)")' * 20000))
+        self.assertLess(time.monotonic() - start, 20)
 
     def test_model_text_from_kicad_is_left_out(self):
         builder = Builder(Design("t"), {}, benchmod.empty(), library=[".SUBCKT U6.Virtual GND PIN", "RPIN 1 PIN 0.055", ".ends U6.Virtual"])

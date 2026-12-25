@@ -48,6 +48,9 @@ POINT_OPTIONS = "pivrel=0.01"
 # examples. An imported schematic gets less for this reason. For the others that is too little: circuits with fast switches take twice the time or stop.
 LEAK, STRAY, STRAY_IMPORTED = "1e12", "1e-13", "1e-15"
 _AC = re.compile(r"[VI]\S*\s.*\sAC[\s=]+(?![\s=]|0(\.0*)?(\s|$))", re.IGNORECASE)  # a source with an AC signal
+# The name and the nodes of a source, then the text up to its AC magnitude. A bare AC means 1, and a net can have the name "ac".
+_AC_TERM = re.compile(r"([VI]\S*\s+\S+\s+\S+(?:\s.*?)??\sAC)(?:(?:\s*=\s*|\s+)(?:\{[^{}]*\}|'[^']*'|[-+.\d][^\s(){}]*))?(?=[\s)]|$)", re.IGNORECASE)
+_VI_LINE = re.compile(r"[VI]\S*\s", re.IGNORECASE)
 _SWITCH = re.compile(r"\.model\s+(\S+)\s+c?sw\b(.*)", re.IGNORECASE)
 _SETTING = re.compile(r"(\w+)\s*=\s*(\{[^{}]*\}|'[^']*'|[^\s,(){}]+)")
 _CLOCK = re.compile(r"(V\S*_beat\d+ \S+ 0) PULSE\(0 1 \S+ \S+ \S+ \S+ (\S+?)(?: (\S+))?\)")  # it only gives time points, see random() and source() of the translator
@@ -65,9 +68,17 @@ DELAYS, MANY_DELAYS = 100000, 200000  # the delays in one run from which delay()
 # The elements of an imported schematic that the user wrote with a formula or a value. The other model text can come from a library of LTspice.
 _OWN = re.compile(r"[ABEFGHT](?![a-z0-9])", re.IGNORECASE)
 
+MAX_FREQUENCIES = 50000  # points of one AC or noise sweep
+
 
 class DeckError(ValueError):
     """The bench or the design does not give a circuit."""
+
+
+def _count_points(low: float, high: float, points: int) -> None:
+    """Refuse a frequency sweep that would run for minutes and fill the memory."""
+    if points * math.log10(high / low) > MAX_FREQUENCIES:
+        raise DeckError("This sweep has more than %d frequencies. Use fewer points per decade or a smaller band." % MAX_FREQUENCIES)
 
 
 def options_line(*groups: str) -> str:
@@ -127,6 +138,7 @@ class Deck:
     loose: Dict[str, str] = field(default_factory=dict)
     currents: Dict[str, Tuple[str, float]] = field(default_factory=dict)
     supplies: Dict[str, Tuple[str, str, str]] = field(default_factory=dict)
+    loads: List[str] = field(default_factory=list)  # the names in supplies that are loads of the bench
     first: Dict[str, str] = field(default_factory=dict)
     meters: Dict[str, Tuple[str, str]] = field(default_factory=dict)  # for a pin or a bench device: the two nodes of the 0 V source that measures its current
     tags: Dict[str, str] = field(default_factory=dict)
@@ -134,8 +146,10 @@ class Deck:
     acts: Dict[str, str] = field(default_factory=dict)  # for a part with its own temperature: "", or why the temperature does not act on it
     left_out: List[str] = field(default_factory=list)  # bench devices that are not in the circuit
     sweep: str = ""
+    loop_node: str = ""
     external: Dict[str, Tuple[str, str, str]] = field(default_factory=dict)  # deck name -> (model name, file name, sha256)
     external_lines: List[str] = field(default_factory=list)  # normalized top-level lines from external model files
+    part_lines: Dict[str, List[str]] = field(default_factory=dict)  # emitted lines for each part (without current meters)
 
     def text(self) -> str:
         """Return a deck that ngspice can run alone. It holds only lines that KiSpice gives to ngspice, so a user can run it without risk."""
@@ -191,6 +205,9 @@ class Builder:
         self.used: Set[str] = set(design.nodes.values()) | {"flt"}
         self.blocks: Dict[str, str] = {}
         self._model: Optional[Model] = None
+        self.loop_pin = ""
+        self.loop_node = ""
+        self.loop_inserted = False
 
     def number(self, value: Any, what: str) -> float:
         try:
@@ -259,6 +276,12 @@ class Builder:
                 base = deck.loose.setdefault(pin.id, "nc_%s_%s" % (tag, index))
             else:
                 base = design.nodes[pin.net]
+            if self.loop_pin and pin.id == self.loop_pin:
+                x = self.loop_node
+                deck.lines.append("V__loop %s %s DC 0 AC 0" % (x, base))
+                deck.lines.append("I__loop 0 %s DC 0 AC 0" % x)
+                self.loop_inserted = True
+                base = x
             if pin_number not in ends:
                 ends.append(pin_number)
             other = model.two_pin and len(ends) == 2 and pin_number == ends[1]
@@ -296,6 +319,7 @@ class Builder:
         if self.warmer is not None:
             lines = self.warmer.part(comp.ref, tag, lines, model.kind == "R")
             deck.acts = self.warmer.why
+        deck.part_lines[comp.ref] = list(lines)
         deck.lines += lines
         deck.warnings += writer.warnings
         first_pin = next(iter(model.pins), "") if model.pins else (ends[0] if ends else "")
@@ -384,7 +408,7 @@ class Builder:
         name, deck = item["id"], self.deck
         tag = self.tags[name]
         out, level = "%s_o" % tag, "%s_set" % tag
-        ac = " AC 1" if analysis["type"] == "ac" and analysis.get("source") == name else ""
+        ac = " AC 1" if analysis["type"] in ("ac", "noise") and not self.loop_pin and analysis.get("source") == name else ""
         meter = out, p
         rout = max(self.number(item["rout"], name + " rout"), 1e-6)
         if item["type"] == "generator":
@@ -431,6 +455,7 @@ class Builder:
         deck.lines.append("V_s_%s %s %s 0" % (tag, p, i))
         deck.meters[name] = (p, i)
         deck.supplies[name] = ("v_s_%s#branch" % tag, plus, minus)
+        deck.loads.append(name)
         if item["type"] == "r":
             ohms = self.number(item["ohms"], name + " ohms")
             if ohms <= 0:
@@ -544,10 +569,29 @@ class Builder:
             low, high, points = n("start"), n("stop"), int(n("points"))
             if not 0 < low < high or points < 1:
                 raise DeckError("The AC analysis needs 0 < start < stop and 1 point or more per decade.")
-            if not any(map(_AC.match, deck.lines)):
-                name = analysis.get("source")
-                raise DeckError("The AC analysis needs the source %s, but it is off or not on the bench." % name if name else "The AC analysis needs a source. Add a generator or a supply to the bench.")
-            deck.commands = ["ac dec %d %s %s" % (points, num(low), num(high))]
+            _count_points(low, high, points)
+            if self.loop_pin:
+                ac_cmd = "ac dec %d %s %s" % (points, num(low), num(high))
+                deck.commands = ["alter v__loop acmag = 1", "alter i__loop acmag = 0", ac_cmd,
+                                 "alter v__loop acmag = 0", "alter i__loop acmag = 1", ac_cmd]
+            else:
+                if not any(map(_AC.match, deck.lines)):
+                    name = analysis.get("source")
+                    raise DeckError("The AC analysis needs the source %s, but it is off or not on the bench." % name if name else "The AC analysis needs a source. Add a generator or a supply to the bench.")
+                deck.commands = ["ac dec %d %s %s" % (points, num(low), num(high))]
+        elif kind == "noise":
+            low, high, points = n("start"), n("stop"), int(n("points"))
+            if not 0 < low < high or points < 1:
+                raise DeckError("The noise analysis needs 0 < start < stop and 1 point or more per decade.")
+            _count_points(low, high, points)
+            output = self._noise_output(str(analysis.get("output") or "").strip())
+            source = str(analysis.get("source") or "").strip()
+            if not source:
+                raise DeckError("The noise analysis needs a reference source.")
+            src_name, is_bench = self._noise_source_name(source)
+            if not is_bench:
+                _set_ac_on_line(deck.lines, src_name, "1")
+            deck.commands = ["noise %s %s dec %d %s %s 1" % (output, src_name.lower(), points, num(low), num(high))]
         elif kind == "dc":
             source, low, high, step = str(analysis.get("source") or ""), n("start"), n("stop"), abs(n("step"))
             if step == 0 or low == high:
@@ -645,11 +689,89 @@ class Builder:
             raise DeckError("The DC sweep cannot change %s, because it stands for %d parallel parts." % (source, model.count))
         raise DeckError("The DC sweep needs a source, a constant current load, a resistor or temp. %r is none of these." % source)
 
+    def _noise_node(self, name: str) -> str:
+        name = name.strip()
+        if not name:
+            raise DeckError("The noise analysis needs an output net or pin.")
+        if name in self.deck.nodes:
+            return self.deck.nodes[name]
+        pin = self.design.find_pin(name)
+        if pin is not None:
+            if pin.net:
+                return self.deck.nodes[pin.net]
+            if pin.id in self.deck.loose:
+                return self.deck.loose[pin.id]
+            raise DeckError("%s is not connected" % name)
+        try:
+            return self.deck.nodes[self.design.resolve_net(name)]
+        except KeyError as exc:
+            raise DeckError(exc.args[0]) from exc
+
+    def _noise_output(self, raw: str) -> str:
+        text = raw.strip()
+        if not text:
+            raise DeckError("The noise analysis needs an output net, pin or pair of nets.")
+        if text.lower().startswith("v(") and text.endswith(")"):
+            text = text[2:-1].strip()
+        parts = [p.strip() for p in text.split(",")]
+        if len(parts) > 2 or any(not p for p in parts):
+            raise DeckError("The noise output %r must be a net, a pin or a pair of nets." % raw)
+        n1 = self._noise_node(parts[0])
+        if len(parts) == 1:
+            if n1 == "0":
+                raise DeckError("The noise output cannot be ground.")
+            return "v(%s)" % n1
+        n2 = self._noise_node(parts[1])
+        if n1 == "0" and n2 == "0":
+            raise DeckError("The noise output cannot be ground.")
+        if n2 == "0":
+            return "v(%s)" % n1
+        if n1 == "0":
+            return "v(%s)" % n2
+        return "v(%s,%s)" % (n1, n2)
+
+    def _noise_source_name(self, source: str) -> Tuple[str, bool]:
+        for item in self.bench["sources"]:
+            if item["id"] == source and item.get("on", True):
+                return "V_%s_set" % self.tags[source], True
+        model = self.models.get(source)
+        if model is not None and model.write is not None and model.element in ("V", "I"):
+            return "%s_%s" % (model.element, self.tags[source]), False
+        tag = self.tags.get(source, "")
+        if tag:
+            for line in self.deck.lines:
+                word = line.split(None, 1)[0]
+                if word.lower() in ("v_%s" % tag, "i_%s" % tag):
+                    return word, False
+        raise DeckError("The noise reference source %r must be an active bench source or a voltage or current source of the schematic." % source)
+
+    def _check_loop_pin(self, pin_name: str) -> str:
+        pin = self.design.find_pin(pin_name)
+        if pin is None:
+            raise DeckError("No pin %r in this design." % pin_name)
+        if pin.net is None:
+            raise DeckError("%s is not connected to a net." % pin.id)
+        if pin.net == self.design.ground:
+            raise DeckError("%s is on ground (%s). Choose a pin in a feedback loop." % (pin.id, pin.net))
+        model = self.models.get(pin.ref)
+        if model is None or model.write is None:
+            raise DeckError("%s has no model." % pin.id)
+        node = self.design.nodes[pin.net]
+        if node in self._held():
+            raise DeckError("%s is on an ideal supply (%s)." % (pin.id, pin.net))
+        for item in self.bench["sources"]:
+            if item["type"] == "psu" and item.get("on", True):
+                ends = self._ends(item)
+                if ends is not None and (pin.net == ends[0] or (pin.net == ends[1] and ends[3] != "0")):
+                    raise DeckError("%s is on the supply %s (%s)." % (pin.id, item["id"], pin.net))
+        return pin.id
+
     def build(self, analysis: Dict[str, Any], sense: Optional[Set[str]] = None, float_test: bool = False, options: str = "",
-              probe: Optional[Dict[str, float]] = None) -> Deck:
+              probe: Optional[Dict[str, float]] = None, loop_pin: str = "") -> Deck:
         """Return the deck. sense is a set of pins and parts whose currents are measured. None measures all pins.
 
         float_test adds a second operating point with 1 pA into each net. probe holds a test current for some nets: a sweep puts them in one after the other.
+        loop_pin breaks the wire between this pin and its net for Tian loop gain AC runs.
         """
         deck, bench = self.deck, self.bench
         if self.design.ground is None:
@@ -660,6 +782,14 @@ class Builder:
         for group in ("sources", "loads", "instruments"):
             for item in bench[group]:
                 self.tags[item["id"]] = make_tag(item["id"], self.used)
+        if loop_pin:
+            self.loop_pin = self._check_loop_pin(loop_pin)
+            x, k = "loop_x", 2
+            while x in self.used:
+                x, k = "loop_x_%d" % k, k + 1
+            self.used.add(x)
+            self.loop_node = x
+            deck.loop_node = x
         temperature = self.number(bench["temperature"], "temperature")
         preset = bench["options"]["preset"]
         self.startup = analysis["type"] == "tran" and bool(analysis.get("startup"))
@@ -677,7 +807,9 @@ class Builder:
                     sign = -1 if (net_voltage(pin.net) or 1) < 0 else 1
                     node = deck.meters.get(pin.id, ("", self.design.nodes[pin.net]))[1]  # not on the net, see _source()
                     deck.lines.append(".nodeset v(%s)=%s" % (node, num(sign * model.p("Vout"))))
-        if analysis["type"] == "ac" and not analysis.get("source") and not any(map(_AC.match, deck.lines)):
+        if self.loop_pin and not self.loop_inserted:
+            raise DeckError("Could not insert the loop probe at %s." % self.loop_pin)
+        if analysis["type"] == "ac" and not self.loop_pin and not analysis.get("source") and not any(map(_AC.match, deck.lines)):
             on = [s for s in bench["sources"] if s.get("on", True)]
             on.sort(key=lambda s: s["type"] != "generator")
             analysis = dict(analysis, source=on[0]["id"] if on else "")  # the first generator, or the first supply
@@ -697,6 +829,8 @@ class Builder:
             deck.lines.append("R__%d %s 0 %s" % (i, node, LEAK))  # no part has a tag that starts with "_"
             if analysis["type"] == "tran" and node not in held:
                 deck.lines.append("C__%d %s 0 %s" % (i, node, STRAY_IMPORTED if self.texts else STRAY))
+        if self.loop_pin:
+            _zero_ac(deck.lines, ("v__loop", "i__loop"))
         self._commands(analysis)
         if float_test:
             deck.lines.append("V_flt flt 0 DC 0 AC 1")
@@ -710,16 +844,49 @@ class Builder:
                 deck.lines.append("B_flt_%d 0 %s I = %s * max(0, 1 - abs(v(flt) - %d))" % (i, deck.nodes[net], num(amps), i))
                 deck.lines.append(".save v(%s)" % deck.nodes[net])
             deck.commands = ["dc v_flt 0 %d 1" % (len(probe) + 1)]
-        elif analysis["type"] != "op":
+        elif self.loop_pin:
+            deck.lines.append(".save v(%s) i(v__loop)" % self.loop_node)
+        elif analysis["type"] not in ("op", "noise"):
             nodes = sorted((set(deck.nodes.values()) | set(deck.loose.values()) | {n for pair in deck.meters.values() for n in pair}) - {"0"})
             keep = ["v(%s)" % n for n in nodes] + [v if v[0] == "@" else "i(%s)" % v[:-7] for v in sorted({c[0] for c in deck.currents.values()} | {s[0] for s in deck.supplies.values()})]
             for i in range(0, len(keep), 40):
                 deck.lines.append(".save " + " ".join(keep[i:i + 40]))
         if self.folder is not None:
             deck.lines = [full_paths(line, self.folder) for line in deck.lines]
-        if analysis["type"] == "ac":
+        if analysis["type"] in ("ac", "noise"):
             deck.lines = fixed_switches(deck.lines)
         return deck
+
+
+def _zero_ac(lines: List[str], keep: Tuple[str, ...]) -> None:
+    """Set AC magnitude to 0 on every voltage and current source except those in keep."""
+    source = False
+    for i, line in enumerate(lines):
+        if line.startswith("+"):  # the rest of the line above it
+            if source:
+                lines[i] = "+" + _AC_TERM.sub(r"\g<1> 0", "V a b " + line[1:], count=1)[6:]
+            continue
+        source = bool(_VI_LINE.match(line)) and line.split(None, 1)[0].lower() not in keep
+        if source:
+            lines[i] = _AC_TERM.sub(r"\g<1> 0", line, count=1)
+
+
+def _set_ac_on_line(lines: List[str], target: str, value: str) -> None:
+    """Set AC magnitude on a top-level voltage or current source line."""
+    want = target.lower()
+    depth = 0
+    for i, line in enumerate(lines):
+        low = line.strip().lower()
+        if low.startswith(".subckt "):
+            depth += 1
+            continue
+        if low.startswith(".ends"):
+            if depth > 0:
+                depth -= 1
+            continue
+        if depth == 0 and low.startswith(want + " "):
+            lines[i] = _AC_TERM.sub(r"\g<1> " + value, line, count=1) if _AC_TERM.match(line) else line + " AC " + value
+            return
 
 
 def describe(analysis: Dict[str, Any]) -> str:

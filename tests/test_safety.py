@@ -112,9 +112,18 @@ class Rules(unittest.TestCase):
                 safety.check_deck(["", text])
 
     def test_commands(self):
-        good = ["op", "tran 1e-06 0.001 0 1e-05 uic", "ac dec 20 1 1e+06", "dc V_x -5 5 0.1", "optran 0 0 0 1e-7 1e-5 0", "alter r_r1 = 4700"]
+        good = [
+            "op", "tran 1e-06 0.001 0 1e-05 uic", "ac dec 20 1 1e+06", "dc V_x -5 5 0.1", "optran 0 0 0 1e-7 1e-5 0", "alter r_r1 = 4700",
+            "noise v(out) v_in dec 20 10 1e+06 1", "noise v(a,b) i_sig dec 10 1 1000 1", "noise v(out) v1 oct 5 100 10000", "noise v(out) v1 lin 10 1 100",
+        ]
         self.assertEqual(safety.check_commands(good), good)
-        for text in ("shell x", "op; shell x", "op\nshell x", "op `x`", "tran $x 1", "op > x", "source x", "OP", " op", "ops", "", "alter @r1[r]=1", "!!"):
+        bad = (
+            "shell x", "op; shell x", "op\nshell x", "op `x`", "tran $x 1", "op > x", "source x", "OP", " op", "ops", "", "alter @r1[r]=1", "!!",
+            "noise", "noise v(out)", "noise v(out) r1 dec 10 1 1e6 1", "noise v(out) v1 dec 0 1 1e6 1", "noise v(out) v1 dec 10 abc 1e6 1",
+            "noise v(a,b,c) v1 dec 10 1 1e6 1", "noise i(out) v1 dec 10 1 1e6 1", "noise v(out) v1 dec 10 1 1e6 1; shell x",
+            "noise v(out) v1 bad 10 1 1e6 1", "noise v(OUT) v1 dec 10 1 1e6 1", "noise v(out) v1 dec 10 1 1e6 0",
+        )
+        for text in bad:
             with self.assertRaises(safety.Refused, msg=text):
                 safety.check_commands([text])
 

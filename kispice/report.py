@@ -76,12 +76,18 @@ def doctor_rows() -> List[Tuple[Optional[bool], str, str]]:
 
 # ---- cleaning --------------------------------------------------------------------------------------------------------------------
 
-_FORMAT_WORDS = frozenset({"kicad", "kispice", "ngspice", "spice", "user"})  # KiCad has a layer Dwgs.User
+# Names that a report keeps, because a KiCad file does not open without these words. As a user name they tell nothing about a person.
+_FORMAT_WORDS = frozenset("""kicad kispice ngspice spice user
+arc attr bus circle color comment company date descr descriptor drill edge effects end exclude fields fill filled font footprint general generator grid group hide image
+instances island justify junction kind label layer layers layout legacy length line locked margin mask mid mirror mixed mode model name net nets no node number offset
+options output pad pads page paper passive path pin pins plot points poly polygon polyline power priority private project property radius rect rectangle reference rev rotate
+route scale segment setup shape sheet sheets signal size solid stackup start status stroke style symbol symbols table text thermal thickness title tool type unit units
+unspecified uuid value version via vias width wire xyz zone zones""".split())
 _FQDN_TIMEOUT = 1.0
 _fqdn_lock = threading.Lock()
 _fqdn_cache: Dict[str, str] = {}
 
-_UNIX_ROOTS = r"(?-i:[Uu]sers|home|root|[Vv]olumes|mnt|media|private|tmp|var|srv|run/media|System/Volumes)"  # /Media/OUT is a net
+_UNIX_ROOTS = r"(?-i:[Uu]sers|USERS|home|root|[Vv]olumes|mnt|media|private|tmp|var|srv|run/media|System/Volumes)"  # /Media/OUT is a net
 _MORE_ROOTS = r"(?:data|run|net|nas|export|share|shares|storage|work|opt|cygdrive)"  # also the names of sheets: a path only with a file ending
 _SEP = r"(?:\\/|\\\\|\\|/)"
 _WIN_PROGRAM = re.compile(r"^[A-Za-z]:(?:\\\\|\\|/)Program Files(?: \(x86\))?(?:\\\\|\\|/|$)", re.IGNORECASE)
@@ -95,17 +101,17 @@ _OTHER_PATH = re.compile(
     r"|(?:[^/<>\s\"'|]+/)"
     r")" + _REST + r")"
     r"|(?P<share>(?<![A-Za-z0-9])(?:smb|cifs|afp|nfs|sftp|ssh|ftp)://" + _REST + r")"
-    r"|(?P<coded>(?:(?<![A-Za-z0-9])[A-Za-z](?:%3A|:))?%(?:2F|5C)" + _UNIX_ROOTS + r"%(?:2F|5C)[^\s\"'<>|]*)"
-    r"|(?P<unix>(?:(?<![A-Za-z0-9/])|" + _AFTER_ESCAPE + r")(?:\\/|/)" + _UNIX_ROOTS + r"(?:\\/|/)" + _REST + r")"
-    r"|(?P<more>(?:(?<![A-Za-z0-9/])|" + _AFTER_ESCAPE + r")(?:\\/|/)" + _MORE_ROOTS + r"(?:\\/|/)[^\"'<>|\r\n:]*\.[A-Za-z][A-Za-z0-9_]{1,11}(?![A-Za-z0-9_]))"
+    r"|(?P<coded>(?:(?<![A-Za-z0-9])[A-Za-z](?:%3A|:))?%(?:25)*(?:2F|5C)" + _UNIX_ROOTS + r"%(?:25)*(?:2F|5C)[^\s\"'<>|]*)"
+    r"|(?P<unix>(?:(?<![A-Za-z0-9/])|(?<=(?<!\w)-[A-Za-z])|" + _AFTER_ESCAPE + r")(?:\\/|/)" + _UNIX_ROOTS + r"(?:\\/|/)" + _REST + r")"
+    r"|(?P<more>(?:(?<![A-Za-z0-9/])|" + _AFTER_ESCAPE + r")(?:\\/|/)" + _MORE_ROOTS + r"(?:\\/|/)[^\"'<>|\r\n:]{0,4096}\.[A-Za-z][A-Za-z0-9_]{1,11}(?![A-Za-z0-9_]))"
     r"|(?P<drive>(?:(?<![A-Za-z0-9])|" + _AFTER_ESCAPE + r")[A-Za-z]:(?:\\\\|\\|/)" + _REST + r")"
     r"|(?P<unc>(?<![A-Za-z0-9\\])(?:\\\\\\\\|\\\\)[^\\/\s\"'<>|]+(?:\\\\|\\)[^\\/\"'<>|\r\n]+(?:\\\\|\\)" + _REST + r")"
-    r"|(?P<slashes>(?<![A-Za-z0-9:/\\+=])//[^\\/\s\"'<>|]+/[^\"'<>|\r\n:]*\.[A-Za-z][A-Za-z0-9_]{1,11}(?![A-Za-z0-9_]))",  # base64 text has // too, but no dot
+    r"|(?P<slashes>(?<![A-Za-z0-9:/\\+=])//[^\\/\s\"'<>|]+/[^\"'<>|\r\n:]{0,4096}\.[A-Za-z][A-Za-z0-9_]{1,11}(?![A-Za-z0-9_]))",  # base64 text has // too, but no dot
     re.IGNORECASE,
 )
 _ABSOLUTE = re.compile(r"^(?:[\\/]{1,2}[^\\/]|~[\\/]|[A-Za-z]:[\\/]|[A-Za-z]+://)")  # a whole text that is a path
 _HOME_ONLY = re.compile(r"^/*(?:[A-Za-z]:)?[\\/]+(?:Users|home)[\\/]+[^\\/]*$", re.IGNORECASE)  # the last name is a user name
-_LAST_SEP = re.compile(r"\\/|\\\\|\\|/|%2F|%5C", re.IGNORECASE)
+_LAST_SEP = re.compile(r"\\/|\\\\|\\|/|%(?:25)*(?:2F|5C)", re.IGNORECASE)
 
 
 def _strip_win_prefix(path: str) -> Optional[str]:
@@ -415,7 +421,7 @@ _MODEL_TEXT_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _IBIS_TEXT_RE = re.compile(
-    r"^\s*(?:\[\s*(?:ibis\s+ver|component|pin|model|model\s+selector|package|pulldown|pullup|gnd\s+clamp|power\s+clamp|ramp|rising\s+waveform|falling\s+waveform)\s*\]"
+    r"^[^\S\n]*(?:\[\s*(?:ibis\s+ver|component|pin|model|model\s+selector|package|pulldown|pullup|gnd\s+clamp|power\s+clamp|ramp|rising\s+waveform|falling\s+waveform)\s*\]"
     r"|#\s*(?:g|m|k)?hz\s+[szygh]\s+(?:ma|db|ri)\b)",
     re.IGNORECASE | re.MULTILINE,
 )
@@ -659,13 +665,15 @@ def _embedded_spans(text: str) -> List[Tuple[int, int]]:
     return spans
 
 
-_FILE_MODEL_RE = re.compile(r"^[\s*;!]*\.(?:model|subckt|ends|param|params|func|lib|include|incl|inc)\b|^[\s*;!]*model\s+\S+\s+\w+\s*\(|^\s*\+\s*[A-Za-z_]\w*\s*=", re.IGNORECASE | re.MULTILINE)
+_FILE_MODEL_RE = re.compile(r"(?<!\w)\.(?:model|subckt)\s+\S|^(?:[^\S\n]|[*;!])*\.(?:model|subckt|ends|param|params|func|lib|include|incl|inc)\b|^(?:[^\S\n]|[*;!])*model\s+\S+\s+\w+\s*\(|^[^\S\n]*\+\s*[A-Za-z_]\w*\s*=", re.IGNORECASE | re.MULTILINE)
 _PLAIN_DEVICES = frozenset({"r", "c", "l", "k", "v", "i", "tline", "subckt", "ibis"})  # Sim.Params of these are values of the user, not of a part maker
 _OLD_PARAMS = re.compile(r'\s*type\s*=\s*"(\w+)"\s+model\s*=\s*"([^"]*)"\s+lib\s*=\s*"[^"]*"\s*', re.IGNORECASE)  # what KiCad makes of a legacy field
 
 
 def _user_params(device: str, params: str) -> bool:
     """Tell whether Sim.Params hold values of the user only. The parameters of a built-in diode or transistor can be a copy of a model."""
+    if _holds_model(params):
+        return False
     old = _OLD_PARAMS.fullmatch(params)
     if old:
         return "=" not in old.group(2) and (old.group(1).lower() in ("r", "c", "l", "v", "i") or "(" not in old.group(2))
@@ -700,22 +708,25 @@ def _redact_kicad_sexp(text: str) -> str:
     edits: List[Tuple[int, int, str]] = [(s, e, "") for s, e in _embedded_spans(text)]
     replacement = sexpr.quote("omitted model text")
 
-    def _fields(node: List[Any]) -> Dict[str, "sexpr.Atom"]:
-        return {c[1].value.lower(): c[2] for c in node
-                if type(c) is list and len(c) >= 3 and all(isinstance(x, sexpr.Atom) for x in c[:3]) and c[0].value == "property"}
+    def _fields(node: List[Any]) -> List[Tuple[str, "sexpr.Atom"]]:
+        out = []
+        for c in node:
+            if type(c) is list and len(c) >= 3 and type(c[0]) is not list and c[0].value == "property":
+                at = 2 if type(c[1]) is not list and text[c[1].start:c[1].end] == "private" else 1  # (property private "NAME" "VALUE")
+                if len(c) > at + 1 and type(c[at]) is not list and type(c[at + 1]) is not list:
+                    out.append((c[at].value.lower(), c[at + 1]))
+        return out
 
     todo: List[Any] = [tree]
     while todo:
         node = todo.pop()
         fields = _fields(node)
-        params = fields.get("sim.params")
-        if params is not None and params.value.strip():
-            device = fields.get("sim.device")
-            if not _user_params(device.value.strip().lower() if device is not None else "", params.value):
-                edits.append((params.start, params.end, '""'))
-        legacy = fields.get("spice_model")
-        if legacy is not None and re.search(r"\w\s*=", legacy.value):
-            edits.append((legacy.start, legacy.end, replacement))
+        devices = [v.value.strip().lower() for k, v in fields if k == "sim.device"] or [""]
+        for name, field in fields:
+            if name == "sim.params" and field.value.strip() and not all(_user_params(d, field.value) for d in devices):
+                edits.append((field.start, field.end, '""'))
+            elif name == "spice_model" and re.search(r"\w\s*=", field.value):
+                edits.append((field.start, field.end, replacement))
         for child in node:
             if type(child) is list:
                 todo.append(child)
@@ -726,29 +737,26 @@ def _redact_kicad_sexp(text: str) -> str:
         return text[1:-1]
     # Drop nested/overlapping edits (keep outermost spans).
     edits.sort(key=lambda item: (item[0], -(item[1] - item[0])))
-    chosen: List[Tuple[int, int, str]] = []
-    last_end = -1
+    pieces: List[str] = []
+    at = 0
     for start, end, repl in edits:
-        if start < last_end:
-            continue
-        chosen.append((start, end, repl))
-        last_end = end
-    out = text
-    for start, end, repl in reversed(chosen):
-        out = out[:start] + repl + out[end:]
-    return out[1:-1]
+        if start >= at:
+            pieces += [text[at:start], repl]
+            at = end
+    return "".join(pieces + [text[at:]])[1:-1]
 
 
 # ---- deck ------------------------------------------------------------------------------------------------------------------------
 
-_PASSIVE_MODEL_RE = re.compile(r"^([RCL]\S*[ \t]+\S+[ \t]+\S+)[ \t]+(?:\.[a-z]|[a-z_]\w*[ \t]*\([^\n]*=)[^\n]*(?:\n\+[^\n]*)*", re.IGNORECASE | re.MULTILINE)
+# An element line whose value holds a model, such as "R1 a b 1k .model X D(...)" or "Q1 c b e NPN(Is=...)". The function of a source has no "=" in its parentheses.
+_VALUE_MODEL_RE = re.compile(r"^([RCLVIQDMJZ]\S*[ \t]+\S+[ \t]+[^\s{(]+(?:[ \t]+[^\s{(.][^\s{(]*)*?)[ \t]+(?:\.[a-z]|[a-z_]\w*[ \t]*\([^)\n]*=)[^\n]*(?:\n\+[^\n]*)*", re.IGNORECASE | re.MULTILINE)
 
 
 def redact_deck(deck: Deck, include_models: bool = False) -> str:
     """Return the text of a deck with third-party model text omitted unless requested."""
     raw = deck.text()
     if not include_models:
-        raw = _PASSIVE_MODEL_RE.sub(r"* omitted model in the value of a part\n\1 (left out: it can hold a model)", raw)
+        raw = _VALUE_MODEL_RE.sub(r"* omitted model in the value of a part\n\1 (left out: it can hold a model)", raw)
     if not deck.external and not getattr(deck, "external_lines", None):
         return raw
     if include_models:
