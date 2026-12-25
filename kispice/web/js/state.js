@@ -274,7 +274,7 @@ export async function runJob(path, body = {}, { progress = () => {} } = {}) {
         ended = true;
         watchers.delete(id);
         if (job.status === 'done') resolve(job);
-        else reject(Object.assign(new ApiError(422, job.status === 'stopped' ? 'Stopped.' : job.text, job.parts, { log: job.log }), { stopped: job.status === 'stopped' }));
+        else reject(Object.assign(new ApiError(422, job.status === 'stopped' ? 'Stopped.' : job.text, job.parts, { log: job.log, code: job.code }), { stopped: job.status === 'stopped' }));
       } catch (error) {
         ended = true;
         watchers.delete(id);

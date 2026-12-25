@@ -1,0 +1,3 @@
+KiSpice example report
+Options: files=no, models=no
+Project: divider

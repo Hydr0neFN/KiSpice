@@ -1,5 +1,10 @@
 // Access to the server.
 
+/** The message when the server does not answer. */
+export const NO_ANSWER = 'KiSpice does not answer. Start it again from KiCad or from the terminal.';
+
+const ERROR_CODE = /\bE-[0-9a-f]{6}\b/;
+
 /** An answer of the server with an error. message is a text for the user, parts holds the references that the simulator names. */
 export class ApiError extends Error {
   constructor(status, message, parts = [], more = {}) {
@@ -8,6 +13,8 @@ export class ApiError extends Error {
     this.parts = parts;
     this.rerun = Boolean(more.rerun); // the run does not hold this current: run again
     this.log = more.log || [];
+    const found = ERROR_CODE.exec(message || '');
+    this.code = more.code || (found ? found[0] : '');
   }
 }
 
@@ -21,7 +28,7 @@ export async function api(method, path, body) {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
-    throw new ApiError(0, 'KiSpice does not answer. Start it again from KiCad or from the terminal.');
+    throw new ApiError(0, NO_ANSWER);
   }
   const json = (answer.headers.get('Content-Type') || '').includes('json');
   const data = json ? await answer.json() : await answer.text();

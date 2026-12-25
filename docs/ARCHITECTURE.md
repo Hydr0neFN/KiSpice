@@ -141,6 +141,8 @@ python3 -m unittest discover -s tests     # the tests with a simulation need KiC
 for f in tests/ui/*.mjs; do node $f; done   # the page in a real browser, needs puppeteer-core and Chrome
 ```
 
+`tests/from_report.py REPORT.zip NAME` unpacks a cleaned problem report into `tests/reports/NAME/`. `tests/test_reports.py` runs each folder there (the operating point when project files are present, or the deck in ngspice).
+
 ## Limits
 
 - KiSpice does not decrypt models, and does not ship models of LTspice or of a part maker.

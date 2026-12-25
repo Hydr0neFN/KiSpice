@@ -122,6 +122,11 @@ kispice import model.lib                         # 用模型產生 KiCad 符號
 kispice import bead.s2p --ref FB                 # 用 S 參數檔產生磁珠的符號
 ```
 
+## 回報問題
+
+在頁面上點 **Help > Report a problem**，或執行 `kispice report path/to/project`，就會打包出一個 zip 回報檔。
+打包時，KiSpice 會先清掉家目錄和專案資料夾的路徑、使用者名稱、電腦名稱和 token，也不會自己把資料傳出去。把回報檔附到 issue 之前，請先打開檢查一遍。
+
 ## 文件（英文）
 
 - [LTspice 和其他 SPICE 檔](docs/LTSPICE.md)：哪些能用、怎麼匯入電路圖、跟 LTspice 比較的結果

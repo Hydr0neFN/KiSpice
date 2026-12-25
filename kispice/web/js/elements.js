@@ -41,14 +41,25 @@ export function icon(name) {
   return h('svg:svg', { class: ['icon', filled && 'filled'], viewBox: '0 0 16 16', 'aria-hidden': 'true' }, h('svg:path', { d: filled ? path.slice(1) : path }));
 }
 
+const ERROR_CODE = /\bE-[0-9a-f]{6}\b/;
+let openReportFn = null;
+
+/** Register the function that opens the problem report dialog. */
+export function onReportProblem(fn) {
+  openReportFn = fn;
+}
+
 /** Show an error of any kind as a message. */
 export function report(error) {
   if (error?.stopped) return;
   if (!(error instanceof ApiError)) console.error(error);
-  toast('error', error?.message || String(error));
+  const message = error?.message || String(error);
+  const unexpected = !(error instanceof ApiError) || Boolean(error.code) || ERROR_CODE.test(message);
+  const action = unexpected && openReportFn ? { label: 'Report a problem', action: () => openReportFn() } : null;
+  toast('error', message, action);
 }
 
-/** Show a short message. level: info, ok, warning or error. action: {label, action}. */
+/** Show a short message. level: info, ok, warning or error. action: {label, action} or a list of them. */
 export function toast(level, text, action = null) {
   let box = document.getElementById('toasts');
   if (!box) {
@@ -56,9 +67,13 @@ export function toast(level, text, action = null) {
     document.body.append(box);
   }
   for (const old of box.children) if (old.dataset.text === text) old.remove();
+  const actions = Array.isArray(action) ? action.filter(Boolean) : action ? [action] : [];
+  if (level === 'error' && openReportFn && ERROR_CODE.test(text || '') && !actions.some((a) => a.label === 'Report a problem')) {
+    actions.push({ label: 'Report a problem', action: () => openReportFn() });
+  }
   const close = () => el.remove();
   const el = h('div', { class: ['toast', level], data: { text } }, icon({ ok: 'ok', warning: 'warn', error: 'warn' }[level] || 'info'), h('p', null, text),
-    action && h('button', { class: 'btn small', onclick: () => { close(); action.action(); } }, action.label),
+    actions.map((item) => h('button', { class: 'btn small', onclick: () => { close(); item.action(); } }, item.label)),
     h('button', { class: 'btn quiet icon-only', title: 'Close', onclick: close }, icon('close')));
   box.append(el);
   while (box.children.length > 4) box.firstChild.remove();

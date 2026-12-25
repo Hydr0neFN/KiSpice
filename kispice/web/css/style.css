@@ -301,6 +301,13 @@ dialog footer { display: flex; justify-content: flex-end; gap: 8px; padding: 10p
 #ended { position: fixed; inset: 0; z-index: 60; display: grid; place-content: center; gap: 8px; background: var(--mask); text-align: center; }
 .help { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 7px 16px; }
 .log { max-height: 46vh; margin: 8px 0 0; padding: 8px 10px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; background: var(--sunken); font: 12px/1.45 var(--code); white-space: pre-wrap; overflow-wrap: anywhere; }
+.toast { flex-wrap: wrap; }
+.report-options { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.report-options .hint { margin-left: 22px; }
+.report-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; }
+.report-files { display: flex; flex-direction: column; gap: 12px; margin-top: 10px; }
+.report-file header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 0; }
+.report-file pre.log { max-height: 30vh; margin-top: 4px; }
 
 @media (max-width: 1180px) {
   :root { --side: 330px; }

@@ -16,6 +16,7 @@ no other host. [API.md](API.md) describes the server.
 | js/controls.js | panels, number boxes, sliders, lists, the menu of a net |
 | js/tabs.js | the list of the tabs: their order, names and files |
 | js/main.js | the frame: top bar, meter, banner, tabs, splitters, keys, help |
+| js/report.js | the problem report dialog: shows the files, saves the zip, links to the issue page |
 | js/sheet.js, js/board.js, css/views.css | the schematic and the PCB |
 | js/plot.js, js/charts.js, css/plot.css | the plot, and small charts for the panels |
 | js/power.js, js/tune.js, js/parts.js, js/debug.js, js/heat.js, js/checks.js, css/panels.css | the tabs |
