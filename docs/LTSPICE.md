@@ -1,4 +1,4 @@
-# LTspice and other model files
+# LTspice and other SPICE files
 
 The simulator of KiCad (ngspice) reads many LTspice models, but not all. At some lines it stops. At others it gives a wrong number without a message.
 KiSpice translates each model for ngspice before it uses the model. It never leaves out a line in silence: when an important line has no translation, the part gets no model, and KiSpice

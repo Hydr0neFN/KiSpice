@@ -4,11 +4,13 @@
 
 KiCad 專案用的虛擬工作台。現成的電路圖不用改就能上電模擬，點一下 net 就能看電壓和波形，電路圖和 PCB 上都可以量測。
 
-![KiSpice 裡的範例電路板：電路圖上標出電壓，電表讀到 V(/OUT)，下方是波形](docs/images/probe.png)
+![KiSpice 裡的範例電路板：電路圖上標出電壓，電表顯示 V(/OUT) 的讀值，下方是波形](docs/images/probe.png)
 
 KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號源也要畫進電路圖。一般產品的電路圖，通常兩樣都沒有。
 這種電路圖，KiSpice 可以直接讀。電源、訊號和探棒都放在工作台（bench）上，存在 KiSpice 自己的檔案裡。每顆元件會自動配上模型，配不到的就當成開路，並且標示出來。
 模擬用的是 KiCad 內附的 ngspice，全部在你自己的電腦上跑。
+
+想讓 AI 幫你畫電路圖、做 PCB layout，可以搭配同系列的 [KiChow](https://github.com/Hydr0neFN/KiChow)。
 
 ## 功能
 
@@ -17,9 +19,10 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 - **調整參數。** 拉動滑桿，結果馬上跟著變。可以做參數掃描、由目標值反推元件值、換成 E 系列的標準值，再寫回電路圖。
   一個變數可以同時連動好幾個值。用蒙地卡羅分析和靈敏度排序，可以看出元件公差的影響有多大。
 - **使用 LTspice 的模型。** 直接搜尋你電腦上的 LTspice 元件庫，IC 也找得到。KiSpice 會把模型轉成 ngspice 看得懂的寫法，再對應到你電路圖上那顆元件的接腳。
-  元件廠商提供的 SPICE 檔也能用，還可以從模型產生 KiCad 符號。
+- **使用原廠提供的模型檔。** SPICE 檔可以直接用，PSpice 和 HSPICE 的語法也支援。磁珠、電感、電容和濾波器可以用 [S 參數檔](docs/TOUCHSTONE.md)，數位 IC 可以用 [IBIS 檔](docs/IBIS.md)模擬接腳上的波形。
+  SPICE 模型和 S 參數檔還可以拿來產生 KiCad 符號。
 - **實體電路板除錯。** PCB 的銅箔上會標出應該量到的電壓。把三用電表量到的值填進去，KiSpice 就會列出可能的故障，並建議下一步該量哪裡。
-- **檢查規格。** 可以替量測值設上下限，在網頁上或 CI 裡檢查。元件的電壓、電流或功率太高時，KiSpice 會警告。
+- **檢查規格。** 量測值可以設上下限，在網頁上或 CI 裡檢查。元件的電壓、電流或功率太高時，KiSpice 會警告。
 
 ![Tune：C6 用七個值做 AC 掃描，右邊是滑桿](docs/images/tune.png)
 
@@ -58,14 +61,14 @@ cd KiSpice
 python3 -m kispice open examples/sensor-board
 ```
 
-這個範例是一塊小的感測器板。工作台上已經接好 12 V 輸入，感測器接頭也給了 100 Hz 的訊號。介面目前只有英文。
+這個範例是一塊小的感測器板。工作台上已經接好 12 V 輸入，感測器接頭也餵了 100 Hz 的訊號。介面目前只有英文。
 
 1. 按 **Run**，再點一條 net，就會畫出它的波形。
 2. 按 **I** 鍵，滑鼠移到元件上就會顯示電流。按 **V** 鍵切回電壓。
 3. 打開 **Tune**，開啟 **Live**，然後拉動 R4。放大器的增益會即時跟著變。
 4. 打開 **Debug** 和 PCB，在 `AMP_OUT` 和 `OUT` 都填 0.2 V，再按 **Find the fault**。
 
-用在自己的專案時，在 net 上按右鍵就能接電源。按 **?** 鍵會列出所有快速鍵。
+換成自己的專案，在 net 上按右鍵就能接電源。按 **?** 鍵會列出所有快速鍵。
 用 KiCad 的時候，KiSpice 可以一直開著。電路圖、PCB 或模型檔只要有更新，KiSpice 幾秒內就會重新讀取，並把之前的結果標成過期。
 
 ## 模型
@@ -75,7 +78,7 @@ python3 -m kispice open examples/sensor-board
 | R、C、L、保險絲、磁珠、跳線、開關 | 理想元件，數值照電路圖。寫成 `10uF 16V` 或 `4k7 1%` 也看得懂 |
 | 二極體、LED、電晶體、運算放大器、比較器、線性穩壓器 | 通用模型，用典型值。常見型號的參數取自 [datasheet](docs/PART-DATA.md) |
 | 電路圖裡已經填了模擬欄位的元件 | 照欄位指定的模型 |
-| 你自己指定模型的元件（哪一種都可以） | LTspice 元件庫的模型、SPICE 檔、自己寫的 SPICE 語法，或當成定電流負載 |
+| 你自己指定模型的元件（哪一種都可以） | LTspice 元件庫的模型、SPICE 檔、S 參數檔、IBIS 檔、自己寫的 SPICE 敘述，或當成定電流負載 |
 | 其他 IC | 當成開路。KiSpice 會標示出來，不會自己編一個模型 |
 
 LTspice 26 的元件庫有 9,967 個模型，KiSpice 可以用其中 5,702 個。其餘的幾乎都是編譯過或加密的，例如 LT1013。這些模型只有 LTspice 自己能跑，KiSpice 也不會去解密。
@@ -90,8 +93,9 @@ LTspice 的電路圖（`.asc`）也能跑：[先匯入 KiCad](docs/LTSPICE.md#an
 
 ## 限制
 
-- 能做的分析有工作點、暫態、AC 和 DC 掃描。要跑雜訊、S 參數或自己的 ngspice 指令，請用 KiCad 的模擬器。
+- 能做的分析有工作點、暫態、AC 和 DC 掃描。要跑雜訊分析、S 參數分析或自己的 ngspice 指令，請用 KiCad 的模擬器。
 - 切換式穩壓器和微控制器沒有通用模型。可以在穩壓器的輸出端接一組電源代替，或自己指定模型。
+  微控制器有 IBIS 檔的話，可以模擬接腳上的波形，但是韌體不會跑。
 - 銅箔當作理想導體，不考慮走線電阻、串音和電磁效應。
 - 每個專案都要有一條接地的 net。
 
@@ -108,12 +112,14 @@ kispice op                                       # 印出工作點
 kispice run --ac 10 10k --measure "bw(V(/OUT))"
 kispice run --set R4=47k --measure "pp(V(/OUT))"
 kispice search ADP7102                           # 搜尋 LTspice 元件庫
-kispice import model.lib                         # 從模型產生 KiCad 符號
+kispice import model.lib                         # 用模型產生 KiCad 符號
+kispice import bead.s2p --ref FB                 # 用 S 參數檔產生磁珠的符號
 ```
 
 ## 文件（英文）
 
-- [LTspice 和其他模型檔](docs/LTSPICE.md)：哪些能用、怎麼匯入電路圖、跟 LTspice 比較的結果
+- [LTspice 和其他 SPICE 檔](docs/LTSPICE.md)：哪些能用、怎麼匯入電路圖、跟 LTspice 比較的結果
+- [S 參數檔](docs/TOUCHSTONE.md)和 [IBIS 檔](docs/IBIS.md)：怎麼用、模型準不準、有哪些限制
 - [KiSpice 怎麼運作](docs/ARCHITECTURE.md)：有哪些模組、一次模擬從頭到尾的流程、測試
 - [HTTP API](docs/API.md)、[網頁介面](docs/PAGE.md)、[元件資料的來源](docs/PART-DATA.md)
 
