@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import signal
 import sys
 import time
@@ -12,55 +11,18 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 from xml.sax.saxutils import escape, quoteattr
 
-from . import __version__, bench, kicad
+from . import __version__, kicad
+from .features import FEATURES
 from .kicad.schematic import find_root
 from .ngspice.engine import GET_CODE_MODELS, EngineError
 from .parts.attach import MODEL_ENDINGS
 from .project import LTSPICE, Project
 from .session import USER_ERRORS, Session, _text
 from .sim.analysis import Simulator, operating_point
-from .sim.heat import work_out
 from .sim.checks import limits_text, preflight, run_checks
-from .values import parse_number, with_unit
+from .terminal import ERROR, FAIL, PASS, UNVERIFIED, add_analysis, analysis_in, open_project, show, table, unit_text
 
-PASS, FAIL, ERROR, UNVERIFIED = 0, 1, 2, 3  # exit codes of the command check
 _ENDS = [name for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)]
-
-
-def _changes(rows: Sequence[str]) -> Dict[str, Any]:
-    """Read NAME=VALUE arguments."""
-    out: Dict[str, Any] = {}
-    for row in rows:
-        name, sign, text = row.partition("=")
-        if not sign or not name.strip():
-            raise ValueError("--set needs NAME=VALUE, for example --set R1=4.7k, not %r" % row)
-        try:
-            out[name.strip()] = parse_number(text.strip())
-        except ValueError:
-            out[name.strip()] = text.strip()
-    return out
-
-
-def _project(args: argparse.Namespace) -> Project:
-    project = Project(Path(args.project))
-    changes = _changes(getattr(args, "set", None) or [])
-    if changes:
-        project.set_bench(bench.with_values(project.bench, changes, project.models), save=False)
-    return project
-
-
-def _show(data: Any) -> None:
-    print(json.dumps(data, indent=2, ensure_ascii=False))
-
-
-def _table(head: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
-    widths = [max([len(h)] + [len(r[i]) for r in rows]) for i, h in enumerate(head)]
-    for row in [head, ["-" * w for w in widths]] + list(rows):
-        print("  ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip())
-
-
-def _unit(value: Optional[float], unit: str) -> str:
-    return "-" if value is None else with_unit(value, unit)
 
 
 # ---- commands --------------------------------------------------------------------------------------------------------------------
@@ -109,7 +71,7 @@ def open_page(args: argparse.Namespace) -> int:
 
 
 def op(args: argparse.Namespace) -> int:
-    project = _project(args)
+    project = open_project(args)
     sim = Simulator()
     try:
         point = operating_point(sim, project, causes=True)
@@ -117,37 +79,27 @@ def op(args: argparse.Namespace) -> int:
     finally:
         sim.close()
     if args.json:
-        _show(dict(point.answer(), warnings=warnings))
+        show(dict(point.answer(), warnings=warnings))
         return 0
     found = point.answer()
-    word = lambda v, unit: "unknown" if v is None else _unit(v, unit)  # noqa: E731
-    _table(["Net", "Voltage"], [[net, "floating" if net in point.floating else word(v, "V")] for net, v in sorted(found["voltages"].items())])
+    word = lambda v, unit: "unknown" if v is None else unit_text(v, unit)  # noqa: E731
+    table(["Net", "Voltage"], [[net, "floating" if net in point.floating else word(v, "V")] for net, v in sorted(found["voltages"].items())])
     if found["supplies"]:
         print()
-        _table(["Supply", "Voltage", "Current", "Power"], [[n, _unit(s["volts"], "V"), word(s["amps"], "A"), word(s["watts"], "W")] for n, s in found["supplies"].items()])
+        table(["Supply", "Voltage", "Current", "Power"], [[n, unit_text(s["volts"], "V"), word(s["amps"], "A"), word(s["watts"], "W")] for n, s in found["supplies"].items()])
     hot = sorted(((ref, w) for ref, w in found["powers"].items() if w is not None and abs(w) > 1e-9), key=lambda x: -abs(x[1]))[:15]
     if hot:
         print()
-        _table(["Part", "Value", "Power"], [[ref, project.design.components[ref].value, _unit(w, "W")] for ref, w in hot])
+        table(["Part", "Value", "Power"], [[ref, project.design.components[ref].value, unit_text(w, "W")] for ref, w in hot])
     for w in warnings:
         print("%s: %s" % (w["level"], w["text"]), file=sys.stderr)
     return 0
 
 
-def _analysis(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
-    if args.tran:
-        return {"type": "tran", "stop": args.tran}
-    if args.ac:
-        return dict({"type": "ac", "start": args.ac[0], "stop": args.ac[1]}, **({"source": args.source} if args.source else {}))
-    if args.dc:
-        return {"type": "dc", "source": args.dc[0], "start": args.dc[1], "stop": args.dc[2], "step": args.dc[3]}
-    return None
-
-
 def run(args: argparse.Namespace) -> int:
-    session = Session(_project(args), watch=False)
+    session = Session(open_project(args), watch=False)
     try:
-        analysis = session._analysis(_analysis(args))
+        analysis = session.analysis_of(analysis_in(args))
         if analysis["type"] == "op":
             raise ValueError("The bench has no analysis with a trace. Use --tran, --ac or --dc, or the command op.")
         expressions = list(args.measure or []) + list(args.trace or [])
@@ -169,10 +121,10 @@ def run(args: argparse.Namespace) -> int:
             else:
                 Path(args.csv).write_text(text, encoding="utf-8")
         if args.json:
-            _show({"analysis": analysis, "error": job.result["error"], "values": [{"expr": r["expr"], "value": r["values"][0], "unit": r["unit"], "error": r["error"]} for r in rows], "warnings": warnings})
+            show({"analysis": analysis, "error": job.result["error"], "values": [{"expr": r["expr"], "value": r["values"][0], "unit": r["unit"], "error": r["error"]} for r in rows], "warnings": warnings})
         else:
             for r in rows:
-                print("%s = %s" % (r["expr"], r["error"] or _unit(r["values"][0], r["unit"] or "")))
+                print("%s = %s" % (r["expr"], r["error"] or unit_text(r["values"][0], r["unit"] or "")))
             for w in warnings:
                 print("%s: %s" % (w["level"], w["text"]), file=sys.stderr)
         if job.result["error"]:
@@ -182,76 +134,22 @@ def run(args: argparse.Namespace) -> int:
         session.close()
 
 
-def heat(args: argparse.Namespace) -> int:
-    from .thermal.picture import png
-
-    project = _project(args)
-    new = json.loads(json.dumps(project.bench))
-    setting, own = new["heat"], new["heat"].setdefault("parts", {})
-    for key in ("ambient", "cell"):
-        if getattr(args, key) is not None:
-            setting[key] = getattr(args, key)
-    if args.flat:
-        setting["position"] = "flat"
-    for ref, watts in _changes(args.power or []).items():
-        if ref not in project.design.components:
-            raise ValueError("no part has the name %r" % ref)
-        own.setdefault(ref, {})["power"] = watts
-    new["analysis"] = _analysis(args) or new["analysis"]
-    project.set_bench(new, save=False)
-    sim = Simulator()
-    try:
-        found = work_out(sim, project)
-    finally:
-        sim.close()
-    answer = found.answer()
-    if args.png:
-        if answer["map"] is None:
-            raise ValueError("a picture needs a board file (.kicad_pcb)")
-        m, faces = answer["map"], [face["values"] for face in answer["map"]["layers"]]
-        Path(args.png).write_bytes(png([faces[0], faces[-1]] if len(faces) > 1 else faces, m["nx"], m["ny"], m["low"], m["high"], max(1, round(600 / max(m["nx"], m["ny"])))))
-    if args.json:
-        _show(answer)
-    else:
-        _heat_table(answer)
-        if args.png:
-            print("\n%s: %s, from %.1f degC (dark) to %.1f degC (light)" % (args.png, " and ".join(dict.fromkeys((m["layers"][0]["name"], m["layers"][-1]["name"]))), m["low"], m["high"]))
-        for text in answer["notes"]:
-            print("note: %s" % text, file=sys.stderr)
-    if answer["state"] in ("too hot", "runaway"):
-        return FAIL
-    return UNVERIFIED if answer["state"] == "not settled" or answer["unknown"] or answer["blind"] else PASS
-
-
-def _heat_table(answer: Dict[str, Any]) -> None:
-    degrees = lambda v: "-" if v is None else "%.1f" % v  # noqa: E731
-    rows = []
-    for r in answer["parts"]:
-        if r["source"] == "none":
-            continue
-        same = r["low"] is None or r["high"] is None or r["high"] - r["low"] < 0.1
-        rows.append([r["ref"], "unknown" if r["power"] is None else _unit(r["power"] if r["power"] >= 1e-9 else 0.0, "W"), degrees(r["board"]), (degrees(r["high"]) if same else "%.1f to %.1f" % (r["low"], r["high"])) + (", peak %.1f" % r["top"] if r["top"] is not None else ""),
-                     degrees(r["limit"]) + (" typical" if r["limit_typical"] else ""), r["state"], r["basis"]])
-    print("%s at %.1f degC ambient (%s)\n" % ("Not complete" if answer["state"] == "settled" and (answer["blind"] or answer["unknown"]) else answer["state"].capitalize(), answer["ambient"], answer["window"]))
-    _table(["Part", "Power", "Board", "Part degC", "Limit", "State", "Based on"], rows)
-
-
 def parts(args: argparse.Namespace) -> int:
-    project = _project(args)
+    project = open_project(args)
     rows = []
     for ref, comp in project.design.components.items():
         m = project.models.get(ref)
         rows.append({"ref": ref, "value": comp.value, "model": m.title if m else "", "origin": m.origin if m else "", "open": bool(m and m.is_open), "problem": m.issue if m else ""})
     if args.json:
-        _show(rows)
+        show(rows)
     else:
-        _table(["Part", "Value", "Model", "Origin", "Problem"], [[r["ref"], r["value"][:24], r["model"][:44], r["origin"], r["problem"][:70]] for r in rows])
+        table(["Part", "Value", "Model", "Origin", "Problem"], [[r["ref"], r["value"][:24], r["model"][:44], r["origin"], r["problem"][:70]] for r in rows])
     return 0
 
 
 def check(args: argparse.Namespace) -> int:
     start = time.monotonic()
-    project = _project(args)
+    project = open_project(args)
     if not project.bench["checks"]:
         print("error: the bench of %s has no checks. Add them in the tab Checks." % project.name, file=sys.stderr)
         return ERROR
@@ -263,7 +161,7 @@ def check(args: argparse.Namespace) -> int:
     if args.junit:
         Path(args.junit).write_text(junit(project.name, rows, time.monotonic() - start, args.allow_generic), encoding="utf-8")
     if args.json:
-        _show(rows)
+        show(rows)
     else:
         for r in rows:
             print(check_line(r))
@@ -280,7 +178,7 @@ def check_line(row: Dict[str, Any]) -> str:
     if row["value"] is None:
         text = row["text"]
     else:
-        text = "%s (limit: %s)" % (_unit(row["value"], row["unit"]), limits_text(row))
+        text = "%s (limit: %s)" % (unit_text(row["value"], row["unit"]), limits_text(row))
         if row["status"] == "unverified":
             text += ", " + row["text"]
     return "%-10s  %s: %s" % (row["status"].upper(), row["name"], text)
@@ -302,7 +200,7 @@ def junit(name: str, rows: List[Dict[str, Any]], seconds: float, allow_generic: 
 
 
 def deck(args: argparse.Namespace) -> int:
-    built = _project(args).deck(_analysis(args))
+    built = open_project(args).deck(analysis_in(args))
     sys.stdout.write(built.text())
     for text in built.warnings:
         print("warning: %s" % text, file=sys.stderr)
@@ -315,9 +213,9 @@ def search(args: argparse.Namespace) -> int:
     rows = LTSPICE.search(args.text, args.limit)
     problems = [LTSPICE.problem(r) for r in rows]
     if args.json:
-        _show([dict(r._asdict(), problem=text) for r, text in zip(rows, problems)])
+        show([dict(r._asdict(), problem=text) for r, text in zip(rows, problems)])
     elif rows:
-        _table(["Name", "Type", "State", "Model", "Description"], [[r.name, r.mtype or r.kind, r.status if r.status != "text" else "no translation" if text else "usable",
+        table(["Name", "Type", "State", "Model", "Description"], [[r.name, r.mtype or r.kind, r.status if r.status != "text" else "no translation" if text else "usable",
                ("%s %s" % (r.model, r.params)).strip()[:40] if r.params or r.model != r.name else "", r.description[:70]] for r, text in zip(rows, problems)])
     else:
         print("The LTspice library has no model with %r." % args.text)
@@ -359,7 +257,7 @@ def doctor(args: argparse.Namespace) -> int:
     try:
         volts = _trial(info)
         fine = abs(volts - 2.5) < 1e-6
-        row(fine, "simulation", "a divider of 5 V gives %s" % _unit(volts, "V"))
+        row(fine, "simulation", "a divider of 5 V gives %s" % unit_text(volts, "V"))
     except USER_ERRORS as exc:
         fine = False
         row(False, "simulation", _text(exc))
@@ -410,7 +308,7 @@ def parser() -> argparse.ArgumentParser:
     p = command("op", op, "Print the operating point: voltages, supply currents and power.")
     p.add_argument("--json", action="store_true")
     p = command("run", run, "Run an analysis and print measurements.")
-    _add_analysis(p)
+    add_analysis(p)
     p.add_argument("--measure", action="append", metavar="EXPR", help='number to print, for example "max(V(OUT))"')
     p.add_argument("--trace", action="append", metavar="EXPR", help="trace for the CSV file (default: the probes of the bench)")
     p.add_argument("--csv", metavar="FILE", help="write the traces to FILE, or - for the terminal")
@@ -419,18 +317,13 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--junit", metavar="FILE", help="write a JUnit report")
     p.add_argument("--allow-generic", action="store_true", help="accept results that depend on generic models")
     p.add_argument("--json", action="store_true")
-    p = command("heat", heat, "Work out the temperature of the parts from their power and the copper of the board. Exit code: 0 cool enough, 1 too hot or runaway, 2 error, 3 not complete.")
-    _add_analysis(p)
-    p.add_argument("--ambient", metavar="DEGC", help="temperature of the air (default: the bench)")
-    p.add_argument("--flat", action="store_true", help="the board lies flat (default: the bench, else upright)")
-    p.add_argument("--cell", type=float, metavar="MM", help="size of a cell of the board (default: 0.5, or 1 for a large board)")
-    p.add_argument("--power", action="append", metavar="REF=W", help="power of a part, for example U1=0.8")
-    p.add_argument("--png", metavar="FILE", help="write a picture of the top and the bottom of the board")
-    p.add_argument("--json", action="store_true")
+    for feature in FEATURES:
+        if hasattr(feature, "add_commands"):
+            feature.add_commands(command)
     p = command("parts", parts, "List the parts and their models.")
     p.add_argument("--json", action="store_true")
     p = command("deck", deck, "Print the circuit for ngspice.")
-    _add_analysis(p)
+    add_analysis(p)
     p = command("search", search, "Search the LTspice library.", project=False)
     p.add_argument("text")
     p.add_argument("--limit", type=int, default=50)
@@ -445,14 +338,6 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--ref", default="", metavar="LETTERS", help="letters of the reference, for example FB. A Touchstone file of an FB, L or R gets a model that conducts DC")
     command("doctor", doctor, "Test the installation.", project=False)
     return top
-
-
-def _add_analysis(p: argparse.ArgumentParser) -> None:
-    group = p.add_mutually_exclusive_group()
-    group.add_argument("--tran", metavar="STOP", help="transient analysis up to STOP, for example 10m")
-    group.add_argument("--ac", nargs=2, metavar=("START", "STOP"), help="AC analysis, for example --ac 10 1M")
-    group.add_argument("--dc", nargs=4, metavar=("SOURCE", "START", "STOP", "STEP"), help="DC sweep of a source of the bench")
-    p.add_argument("--source", default="", help="source of the AC analysis")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

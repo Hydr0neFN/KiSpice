@@ -26,6 +26,7 @@ from tests import ngrun
 from kispice import bench as benchmod
 from kispice import kicad
 from kispice.expr import ExprError, parse
+from kispice.features.studies import start_sweep
 from kispice.kicad import writeback
 from kispice.kicad.schematic import Page, PlacedSymbol
 from kispice.ltspice import library
@@ -444,7 +445,7 @@ class ServerAndSessionTests(unittest.TestCase):
     def test_l5_stopped_run_and_study_delete_their_folder(self) -> None:
         _, session = self._make_session()
         long = {"type": "tran", "stop": "5", "step": "1u", "max_step": "1u"}
-        for start in (lambda: session.start_run(long), lambda: session.start_sweep("R4", 1e4, 1e5, 3, analysis=long)):
+        for start in (lambda: session.start_run(long), lambda: start_sweep(session, "R4", 1e4, 1e5, 3, analysis=long)):
             job = start()
             end = time.monotonic() + 5
             while not list(session.folder.glob("run*")) and time.monotonic() < end:

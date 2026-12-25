@@ -108,7 +108,7 @@ class Layers(unittest.TestCase):
             visit(name)
 
     def test_reader_sees_the_imports(self):
-        self.assertIn("sim.heat", self.uses["session"])
+        self.assertIn("sim.heat", self.uses["features.heat"])
         self.assertIn("project", self.uses["kicad.writeback"])
         self.assertNotIn("sim.analysis", self.uses["sim.checks"])  # only for the types
 

@@ -27,7 +27,9 @@ flowchart TD
 | | `bench.py` | the bench file: defaults, tests, changes |
 | | `values.py`, `expr.py` | numbers with units, part values, E-series; expressions and measurements |
 | | `safety.py` | the gate for each line, command and file that ngspice gets |
+| | `api.py`, `terminal.py` | what the features share: reading a request; arguments, tables and exit codes of the commands |
 | | `session.py`, `server.py`, `web/` | an open project with its jobs and results; the [HTTP API](API.md); the [page](PAGE.md) |
+| `kispice.features` | `studies.py`, `faults.py`, `heat.py` | one module for each feature: its part of the HTTP API, its commands and what it keeps for a session |
 | `kispice.kicad` | `cli.py` | find KiCad, run kicad-cli, keep its exports |
 | | `sexpr.py`, `design.py`, `schematic.py`, `board.py` | the KiCad files: parts and nets, click targets, copper |
 | | `spicefile.py` | the parts with `Sim.*` fields, from the SPICE netlist of KiCad |
@@ -70,8 +72,15 @@ A module imports only from its own layer and the layers above it in this table, 
 | project | `project` |
 | work on a project | `sim`, `sim.*`, `kicad.writeback`, `ltspice.symgen` |
 | open project | `session` |
+| features | `api`, `terminal`, `features`, `features.*` |
 | server | `server` |
 | command line | `__main__` |
+
+### A new feature
+
+1. The work on a project goes into `sim/`, without the server or the session.
+2. One module in `features/` gives it its requests (`ROUTES`), its commands (`add_commands`) and, when it keeps results, a class for `session.part()`.
+3. Put the name of the module into `FEATURES` in `features/__init__.py`. The server and the command line read this list.
 
 ## Names and signs
 
