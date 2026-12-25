@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import threading
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .. import thermal
@@ -78,6 +78,39 @@ class HeatResult:
     grid: Optional[Grid] = None
     field: Optional[thermal.Field] = None
     window: str = ""
+
+    def faces(self) -> List[List[Optional[float]]]:
+        """Return the temperature of each cell in degC for each copper layer. None is a cell outside the board."""
+        if self.grid is None or self.field is None:
+            return []
+        return [[round(self.ambient + r, 1) if inside else None for r, inside in zip(layer, self.grid.inside)] for layer in self.field.rise]
+
+    def answer(self, points: int = 600) -> Dict[str, Any]:
+        """Return the result as plain data. A curve gets about this number of points and keeps its peaks."""
+        parts = []
+        for p in self.parts.values():
+            row = asdict(p)
+            row.update(margin=p.margin, curve=_short(p.curve, points) if p.curve[0] else None)
+            parts.append(row)
+        parts.sort(key=lambda r: (r["source"] == "none", -(r["top"] or r["high"] or -1e9), r["ref"]))
+        out = {k: getattr(self, k) for k in ("state", "ambient", "notes", "unknown", "runs", "gain", "window")}
+        g, faces = self.grid, self.faces()
+        values = [v for face in faces for v in face if v is not None]
+        out["parts"] = parts
+        out["map"] = None if g is None or not values else {"x": g.x0, "y": g.y0, "nx": g.nx, "ny": g.ny, "cell": g.cell, "low": min(values), "high": max(values),
+                                                           "layers": [{"name": n, "values": v} for n, v in zip(g.layers, faces)]}
+        return out
+
+
+def _short(curve: Tuple[List[float], List[float]], points: int) -> List[List[float]]:
+    """Return fewer points of a curve: the lowest and the highest one of each piece."""
+    x, y = curve
+    size = max(1, math.ceil(2 * len(x) / points))
+    keep = {0, len(x) - 1}
+    for a in range(0, len(x), size):
+        piece = range(a, min(a + size, len(x)))
+        keep |= {min(piece, key=y.__getitem__), max(piece, key=y.__getitem__)}
+    return [[x[i] for i in sorted(keep)], [round(y[i], 3) for i in sorted(keep)]]
 
 
 @dataclass
@@ -288,7 +321,7 @@ class HeatStudy:
         cell = self.setting.get("cell")
         size = Grid.auto_cell(board) if cell in (None, "", "auto") else float(cell)
         given = {k: None if self.setting.get(k) in (None, "") else self._number(self.setting[k], 0.0) for k in ("copper", "thickness")}
-        self.board, self.settings = board, Settings(cell=size, copper=given["copper"], thickness=given["thickness"])
+        self.board, self.settings = board, Settings(cell=size, copper=None if given["copper"] is None else given["copper"] / 1000, thickness=given["thickness"])
         return Grid(board, self.settings, lambda x: self.tell("Copper of the board", 0.05 + 0.1 * x), self.cancel)
 
     def _work(self, power: Dict[str, float]) -> HeatResult:

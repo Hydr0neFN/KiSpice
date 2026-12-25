@@ -226,6 +226,18 @@ def _find(s: Session, m: Any, q: Query, b: Any) -> Any:
     return s.start_find(_float(_dict_arg(b), "seconds") or 60.0).view()
 
 
+def _heat(s: Session, m: Any, q: Query, b: Any) -> Any:
+    return s.start_heat().view()
+
+
+def _get_heat(s: Session, m: Any, q: Query, b: Any) -> Any:
+    return s.heat()
+
+
+def _network(s: Session, m: Any, q: Query, b: Any) -> Any:
+    return {"pairs": s.network(str(_need(b, "text")[0]))}
+
+
 def _bring_up(s: Session, m: Any, q: Query, b: Any) -> Any:
     return s.bring_up()
 
@@ -389,6 +401,9 @@ ROUTES: List[Tuple[str, str, Route]] = [
     ("POST", r"/api/checks", _checks),
     ("GET", r"/api/debug/bringup", _bring_up),
     ("POST", r"/api/debug/find", _find),
+    ("GET", r"/api/heat", _get_heat),
+    ("POST", r"/api/heat", _heat),
+    ("POST", r"/api/heat/network", _network),
     ("GET", r"/api/jobs/(\w+)", _get_job),
     ("DELETE", r"/api/jobs/(\w+)", _stop_job),
     ("GET", r"/api/runs", _get_runs),

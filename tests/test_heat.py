@@ -1,18 +1,26 @@
 """The heat of a project: the loop of power and temperature, and the answer for each part."""
+import contextlib
+import io
+import json
 import math
 import random
 import shutil
+import struct
 import tempfile
 import threading
 import unittest
+import zlib
 from pathlib import Path
 
 from tests import ngrun
 from kispice import bench as benchmod
+from kispice.__main__ import main
 from kispice.ngspice.engine import Cancelled, EngineError, Worker
 from kispice.project import Project
 from kispice.sim.analysis import Simulator, operating_point
-from kispice.sim.heat import HeatStudy, iterate
+from kispice.session import Session
+from kispice.sim.heat import HeatStudy, _short, iterate
+from kispice.thermal.picture import png
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 KICAD = ngrun.installed()
@@ -205,11 +213,77 @@ class Study(unittest.TestCase):
         _, r = self.run_study({"cell": 1.0, "parts": {"U1": {"power": 50}}})
         self.assertEqual((r.state, r.parts["U1"].state), ("too hot", "too hot"))
 
+    def test_thick_copper_is_cooler(self):
+        thin, thick = (self.run_study({"cell": 1.0, "copper": um, "parts": {"U1": {"power": 1}}})[1].parts["U1"].board for um in (35, 105))
+        self.assertAlmostEqual(thin, self.run_study({"cell": 1.0, "parts": {"U1": {"power": 1}}})[1].parts["U1"].board, places=3)  # 35 um is the assumed value
+        self.assertLess(thick, thin - 2)
+
     def test_cancel(self):
         stop = threading.Event()
         study = HeatStudy(self.sim, self.project({"cell": 0.5}), lambda text, share: stop.set() if share > 0.2 else None, stop)
         with self.assertRaises(Cancelled):
             study.run()
+
+
+    def test_the_session_keeps_the_answer_until_something_changes(self):
+        s = Session(self.project({"cell": 1.0, "parts": {"U1": {"power": 1}}}), self.sim, watch=False)
+        self.assertEqual(s.heat(), {"ready": False})
+        circuit, job = s.circuit, s.start_heat()
+        self.assertTrue(job.finished.wait(60))
+        self.assertEqual((job.status, job.result["state"]), ("done", "settled"), job.text)
+        found = s.heat()
+        self.assertEqual((found["ready"], found["stale"], found["parts"][0]["ref"]), (True, False, "U1"))
+        self.assertEqual({len(face["values"]) for face in found["map"]["layers"]}, {found["map"]["nx"] * found["map"]["ny"]})
+        s.set_bench(dict(s.project.bench, heat={"cell": 1.0, "ambient": 50}))
+        self.assertEqual((s.heat()["stale"], s.circuit), (True, circuit))  # the circuit results stay valid
+        with self.assertRaisesRegex(benchmod.BenchError, "nope"):
+            s.set_bench(dict(s.project.bench, heat={"h": "nope"}))
+        s.set_bench(dict(s.project.bench, heat={"h": 0}))
+        job = s.start_heat()
+        self.assertTrue(job.finished.wait(60))
+        self.assertEqual(job.status, "failed")
+        self.assertIn("h must be between", job.text)
+
+    def test_a_network_from_text_or_from_a_plecs_file(self):
+        s = Session(self.project({}), self.sim, watch=False)
+        self.assertEqual(s.network("0.5 1m; 2 100m"), [[0.5, 0.001], [2.0, 0.1]])
+        self.assertEqual(s.network('<x><ThermalModel><Branch type="Foster"><RTauElement R="0.5" Tau="0.01"/></Branch></ThermalModel></x>'), [[0.5, 0.01]])
+        with self.assertRaises(ValueError):
+            s.network("0.5")
+
+    def test_the_command(self):
+        p = self.project({})
+        def run(*args):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = main(["heat", str(p.folder), "--cell", "1"] + list(args))
+            return code, out.getvalue(), err.getvalue()
+        picture = p.folder / "heat.png"
+        code, text, _ = run("--power", "U1=1", "--png", str(picture))
+        self.assertEqual(code, 0)
+        self.assertIn("typical RthJB", text)
+        self.assertEqual(picture.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        code, text, _ = run("--power", "U1=20", "--json")
+        self.assertEqual((code, json.loads(text)["state"]), (1, "too hot"))
+        code, _, err = run("--power", "U77=1")
+        self.assertEqual(code, 2)
+        self.assertIn("U77", err)
+
+
+class Output(unittest.TestCase):
+    def test_a_picture_has_the_colours_of_the_cells(self):
+        data = png([[0.0, None, 5.0, 10.0]], 2, 2, 0.0, 10.0, zoom=1)
+        self.assertEqual(struct.unpack(">II", data[16:24]), (2, 2))
+        size = struct.unpack(">I", data[33:37])[0]
+        rows = zlib.decompress(data[41:41 + size])
+        self.assertEqual((rows[1:5], rows[5:9], rows[14:18]), (bytes((0, 0, 4, 255)), bytes(4), bytes((252, 255, 164, 255))))
+
+    def test_a_short_curve_keeps_its_peak(self):
+        y = [0.0] * 10000
+        y[4321] = 9.0
+        x, short = _short(([float(i) for i in range(10000)], y), 100)
+        self.assertLess(len(x), 120)
+        self.assertEqual((x[0], x[-1], max(short), x[short.index(9.0)]), (0.0, 9999.0, 9.0, 4321.0))
 
 
 class Bench(unittest.TestCase):

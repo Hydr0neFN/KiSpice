@@ -19,6 +19,7 @@ from .parts.attach import MODEL_ENDINGS
 from .project import LTSPICE, Project
 from .session import USER_ERRORS, Session, _text
 from .sim.analysis import Simulator, operating_point
+from .sim.heat import work_out
 from .sim.checks import limits_text, preflight, run_checks
 from .values import parse_number, with_unit
 
@@ -179,6 +180,60 @@ def run(args: argparse.Namespace) -> int:
         return ERROR if job.result["error"] or any(r["error"] for r in rows) else 0
     finally:
         session.close()
+
+
+def heat(args: argparse.Namespace) -> int:
+    from .thermal.picture import png
+
+    project = _project(args)
+    new = json.loads(json.dumps(project.bench))
+    setting, own = new["heat"], new["heat"].setdefault("parts", {})
+    for key in ("ambient", "cell"):
+        if getattr(args, key) is not None:
+            setting[key] = getattr(args, key)
+    if args.flat:
+        setting["position"] = "flat"
+    for ref, watts in _changes(args.power or []).items():
+        if ref not in project.design.components:
+            raise ValueError("no part has the name %r" % ref)
+        own.setdefault(ref, {})["power"] = watts
+    new["analysis"] = _analysis(args) or new["analysis"]
+    project.set_bench(new, save=False)
+    sim = Simulator()
+    try:
+        found = work_out(sim, project)
+    finally:
+        sim.close()
+    answer = found.answer()
+    if args.png:
+        if answer["map"] is None:
+            raise ValueError("a picture needs a board file (.kicad_pcb)")
+        m, faces = answer["map"], [face["values"] for face in answer["map"]["layers"]]
+        Path(args.png).write_bytes(png([faces[0], faces[-1]] if len(faces) > 1 else faces, m["nx"], m["ny"], m["low"], m["high"], max(1, round(600 / max(m["nx"], m["ny"])))))
+    if args.json:
+        _show(answer)
+    else:
+        _heat_table(answer)
+        if args.png:
+            print("\n%s: %s, from %.1f degC (dark) to %.1f degC (light)" % (args.png, " and ".join(dict.fromkeys((m["layers"][0]["name"], m["layers"][-1]["name"]))), m["low"], m["high"]))
+        for text in answer["notes"]:
+            print("note: %s" % text, file=sys.stderr)
+    if answer["state"] in ("too hot", "runaway"):
+        return FAIL
+    return UNVERIFIED if answer["state"] == "not settled" or answer["unknown"] else PASS
+
+
+def _heat_table(answer: Dict[str, Any]) -> None:
+    degrees = lambda v: "-" if v is None else "%.1f" % v  # noqa: E731
+    rows = []
+    for r in answer["parts"]:
+        if r["source"] == "none":
+            continue
+        same = r["low"] is None or r["high"] is None or r["high"] - r["low"] < 0.1
+        rows.append([r["ref"], "unknown" if r["power"] is None else _unit(r["power"] if r["power"] >= 1e-9 else 0.0, "W"), degrees(r["board"]), degrees(r["high"]) if same else "%.1f to %.1f" % (r["low"], r["high"]),
+                     degrees(r["limit"]) + (" typical" if r["limit_typical"] else ""), r["state"], r["basis"]])
+    print("%s at %.1f degC ambient (%s)\n" % (answer["state"].capitalize(), answer["ambient"], answer["window"]))
+    _table(["Part", "Power", "Board", "Part degC", "Limit", "State", "Based on"], rows)
 
 
 def parts(args: argparse.Namespace) -> int:
@@ -363,6 +418,14 @@ def parser() -> argparse.ArgumentParser:
     p = command("check", check, "Run the checks of the bench. Exit code: 0 pass, 1 fail, 2 error, 3 in range but it depends on generic models.")
     p.add_argument("--junit", metavar="FILE", help="write a JUnit report")
     p.add_argument("--allow-generic", action="store_true", help="accept results that depend on generic models")
+    p.add_argument("--json", action="store_true")
+    p = command("heat", heat, "Work out the temperature of the parts from their power and the copper of the board. Exit code: 0 cool enough, 1 too hot or runaway, 2 error, 3 not complete.")
+    _add_analysis(p)
+    p.add_argument("--ambient", metavar="DEGC", help="temperature of the air (default: the bench)")
+    p.add_argument("--flat", action="store_true", help="the board lies flat (default: the bench, else upright)")
+    p.add_argument("--cell", type=float, metavar="MM", help="size of a cell of the board (default: 0.5, or 1 for a large board)")
+    p.add_argument("--power", action="append", metavar="REF=W", help="power of a part, for example U1=0.8")
+    p.add_argument("--png", metavar="FILE", help="write a picture of the top and the bottom of the board")
     p.add_argument("--json", action="store_true")
     p = command("parts", parts, "List the parts and their models.")
     p.add_argument("--json", action="store_true")
