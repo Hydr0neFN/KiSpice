@@ -225,10 +225,30 @@ class Study(unittest.TestCase):
         self.assertNotIn("D1", self.run_study({"parts": {"D1": {"power": 0.002}}}, bare=True)[1].blind)
 
     def test_a_tab_on_the_board_heats_the_board(self):
-        p = self.project({"cell": 1.0, "ambient": 25, "parts": {"U1": {"jc": 1, "power": 1}}})
+        p = self.project({"cell": 1.0, "ambient": 25, "parts": {"U1": {"jb": 5, "power": 1}}})
         r = self.swap(p, "U1", "Package_TO_SOT_THT:TO-220-3_Horizontal_TabDown").run()
         self.assertGreater(r.parts["U2"].board, 35)
-        self.assertIn("RthJC", r.parts["U1"].basis)
+        self.assertIn("RthJB", r.parts["U1"].basis)
+
+    def test_a_tab_without_copper_is_not_cooler_than_in_the_air(self):
+        for own in ({}, {"jc": 1}, {"pairs": [[1, 0.01]]}):
+            p = self.project({"cell": 1.0, "ambient": 25, "parts": {"U1": dict(own, power=1.8)}})
+            r = self.swap(p, "U1", "Package_TO_SOT_THT:TO-220-3_Horizontal_TabDown").run()
+            u1 = r.parts["U1"]
+            self.assertEqual(r.state, "too hot", own)
+            self.assertGreater(u1.high, 140, own)
+            self.assertGreater(r.parts["U2"].board, 35, own)
+            self.assertEqual(any("RthJC does not count" in n for n in u1.notes), "jc" in own)
+
+    def test_the_heat_of_the_other_parts_adds_to_rthja(self):
+        def q1(u1, q1):
+            return self.run_study({"cell": 1.0, "ambient": 25, "parts": {"U1": {"power": u1, "limit": 300}, "Q1": {"power": q1, "ja": 200, "limit": 130}}})[1].parts["Q1"]
+        off, alone, cold, both = q1(0, 0), q1(0, 0.4), q1(3, 0), q1(3, 0.4)
+        self.assertLess(off.board, 26)  # the small parts of the circuit warm the board a little
+        self.assertTrue(105 < alone.high <= 105 + off.board - 25, alone.high)  # a warm board loses heat better, so they add less than alone
+        self.assertAlmostEqual(both.high - alone.high, cold.board - off.board, delta=4)
+        self.assertEqual((alone.state, both.state), ("ok", "too hot"))
+        self.assertTrue(any("other parts" in n for n in both.notes))
 
     def test_a_network_to_the_case_does_not_replace_rthjb(self):
         plain, typed = (self.run_study({"cell": 1.0, "parts": {"U2": dict(more, power=0.5)}})[1].parts["U2"] for more in ({}, {"pairs": [[15, 0.001]]}))
@@ -238,7 +258,8 @@ class Study(unittest.TestCase):
     def test_a_typed_rthja_is_not_cooler_than_the_board(self):
         r = self.run_study({"cell": 1.0, "ambient": 25, "parts": {"U1": {"power": 3}, "Q1": {"power": 0.002, "ja": 100, "limit": 50}}})[1]
         q1 = r.parts["Q1"]
-        self.assertAlmostEqual(q1.high, q1.board, places=6)
+        self.assertGreaterEqual(q1.high, q1.board)
+        self.assertLess(q1.high, q1.board + 0.5)
         self.assertEqual(q1.state, "too hot")
 
     def test_a_part_that_stands_in_the_air_does_not_heat_the_board(self):

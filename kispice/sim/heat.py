@@ -198,6 +198,8 @@ class HeatStudy:
         self.ambient = self._number(self.setting.get("ambient"), _number(self.bench["temperature"], self.values))
         self.notes: List[str] = []
         self.runs = 0
+        self.by_air: List[str] = []  # the parts on the board that use RthJA
+        self.others: Dict[str, float] = {}  # for these parts: the rise that the other parts bring to their place
         self.peaks: Dict[str, float] = {}
         self.networks = {ref: Foster(*map(tuple, zip(*p["pairs"]))) for ref, p in self.own.items() if p.get("pairs")}
         self.waves: Dict[str, Tuple[List[float], List[float], float]] = {}  # time, power and the start of the mean
@@ -263,11 +265,13 @@ class HeatStudy:
 
     # ---- paths of the heat ---------------------------------------------------------------------------------------------------
 
-    def _standing(self, ref: str) -> bool:
-        """True for a part that stands in the air. It gives no heat to the board."""
+    def _in_air(self, ref: str) -> str:
+        """Return "standing" for a part that gives no heat to the board, "lying" for one with its tab on the board but not soldered, else an empty text."""
         footprint = self.design.components[ref].footprint
         known = typical(footprint)
-        return known is not None and known.ja is not None and "free air" in known.ja.note and "tabdown" not in footprint.lower()
+        if known is None or known.ja is None or "free air" not in known.ja.note:
+            return ""
+        return "lying" if "tabdown" in footprint.lower() else "standing"
 
     def _path(self, ref: str, on_board: bool) -> Tuple[str, Optional[Range], str]:
         """Return the way from the part to the reference (board or air), its thermal resistance and what it is based on."""
@@ -280,18 +284,18 @@ class HeatStudy:
             k = self._number(value, 0.0)
             return Range(k, k, "typed")
 
-        standing = self._standing(ref)
-        on_board = on_board and not standing
+        place = self._in_air(ref)
+        on_board = on_board and place != "standing"
         # A part with an exposed pad or a tab gives its heat to the board there. RthJB then counts a part of the board twice.
         order = (("jb", "RthJB"), ("jc", "RthJC"))
         if known is not None:
-            order = order[::-1] if known.jc else order[:1]
+            order = order[::-1] if known.jc and not place else order[:1]
         if on_board:
             for key, name in order:
                 found = mine(key)
                 if found:
                     return "board", found, name + " typed"
-            if ref in self.networks:
+            if ref in self.networks and not place:
                 total = self.networks[ref].total()
                 if known is not None and not known.jc and known.jb and total < known.jb.high:  # the network ends at the case, but the heat leaves through the pins
                     return "board", known.jb, "typical RthJB, %s: %s" % (known.package, known.jb.source)
@@ -299,6 +303,7 @@ class HeatStudy:
         found = mine("ja")
         if found:
             return "air", found, "RthJA typed"
+        on_board = on_board and not place  # the footprint of a lying part has no copper under the tab, so RthJA is the only typical value that fits
         if known is not None and on_board:
             for key, name in order:
                 value: Optional[Range] = getattr(known, key)
@@ -356,7 +361,8 @@ class HeatStudy:
             except GridError:
                 sources[ref] = False
         paths = {ref: self._path(ref, on) for ref, on in sources.items()}
-        self.on_board = [r for r, on in sources.items() if on and not self._standing(r)]
+        self.on_board = [r for r, on in sources.items() if on and self._in_air(r) != "standing"]
+        self.by_air = [r for r in self.on_board if paths[r][0] == "air"]
         top, bottom = self._faces()
         base = self._solve(grid, power, top, bottom, None)
         loop = Loop("settled", [], [], 0.0, 0)
@@ -416,8 +422,23 @@ class HeatStudy:
         if grid is None:
             return None
         watts = {r: power[r] for r in self.on_board if power.get(r)}
-        return thermal.solve(grid.problem(watts, WAY), top, bottom, start=last.rise if last else None,
+        base = thermal.solve(grid.problem(watts, WAY), top, bottom, start=last.rise if last else None,
                              progress=lambda x: self.tell("Heat in the board", 0.15 + 0.3 * x), cancel=self.cancel)
+        self.others = {}
+        warm = [r for r in self.by_air if watts.get(r, 0.0) >= SMALL]
+        if warm:
+            solver = self._linear(grid, base, top, bottom)
+            for r in warm:
+                own = thermal.respond(solver, [grid.heat({r: watts[r]}, WAY)])[0]
+                self.others[r] = max(0.0, grid.under(r, base) - grid.under(r, own))
+        return base
+
+    @staticmethod
+    def _linear(grid: Grid, base: thermal.Field, top: thermal.HFunc, bottom: thermal.HFunc) -> thermal.Solver:
+        """Return a solver in which the loss of each cell stays as in the field base. The heat of the parts then adds up."""
+        solver = thermal.Solver(grid.problem({}, WAY))
+        solver.set_loss([a * top(v) for a, v in zip(grid.area, base.rise[0])], [a * bottom(v) for a, v in zip(grid.area, base.rise[-1])])
+        return solver
 
     def _at(self, ref: str, path: Tuple[str, Optional[Range], str], grid: Optional[Grid], base: Optional[thermal.Field], power: Mapping[str, float],
             low: bool = False) -> Optional[float]:
@@ -431,7 +452,8 @@ class HeatStudy:
             return None
         air = self.ambient + own * watts
         if grid is not None and base is not None and ref in self.on_board:  # RthJA knows nothing of the other parts on the board
-            return max(air, self.ambient + grid.under(ref, base))
+            board = grid.under(ref, base)
+            return max(air + self.others.get(ref, board), self.ambient + board)
         return air
 
     def _loop(self, acting: Sequence[str], power: Dict[str, float], paths: Mapping[str, Tuple[str, Optional[Range], str]], grid: Optional[Grid],
@@ -441,15 +463,14 @@ class HeatStudy:
         matrix = [[0.0] * n for _ in range(n)]
         columns = [j for j, r in enumerate(acting) if r in self.on_board]
         if grid is not None and base is not None and columns:
-            solver = thermal.Solver(grid.problem({}, WAY))
-            solver.set_loss([a * top(v) for a, v in zip(grid.area, base.rise[0])], [a * bottom(v) for a, v in zip(grid.area, base.rise[-1])])
+            solver = self._linear(grid, base, top, bottom)
             for done, j in enumerate(columns):
                 self.tell("Heat from part to part", 0.45 + 0.2 * done / len(columns))
                 if self.cancel is not None and self.cancel.is_set():
                     raise Cancelled("cancelled")
                 answer = thermal.respond(solver, [grid.heat({acting[j]: 1.0}, WAY)])[0]
                 for i, r in enumerate(acting):
-                    if paths[r][0] == "board":
+                    if paths[r][0] == "board" or i != j and r in self.by_air:
                         matrix[i][j] = grid.under(r, answer)
         for i, r in enumerate(acting):
             k = paths[r][1]
@@ -504,13 +525,16 @@ class HeatStudy:
             elif not way and (p.power or 0.0) >= SMALL and self.ambient + WORST * (p.power or 0.0) > p.limit:
                 p.notes.append("The part has a power but no thermal resistance. Enter RthJA.")
                 p.blind = True
-            if way == "air" and p.board is not None and p.high is not None and p.high <= p.board:
-                p.notes.append("The other parts make the board here hotter than RthJA alone gives. The table shows the board.")
-            if way == "board" and ref in self.networks and p.typical:
-                p.notes.append("The thermal network is smaller than RthJB of this package, so it counts for the pulses only.")
-            if self._standing(ref) and (ref in self.networks or any(own.get(key) not in (None, "") for key in ("jb", "jc"))):
+            if self.others.get(ref, 0.0) >= 1.0:
+                p.notes.append("RthJA knows nothing of the other parts. They add %.0f K here." % self.others[ref])
+            place = self._in_air(ref)
+            if ref in self.networks and (way == "board" and p.typical or place == "lying"):
+                p.notes.append("The thermal network ends at the case, so it counts for the pulses only.")
+            if place == "lying" and way == "air" and p.typical and (p.power or 0.0) >= SMALL:
+                p.notes.append("The tab lies on the board, but the footprint has no copper for it. With the tab on copper, the part is cooler. Enter RthJB then.")
+            if place == "standing" and (ref in self.networks or any(own.get(key) not in (None, "") for key in ("jb", "jc"))):
                 p.notes.append("This part stands in the air, so its temperature comes from RthJA. RthJB and RthJC do not count here.")
-            elif way == "board" and own.get("jc") not in (None, "") and "RthJC" not in p.basis:
+            elif (way == "board" or place == "lying") and own.get("jc") not in (None, "") and "RthJC" not in p.basis:
                 p.notes.append("RthJC does not count here: this package gives its heat to the board through its pins. Enter RthJB.")
             if p.source == "none":
                 p.state = "none"

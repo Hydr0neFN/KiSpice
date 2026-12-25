@@ -610,7 +610,7 @@ class Session:
                     raise Cancelled("a newer bench is in use")
                 self._heat = found, mark
             job.text = ""
-            return {k: found[k] for k in ("state", "notes", "unknown", "runs")}
+            return {k: found[k] for k in ("state", "notes", "unknown", "blind", "runs")}
 
         return self.start("heat", "Temperature", work)
 
