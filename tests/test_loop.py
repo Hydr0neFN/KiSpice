@@ -145,6 +145,20 @@ class MarginTest(unittest.TestCase):
         _, half, notes = self._notes(turns)
         self.assertEqual((len(half), notes), (2, []))
 
+    def test_a_lag_of_more_than_one_turn_has_a_note(self) -> None:
+        unity, _, notes = self._notes(lambda s: 1e3 / (1 + s / 100) ** 5)  # two closed-loop poles in the right half plane
+        self.assertGreater(unity[0]["margin"], 100)
+        self.assertTrue(any("around" in n for n in notes))
+
+    def test_a_stable_loop_has_no_note(self) -> None:
+        stage = lambda s: (s / 0.1) / (1 + s / 0.1) * 1e8 * (1 + s / 100) ** 2 / ((1 + s) ** 3 * (1 + s / 1e7))
+        freqs = [1e-9 * 10 ** (k / 50.0) for k in range(525)]  # the band stops at 30 Hz, where the gain is above 1
+        t = [stage(1j * f) for f in freqs]
+        self.assertGreater(abs(t[-1]), 1)
+        self.assertEqual(margins(freqs, [20 * math.log10(abs(v)) for v in t], unwrap_degrees(t))[2], [])
+        peak = lambda s: 170.33 / ((1 + s / 19.23) * (1 + s / 690.35) * (1 + s / 4163.86 / 12.56 + (s / 4163.86) ** 2))
+        self.assertEqual(self._notes(peak)[2], [])  # a sharp peak above the crossover, all closed-loop poles in the left half plane
+
     def test_positive_feedback_has_a_note(self) -> None:
         unity, _, notes = self._margins(-5.0, 10.0)
         self.assertLess(unity[0]["margin"], 0)
