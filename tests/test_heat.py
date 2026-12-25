@@ -11,9 +11,11 @@ import threading
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
 from tests import ngrun
 from kispice import bench as benchmod
+from kispice import thermal
 from kispice.__main__ import main
 from kispice.features.heat import Heat, network
 from kispice.ngspice.engine import Cancelled, EngineError, Worker
@@ -333,6 +335,19 @@ class Study(unittest.TestCase):
         study = HeatStudy(self.sim, self.project({"cell": 0.5}), lambda text, share: stop.set() if share > 0.2 else None, stop)
         with self.assertRaises(Cancelled):
             study.run()
+
+    def test_cancel_between_the_parts_in_the_air(self):
+        stop, asked = threading.Event(), []
+        study = HeatStudy(self.sim, self.project({"cell": 1.0, "parts": {r: {"power": 0.4, "ja": 200} for r in ("U1", "Q1")}}), None, stop)
+
+        def respond(solver, sources, **more):
+            asked.append(1)
+            stop.set()
+            return found(solver, sources, **more)
+        found = thermal.respond
+        with mock.patch.object(thermal, "respond", respond), self.assertRaises(Cancelled):
+            study.run()
+        self.assertEqual(len(asked), 1)
 
 
     def test_the_session_keeps_the_answer_until_something_changes(self):
