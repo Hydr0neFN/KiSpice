@@ -2,6 +2,8 @@
 
 import * as core from './core.js';
 import { act, app, currentRun, dialog, editBench, emit, fmt, fmtVolts, h, icon, netLabel, netMenu, numberBox, on, openTab, panel, partOf, picker, pinsOfNet, reading, report, setLive, setMode, setTheme, setView, startRun, stopJob, toast } from './core.js';
+import { TABS } from './tabs.js';
+import { openReport } from './report.js';
 
 const $ = (id) => document.getElementById(id);
 const stored = (key, fallback) => localStorage.getItem(`kispice.${key}`) ?? fallback;
@@ -107,11 +109,16 @@ export async function run() {
   }
 }
 
-function showLog({ message, parts = [], log = [] }) {
+function showLog({ message, parts = [], log = [], code = '' }) {
+  const unexpected = Boolean(code) || /\bE-[0-9a-f]{6}\b/.test(message || '');
+  const buttons = unexpected
+    ? [{ label: 'Report a problem', value: 'report' }, { label: 'Close', value: true, kind: 'primary' }]
+    : [{ label: 'Close', value: true, kind: 'primary' }];
   dialog({
     title: 'The simulator did not finish', wide: true,
     body: h('div', null, h('p', null, message), parts.length > 0 && h('p', { style: { 'margin-top': '8px' } }, 'Parts that the simulator names: ', parts.map((ref) => [refButton(ref), ' '])), h('pre', { class: 'log' }, log.join('\n'))),
-  });
+    buttons,
+  }).then((value) => { if (value === 'report') openReport(); });
 }
 
 const refButton = (ref) => h('button', { class: 'ref', type: 'button', onclick: (e) => { e.target.closest('dialog')?.close(''); core.select({ kind: 'part', ref }, 'link'); openTab('parts', { ref }); } }, ref);
@@ -198,13 +205,12 @@ const banner = panel($('banner'), () => {
 
 // ---- tabs -------------------------------------------------------------------------------------------------------------------------------------------
 
-const TABS = [['power', 'Power'], ['tune', 'Tune'], ['parts', 'Parts'], ['debug', 'Debug'], ['heat', 'Heat'], ['checks', 'Checks']];
-
 const tabs = TABS.map(([id, label]) => {
   const count = h('span', { class: 'count', hidden: true });
   return { id, count, button: h('button', { role: 'tab', id: `for-${id}`, 'aria-controls': `tab-${id}`, onclick: () => openTab(id) }, label, count) };
 });
 $('tabs').append(...tabs.map((t) => t.button));
+$('side').append(...TABS.map(([id]) => h('div', { class: 'panel', id: `tab-${id}`, role: 'tabpanel', hidden: id !== app.tab })));
 
 function drawTabs() {
   const { op, state } = app;
@@ -285,14 +291,18 @@ function buildSplitters() {
 const HELP = [
   ['Point', 'The meter shows the net, the pin or the part under the pointer.'], ['Click', 'Select it, and move the free probe there.'], ['Shift + click', 'Add one more probe.'], ['Alt + click', 'Measure the power of a part.'],
   ['Right click', 'Attach a supply, a generator or a load to a net.'], ['Double click', 'Show the part in the tab Parts.'], ['Wheel, drag', 'Zoom and move.'], ['V  D  I  P', 'Voltage, difference, current, power.'],
-  ['F', 'Show all.'], ['Space', 'Run the analysis.'], ['Esc', 'Clear the selection.'], ['Ctrl + Z', 'Undo. Ctrl + Shift + Z is redo.'], ['1 to 6', 'The tabs on the right.'],
+  ['F', 'Show all.'], ['Space', 'Run the analysis.'], ['Esc', 'Clear the selection.'], ['Ctrl + Z', 'Undo. Ctrl + Shift + Z is redo.'], [`1 to ${TABS.length}`, 'The tabs on the right.'],
 ];
 
-const help = () => dialog({
-  title: 'How to use the bench',
-  body: h('div', null, h('div', { class: 'help' }, HELP.map(([key, text]) => [h('kbd', null, key), h('span', null, text)])),
-    h('p', { class: 'hint', style: { 'margin-top': '14px' } }, `KiSpice ${app.info.version}. KiCad ${app.state.kicad}. Numbers: 4.7k, 100n, 1M is mega, 1m is milli.`)),
-});
+const help = async () => {
+  const answer = await dialog({
+    title: 'How to use the bench',
+    body: h('div', null, h('div', { class: 'help' }, HELP.map(([key, text]) => [h('kbd', null, key), h('span', null, text)])),
+      h('p', { class: 'hint', style: { 'margin-top': '14px' } }, `KiSpice ${app.info.version}. KiCad ${app.state.kicad}. Numbers: 4.7k, 100n, 1M is mega, 1m is milli.`)),
+    buttons: [{ label: 'Report a problem', value: 'report' }, { label: 'Close', value: true, kind: 'primary' }],
+  });
+  if (answer === 'report') openReport();
+};
 
 function keys(e) {
   if (document.querySelector('dialog[open], .menu') || e.target.closest?.('input:not([type=range]):not([type=checkbox]), textarea, select')) return;
@@ -312,7 +322,7 @@ function keys(e) {
   else if (key === 'escape') {
     if (app.minus) core.liftMinus();
     core.select(null);
-  } else if (key >= '1' && key <= '6') openTab(TABS[key - 1][0]);
+  } else if (key >= '1' && key <= String(TABS.length)) openTab(TABS[key - 1][0]);
   else return;
   e.preventDefault();
 }
@@ -330,6 +340,7 @@ async function load(name, root) {
 }
 
 async function boot() {
+  core.onReportProblem(openReport);
   const system = matchMedia('(prefers-color-scheme: dark)');
   setTheme(stored('theme', system.matches ? 'dark' : 'light'));
   system.addEventListener('change', () => stored('theme') || setTheme(system.matches ? 'dark' : 'light'));
@@ -364,7 +375,7 @@ async function boot() {
     if (currentRun() && $('plot').hidden && currentRun().created * 1000 > Date.now() - 4000) showPlot(true);
   });
   on('closed', () => document.body.append(h('div', { id: 'ended' }, h('h2', null, 'KiSpice has ended'), h('p', { class: 'hint' }, 'Open it again from KiCad or from the terminal. You can close this page.'))));
-  await Promise.all([load('sheet', $('sheet')), load('board', $('board')), load('plot', $('plot')), load('power', $('tab-power')), load('tune', $('tab-tune')), load('parts', $('tab-parts')), load('debug', $('tab-debug')), load('heat', $('tab-heat')), load('checks', $('tab-checks'))]);
+  await Promise.all([load('sheet', $('sheet')), load('board', $('board')), load('plot', $('plot')), ...TABS.map(([id]) => load(id, $(`tab-${id}`)))]);
   document.body.dataset.ready = 'true';
 }
 

@@ -106,6 +106,8 @@ class LtspiceLibrary:
         if self._symbols is None:
             table: Dict[str, Path] = {}
             for path in sorted((self.folder / "sym").rglob("*.asy")) if self.folder else []:
+                if path.name.startswith("._"):
+                    continue
                 key = path.relative_to(self.folder / "sym").as_posix().lower()[:-4]  # type: ignore[operator]
                 table[key] = path
                 table.setdefault(key.rsplit("/", 1)[-1], path)

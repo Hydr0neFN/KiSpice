@@ -1,0 +1,25 @@
+name: Feature request
+description: Suggest an improvement or a new feature for KiSpice.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve
+      description: Describe the work you want to do in KiSpice.
+    validations:
+      required: true
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: Suggested solution
+      description: Describe how you would like it to work.
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Extra notes
+      description: Optional links, examples or alternatives you tried.

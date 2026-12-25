@@ -123,6 +123,11 @@ kispice import model.lib                         # make a KiCad symbol from a mo
 kispice import bead.s2p --ref FB                 # make the symbol of a bead from its S-parameters
 ```
 
+## Report a problem
+
+Open **Help > Report a problem** on the page, or run `kispice report path/to/project` to make a cleaned zip file.
+KiSpice removes your home folder, project folder, user name, host name and token, and sends nothing. Read it before you attach it to an issue.
+
 ## Documents
 
 - [LTspice and other SPICE files](docs/LTSPICE.md): what works, how to import a schematic, the comparison with LTspice

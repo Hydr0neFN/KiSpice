@@ -13,7 +13,8 @@ API. All samples come from the example project in `examples/sensor-board`. `"...
 | [Jobs and runs](#jobs-and-runs) | `GET`, `DELETE` jobs/ID; `POST`, `DELETE` runs/ID |
 | [Model files](#model-files) | `GET` models/search, models/files; `POST` upload, models/symbol |
 | [KiCad](#kicad) | `GET`, `POST` writeback; `POST` kicad/select |
-| [Events](#events) | `GET` events |
+| [Report](#report) | `GET` report, report/zip |
+| [Events](#events) | `GET` events; `POST` quit |
 
 ## Access
 
@@ -613,7 +614,18 @@ The answer in `parts[].mapping.chip`:
 }
 ```
 
+## Report
+
+Builds a cleaned problem report. Home, project and other absolute paths, user name, host name and server token are replaced before the answer is returned.
+
+- `GET /api/report?files=0&models=0`: returns `{"files": [{"name": "report.txt", "text": "..."}, ...]}`.
+- `GET /api/report/zip?files=0&models=0`: returns the same files as a zip file (`application/zip`).
+
+Query options: `files` (`1`, `true`, `yes` or `on` includes schematic, board and project files, with model text and embedded files removed unless `models` is set) and `models` (includes third-party model text in the report, with a note in `report.txt` and `deck.cir` that the licence of the maker may not permit publishing).
+
 ## Events
+
+`POST /api/quit` stops the server and closes the session.
 
 `GET /api/events` is a stream of server-sent events.
 

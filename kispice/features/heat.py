@@ -1,0 +1,153 @@
+"""The temperature of the parts: the study of a session, its requests and the command "heat"."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .. import kicad
+from ..api import Query, Route, need
+from ..ngspice.engine import Cancelled
+from ..session import Job, Session
+from ..sim.analysis import Simulator
+from ..sim.heat import work_out
+from ..terminal import FAIL, PASS, UNVERIFIED, Command, add_analysis, analysis_in, changes_in, open_project, show, table, unit_text
+from ..thermal.data import foster_text, plecs
+from ..thermal.picture import png
+
+
+class Heat:
+    """The last heat study of a session."""
+
+    def __init__(self, session: Session):
+        self.session = session
+        self._last: Optional[Tuple[Dict[str, Any], Any]] = None  # the answer and what it is based on
+
+    def _mark(self) -> Any:
+        """Return all that the heat of the board depends on."""
+        p = self.session.project
+        return self.session.circuit, copy.deepcopy(p.bench["heat"]), copy.deepcopy(p.bench["analysis"]), kicad.fingerprint([p.board_path]) if p.board_path.exists() else ""
+
+    def start(self) -> Job:
+        """Work out the temperature of the parts for the analysis of the bench."""
+        with self.session.project.lock:
+            mark = self._mark()
+
+        def work(job: Job) -> Dict[str, Any]:
+            def tell(text: str, share: float) -> None:
+                job.text = text
+                job.progress(share, 1.0)
+
+            found = work_out(self.session.sim, self.session.project, tell, job.cancel).answer()
+            with self.session.project.lock:
+                if job.cancel.is_set() or mark[0] != self.session.circuit:
+                    raise Cancelled("a newer bench is in use")
+                self._last = found, mark
+            job.text = ""
+            return {k: found[k] for k in ("state", "notes", "unknown", "blind", "runs")}
+
+        return self.session.start("heat", "Temperature", work)
+
+    def answer(self) -> Dict[str, Any]:
+        """Return the last heat study. stale: the bench or the board changed after it."""
+        with self.session.project.lock:
+            if self._last is None:
+                return {"ready": False}
+            found, mark = self._last
+            return dict(found, ready=True, stale=mark != self._mark())
+
+
+def network(text: str) -> List[List[float]]:
+    """Read a thermal network: pairs of K/W and seconds, or a PLECS XML file."""
+    found = plecs(text) if text.lstrip("\ufeff \t\r\n").startswith("<") else foster_text(text)
+    return [[r, tau] for r, tau in zip(found.r, found.tau)]
+
+
+# ---- requests --------------------------------------------------------------------------------------------------------------------
+
+def _heat(s: Session, m: Any, q: Query, b: Any) -> Any:
+    return s.part(Heat).start().view()
+
+
+def _get_heat(s: Session, m: Any, q: Query, b: Any) -> Any:
+    return s.part(Heat).answer()
+
+
+def _network(s: Session, m: Any, q: Query, b: Any) -> Any:
+    return {"pairs": network(str(need(b, "text")[0]))}
+
+
+ROUTES: List[Route] = [
+    ("GET", r"/api/heat", _get_heat),
+    ("POST", r"/api/heat", _heat),
+    ("POST", r"/api/heat/network", _network),
+]
+
+
+# ---- command ---------------------------------------------------------------------------------------------------------------------
+
+def heat(args: argparse.Namespace) -> int:
+    project = open_project(args)
+    new = json.loads(json.dumps(project.bench))
+    setting, own = new["heat"], new["heat"].setdefault("parts", {})
+    for key in ("ambient", "cell"):
+        if getattr(args, key) is not None:
+            setting[key] = getattr(args, key)
+    if args.flat:
+        setting["position"] = "flat"
+    for ref, watts in changes_in(args.power or []).items():
+        if ref not in project.design.components:
+            raise ValueError("no part has the name %r" % ref)
+        own.setdefault(ref, {})["power"] = watts
+    new["analysis"] = analysis_in(args) or new["analysis"]
+    project.set_bench(new, save=False)
+    sim = Simulator()
+    try:
+        found = work_out(sim, project)
+    finally:
+        sim.close()
+    answer = found.answer()
+    if args.png:
+        if answer["map"] is None:
+            raise ValueError("a picture needs a board file (.kicad_pcb)")
+        m, faces = answer["map"], [face["values"] for face in answer["map"]["layers"]]
+        Path(args.png).write_bytes(png([faces[0], faces[-1]] if len(faces) > 1 else faces, m["nx"], m["ny"], m["low"], m["high"], max(1, round(600 / max(m["nx"], m["ny"])))))
+    if args.json:
+        show(answer)
+    else:
+        _heat_table(answer)
+        if args.png:
+            print("\n%s: %s, from %.1f degC (dark) to %.1f degC (light)" % (args.png, " and ".join(dict.fromkeys((m["layers"][0]["name"], m["layers"][-1]["name"]))), m["low"], m["high"]))
+        for text in answer["notes"]:
+            print("note: %s" % text, file=sys.stderr)
+    if answer["state"] in ("too hot", "runaway"):
+        return FAIL
+    return UNVERIFIED if answer["state"] == "not settled" or answer["unknown"] or answer["blind"] else PASS
+
+
+def _heat_table(answer: Dict[str, Any]) -> None:
+    degrees = lambda v: "-" if v is None else "%.1f" % v  # noqa: E731
+    rows = []
+    for r in answer["parts"]:
+        if r["source"] == "none":
+            continue
+        same = r["low"] is None or r["high"] is None or r["high"] - r["low"] < 0.1
+        rows.append([r["ref"], "unknown" if r["power"] is None else unit_text(r["power"] if r["power"] >= 1e-9 else 0.0, "W"), degrees(r["board"]), (degrees(r["high"]) if same else "%.1f to %.1f" % (r["low"], r["high"])) + (", peak %.1f" % r["top"] if r["top"] is not None else ""),
+                     degrees(r["limit"]) + (" typical" if r["limit_typical"] else ""), r["state"], r["basis"]])
+    print("%s at %.1f degC ambient (%s)\n" % ("Not complete" if answer["state"] == "settled" and (answer["blind"] or answer["unknown"]) else answer["state"].capitalize(), answer["ambient"], answer["window"]))
+    table(["Part", "Power", "Board", "Part degC", "Limit", "State", "Based on"], rows)
+
+
+def add_commands(command: Command) -> None:
+    p = command("heat", heat, "Work out the temperature of the parts from their power and the copper of the board. Exit code: 0 cool enough, 1 too hot or runaway, 2 error, 3 not complete.")
+    add_analysis(p)
+    p.add_argument("--ambient", metavar="DEGC", help="temperature of the air (default: the bench)")
+    p.add_argument("--flat", action="store_true", help="the board lies flat (default: the bench, else upright)")
+    p.add_argument("--cell", type=float, metavar="MM", help="size of a cell of the board (default: 0.5, or 1 for a large board)")
+    p.add_argument("--power", action="append", metavar="REF=W", help="power of a part, for example U1=0.8")
+    p.add_argument("--png", metavar="FILE", help="write a picture of the top and the bottom of the board")
+    p.add_argument("--json", action="store_true")

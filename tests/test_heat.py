@@ -11,10 +11,13 @@ import threading
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
 from tests import ngrun
 from kispice import bench as benchmod
+from kispice import thermal
 from kispice.__main__ import main
+from kispice.features.heat import Heat, network
 from kispice.ngspice.engine import Cancelled, EngineError, Worker
 from kispice.project import Project
 from kispice.sim.analysis import Simulator, operating_point
@@ -333,32 +336,44 @@ class Study(unittest.TestCase):
         with self.assertRaises(Cancelled):
             study.run()
 
+    def test_cancel_between_the_parts_in_the_air(self):
+        stop, asked = threading.Event(), []
+        study = HeatStudy(self.sim, self.project({"cell": 1.0, "parts": {r: {"power": 0.4, "ja": 200} for r in ("U1", "Q1")}}), None, stop)
+
+        def respond(solver, sources, **more):
+            asked.append(1)
+            stop.set()
+            return found(solver, sources, **more)
+        found = thermal.respond
+        with mock.patch.object(thermal, "respond", respond), self.assertRaises(Cancelled):
+            study.run()
+        self.assertEqual(len(asked), 1)
+
 
     def test_the_session_keeps_the_answer_until_something_changes(self):
         s = Session(self.project({"cell": 1.0, "parts": {"U1": {"power": 1}}}), self.sim, watch=False)
-        self.assertEqual(s.heat(), {"ready": False})
-        circuit, job = s.circuit, s.start_heat()
+        self.assertEqual(s.part(Heat).answer(), {"ready": False})
+        circuit, job = s.circuit, s.part(Heat).start()
         self.assertTrue(job.finished.wait(60))
         self.assertEqual((job.status, job.result["state"]), ("done", "settled"), job.text)
-        found = s.heat()
+        found = s.part(Heat).answer()
         self.assertEqual((found["ready"], found["stale"], found["parts"][0]["ref"]), (True, False, "U1"))
         self.assertEqual({len(face["values"]) for face in found["map"]["layers"]}, {found["map"]["nx"] * found["map"]["ny"]})
         s.set_bench(dict(s.project.bench, heat={"cell": 1.0, "ambient": 50}))
-        self.assertEqual((s.heat()["stale"], s.circuit), (True, circuit))  # the circuit results stay valid
+        self.assertEqual((s.part(Heat).answer()["stale"], s.circuit), (True, circuit))  # the circuit results stay valid
         with self.assertRaisesRegex(benchmod.BenchError, "nope"):
             s.set_bench(dict(s.project.bench, heat={"h": "nope"}))
         s.set_bench(dict(s.project.bench, heat={"h": 0}))
-        job = s.start_heat()
+        job = s.part(Heat).start()
         self.assertTrue(job.finished.wait(60))
         self.assertEqual(job.status, "failed")
         self.assertIn("h must be between", job.text)
 
     def test_a_network_from_text_or_from_a_plecs_file(self):
-        s = Session(self.project({}), self.sim, watch=False)
-        self.assertEqual(s.network("0.5 1m; 2 100m"), [[0.5, 0.001], [2.0, 0.1]])
-        self.assertEqual(s.network('<x><ThermalModel><Branch type="Foster"><RTauElement R="0.5" Tau="0.01"/></Branch></ThermalModel></x>'), [[0.5, 0.01]])
+        self.assertEqual(network("0.5 1m; 2 100m"), [[0.5, 0.001], [2.0, 0.1]])
+        self.assertEqual(network('<x><ThermalModel><Branch type="Foster"><RTauElement R="0.5" Tau="0.01"/></Branch></ThermalModel></x>'), [[0.5, 0.01]])
         with self.assertRaises(ValueError):
-            s.network("0.5")
+            network("0.5")
 
     def test_the_command(self):
         p = self.project({})

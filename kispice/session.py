@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import copy
 import csv
 import io
@@ -11,22 +10,20 @@ import math
 import queue
 import re
 import shutil
-import sys
 import tempfile
 import threading
 import time
-import traceback
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from contextlib import contextmanager
 from html import unescape
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, TypeVar
 
 from . import bench as benchmod
-from . import kicad
+from . import kicad, log
 from .bench import BenchError
-from .expr import FUNCTIONS, ExprError, Wave, _window, evaluate, number, parse, unit_of, unwrap_degrees
+from .expr import FUNCTIONS, ExprError, Wave, _window, number, parse, unit_of, unwrap_degrees
 from .kicad import KiCadError, writeback
 from .kicad.design import Component
 from .kicad.link import LinkError
@@ -38,12 +35,10 @@ from .parts.attach import MODEL_ENDINGS, list_models
 from .project import LTSPICE, Project
 from .sim.analysis import Point, Result, Simulator, failure, operating_point, title
 from .sim.checks import assumptions, empty_row, influences_of, judge, preflight, run_checks, stress
-from .sim.faults import FaultFinder, bring_up
-from .sim.heat import work_out
-from .sim.studies import Step, batch, monte_carlo, points, sensitivity, solve
-from .thermal.data import foster_text, plecs
+from .sim.studies import Step
 from .values import format_eng
 
+T = TypeVar("T")
 KEEP_RUNS = 30
 KEEP_UNDO = 100
 KEEP_POINTS = 3000000  # numbers in the cache of calculated traces
@@ -150,8 +145,7 @@ class Session:
         self._redo: List[Tuple[Any, float, Dict[str, Any]]] = []
         self._rows: Dict[str, Dict[str, Any]] = {}
         self._waves: "OrderedDict[Tuple[int, int, str], Wave]" = OrderedDict()
-        self._finder: Optional[FaultFinder] = None
-        self._heat: Optional[Tuple[Dict[str, Any], Any]] = None  # the last heat study and what it is based on
+        self._kept_parts: Dict[type, Any] = {}
         self._board_text: Tuple[str, bytes] = ("", b"")
         self._closed = threading.Event()
         base = kicad.cache_dir() / "runs"
@@ -176,6 +170,13 @@ class Session:
         self.emit("closed", {})
         self.sim.close()
         shutil.rmtree(str(self.folder), ignore_errors=True)
+
+    def part(self, kind: Callable[["Session"], T]) -> T:
+        """Return the object that a feature keeps for this session, for example Heat. The first call makes it."""
+        with self._lock:
+            if kind not in self._kept_parts:
+                self._kept_parts[kind] = kind(self)
+            return self._kept_parts[kind]
 
     # ---- events --------------------------------------------------------------------------------------------------------------
 
@@ -242,8 +243,8 @@ class Session:
             status, job.text = "stopped" if job.cancel.is_set() else "failed", _text(exc)
             job.parts, job.log = list(getattr(exc, "parts", [])), list(getattr(exc, "log", []))[-80:]
         except Exception as exc:
-            traceback.print_exc()
-            status, job.text = "failed", "KiSpice has a fault in this step (%s: %s). The terminal shows the details." % (type(exc).__name__, exc)
+            code = log.failed(exc)
+            status, job.text = "failed", log.fault_text(code, "KiSpice has a fault in this step")
         job.seconds = round(time.time() - job.started, 3)
         job.status = status
         job.finished.set()
@@ -393,7 +394,7 @@ class Session:
 
     # ---- runs ----------------------------------------------------------------------------------------------------------------
 
-    def _new_run(self, kind: str, text: str, analysis: Dict[str, Any]) -> RunSet:
+    def new_run(self, kind: str, text: str, analysis: Dict[str, Any]) -> RunSet:
         with self._lock:
             self._count += 1
             run = RunSet(self._count, kind, text, analysis, self.circuit)
@@ -411,7 +412,7 @@ class Session:
         self.emit("run", {"id": run.id})
 
     @contextmanager
-    def _kept(self, run: RunSet) -> Iterator[None]:
+    def kept(self, run: RunSet) -> Iterator[None]:
         """Delete the folder of a run that is not in the list at the end, because it failed or the user stopped it."""
         try:
             yield
@@ -446,26 +447,26 @@ class Session:
             raise LookupError("The run %s does not exist any more." % run_id)
         return run
 
-    def _expressions(self) -> List[str]:
+    def expressions(self) -> List[str]:
         bench = self.project.bench
         return [str(e) for e in bench["probes"]] + [c["expr"] for c in bench["checks"]]
 
-    def _analysis(self, analysis: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    def analysis_of(self, analysis: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         with self.project.lock:
             return benchmod.normalize({"analysis": dict(analysis or self.project.bench["analysis"])})["analysis"]
 
     def start_run(self, analysis: Optional[Dict[str, Any]] = None, live: bool = False) -> Job:
         """Run the analysis of the bench. A live run replaces the live run before it."""
-        what = self._analysis(analysis)
+        what = self.analysis_of(analysis)
         if what["type"] == "op":
             return self.refresh()
 
         def work(job: Job) -> Dict[str, Any]:
-            run = self._new_run("run", title(what), what)
+            run = self.new_run("run", title(what), what)
             run.live = live
             step = Step({})
-            with self._kept(run):
-                step.result = result = self.sim.run(self.project, what, self._expressions(), folder=run.folder, timeout=RUN_LIMIT, progress=job.message, cancel=job.cancel)
+            with self.kept(run):
+                step.result = result = self.sim.run(self.project, what, self.expressions(), folder=run.folder, timeout=RUN_LIMIT, progress=job.message, cancel=job.cancel)
                 if not result.ok:
                     trouble = failure("ngspice stopped before the end", self.project, result.deck, result.run)
                     step.error, job.parts, job.log = str(trouble), trouble.parts, result.run.log[-80:]
@@ -479,72 +480,17 @@ class Session:
 
         return self.start("run", title(what), work)
 
-    def start_sweep(self, path: str, low: float, high: float, count: int = 10, log: bool = False, series: str = "", values: Sequence[float] = (),
-                    analysis: Optional[Dict[str, Any]] = None) -> Job:
-        """Run the analysis for some values of a part, a source, a variable or the temperature."""
-        what = self._analysis(analysis)
-        with self.project.lock:
-            benchmod.get_value(self.project.bench, path, self.project.models)
-        steps = list(values) or points(low, high, count, log, series)
-        text = "%s, %s = %s to %s" % (title(what), path, format_eng(steps[0]), format_eng(steps[-1]))
-
-        def work(job: Job) -> Dict[str, Any]:
-            run = self._new_run("sweep", text, what)
-            run.path, run.log_axis = path, log or bool(series)
-            with self._kept(run):
-                run.steps = batch(self.sim, self.project, [{path: v} for v in steps], self._expressions(), what, lambda i: self._place(run, i), job.cancel, job.progress)
-                return self._finish(run)
-
-        return self.start("study", text, work)
-
-    def start_monte_carlo(self, expressions: Sequence[str], count: int = 100, seed: int = 1, gauss: bool = False, analysis: Optional[Dict[str, Any]] = None) -> Job:
-        """Run with random part values inside their tolerances."""
-        what = self._analysis(analysis)
-        for e in expressions:
-            parse(e)
-        text = "Monte Carlo, %d runs, %s" % (count, title(what))
-
-        def work(job: Job) -> Dict[str, Any]:
-            run = self._new_run("montecarlo", text, what)
-            with self._kept(run):
-                # Many long transients need much disk space, so only the first 100 runs keep their traces.
-                found = monte_carlo(self.sim, self.project, expressions, count, seed, gauss, what, lambda i: self._place(run, i) if i < 100 else None, job.cancel, job.progress)
-                run.steps, run.stats = found["steps"], [dict(s, unit=unit_of(s["expr"], what["type"] == "ac")) for s in found["stats"]]
-                for s in run.steps[100:]:
-                    s.result = None
-                out = self._finish(run)
-                out.update({k: found[k] for k in ("varied", "fixed", "seed")}, stats=run.stats)
-                return out
-
-        return self.start("study", text, work)
-
     @staticmethod
-    def _place(run: RunSet, i: int) -> Path:
+    def place(run: RunSet, i: int) -> Path:
         assert run.folder is not None
         return run.folder / str(i)
 
-    def _finish(self, run: RunSet) -> Dict[str, Any]:
+    def finish(self, run: RunSet) -> Dict[str, Any]:
         """Keep a study when one of its steps has a result."""
         if not any(s.result is not None and s.result.plot is not None for s in run.steps):
             raise EngineError("All steps failed. The first problem: %s" % next((s.error for s in run.steps if s.error), "no result"))
         self._add_run(run)
         return {"run": run.id, "failed": sum(1 for s in run.steps if s.error)}
-
-    def start_sensitivity(self, expression: str, analysis: Optional[Dict[str, Any]] = None) -> Job:
-        """Find the parts whose tolerances move a measurement most."""
-        what = self._analysis(analysis)
-        unit = unit_of(expression, what["type"] == "ac")
-        parse(expression)
-        return self.start("study", "Sensitivity of %s" % expression,
-                          lambda job: dict(sensitivity(self.sim, self.project, expression, what, job.cancel, job.progress), unit=unit, analysis=title(what)))
-
-    def start_solve(self, path: str, expression: str, target: float, low: Optional[float] = None, high: Optional[float] = None, analysis: Optional[Dict[str, Any]] = None) -> Job:
-        """Find the value that brings a measurement to a target."""
-        what = self._analysis(analysis)
-        unit = unit_of(expression, what["type"] == "ac")
-        parse(expression)
-        return self.start("study", "%s for %s = %s" % (path, expression, format_eng(target)),
-                          lambda job: dict(solve(self.sim, self.project, path, expression, target, low, high, what, job.cancel), unit=unit, analysis=title(what)))
 
     # ---- checks --------------------------------------------------------------------------------------------------------------
 
@@ -552,7 +498,7 @@ class Session:
         """Compare a finished run with the checks that use the same analysis."""
         p, changed = self.project, False
         for check in p.bench["checks"]:
-            if self._analysis(check.get("analysis")) == benchmod.normalize({"analysis": dict(analysis)})["analysis"]:
+            if self.analysis_of(check.get("analysis")) == benchmod.normalize({"analysis": dict(analysis)})["analysis"]:
                 self._rows[_key(check)] = dict(judge(p, result, check), circuit=circuit)
                 changed = True
         if changed:
@@ -581,59 +527,6 @@ class Session:
         return out
 
     # ---- faults --------------------------------------------------------------------------------------------------------------
-
-    def start_find(self, seconds: float = 60.0) -> Job:
-        """Look for a single fault that explains the readings."""
-        if self._finder is None:
-            self._finder = FaultFinder(self.sim, self.project)
-        finder = self._finder
-        return self.start("find", "Fault finder", lambda job: finder.search(job.cancel, job.progress, seconds))
-
-    def _heat_mark(self) -> Any:
-        """Return all that the heat of the board depends on."""
-        p = self.project
-        return self.circuit, copy.deepcopy(p.bench["heat"]), copy.deepcopy(p.bench["analysis"]), kicad.fingerprint([p.board_path]) if p.board_path.exists() else ""
-
-    def start_heat(self) -> Job:
-        """Work out the temperature of the parts for the analysis of the bench."""
-        with self.project.lock:
-            mark = self._heat_mark()
-
-        def work(job: Job) -> Dict[str, Any]:
-            def tell(text: str, share: float) -> None:
-                job.text = text
-                job.progress(share, 1.0)
-
-            found = work_out(self.sim, self.project, tell, job.cancel).answer()
-            with self.project.lock:
-                if job.cancel.is_set() or mark[0] != self.circuit:
-                    raise Cancelled("a newer bench is in use")
-                self._heat = found, mark
-            job.text = ""
-            return {k: found[k] for k in ("state", "notes", "unknown", "blind", "runs")}
-
-        return self.start("heat", "Temperature", work)
-
-    @staticmethod
-    def network(text: str) -> List[List[float]]:
-        """Read a thermal network: pairs of K/W and seconds, or a PLECS XML file."""
-        found = plecs(text) if text.lstrip("\ufeff \t\r\n").startswith("<") else foster_text(text)
-        return [[r, tau] for r, tau in zip(found.r, found.tau)]
-
-    def heat(self) -> Dict[str, Any]:
-        """Return the last heat study. stale: the bench or the board changed after it."""
-        with self.project.lock:
-            if self._heat is None:
-                return {"ready": False}
-            found, mark = self._heat
-            return dict(found, ready=True, stale=mark != self._heat_mark())
-
-    def bring_up(self) -> List[Dict[str, Any]]:
-        """Return the voltages to expect, in the order for a first power-up."""
-        with self.project.lock:
-            if self.point is None:
-                raise EngineError("The list needs an operating point. %s" % self.op.get("error", ""))
-            return bring_up(self.project, self.point)
 
     # ---- traces --------------------------------------------------------------------------------------------------------------
 
@@ -903,7 +796,7 @@ class Session:
     def model_files(self, ref: str = "") -> List[Dict[str, Any]]:
         """Return the model files in the KiSpice folder of the project. With a part, the chips whose pins fit it are marked."""
         folder, comp = self.project.folder / UPLOADS, self.project.design.components.get(ref)
-        return [_models_of(f, comp) for f in sorted(folder.glob("*")) if f.suffix.lower() in MODEL_ENDINGS] if folder.is_dir() else []
+        return [_models_of(f, comp) for f in sorted(folder.glob("*")) if not f.name.startswith("._") and f.suffix.lower() in MODEL_ENDINGS] if folder.is_dir() else []
 
     def upload(self, name: str, data: bytes) -> Dict[str, Any]:
         """Save a model file or a table in the KiSpice folder of the project."""
@@ -971,8 +864,8 @@ class Session:
             try:
                 self.check_files()
             except Exception as exc:
-                traceback.print_exc()
-                self.note("error", "KiSpice cannot read a changed file: %s" % exc)
+                code = log.failed(exc)
+                self.note("error", log.fault_text(code, "KiSpice cannot read a changed file"))
                 self._closed.wait(5.0)
 
     def _settled(self, name: str, mark: str) -> bool:

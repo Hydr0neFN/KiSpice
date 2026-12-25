@@ -397,7 +397,8 @@ class Imported:
         folder = self.root.parent
         same = Path(library.find_file(place.page.file.stem + ".asc", str(self.root), []) or folder / (place.page.file.stem + ".asc"))
         others = {p.page.file.stem.lower() for p in self.places}
-        more = [p for p in sorted(folder.glob("*.asc"))[:20] if p.stem.lower() not in others] if place is self.first and names else []
+        more = [p for p in sorted(folder.glob("*.asc")) if not p.name.startswith("._")][:20] if place is self.first and names else []
+        more = [p for p in more if p.stem.lower() not in others]
         for path in [same] + more:
             try:
                 sheet = read_asc(path)
@@ -613,7 +614,7 @@ class Imported:
     def files(self) -> List[Path]:
         """Return the .asc files of the project, and the files of the models that were used until now. A missing file counts too, because it can come later."""
         folder = self.root.parent
-        return sorted(self._files | {folder / (p.page.file.stem + ".asc") for p in self.places} | set(folder.glob("*.asc")))
+        return sorted(self._files | {folder / (p.page.file.stem + ".asc") for p in self.places} | {p for p in folder.glob("*.asc") if not p.name.startswith("._")})
 
     def at(self, known: Dict[str, float], temperature: float) -> "Setting":
         """Return the schematic with the variables of a bench."""

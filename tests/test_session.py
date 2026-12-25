@@ -13,6 +13,7 @@ from pathlib import Path
 from tests import ngrun
 from kispice import kicad
 from kispice.expr import ExprError
+from kispice.features.studies import start_sweep
 from kispice.ngspice.engine import EngineError, Worker
 from kispice.project import Project
 from kispice.session import Session
@@ -75,7 +76,7 @@ class CursorValues(unittest.TestCase):
         self.assertIn("SIG9", job.text)
 
     def test_a_sweep_of_operating_points_is_a_trace_over_the_value(self):
-        run = self.finish(self.session.start_sweep("R4", 10e3, 100e3, 4, analysis={"type": "op"}))
+        run = self.finish(start_sweep(self.session, "R4", 10e3, 100e3, 4, analysis={"type": "op"}))
         (row,) = self.session.at(run, ["V(/OUT)"], [10e3, 25e3, 100e3])
         first, between, last = row["steps"][0]["y"]
         self.assertAlmostEqual(last / first, 11 / 2, delta=0.05)

@@ -1,0 +1,48 @@
+name: Bug report
+description: Report a problem or a wrong result in KiSpice.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. Make a report with **Help > Report a problem** on the page, or run `kispice report` in a terminal.
+        Read the report before you attach it. KiSpice removes your home folder, project folder, user name, host name and token,
+        and leaves out third-party model text unless you ask for it.
+
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: Describe the problem and the steps that show it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: Say what KiSpice should have done or shown.
+    validations:
+      required: true
+
+  - type: input
+    id: error-code
+    attributes:
+      label: Error code
+      description: Optional. A code such as `E-3fa91c` if KiSpice showed one.
+      placeholder: E-3fa91c
+
+  - type: textarea
+    id: report
+    attributes:
+      label: Report zip
+      description: Attach the `kispice-report.zip` file here (drag and drop into this box). Remove anything private first.
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: KiSpice, KiCad and operating system versions (from `report.txt` or `kispice doctor`).
+      placeholder: KiSpice 0.3.0, KiCad 10.0, macOS 15
+    validations:
+      required: true

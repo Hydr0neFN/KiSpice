@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set
 
-from .. import kicad, safety
+from .. import kicad, log, safety
 
 GET_CODE_MODELS = "On Ubuntu and Debian they are in the package ngspice: sudo apt install ngspice."
 _NO_MEMORY = re.compile("can't allocate|memory required")
@@ -209,7 +209,7 @@ class Worker:
                 except (OSError, ValueError):
                     pass
 
-    def _ask(self, request: Dict[str, Any], timeout: float, progress: Optional[Callable[[str], None]], cancel: Optional[threading.Event]) -> Dict[str, Any]:
+    def _ask(self, request: Dict[str, Any], timeout: float, progress: Optional[Callable[[str], None]], cancel: Optional[threading.Event], record: bool = True) -> Dict[str, Any]:
         with self._lock:
             proc = self._proc
             q = self._queue
@@ -236,6 +236,8 @@ class Worker:
                 continue
             if message is None:
                 self.stop()
+                if record:
+                    log.ngspice(errors[-20:], error="ngspice crashed during the run", ok=False, stage="crash")
                 raise EngineError("ngspice crashed during the run. The next run starts it again." + "".join(" " + e for e in errors[-3:]))
             if "progress" in message:
                 if progress:
@@ -244,7 +246,7 @@ class Worker:
             return message
 
     def run(self, deck: Sequence[str], commands: Sequence[str], folder: Optional[Path] = None, timeout: float = 60.0,
-            progress: Optional[Callable[[str], None]] = None, cancel: Optional[threading.Event] = None) -> Run:
+            progress: Optional[Callable[[str], None]] = None, cancel: Optional[threading.Event] = None, record: bool = True) -> Run:
         """Load the deck, run the commands and return the result. No other way leads to ngspice, so the deck is tested here."""
         try:
             request = {"do": "run", "deck": safety.check_deck(deck), "commands": safety.check_commands(commands)}
@@ -259,7 +261,7 @@ class Worker:
         where.mkdir(parents=True, exist_ok=True)
         self.runs += 1
         try:
-            answer = self._ask(dict(request, path=str(where / "data.bin")), timeout, progress, cancel)
+            answer = self._ask(dict(request, path=str(where / "data.bin")), timeout, progress, cancel, record=record)
         except EngineError:
             if temporary:
                 shutil.rmtree(str(where), ignore_errors=True)
@@ -269,6 +271,8 @@ class Worker:
         elif not answer.get("ok"):
             self.runs += 1000
         run = Run(where, answer, temporary)
+        if record:
+            log.ngspice(run.log, error=run.error, ok=run.ok, stage=str(answer.get("stage") or ""))
         if answer.get("fatal") and any(_NO_MEMORY.search(line) for line in run.log):
             run.close()
             raise EngineError("The run needs more memory than this computer has free. Make the run shorter or its longest step larger.")

@@ -507,8 +507,10 @@ class LtIndex:
         stamps = [str(CACHE_VERSION), str(self.libdir)]
         for part in ("sub", "cmp", "sym"):
             for folder, _, files in os.walk(self.libdir / part):
-                stamps.append("%s:%d:%d" % (folder, os.stat(folder).st_mtime_ns, len(files)))
+                stamps.append("%s:%d:%d" % (folder, os.stat(folder).st_mtime_ns, sum(1 for n in files if not n.startswith("._"))))
         for path in sorted((self.libdir / "cmp").glob("*")):
+            if path.name.startswith("._"):
+                continue
             stat = path.stat()
             stamps.append("%s:%d:%d" % (path.name, stat.st_mtime_ns, stat.st_size))
         return "|".join(stamps)
@@ -578,7 +580,7 @@ class LtIndex:
         for folder, dirs, files in os.walk(self.libdir / part):
             dirs.sort()
             for name in sorted(files):
-                if name.lower().endswith(endings):
+                if not name.startswith("._") and name.lower().endswith(endings):
                     yield os.path.join(folder, name)
 
     @staticmethod

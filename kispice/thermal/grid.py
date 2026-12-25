@@ -98,6 +98,15 @@ def _box_cover(
     return cover
 
 
+class _Copper:
+    """The copper of the board by layer, as shapes in mm."""
+
+    def __init__(self, layers: int) -> None:
+        self.areas: List[List[List[List[Point]]]] = [[] for _ in range(layers)]
+        self.tracks: List[List[Tuple[float, float, float, float, float]]] = [[] for _ in range(layers)]
+        self.vias: List[Tuple[float, float, float, int, int]] = []  # x, y, drill, first and last layer
+
+
 class Grid:
     """Thermal conductance grid built once from a KiCad Board."""
 
@@ -123,8 +132,40 @@ class Grid:
         self.y0 = y0
         self.nx = max(1, math.ceil((x1 - x0) / self.cell - 1e-6))
         self.ny = max(1, math.ceil((y1 - y0) / self.cell - 1e-6))
-        nx, ny = self.nx, self.ny
+        self._area_cell = (self.cell * 1e-3) ** 2
+        self._note_board(board, has_outline)
+        mask = self._outline(board, (x0, y0, x1, y1), has_outline)
 
+        copper = _Copper(nl)
+        self._add_copper(board, copper, at)
+        self._add_parts(board, nl)
+        self._add_pads(board, copper, nl)
+
+        self.gx: List[List[float]] = []
+        self.gy: List[List[float]] = []
+        self.share: List[List[float]] = []
+        self.cap: List[List[float]] = []
+        for layer in range(nl):
+            self._check_cancel(cancel)
+            if nl == 1:
+                own = max(1e-6, total_m - t_cu[0])
+            else:
+                own = (gaps[layer - 1] / 2.0 if layer else 0.0) + (gaps[layer] / 2.0 if layer < nl - 1 else 0.0)
+            self._layer_links(layer, copper, mask, t_cu[layer], own)
+            if progress is not None:
+                progress((layer + 1) / (nl + 1))
+        self._through_links(copper, gaps)
+        if progress is not None:
+            progress(1.0)
+
+    def _raster(self) -> Raster:
+        """Return an empty raster of the grid with an even number of samples per cell."""
+        n = max(2, round(self.cell / self.settings.sub))
+        n += n & 1
+        return Raster(self.x0, self.y0, self.nx, self.ny, self.cell, n)
+
+    def _note_board(self, board: Board, has_outline: bool) -> None:
+        """Note what is missing in the board file."""
         if not has_outline:
             if board.pads:
                 self.notes.append("No board outline found; using the pad bounds plus 1 mm.")
@@ -136,13 +177,14 @@ class Grid:
         if board.zones_cut:
             self.notes.append("Filled zones were cut at the point limit.")
 
-        n = max(2, round(self.cell / self.settings.sub))
-        n += n & 1
-        mask = Raster(x0, y0, nx, ny, self.cell, n)
+    def _outline(self, board: Board, box: Tuple[float, float, float, float], has_outline: bool) -> Raster:
+        """Set the board share and area of each cell, and return the raster of the board."""
+        mask = self._raster()
+        nx, ny = self.nx, self.ny
         if has_outline:
             mask.edges(board.edges, close=False)
         else:
-            mask.edges([_rect(x0, y0, x1, y1)], close=True)
+            mask.edges([_rect(*box)], close=True)
         raw = mask.share()
         # A cell less than half full has its material beyond the cell centre: drop it and give its area to a neighbour.
         inside = [m if m >= 0.5 else 0.0 for m in raw]
@@ -154,40 +196,41 @@ class Grid:
                         inside[(j + b) * nx + i + a] += m
                         break
         self.inside: List[float] = inside
-        area_cell = (self.cell * 1e-3) ** 2
-        self.area: List[float] = [area_cell * m for m in inside]
+        self.area: List[float] = [self._area_cell * m for m in inside]
+        return mask
 
-        cu: List[List[List[List[Point]]]] = [[] for _ in range(nl)]
-        tracks: List[List[Tuple[float, float, float, float, float]]] = [[] for _ in range(nl)]
-        vias: List[Tuple[float, float, float, int, int]] = []
-
+    def _add_copper(self, board: Board, copper: "_Copper", at: Mapping[str, int]) -> None:
+        """Collect zones, tracks, arcs, drawn copper and vias."""
+        nl = len(at)
         for lay, _net, f in board.zones:
             if lay in at and len(f) >= 6:
-                cu[at[lay]].append([_pts(f)])
+                copper.areas[at[lay]].append([_pts(f)])
         for lay, _net, w, ax, ay, bx, by in board.tracks:
             if lay in at and w > 0.0:
-                tracks[at[lay]].append((ax, ay, bx, by, w))
+                copper.tracks[at[lay]].append((ax, ay, bx, by, w))
         for lay, _net, w, f in board.arcs:
             if lay in at and w > 0.0:
                 p = _pts(f)
-                tracks[at[lay]].extend((*u, *v, w) for u, v in zip(p, p[1:]))
+                copper.tracks[at[lay]].extend((*u, *v, w) for u, v in zip(p, p[1:]))
         for lay, w, filled, f in board.copper:
             if lay not in at:
                 continue
             p = _pts(f)
             if filled and len(p) >= 3:
-                cu[at[lay]].append([p])
+                copper.areas[at[lay]].append([p])
             elif w > 0.0 and len(p) >= 2:
-                tracks[at[lay]].extend((*u, *v, w) for u, v in zip(p, p[1:]))
+                copper.tracks[at[lay]].extend((*u, *v, w) for u, v in zip(p, p[1:]))
         for (_net, x, y, size, drill), (a, z) in zip(board.vias, board.via_layers):
             a = max(0, min(nl - 1, a))
             z = max(a, min(nl - 1, z))
             if size > 0.0:
                 for layer in range(a, z + 1):
-                    tracks[layer].append((x, y, x, y, size))
+                    copper.tracks[layer].append((x, y, x, y, size))
             if drill > 0.0 and z > a:
-                vias.append((x, y, drill, a, z))
+                copper.vias.append((x, y, drill, a, z))
 
+    def _add_parts(self, board: Board, nl: int) -> None:
+        """Set the place of each footprint, with no pads yet."""
         self._parts: Dict[str, Dict[str, Any]] = {}
         for fp in board.footprints:
             self._parts[fp["ref"]] = {
@@ -197,6 +240,8 @@ class Grid:
                 "pads": [],
             }
 
+    def _add_pads(self, board: Board, copper: "_Copper", nl: int) -> None:
+        """Collect the copper and the holes of the pads, and give each part its pads."""
         for p, layer_idx in zip(board.pads, board.pad_layers):
             valid = [idx for idx in layer_idx if 0 <= idx < nl]
             if not valid:
@@ -210,20 +255,20 @@ class Grid:
                     if r > 0.0:
                         a_pt = put(-(w / 2.0 - r), -(h / 2.0 - r))
                         z_pt = put(w / 2.0 - r, h / 2.0 - r)
-                        tracks[layer].append((*a_pt, *z_pt, 2.0 * r))
+                        copper.tracks[layer].append((*a_pt, *z_pt, 2.0 * r))
                 else:
                     if w > 0.0 and h > 0.0:
-                        cu[layer].append([[put(u, v) for u, v in _rect(-w / 2.0, -h / 2.0, w / 2.0, h / 2.0)]])
+                        copper.areas[layer].append([[put(u, v) for u, v in _rect(-w / 2.0, -h / 2.0, w / 2.0, h / 2.0)]])
                 for width, fill, f in p.get("prims", []):
                     pp = [put(u - ox, v - oy) for u, v in _pts(f)]
                     if fill and len(pp) >= 3:
-                        cu[layer].append([pp])
+                        copper.areas[layer].append([pp])
                     elif width > 0.0 and len(pp) >= 2:
-                        tracks[layer].extend((*u, *v, width) for u, v in zip(pp, pp[1:]))
+                        copper.tracks[layer].extend((*u, *v, width) for u, v in zip(pp, pp[1:]))
             if len(valid) > 1 and p.get("drill"):
                 drill = sum(p["drill"]) / len(p["drill"])
                 if drill > 0.0:
-                    vias.append((p["x"], p["y"], drill, valid[0], valid[-1]))
+                    copper.vias.append((p["x"], p["y"], drill, valid[0], valid[-1]))
             part = self._parts.get(p["ref"])
             if part is not None:
                 cos = math.cos(math.radians(p["rot"]))
@@ -231,46 +276,40 @@ class Grid:
                 cx, cy = put(0.0, 0.0)
                 part["pads"].append((cx, cy, w * abs(cos) + h * abs(sin), w * abs(sin) + h * abs(cos), valid))
 
-        self.gx: List[List[float]] = []
-        self.gy: List[List[float]] = []
-        self.share: List[List[float]] = []
-        self.cap: List[List[float]] = []
-        for layer in range(nl):
-            self._check_cancel(cancel)
-            ras = Raster(x0, y0, nx, ny, self.cell, n)
-            for polys in cu[layer]:
-                ras.edges(polys)
-            for t in tracks[layer]:
-                ras.capsule(*t)
-            ras.clip(mask)
-            if nl == 1:
-                own = max(1e-6, total_m - t_cu[0])
-            else:
-                own = (gaps[layer - 1] / 2.0 if layer else 0.0) + (gaps[layer] / 2.0 if layer < nl - 1 else 0.0)
-            scu = self.settings.k_copper * t_cu[layer]
-            sfr = self.settings.k_plane * own
-            sh = ras.share()
-            a, b = links_mean(ras, mask, scu, sfr)
-            a = [v if inside[k] and k % nx < nx - 1 and inside[k + 1] else 0.0 for k, v in enumerate(a)]
-            b = [v if inside[k] and k + nx < nx * ny and inside[k + nx] else 0.0 for k, v in enumerate(b)]
-            self.gx.append(a)
-            self.gy.append(b)
-            self.share.append(sh)
-            self.cap.append([area_cell * (C_CU * t_cu[layer] * c + C_FR * own * m) for c, m in zip(sh, inside)])
-            if progress is not None:
-                progress((layer + 1) / (nl + 1))
+    def _layer_links(self, layer: int, copper: "_Copper", mask: Raster, t_cu: float, own: float) -> None:
+        """Add the links in the plane, the copper share and the heat capacity of one layer.
 
-        self.gz: List[List[float]] = [[self.settings.k_through * area_cell * m / d for m in inside] for d in gaps]
+        own is the thickness in metres of the dielectric that belongs to this layer.
+        """
+        inside, nx, ny = self.inside, self.nx, self.ny
+        ras = self._raster()
+        for polys in copper.areas[layer]:
+            ras.edges(polys)
+        for t in copper.tracks[layer]:
+            ras.capsule(*t)
+        ras.clip(mask)
+        scu = self.settings.k_copper * t_cu
+        sfr = self.settings.k_plane * own
+        sh = ras.share()
+        a, b = links_mean(ras, mask, scu, sfr)
+        a = [v if inside[k] and k % nx < nx - 1 and inside[k + 1] else 0.0 for k, v in enumerate(a)]
+        b = [v if inside[k] and k + nx < nx * ny and inside[k + nx] else 0.0 for k, v in enumerate(b)]
+        self.gx.append(a)
+        self.gy.append(b)
+        self.share.append(sh)
+        self.cap.append([self._area_cell * (C_CU * t_cu * c + C_FR * own * m) for c, m in zip(sh, inside)])
+
+    def _through_links(self, copper: "_Copper", gaps: Sequence[float]) -> None:
+        """Set the links between the layers: the dielectric, and the plating of the vias."""
+        inside, nx, ny = self.inside, self.nx, self.ny
+        self.gz: List[List[float]] = [[self.settings.k_through * self._area_cell * m / d for m in inside] for d in gaps]
         plating_m = self.settings.plating * 1e-3
-        for x, y, drill, a, z in vias:
-            i, j = int((x - x0) / self.cell), int((y - y0) / self.cell)
+        for x, y, drill, a, z in copper.vias:
+            i, j = int((x - self.x0) / self.cell), int((y - self.y0) / self.cell)
             if 0 <= i < nx and 0 <= j < ny and inside[j * nx + i]:
                 ring = self.settings.k_copper * math.pi * drill * 1e-3 * plating_m
                 for layer in range(a, z):
                     self.gz[layer][j * nx + i] += ring / gaps[layer]
-
-        if progress is not None:
-            progress(1.0)
 
     def _stackup(self, board: Board, nl: int) -> Tuple[List[float], List[float], float]:
         """Return copper thicknesses, dielectric gaps and total board thickness in metres."""

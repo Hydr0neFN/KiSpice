@@ -18,13 +18,14 @@ import socket
 import sys
 import threading
 import time
-import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import __version__
+from . import __version__, log
+from . import features as _features
+from .api import Problem, Query, Raw, Route, analysis_in, as_list, as_object, need, number_of, one
 from .kicad import cache_dir, writeback
 from .session import USER_ERRORS, Conflict, Session, _text, to_json
 from .sim.analysis import NotMeasured, title
@@ -33,94 +34,10 @@ WEB = Path(__file__).resolve().parent / "web"
 LARGEST = 64 * 1024 * 1024  # bytes in a request
 POLICY = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
 
-Query = Dict[str, List[str]]
-Route = Callable[[Session, "re.Match[str]", Query, Any], Any]
-
-
-class Problem(Exception):
-    """An answer with an error status."""
-
-    def __init__(self, status: int, text: str, **more: Any):
-        super().__init__(text)
-        self.status, self.more = status, more
-
-
-class Raw:
-    """An answer that is not JSON."""
-
-    def __init__(self, data: bytes, kind: str, name: str = ""):
-        self.data, self.kind, self.name = data, kind, name
-
-
-def _one(query: Query, name: str, default: Any = None) -> Any:
-    return query[name][0] if query.get(name) else default
-
-
-def _number(query: Query, name: str) -> Optional[float]:
-    text = _one(query, name)
-    if text in (None, ""):
-        return None
-    try:
-        value = float(text)
-    except ValueError:
-        raise Problem(400, "%s must be a number" % name) from None
-    if not math.isfinite(value):
-        raise Problem(400, "%s must be a finite number" % name)
-    return value
-
-
-def _need(body: Any, *names: str) -> List[Any]:
-    """Return the named fields of a request. Raise a clear error when one is missing."""
-    if not isinstance(body, dict):
-        raise Problem(400, "the request needs a JSON object")
-    missing = [n for n in names if n not in body]
-    if missing:
-        raise Problem(400, "the request has no %s" % ", ".join(missing))
-    return [body[n] for n in names]
-
-
-def _dict_arg(body: Any) -> Dict[str, Any]:
-    if body is None:
-        return {}
-    if not isinstance(body, dict):
-        raise Problem(400, "the request needs a JSON object")
-    return body
-
-
-def _list_arg(value: Any, name: str) -> List[Any]:
-    if not isinstance(value, list):
-        raise Problem(400, "%s must be a list" % name)
-    return value
-
-
-def _analysis_arg(body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    value = body.get("analysis")
-    if value is not None and not isinstance(value, dict):
-        raise Problem(400, "analysis must be an object")
-    return value
-
-
-def _int(body: Dict[str, Any], name: str, default: int) -> int:
-    value = body.get(name)
-    if value in (None, ""):
-        return default
-    try:
-        if isinstance(value, bool):
-            raise ValueError()
-        return int(value)
-    except (ValueError, TypeError, OverflowError):
-        raise Problem(400, "%s must be an integer" % name) from None
 
 
 def _reject_constant(text: str) -> Any:
     raise ValueError("%s is not allowed in JSON" % text)
-
-
-def _float(body: Dict[str, Any], name: str, default: Optional[float] = None) -> Optional[float]:
-    from .expr import number
-
-    value = body.get(name)
-    return default if value in (None, "") else number(value)
 
 
 # ---- answers ---------------------------------------------------------------------------------------------------------------------
@@ -147,13 +64,13 @@ def _get_board(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 
 def _put_bench(s: Session, m: Any, q: Query, b: Any) -> Any:
-    bench, rev = _need(b, "bench", "rev")
+    bench, rev = need(b, "bench", "rev")
     s.set_bench(bench, rev)
     return s.state()
 
 
 def _set(s: Session, m: Any, q: Query, b: Any) -> Any:
-    (changes,) = _need(b, "changes")
+    (changes,) = need(b, "changes")
     if not isinstance(changes, dict):
         raise Problem(400, "changes must be an object")
     s.set_values(changes)
@@ -161,7 +78,7 @@ def _set(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 
 def _part(s: Session, m: Any, q: Query, b: Any) -> Any:
-    ref, changes = _need(b, "ref", "changes")
+    ref, changes = need(b, "ref", "changes")
     if not isinstance(changes, dict):
         raise Problem(400, "changes must be an object")
     s.set_part(str(ref), changes, bool(b.get("everywhere")))
@@ -177,41 +94,8 @@ def _supplies(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 
 def _run(s: Session, m: Any, q: Query, b: Any) -> Any:
-    b = _dict_arg(b)
-    return s.start_run(_analysis_arg(b), bool(b.get("live"))).view()
-
-
-def _sweep(s: Session, m: Any, q: Query, b: Any) -> Any:
-    (path,) = _need(b, "path")
-    analysis = _analysis_arg(b)
-    if b.get("values") is not None:
-        from .expr import number
-
-        values = _list_arg(b["values"], "values")
-        if values:
-            steps = [number(v) for v in values]
-            return s.start_sweep(str(path), 0.0, 0.0, values=steps, analysis=analysis).view()
-    low, high = _need(b, "low", "high")
-    return s.start_sweep(str(path), _float(b, "low") or 0.0, _float(b, "high") or 0.0, _int(b, "count", 10), bool(b.get("log")), str(b.get("series") or ""), (), analysis).view()
-
-
-def _monte_carlo(s: Session, m: Any, q: Query, b: Any) -> Any:
-    b = _dict_arg(b)
-    exprs = [] if b.get("exprs") is None else _list_arg(b["exprs"], "exprs")
-    return s.start_monte_carlo([str(e) for e in exprs], _int(b, "count", 100), _int(b, "seed", 1), bool(b.get("gauss")), _analysis_arg(b)).view()
-
-
-def _sensitivity(s: Session, m: Any, q: Query, b: Any) -> Any:
-    (expr,) = _need(b, "expr")
-    return s.start_sensitivity(str(expr), _analysis_arg(b)).view()
-
-
-def _solve(s: Session, m: Any, q: Query, b: Any) -> Any:
-    path, expr, _ = _need(b, "path", "expr", "target")
-    target = _float(b, "target")
-    if target is None:
-        raise Problem(400, "the target is empty")
-    return s.start_solve(str(path), str(expr), target, _float(b, "low"), _float(b, "high"), _analysis_arg(b)).view()
+    b = as_object(b)
+    return s.start_run(analysis_in(b), bool(b.get("live"))).view()
 
 
 def _checks(s: Session, m: Any, q: Query, b: Any) -> Any:
@@ -220,26 +104,6 @@ def _checks(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 def _get_checks(s: Session, m: Any, q: Query, b: Any) -> Any:
     return s.check_rows()
-
-
-def _find(s: Session, m: Any, q: Query, b: Any) -> Any:
-    return s.start_find(_float(_dict_arg(b), "seconds") or 60.0).view()
-
-
-def _heat(s: Session, m: Any, q: Query, b: Any) -> Any:
-    return s.start_heat().view()
-
-
-def _get_heat(s: Session, m: Any, q: Query, b: Any) -> Any:
-    return s.heat()
-
-
-def _network(s: Session, m: Any, q: Query, b: Any) -> Any:
-    return {"pairs": s.network(str(_need(b, "text")[0]))}
-
-
-def _bring_up(s: Session, m: Any, q: Query, b: Any) -> Any:
-    return s.bring_up()
 
 
 def _refresh(s: Session, m: Any, q: Query, b: Any) -> Any:
@@ -269,13 +133,13 @@ def _delete_run(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 
 def _pin_run(s: Session, m: Any, q: Query, b: Any) -> Any:
-    b = _dict_arg(b)
+    b = as_object(b)
     s.pin_run(int(m.group(1)), bool(b.get("pinned", True)), str(b.get("title") or ""))
     return {"ok": True}
 
 
 def _expression(q: Query) -> Tuple[int, str]:
-    run, expr = _one(q, "run"), _one(q, "expr")
+    run, expr = one(q, "run"), one(q, "expr")
     if not run or not run.isdigit() or not expr:
         raise Problem(400, "give run and expr")
     return int(run), expr
@@ -283,12 +147,12 @@ def _expression(q: Query) -> Tuple[int, str]:
 
 def _trace(s: Session, m: Any, q: Query, b: Any) -> Any:
     run, expr = _expression(q)
-    return s.trace(run, expr, _number(q, "from"), _number(q, "to"), int(_number(q, "n") or 1200))
+    return s.trace(run, expr, number_of(q, "from"), number_of(q, "to"), int(number_of(q, "n") or 1200))
 
 
 def _measure(s: Session, m: Any, q: Query, b: Any) -> Any:
     run, expr = _expression(q)
-    return s.measure(run, expr, _number(q, "from"), _number(q, "to"))
+    return s.measure(run, expr, number_of(q, "from"), number_of(q, "to"))
 
 
 def _at(s: Session, m: Any, q: Query, b: Any) -> Any:
@@ -303,8 +167,8 @@ def _at(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 
 def _values(s: Session, m: Any, q: Query, b: Any) -> Any:
-    run, exprs = _need(b, "run", "exprs")
-    exprs = _list_arg(exprs, "exprs")
+    run, exprs = need(b, "run", "exprs")
+    exprs = as_list(exprs, "exprs")
     try:
         if isinstance(run, bool):
             raise ValueError()
@@ -324,19 +188,19 @@ def _deck(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 
 def _explain(s: Session, m: Any, q: Query, b: Any) -> Any:
-    return s.explain(_one(q, "expr", ""))
+    return s.explain(one(q, "expr", ""))
 
 
 def _search(s: Session, m: Any, q: Query, b: Any) -> Any:
-    return s.search_models(_one(q, "q", ""))
+    return s.search_models(one(q, "q", ""))
 
 
 def _files(s: Session, m: Any, q: Query, b: Any) -> Any:
-    return s.model_files(str(_one(q, "ref", "")))
+    return s.model_files(str(one(q, "ref", "")))
 
 
 def _upload(s: Session, m: Any, q: Query, b: Any) -> Any:
-    name, data = _need(b, "name", "data")
+    name, data = need(b, "name", "data")
     if not isinstance(data, str):
         raise Problem(400, "data must be base64 text")
     try:
@@ -347,7 +211,7 @@ def _upload(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 
 def _symbol(s: Session, m: Any, q: Query, b: Any) -> Any:
-    b = _dict_arg(b)
+    b = as_object(b)
     return s.make_symbol(*(str(b.get(key) or "") for key in ("name", "file", "ref")))
 
 
@@ -356,18 +220,18 @@ def _plan(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 
 def _write_back(s: Session, m: Any, q: Query, b: Any) -> Any:
-    (refs,) = _need(b, "refs")
-    refs = _list_arg(refs, "refs")
+    (refs,) = need(b, "refs")
+    refs = as_list(refs, "refs")
     return s.write_back([str(r) for r in refs])
 
 
 def _select(s: Session, m: Any, q: Query, b: Any) -> Any:
     if s.link is None:
         raise Problem(422, "KiSpice has no connection to the KiCad PCB editor.")
-    b = _dict_arg(b)
-    refs = [] if b.get("refs") is None else _list_arg(b["refs"], "refs")
-    nets = [] if b.get("nets") is None else _list_arg(b["nets"], "nets")
-    pads = [] if b.get("pads") is None else _list_arg(b["pads"], "pads")
+    b = as_object(b)
+    refs = [] if b.get("refs") is None else as_list(b["refs"], "refs")
+    nets = [] if b.get("nets") is None else as_list(b["nets"], "nets")
+    pads = [] if b.get("pads") is None else as_list(b["pads"], "pads")
     return {"count": s.link.select([str(x) for x in refs], [str(x) for x in nets], [str(x) for x in pads])}
 
 
@@ -379,7 +243,7 @@ def _info(s: Session, m: Any, q: Query, b: Any) -> Any:
             "analyses": benchmod.ANALYSES, "presets": benchmod.PRESETS, "functions": sorted(FUNCTIONS), "analysis_title": title(s.project.bench["analysis"])}
 
 
-ROUTES: List[Tuple[str, str, Route]] = [
+ROUTES: List[Route] = [
     ("GET", r"/api/info", _info),
     ("GET", r"/api/state", _get_state),
     ("GET", r"/api/op", _get_op),
@@ -393,17 +257,8 @@ ROUTES: List[Tuple[str, str, Route]] = [
     ("POST", r"/api/(undo|redo)", _undo),
     ("POST", r"/api/supplies", _supplies),
     ("POST", r"/api/run", _run),
-    ("POST", r"/api/sweep", _sweep),
-    ("POST", r"/api/montecarlo", _monte_carlo),
-    ("POST", r"/api/sensitivity", _sensitivity),
-    ("POST", r"/api/solve", _solve),
     ("GET", r"/api/checks", _get_checks),
     ("POST", r"/api/checks", _checks),
-    ("GET", r"/api/debug/bringup", _bring_up),
-    ("POST", r"/api/debug/find", _find),
-    ("GET", r"/api/heat", _get_heat),
-    ("POST", r"/api/heat", _heat),
-    ("POST", r"/api/heat/network", _network),
     ("GET", r"/api/jobs/(\w+)", _get_job),
     ("DELETE", r"/api/jobs/(\w+)", _stop_job),
     ("GET", r"/api/runs", _get_runs),
@@ -424,7 +279,20 @@ ROUTES: List[Tuple[str, str, Route]] = [
     ("POST", r"/api/writeback", _write_back),
     ("POST", r"/api/kicad/select", _select),
 ]
-_COMPILED = [(method, re.compile(pattern + r"\Z"), route) for method, pattern, route in ROUTES]
+_REQUEST_QUERY = re.compile(r"([A-Z]+\s+[^\s?#]*)[?#][^\s]*")
+
+
+def _clean_log(text: str, token: str) -> str:
+    """Remove query text, fragments and the server token from a request log line."""
+    out = _REQUEST_QUERY.sub(r"\1", text)
+    return out.replace(token, "<token>") if token else out
+
+
+def _compile_routes() -> List[Tuple[str, "re.Pattern[str]", Any]]:
+    return [(method, re.compile(pattern + r"\Z"), route) for method, pattern, route in ROUTES + [r for f in _features.FEATURES for r in getattr(f, "ROUTES", [])]]
+
+
+_COMPILED = _compile_routes()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -448,8 +316,10 @@ class Handler(BaseHTTPRequestHandler):
         self._handle("DELETE")
 
     def log_message(self, format: str, *args: Any) -> None:
+        text = _clean_log(format % args, self.server.token)
+        log.note(text)
         if self.server.verbose:
-            super().log_message(format, *args)
+            sys.stderr.write("%s - - [%s] %s\n" % (self.address_string(), self.log_date_time_string(), text))
 
     # ---- access --------------------------------------------------------------------------------------------------------------
 
@@ -494,7 +364,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, to_json({"ok": True}), "application/json")
                 self.server.quit()
                 return
-            for wanted, pattern, route in _COMPILED:
+            for wanted, pattern, route in self.server.routes:
                 found = pattern.match(path) if wanted == method else None
                 if found:
                     answer = route(self.server.session, found, query, body)
@@ -514,8 +384,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._fail(422, _text(exc), parts=list(getattr(exc, "parts", [])), **({"rerun": True} if isinstance(exc, NotMeasured) else {}))
         except Exception as exc:
-            traceback.print_exc()
-            self._fail(500, "KiSpice has a fault (%s: %s). The terminal shows the details." % (type(exc).__name__, exc))
+            code = log.failed(exc)
+            self._fail(500, log.fault_text(code), code=code)
 
     def _body(self, method: str) -> Any:
         length = self.headers.get("Content-Length") or "0"
@@ -655,6 +525,8 @@ class Server(ThreadingHTTPServer):
         self.session, self.verbose, self.idle = session, verbose, idle
         self.port: int = self.server_address[1]
         self.token = secrets.token_urlsafe(24)
+        log.hide(self.token)
+        self.routes = _compile_routes()
         self.cookie = "kispice_%d" % self.port
         self.touched = time.monotonic()
         self._ending = threading.Event()
@@ -690,5 +562,6 @@ class Server(ThreadingHTTPServer):
             pass
         finally:
             self._ending.set()
+            log.unhide(self.token)
             self.session.close()
             self.server_close()

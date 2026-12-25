@@ -23,11 +23,14 @@ flowchart TD
 | Package | Module | Content |
 |---|---|---|
 | `kispice` | `__main__.py` | the command line |
+| | `log.py` | the last log lines, error codes and recent ngspice output |
 | | `project.py` | one project with its design, board, models and bench |
 | | `bench.py` | the bench file: defaults, tests, changes |
 | | `values.py`, `expr.py` | numbers with units, part values, E-series; expressions and measurements |
 | | `safety.py` | the gate for each line, command and file that ngspice gets |
-| | `session.py`, `server.py`, `web/` | an open project with its jobs and results; the [HTTP API](API.md); the [page](PAGE.md) |
+| | `api.py`, `terminal.py` | what the features share: reading a request; arguments, tables and exit codes of the commands |
+| | `session.py`, `report.py`, `server.py`, `web/` | an open project with its jobs and results; the problem report; the [HTTP API](API.md); the [page](PAGE.md) |
+| `kispice.features` | `studies.py`, `faults.py`, `heat.py`, `report.py` | one module for each feature: its part of the HTTP API, its commands and what it keeps for a session |
 | `kispice.kicad` | `cli.py` | find KiCad, run kicad-cli, keep its exports |
 | | `sexpr.py`, `design.py`, `schematic.py`, `board.py` | the KiCad files: parts and nets, click targets, copper |
 | | `spicefile.py` | the parts with `Sim.*` fields, from the SPICE netlist of KiCad |
@@ -56,6 +59,30 @@ flowchart TD
 
 The folder `plugin/` holds the button for KiCad: `open_kispice.py` asks KiCad for the open project and starts KiSpice. `python3 plugin/build.py` makes the package for
 the Plugin and Content Manager.
+
+## Layers
+
+A module imports only from its own layer and the layers above it in this table, and never in a circle. `tests/test_layers.py` reads this table and fails when a module breaks the rule or is not in it.
+
+| Layer | Modules |
+|---|---|
+| numbers and text | `kispice`, `values`, `safety`, `expr`, `log` |
+| files | `kicad`, `kicad.cli`, `kicad.sexpr`, `kicad.design`, `kicad.schematic`, `kicad.board`, `kicad.link`, `ltspice`, `ltspice.library`, `ltspice.schematic` |
+| models | `ltspice.translate`, `kicad.spicefile`, `parts`, `parts.*` |
+| engines | `bench`, `ngspice`, `ngspice.*`, `thermal`, `thermal.*` |
+| project | `project` |
+| work on a project | `sim`, `sim.*`, `kicad.writeback`, `ltspice.symgen` |
+| open project | `session`, `report` |
+| features | `api`, `terminal`, `features`, `features.*` |
+| server | `server` |
+| command line | `__main__` |
+
+### A new feature
+
+1. The work on a project goes into `sim/`, without the server or the session.
+2. One module in `features/` gives it its requests (`ROUTES`), its commands (`add_commands`) and, when it keeps results, a class for `session.part()`.
+3. Put the name of the module into `FEATURES` in `features/__init__.py`. The server and the command line read this list.
+4. For a tab on the page, add a line to `web/js/tabs.js` and write `web/js/NAME.js` with `init(root)`. [The page](PAGE.md) has the rules.
 
 ## Names and signs
 
@@ -113,6 +140,8 @@ The server listens on 127.0.0.1 only, needs a token, and refuses other host name
 python3 -m unittest discover -s tests     # the tests with a simulation need KiCad
 for f in tests/ui/*.mjs; do node $f; done   # the page in a real browser, needs puppeteer-core and Chrome
 ```
+
+`tests/from_report.py REPORT.zip NAME` unpacks a cleaned problem report into `tests/reports/NAME/`. `tests/test_reports.py` runs each folder there (the operating point when project files are present, or the deck in ngspice).
 
 ## Limits
 

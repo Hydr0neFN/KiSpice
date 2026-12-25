@@ -490,7 +490,7 @@ def page_svg(svg_dir: Path, page: Page) -> Optional[Path]:
     clean = lambda s: re.sub(r"[^a-z0-9]+", "", s.lower())
     wanted = clean(page.picture)
     for f in sorted(svg_dir.glob("*.svg")):
-        if clean(f.stem) == wanted:
+        if not f.name.startswith("._") and clean(f.stem) == wanted:
             return f
     return None
 

@@ -429,9 +429,14 @@ class HeatStudy:
         if warm:
             solver = self._linear(grid, base, top, bottom)
             for r in warm:
+                self._stop()
                 own = thermal.respond(solver, [grid.heat({r: watts[r]}, WAY)])[0]
                 self.others[r] = max(0.0, grid.under(r, base) - grid.under(r, own))
         return base
+
+    def _stop(self) -> None:
+        if self.cancel is not None and self.cancel.is_set():
+            raise Cancelled("cancelled")
 
     @staticmethod
     def _linear(grid: Grid, base: thermal.Field, top: thermal.HFunc, bottom: thermal.HFunc) -> thermal.Solver:
@@ -466,8 +471,7 @@ class HeatStudy:
             solver = self._linear(grid, base, top, bottom)
             for done, j in enumerate(columns):
                 self.tell("Heat from part to part", 0.45 + 0.2 * done / len(columns))
-                if self.cancel is not None and self.cancel.is_set():
-                    raise Cancelled("cancelled")
+                self._stop()
                 answer = thermal.respond(solver, [grid.heat({acting[j]: 1.0}, WAY)])[0]
                 for i, r in enumerate(acting):
                     if paths[r][0] == "board" or i != j and r in self.by_air:
