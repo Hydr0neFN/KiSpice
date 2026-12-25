@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..expr import ExprError, Wave, _window, integral
-from ..project import Project
 from .analysis import Result
 from .heat import SILENT
 
@@ -57,9 +56,12 @@ def _mean_value(value: Any, low: Optional[float], high: Optional[float]) -> floa
     return float(value)
 
 
-def power_balance(project: Project, result: Result, load_refs: Iterable[str] = (),
+def power_balance(result: Result, load_refs: Iterable[str] = (),
                   low: Optional[float] = None, high: Optional[float] = None) -> BalanceResult:
-    """Compute the power balance from an operating point or transient Result."""
+    """Compute the power balance from an operating point or transient Result.
+
+    The sources, loads and parts are those of the run. The project can be different by now.
+    """
     if result.kind not in ("op", "tran"):
         raise ExprError("Power balance needs an operating point or a transient result.")
     if result.kind == "tran" and (low is not None or high is not None):
@@ -78,8 +80,6 @@ def power_balance(project: Project, result: Result, load_refs: Iterable[str] = (
         win = None
 
     load_set = {r.strip() for r in load_refs if r and r.strip()}
-    source_ids = {s["id"] for s in project.bench["sources"] if s.get("on", True)}
-    bench_load_ids = {item["id"] for item in project.bench["loads"] if item.get("on", True)}
 
     supplies: List[Dict[str, Any]] = []
     bench_loads: List[Dict[str, Any]] = []
@@ -92,9 +92,8 @@ def power_balance(project: Project, result: Result, load_refs: Iterable[str] = (
     load_power = 0.0
     all_taken = 0.0
 
-    for item in project.bench["sources"]:
-        name = item["id"]
-        if name not in source_ids or name not in result.deck.supplies:
+    for name in result.deck.supplies:
+        if name in result.deck.loads:
             continue
         try:
             watts = _mean_value(result._power(name), low, high)
@@ -113,10 +112,7 @@ def power_balance(project: Project, result: Result, load_refs: Iterable[str] = (
             input_power += watts
             supplies.append({"id": name, "watts": watts, "charging": False})
 
-    for item in project.bench["loads"]:
-        name = item["id"]
-        if name not in bench_load_ids or name not in result.deck.supplies:
-            continue
+    for name in result.deck.loads:
         try:
             watts = _mean_value(result._power(name), low, high)
         except ExprError:
@@ -126,10 +122,10 @@ def power_balance(project: Project, result: Result, load_refs: Iterable[str] = (
         all_taken += watts
         bench_loads.append({"id": name, "watts": watts})
 
-    for ref in project.design.components:
-        model = result.models.get(ref) or project.models.get(ref)
+    for ref, comp in result.design.components.items():
+        model = result.models.get(ref)
         if model is None or model.write is None:
-            if model is None or model.kind not in SILENT and not (model.kind == "excluded" and len(project.design.components[ref].pins) < 2):
+            if model is None or model.kind not in SILENT and not (model.kind == "excluded" and len(comp.pins) < 2):
                 unknown.append(ref)
             continue
         try:

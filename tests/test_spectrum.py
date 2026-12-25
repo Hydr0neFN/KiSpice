@@ -97,6 +97,14 @@ class SpectrumTest(unittest.TestCase):
         res = spectrum(Wave(times, ys, "time"), window="hann", points=1024)
         self.assertTrue(any("1 %" in note or "coarse" in note for note in res.notes))
 
+    def test_more_time_steps_than_points_note(self) -> None:
+        times = [i * 1e-3 / 4096 for i in range(4097)]
+        wave = Wave(times, [math.sin(2.0 * math.pi * 1.9e6 * t) for t in times], "time")
+        notes = spectrum(wave, points=1024).notes
+        self.assertEqual(len(notes), 1)
+        self.assertIn("false peaks", notes[0])
+        self.assertFalse(any("false peaks" in n for n in spectrum(wave).notes))
+
     def test_errors(self) -> None:
         short = Wave([i * 1e-3 for i in range(10)], [0.0] * 10, "time")
         with self.assertRaises(ExprError):

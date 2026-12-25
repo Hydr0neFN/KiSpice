@@ -184,7 +184,7 @@ def _device_totals(plot: Any, deck: Deck) -> List[Dict[str, Any]]:
     top_devs: List[str] = []
     for dev in raw:
         is_sub = False
-        for other in raw:
+        for other in raw if re.sub(r"^[a-z]_", "", dev.lower()) not in by_tag else ():  # a part can have the name R1_TH
             if dev != other and dev.startswith(other + "_"):
                 suffix = dev[len(other) + 1:]
                 if suffix in _NOISE_SUB:

@@ -103,10 +103,10 @@ _OTHER_PATH = re.compile(
     r"|(?P<share>(?<![A-Za-z0-9])(?:smb|cifs|afp|nfs|sftp|ssh|ftp)://" + _REST + r")"
     r"|(?P<coded>(?:(?<![A-Za-z0-9])[A-Za-z](?:%3A|:))?%(?:25)*(?:2F|5C)" + _UNIX_ROOTS + r"%(?:25)*(?:2F|5C)[^\s\"'<>|]*)"
     r"|(?P<unix>(?:(?<![A-Za-z0-9/])|(?<=(?<!\w)-[A-Za-z])|" + _AFTER_ESCAPE + r")(?:\\/|/)" + _UNIX_ROOTS + r"(?:\\/|/)" + _REST + r")"
-    r"|(?P<more>(?:(?<![A-Za-z0-9/])|" + _AFTER_ESCAPE + r")(?:\\/|/)" + _MORE_ROOTS + r"(?:\\/|/)[^\"'<>|\r\n:]{0,1000}\.[A-Za-z][A-Za-z0-9_]{1,11}(?![A-Za-z0-9_]))"
+    r"|(?P<more>(?:(?<![A-Za-z0-9/])|" + _AFTER_ESCAPE + r")(?:\\/|/)" + _MORE_ROOTS + r"(?:\\/|/)[^\"'<>|\r\n:]{0,4096}\.[A-Za-z][A-Za-z0-9_]{1,11}(?![A-Za-z0-9_]))"
     r"|(?P<drive>(?:(?<![A-Za-z0-9])|" + _AFTER_ESCAPE + r")[A-Za-z]:(?:\\\\|\\|/)" + _REST + r")"
     r"|(?P<unc>(?<![A-Za-z0-9\\])(?:\\\\\\\\|\\\\)[^\\/\s\"'<>|]+(?:\\\\|\\)[^\\/\"'<>|\r\n]+(?:\\\\|\\)" + _REST + r")"
-    r"|(?P<slashes>(?<![A-Za-z0-9:/\\+=])//[^\\/\s\"'<>|]+/[^\"'<>|\r\n:]{0,1000}\.[A-Za-z][A-Za-z0-9_]{1,11}(?![A-Za-z0-9_]))",  # base64 text has // too, but no dot
+    r"|(?P<slashes>(?<![A-Za-z0-9:/\\+=])//[^\\/\s\"'<>|]+/[^\"'<>|\r\n:]{0,4096}\.[A-Za-z][A-Za-z0-9_]{1,11}(?![A-Za-z0-9_]))",  # base64 text has // too, but no dot
     re.IGNORECASE,
 )
 _ABSOLUTE = re.compile(r"^(?:[\\/]{1,2}[^\\/]|~[\\/]|[A-Za-z]:[\\/]|[A-Za-z]+://)")  # a whole text that is a path

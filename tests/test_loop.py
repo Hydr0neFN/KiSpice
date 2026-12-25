@@ -13,10 +13,11 @@ from kispice import bench as benchmod
 from kispice.__main__ import parser
 from kispice.kicad.design import Component, Design, Pin
 from kispice.kicad.spicefile import KicadNetlist
-from kispice.ngspice.deck import Builder, DeckError
+from kispice.expr import unwrap_degrees
+from kispice.ngspice.deck import Builder, DeckError, _zero_ac
 from kispice.parts.model import Block, Model, Param
 from kispice.sim.analysis import Simulator, operating_point
-from kispice.sim.loop import loop_gain
+from kispice.sim.loop import loop_gain, margins
 from tests import ngrun
 
 
@@ -104,6 +105,39 @@ def _amp_project(a0: float = 1000.0, p1: float = 100.0, p2: float = 100e3, rf: f
         "sources": [{"id": "PSU1", "type": "psu", "plus": "IN", "volts": 1.0, "rout": 0.01}],
     })
     return _fake_project(design, {"U1": _two_pole_amp("U1", a0, p1, p2, rout), "R1": _res("R1", rf), "R2": _res("R2", rg)}, b)
+
+
+class MarginTest(unittest.TestCase):
+    def _margins(self, gain: float, start: float):
+        freqs = [start * 10 ** (k / 50.0) for k in range(301)]
+        t = [gain / ((1 + 1j * f / 100) * (1 + 1j * f / 1e3) * (1 + 1j * f / 1e4)) for f in freqs]
+        return margins(freqs, [20 * math.log10(abs(v)) for v in t], unwrap_degrees(t))
+
+    def test_the_start_of_the_band_does_not_change_the_margin(self) -> None:
+        full, half, notes = self._margins(5e4, 1.0)
+        self.assertAlmostEqual(full[0]["margin"], -72.9, delta=0.5)
+        self.assertLess(half[0]["margin"], -50)
+        self.assertEqual(len(notes), 1)
+        late, _, notes = self._margins(5e4, 5e3)
+        self.assertAlmostEqual(late[0]["margin"], full[0]["margin"], delta=0.5)
+        self.assertTrue(any("not stable" in n for n in notes))
+        self.assertTrue(any("lower frequency" in n for n in notes))
+        self.assertEqual(self._margins(5.0, 1.0)[2], [])
+
+    def test_positive_feedback_has_a_note(self) -> None:
+        unity, _, notes = self._margins(-5.0, 10.0)
+        self.assertLess(unity[0]["margin"], 0)
+        self.assertTrue(any("positive" in n for n in notes))
+
+    def test_each_ac_magnitude_becomes_zero(self) -> None:
+        for line, want in (("V1 a b DC 1 AC 1 90", "V1 a b DC 1 AC 0 90"), ("V1 a b AC {x} SIN(0 1 1k)", "V1 a b AC 0 SIN(0 1 1k)"), ("V1 a b AC SIN(0 1 1k)", "V1 a b AC 0 SIN(0 1 1k)"),
+                           ("I1 a b 1 ac", "I1 a b 1 ac 0"), ("V1 ac n2 5", "V1 ac n2 5"), ("V1 a b AC=2", "V1 a b AC 0"), ("V__loop a b AC 1", "V__loop a b AC 1"), ("R1 a ac 1", "R1 a ac 1")):
+            lines = [line]
+            _zero_ac(lines, ("v__loop",))
+            self.assertEqual(lines, [want])
+        lines = ["V1 a b DC 1", "+ AC 1", "R1 a b 1", "+ ac 1"]
+        _zero_ac(lines, ())
+        self.assertEqual(lines, ["V1 a b DC 1", "+ AC 0", "R1 a b 1", "+ ac 1"])
 
 
 @unittest.skipUnless(ngrun.available(), "ngspice is not installed")

@@ -190,7 +190,10 @@ def spectrum(wave: Wave, low: Optional[float] = None, high: Optional[float] = No
     top = freqs[-1]
     peaks = _find_peaks(freqs, mags, resolution, key)
     notes: List[str] = []
-    if peaks:
+    steps = statistics.median(b - a for a, b in zip(part.x, part.x[1:]) if b > a)
+    if part.x[-1] - part.x[0] > 1.01 * n * steps:
+        notes.append("The window has more time steps than the %d points of the spectrum. Signals above %.3g Hz can show as false peaks: use a shorter window%s." % (n, top, "" if n == MAX_POINTS else " or more points"))
+    elif peaks:
         largest = peaks[0]["value"]
         cutoff = 0.9 * top
         high_band = max((m for f, m in zip(freqs, mags) if f >= cutoff), default=0.0)

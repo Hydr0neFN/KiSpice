@@ -504,6 +504,7 @@ class ReportTests(unittest.TestCase):
         start = time.monotonic()
         report._redact_kicad_sexp('(kicad_sch (text "%s"))' % ("\n" * 40000))
         report.Cleaner().clean(" /data/" * 6000)
+        self.assertNotIn("alice", report.Cleaner().clean("/data/alice/" + "folder/" * 200 + "x.lib"))
         report._redact_kicad_sexp("(kicad_sch %s)" % ('(property "Spice_Model" "D(Is=1)")' * 20000))
         self.assertLess(time.monotonic() - start, 20)
 

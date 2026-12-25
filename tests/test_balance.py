@@ -88,19 +88,19 @@ class BalanceTest(unittest.TestCase):
         proj = _fake_project(design, {"R1": _res("R1", 1000.0), "R2": _res("R2", 4000.0), "U9": m_open}, b)
 
         point = operating_point(self.sim, proj)
-        bal = power_balance(proj, point.result, load_refs=["R2"])
+        bal = power_balance(point.result, load_refs=["R2"])
         expected_in = 5.0 ** 2 / 5000.0
         self.assertLess(abs(bal.input - expected_in) / expected_in, 0.001)
         self.assertLess(abs(bal.error) / bal.input, 0.001)
         self.assertEqual(bal.parts[0]["ref"], "R2")
         self.assertAlmostEqual(bal.efficiency, 0.8, delta=0.001)
         self.assertEqual(bal.unknown, ["U9"])
-        no_load = power_balance(proj, point.result, load_refs=["U9"])
+        no_load = power_balance(point.result, load_refs=["U9"])
         self.assertIsNone(no_load.efficiency)
         self.assertTrue(any("U9" in note for note in no_load.notes))
         self.assertTrue(any("No load is known" in note for note in no_load.notes))
         m_open.kind = "connector"
-        self.assertEqual(power_balance(proj, point.result).unknown, [])
+        self.assertEqual(power_balance(point.result).unknown, [])
 
     def test_a_source_of_the_schematic_gives_the_input(self) -> None:
         design = Design("src")
@@ -114,7 +114,7 @@ class BalanceTest(unittest.TestCase):
         source = Model("V1", "kicad", "kicad", two_pin=True, pins=("1", "2"), element="V")
         source.write = lambda w, mm: w.add("V", "", "%s %s DC 10" % (w.node("1"), w.node("2")))
         proj = _fake_project(design, {"V1": source, "R1": _res("R1", 100.0)}, benchmod.normalize({}))
-        bal = power_balance(proj, operating_point(self.sim, proj).result, load_refs=["R1"])
+        bal = power_balance(operating_point(self.sim, proj).result, load_refs=["R1"])
         self.assertAlmostEqual(bal.input, 1.0, delta=1e-3)
         self.assertAlmostEqual(bal.efficiency, 1.0, delta=1e-3)
         self.assertEqual([s["id"] for s in bal.supplies], ["V1"])
@@ -144,7 +144,7 @@ class BalanceTest(unittest.TestCase):
         })
         proj = _fake_project(design, {"U1": m_ldo}, b)
         point = operating_point(self.sim, proj)
-        bal = power_balance(proj, point.result)
+        bal = power_balance(point.result)
         vin = point.voltages["VIN"]
         vout = point.voltages["VOUT"]
         iin = point.supplies["PSU1"]["amps"]
@@ -167,15 +167,15 @@ class BalanceTest(unittest.TestCase):
         proj = _fake_project(design, {"R1": _res("R1", 100.0)}, b)
         res = self.sim.run(proj, {"type": "tran", "stop": "5m"})
         self.addCleanup(res.run.delete)
-        bal = power_balance(proj, res, load_refs=["R1"], low=0.001, high=0.005)
+        bal = power_balance(res, load_refs=["R1"], low=0.001, high=0.005)
         expected = (2.0 / math.sqrt(2.0)) ** 2 / 100.0
         self.assertLess(abs(bal.input - expected) / expected, 0.01)
         self.assertLess(abs(bal.error) / bal.input, 0.01)
         self.assertAlmostEqual(bal.efficiency, 1.0, delta=0.005)
-        self.assertEqual(power_balance(proj, res, low=0.005, high=0.001).window, bal.window)
+        self.assertEqual(power_balance(res, low=0.005, high=0.001).window, bal.window)
         for low, high in ((0.006, None), (1.0, 0.0), (0.002, 0.002)):
             with self.assertRaisesRegex(ExprError, "outside the run"):
-                power_balance(proj, res, low=low, high=high)
+                power_balance(res, low=low, high=high)
 
     def test_transient_energy_storage_note(self) -> None:
         from kispice.expr import Wave
@@ -194,18 +194,19 @@ class BalanceTest(unittest.TestCase):
         proj = _fake_project(design, {"R1": _res("R1", 1000.0), "C1": _cap("C1", 1e-6)}, b)
         res = self.sim.run(proj, {"type": "tran", "stop": "0.5m"})
         self.addCleanup(res.run.delete)
-        bal = power_balance(proj, res, low=0.0, high=0.00025)
+        bal = power_balance(res, low=0.0, high=0.00025)
         self.assertLess(abs(bal.error) / bal.input, 0.01)
 
         # Verify the > 2 % transient balance error note triggers when input != taken.
         fake_res = SimpleNamespace(
             kind="tran",
             models=proj.models,
-            deck=SimpleNamespace(supplies={"SIG1": ("v_s_sig1#branch", "IN", "GND")}),
+            design=design,
+            deck=SimpleNamespace(supplies={"SIG1": ("v_s_sig1#branch", "IN", "GND")}, loads=[]),
             axis=lambda: ("time", [0.0, 1e-3]),
             _power=lambda name: Wave([0.0, 1e-3], [1.0, 1.0], "time") if name == "SIG1" else Wave([0.0, 1e-3], [0.4, 0.4], "time"),
         )
-        bal_err = power_balance(proj, fake_res)
+        bal_err = power_balance(fake_res)
         self.assertGreater(abs(bal_err.error), 0.02 * bal_err.input)
         self.assertTrue(any("2 %" in note for note in bal_err.notes))
 
@@ -225,7 +226,7 @@ class BalanceTest(unittest.TestCase):
         })
         proj = _fake_project(design, {"R1": _res("R1", 10.0)}, b)
         point = operating_point(self.sim, proj)
-        bal = power_balance(proj, point.result)
+        bal = power_balance(point.result)
         self.assertTrue(any(s["id"] == "BAT1" and s["charging"] for s in bal.supplies))
         self.assertTrue(any("BAT1" in n and "load" in n for n in bal.notes))
         self.assertAlmostEqual(bal.efficiency, 0.5, delta=0.001)
@@ -238,7 +239,7 @@ class BalanceTest(unittest.TestCase):
         _wire_nets(design)
         design.set_ground("GND")
         proj_leak = _fake_project(design, {"R1": _res("R1", 1e8), "R2": _res("R2", 1e3)}, b)
-        bal_leak = power_balance(proj_leak, operating_point(self.sim, proj_leak).result)
+        bal_leak = power_balance(operating_point(self.sim, proj_leak).result)
         self.assertTrue(any(s["id"] == "BAT1" and s["charging"] for s in bal_leak.supplies))
         self.assertIsNone(bal_leak.efficiency)
         self.assertFalse(any("BAT1" in n for n in bal_leak.notes))
@@ -251,9 +252,30 @@ class BalanceTest(unittest.TestCase):
         b_tiny = benchmod.normalize({"sources": [{"id": "PSU1", "type": "psu", "plus": "A", "volts": 1e-4, "rout": 1e-6}]})
         proj_tiny = _fake_project(design, {"R1": _res("R1", 1e6)}, b_tiny)
         point_tiny = operating_point(self.sim, proj_tiny)
-        bal_tiny = power_balance(proj_tiny, point_tiny.result)
+        bal_tiny = power_balance(point_tiny.result)
         self.assertLess(bal_tiny.input, 1e-6)
         self.assertIsNone(bal_tiny.efficiency)
+
+    def test_a_changed_bench_does_not_change_an_old_run(self) -> None:
+        design = Design("old")
+        r1 = Component("R1", "1", part="R")
+        r1.pins = {"1": Pin("R1", "1", "1", net="IN"), "2": Pin("R1", "2", "2", net="OUT")}
+        design.components = {"R1": r1}
+        _wire_nets(design)
+        design.nets["GND"] = []
+        design.set_ground("GND")
+        b = benchmod.normalize({
+            "sources": [{"id": "PSU1", "type": "psu", "plus": "IN", "volts": 5.0, "rout": 1e-6}],
+            "loads": [{"id": "LOAD1", "type": "r", "plus": "OUT", "ohms": 9.0}, {"id": "LOAD2", "type": "r", "plus": "OUT", "ohms": 9.0}],
+        })
+        proj = _fake_project(design, {"R1": _res("R1", 1.0)}, b)
+        point = operating_point(self.sim, proj)
+        before = power_balance(point.result).answer()
+        self.assertAlmostEqual(before["efficiency"], 4.5 / 5.5, delta=0.001)
+        b["loads"].pop()
+        b["loads"][0]["on"] = False
+        b["sources"].clear()
+        self.assertEqual(power_balance(point.result).answer(), before)
 
     def test_cli_parser(self) -> None:
         args = parser().parse_args(["power", "proj", "--tran", "5m", "--from", "1m", "--to", "5m", "--load", "R1", "--load", "R2", "--json"])

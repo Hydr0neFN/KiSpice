@@ -48,7 +48,8 @@ POINT_OPTIONS = "pivrel=0.01"
 # examples. An imported schematic gets less for this reason. For the others that is too little: circuits with fast switches take twice the time or stop.
 LEAK, STRAY, STRAY_IMPORTED = "1e12", "1e-13", "1e-15"
 _AC = re.compile(r"[VI]\S*\s.*\sAC[\s=]+(?![\s=]|0(\.0*)?(\s|$))", re.IGNORECASE)  # a source with an AC signal
-_AC_TERM = re.compile(r"(\sAC(?:\s*=\s*|\s+))[^\s(){}]+", re.IGNORECASE)
+# The name and the nodes of a source, then the text up to its AC magnitude. A bare AC means 1, and a net can have the name "ac".
+_AC_TERM = re.compile(r"([VI]\S*\s+\S+\s+\S+(?:\s.*?)??\sAC)(?:(?:\s*=\s*|\s+)(?:\{[^{}]*\}|'[^']*'|[-+.\d][^\s(){}]*))?(?=[\s)]|$)", re.IGNORECASE)
 _VI_LINE = re.compile(r"[VI]\S*\s", re.IGNORECASE)
 _SWITCH = re.compile(r"\.model\s+(\S+)\s+c?sw\b(.*)", re.IGNORECASE)
 _SETTING = re.compile(r"(\w+)\s*=\s*(\{[^{}]*\}|'[^']*'|[^\s,(){}]+)")
@@ -137,6 +138,7 @@ class Deck:
     loose: Dict[str, str] = field(default_factory=dict)
     currents: Dict[str, Tuple[str, float]] = field(default_factory=dict)
     supplies: Dict[str, Tuple[str, str, str]] = field(default_factory=dict)
+    loads: List[str] = field(default_factory=list)  # the names in supplies that are loads of the bench
     first: Dict[str, str] = field(default_factory=dict)
     meters: Dict[str, Tuple[str, str]] = field(default_factory=dict)  # for a pin or a bench device: the two nodes of the 0 V source that measures its current
     tags: Dict[str, str] = field(default_factory=dict)
@@ -453,6 +455,7 @@ class Builder:
         deck.lines.append("V_s_%s %s %s 0" % (tag, p, i))
         deck.meters[name] = (p, i)
         deck.supplies[name] = ("v_s_%s#branch" % tag, plus, minus)
+        deck.loads.append(name)
         if item["type"] == "r":
             ohms = self.number(item["ohms"], name + " ohms")
             if ohms <= 0:
@@ -857,11 +860,15 @@ class Builder:
 
 def _zero_ac(lines: List[str], keep: Tuple[str, ...]) -> None:
     """Set AC magnitude to 0 on every voltage and current source except those in keep."""
+    source = False
     for i, line in enumerate(lines):
-        if _VI_LINE.match(line):
-            name = line.split(None, 1)[0].lower()
-            if name not in keep and _AC_TERM.search(line):
-                lines[i] = _AC_TERM.sub(r"\g<1>0", line)
+        if line.startswith("+"):  # the rest of the line above it
+            if source:
+                lines[i] = "+" + _AC_TERM.sub(r"\g<1> 0", "V a b " + line[1:], count=1)[6:]
+            continue
+        source = bool(_VI_LINE.match(line)) and line.split(None, 1)[0].lower() not in keep
+        if source:
+            lines[i] = _AC_TERM.sub(r"\g<1> 0", line, count=1)
 
 
 def _set_ac_on_line(lines: List[str], target: str, value: str) -> None:
@@ -878,7 +885,7 @@ def _set_ac_on_line(lines: List[str], target: str, value: str) -> None:
                 depth -= 1
             continue
         if depth == 0 and low.startswith(want + " "):
-            lines[i] = _AC_TERM.sub(r"\g<1>" + value, line) if _AC_TERM.search(line) else line + " AC " + value
+            lines[i] = _AC_TERM.sub(r"\g<1> " + value, line, count=1) if _AC_TERM.match(line) else line + " AC " + value
             return
 
 

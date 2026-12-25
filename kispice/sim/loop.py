@@ -79,6 +79,27 @@ def _crossings(freqs: Sequence[float], y: Sequence[float], level: float, other: 
     return out
 
 
+def _turn(degrees: float) -> float:
+    """Return the same angle between -180 and 180."""
+    return (degrees + 180.0) % 360.0 - 180.0
+
+
+def margins(freqs: Sequence[float], db: Sequence[float], phase: Sequence[float]) -> Tuple[List[Dict[str, float]], List[Dict[str, float]], List[str]]:
+    """Return the crossings of 0 dB with their phase margins, the crossings of -180 deg with their gain margins, and notes.
+
+    The first phase can be off by full turns, because a band that starts late does not show the turns before it. So each margin counts to the nearest -180 deg.
+    """
+    unity = [{"f": f, "phase": p, "margin": _turn(180.0 + p)} for f, p in _crossings(freqs, db, 0.0, phase)]
+    turns = range(math.floor((min(phase) + 180.0) / 360.0), math.ceil((max(phase) + 180.0) / 360.0) + 1) if phase else range(0)
+    half = sorted(c for k in turns for c in _crossings(freqs, phase, 360.0 * k - 180.0, db))
+    notes = []
+    if any(c["margin"] < 0.0 for c in unity):
+        notes.append("The phase margin is negative: the closed loop is probably not stable.")
+    if phase and db[0] > 0.0 and abs(_turn(phase[0])) > 100.0:
+        notes.append("At the start of the band the loop gain is above 1 and its phase is %.0f deg. The feedback is positive there, or the band starts too late: start at a lower frequency." % _turn(phase[0]))
+    return unity, [{"f": f, "db": m, "margin": -m} for f, m in half], notes
+
+
 def loop_gain(sim: Simulator, project: Project, pin: str, start: Any, stop: Any,
               points: int = 40, cancel: Optional[threading.Event] = None) -> LoopResult:
     """Measure the loop gain at one pin using Tian's method."""
@@ -123,14 +144,7 @@ def loop_gain(sim: Simulator, project: Project, pin: str, start: Any, stop: Any,
             shift = 360.0 * round(phase[0] / 360.0)
             phase = [p - shift for p in phase]
 
-        unity = [
-            {"f": fc, "phase": pc, "margin": 180.0 + pc}
-            for fc, pc in _crossings(freqs, db, 0.0, phase)
-        ]
-        ph_cross = [
-            {"f": fp, "db": mp, "margin": -mp}
-            for fp, mp in _crossings(freqs, phase, -180.0, db)
-        ]
+        unity, ph_cross, warnings = margins(freqs, db, phase)
         if unity:
             worst_pm = min(unity, key=lambda c: c["margin"])
             crossover: Optional[float] = worst_pm["f"]
@@ -143,7 +157,7 @@ def loop_gain(sim: Simulator, project: Project, pin: str, start: Any, stop: Any,
         else:
             gain_margin = None
 
-        notes: List[str] = list(deck.warnings)
+        notes: List[str] = list(deck.warnings) + warnings
         if max(mags, default=0.0) < 1.0:
             notes.append("|T| is below 1 across the band: this pin may not be in a feedback loop.")
         elif not unity:

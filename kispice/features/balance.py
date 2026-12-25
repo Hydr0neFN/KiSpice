@@ -23,7 +23,7 @@ def _balance(s: Session, m: Any, q: Query, b: Any) -> Any:
     high = number_of(q, "to")
     loads_raw = str(one(q, "loads", "") or "")
     loads = [x.strip() for x in loads_raw.split(",") if x.strip()]
-    return power_balance(s.project, run.steps[0].result, loads, low, high).answer()
+    return power_balance(run.steps[0].result, loads, low, high).answer()
 
 
 ROUTES: List[Route] = [
@@ -44,12 +44,12 @@ def power_cmd(args: argparse.Namespace) -> int:
             try:
                 if not result.ok:
                     raise failure("ngspice stopped before the end", project, result.deck, result.run)
-                answer = power_balance(project, result, args.load or [], low, high).answer()
+                answer = power_balance(result, args.load or [], low, high).answer()
             finally:
                 result.run.delete()
         else:
             point = operating_point(sim, project)
-            answer = power_balance(project, point.result, args.load or [], low, high).answer()
+            answer = power_balance(point.result, args.load or [], low, high).answer()
     finally:
         sim.close()
     if args.json:

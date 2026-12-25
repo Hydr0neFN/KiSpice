@@ -112,6 +112,19 @@ class NoiseTest(unittest.TestCase):
         rss = math.sqrt(sum(p["rms"] ** 2 for p in res.parts))
         self.assertLess(abs(rss - res.onoise_total) / res.onoise_total, 0.01)
 
+    def test_a_part_with_the_name_of_a_noise_kind_keeps_its_share(self) -> None:
+        design = Design("names")
+        for ref in ("R1", "R1_TH"):
+            comp = design.components[ref] = Component(ref, "10k", part="R")
+            comp.pins = {"1": Pin(ref, "1", "1", net="OUT"), "2": Pin(ref, "2", "2", net="GND")}
+        _wire_nets(design)
+        design.set_ground("GND")
+        b = benchmod.normalize({"sources": [{"id": "SIG1", "type": "generator", "plus": "OUT", "shape": "dc", "offset": 0, "rout": 1e9}]})
+        proj = _fake_project(design, {ref: _res_model(ref, 10000.0) for ref in design.components}, b)
+        shares = {p["ref"]: p["share"] for p in noise(self.sim, proj, "OUT", "SIG1", 100.0, 100e3, 10).parts}
+        self.assertAlmostEqual(shares["R1"], 0.5, delta=0.01)
+        self.assertAlmostEqual(shares["R1_TH"], 0.5, delta=0.01)
+
     def test_subcircuit_mapping_and_current_source_and_silent(self) -> None:
         design = Design("subnoise")
         u1 = Component("U1", "SUBR", part="SUBR")
