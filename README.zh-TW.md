@@ -1,6 +1,6 @@
 # KiSpice
 
-![賽車的黑影甩尾進場，排氣管噴出的火把銅箔走線拼成的 KiSpice 燒亮](docs/images/kispice.gif)
+![賽車黑影甩尾進場，排氣管噴出火焰，點亮銅箔走線拼成的 KiSpice](docs/images/kispice.gif)
 
 [English](README.md) | 繁體中文
 
