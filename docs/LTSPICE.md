@@ -122,4 +122,4 @@ KiSpice shows each difference in the notes of the part ("Approximate translation
 - `.machine` (4 parts) and `.timedomain` (2 parts).
 - `idt()` with a reset, and in PSpice `FREQ` and `CHEBYSHEV` sources, `SCHEDULE()`, `CORE` models and IGBTs with the letter `Z`.
 - A model that needs a value from you, for example the filter `2ndOrderLowpass`. The message names the parameter.
-- IBIS, S-parameter and Verilog-A files are not SPICE models. KiSpice does not read them.
+- IBIS and Verilog-A files. S-parameters have [their own document](TOUCHSTONE.md).

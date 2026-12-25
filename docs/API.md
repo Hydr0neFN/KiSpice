@@ -110,6 +110,7 @@ The design, the bench and the models.
 - `parts[].issue`: a problem that the user must solve. `states` and `state`: switches and jumpers. `first`: the pin where the current of `I(REF)` goes in.
 - `parts[].params`: the values to tune. `set` is true when the bench holds an own value.
 - `parts[].mapping`, for a model with its own pin names: `{"pins": names of the model pins, "rows": [[KiCad pin numbers], ...], "guess": true}` with one row for each instance.
+  `ground` is the name of a model pin that is on the ground of the project when its place in the row is empty.
 
 ### GET /api/op
 
@@ -506,10 +507,12 @@ Compares `bench.readings` with all single faults. `next` tells where to measure 
 - `GET /api/models/search?q=TEXT`: the parts of the LTspice library of the user. `status` is `text`, `encrypted` or `binary` (only LTspice can run it), or
   `missing`. `problem` tells why KiSpice cannot use the part; it is empty for a usable part. `model` and `params` tell what the symbol of the part uses:
   ADP7102-3.3 is the model ADP7102 with `Vref=3.3`.
-- `GET /api/models/files`: files that the user added: `[{"file", "path", "models": [{"name", "kind", "mtype", "pins"}]}]`.
-- `POST /api/upload {"name": "opa.lib", "data": BASE64}`: add a model file to the project. The answer is one entry of that list.
-- `POST /api/models/symbol {"name": "LT1001"}` or `{"file": PATH, "name": ""}`: make a KiCad symbol. Answer: `{"symbol": "KiSpice:LT1001", "pins", "files",
-  "notes", "new_library"}`.
+- `GET /api/models/files`: files that the user added: `[{"path", "models": [{"name", "kind", "mtype", "pins"}], "error"}]`. `error` tells why KiSpice cannot read a file; it is empty for a
+  good one. A file with S-parameters has one model for each way to use it: `name` is `series`, `shunt` or `ports`, `text` tells it in words, and `best` is true for the way that
+  [fits the data](TOUCHSTONE.md).
+- `POST /api/upload {"name": "opa.lib", "data": BASE64}`: add a model file to the project. The answer is one entry of that list. KiSpice also keeps a file with an `error`.
+- `POST /api/models/symbol {"name": "LT1001"}` or `{"file": PATH, "name": ""}`: make a KiCad symbol. `"ref": "FB1"` gives the letters of its references. For a file with
+  S-parameters, they also tell if the part conducts DC. Answer: `{"symbol": "KiSpice:LT1001", "pins", "files", "notes", "new_library"}`.
 
 ```json
 [

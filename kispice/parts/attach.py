@@ -9,13 +9,17 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 from ..kicad import cache_dir, fingerprint
-from ..kicad.design import Component
+from ..kicad.design import Component, letters_of
 from ..kicad.spicefile import KicadNetlist, KicadPart
 from ..ltspice import library
 from ..ltspice.translate import ANALYSES, LOGIC_SUPPLY, NOTES, needs_device, number, param_name, safe_name, translate
 from ..safety import first_fault, full_paths, normalize, safe_lines
-from . import ics
+from . import ics, touchstone
 from .model import Block, Model, Param, Writer, norm, num, open_model
+
+# The endings of the SPICE files that KiSpice reads. The S-parameters have endings of their own.
+SPICE_ENDINGS = (".lib", ".sub", ".mod", ".cir", ".mdl", ".spice", ".spi", ".sp", ".ckt", ".inc", ".txt", ".bjt", ".mos", ".jft", ".dio")
+MODEL_ENDINGS = SPICE_ENDINGS + tuple(".s%dp" % n for n in range(1, touchstone.MOST_PORTS + 1)) + (".ts",)
 
 _LETTER = {"d": "D", "npn": "Q", "pnp": "Q", "lpnp": "Q", "nmos": "M", "pmos": "M", "vdmos": "M", "njf": "J", "pjf": "J", "sw": "S", "csw": "W"}
 _MODEL_PINS = {"D": ["A", "K"], "Q": ["C", "B", "E"], "M": ["D", "G", "S"], "J": ["D", "G", "S"]}
@@ -36,6 +40,9 @@ _SAME = [
     {"D", "DRAIN"}, {"G", "GATE"}, {"S", "SOURCE"}, {"REF", "VREF", "R"},
 ]
 _BOYLE = ("IN+", "IN-", "V+", "V-", "OUT")
+_CONDUCTS = {"C": False, "R": True, "L": True, "FB": True}  # by the letters of the reference: does the part conduct DC
+_GROUNDS = {"GND", "0", "GROUND", "COM", "COMMON", "AGND", "PGND", "RFGND", "RF_GND", "EP", "PAD", "GND/EP", "SHIELD", "SH", "E", "EMITTER", "S", "SOURCE"}
+_PORTS = [{"IN", "RFIN", "RF_IN", "RF-IN", "INPUT", "B", "BASE", "G", "GATE"}, {"OUT", "RFOUT", "RF_OUT", "RF-OUT", "OUTPUT", "C", "COLLECTOR", "D", "DRAIN"}]
 _BRACES = re.compile(r"\{([^{}]+)\}")
 _TITLES = {"ltspice": "LTspice model", "file": "File model", "spice": "SPICE text"}
 
@@ -57,6 +64,9 @@ class Found:
     order_is_guess: bool = False
     idle: List[str] = field(default_factory=list)  # the parameters of .model lines that have no effect
     tuned: Optional[Callable[[Dict[str, float]], Block]] = None  # returns a .model line with other values. A subcircuit gets them from its element line
+    ground: str = ""  # the pin of the model that is on the ground of the circuit when it has no pin of the part
+    labels: Dict[str, Tuple[str, str]] = field(default_factory=dict)  # the unit and the label of a parameter
+    both_ways: bool = False  # two pins that can change places, as those of a resistor
 
 
 class Part(NamedTuple):
@@ -154,12 +164,21 @@ def _keep(key: Tuple[str, ...], read: Callable[[], Found]) -> Found:
 
 def list_models(path: Path) -> List[Dict[str, Any]]:
     """Return the names, kinds and pins of the models in a file."""
+    if touchstone.is_touchstone(path):
+        return touchstone.choices(path)
     lib = library.load(path)
     return [{"name": d.name, "kind": d.kind, "mtype": d.mtype, "pins": d.pins} for d in lib.defs.values()]
 
 
-def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Optional[Part] = None) -> Found:
-    """Read one model with everything it needs, and translate it to ngspice. A part gives it the pins and the parameters of a symbol."""
+def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Optional[Part] = None, comp: Optional[Component] = None, ref: str = "") -> Found:
+    """Read one model with everything it needs, and translate it to ngspice. A part gives it the pins and the parameters of a symbol.
+
+    comp is the part of the schematic. Without one, ref can give the letters of a reference. A file with S-parameters needs them: the number of pins
+    tells how to use the file when name does not, and the letters tell if the part conducts DC.
+    """
+    if touchstone.is_touchstone(path):
+        pins, conducts = len(comp.pins) if comp else 0, _CONDUCTS.get(letters_of(comp.ref if comp else ref))
+        return _keep((str(path), name.lower(), "pins", str(pins), str(conducts)), lambda: _network(path, name.lower(), pins, conducts))
     key = (str(path), name.lower(), part.name.lower() if part else "")
 
     def read() -> Found:
@@ -176,6 +195,17 @@ def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Option
         return _take(lib, names[0], path, folders, part, "|".join(key), lambda: library.read_text(path)[0])
 
     return _keep(key, read)
+
+
+def _network(path: Path, name: str, pins: int, conducts: Optional[bool]) -> Found:
+    """Make a model from S-parameters."""
+    ways = [str(row["name"]) for row in touchstone.choices(path)] if name else []
+    if name and name not in ways:
+        raise LookupError("The file %s cannot be used as %r. Use it as: %s." % (path.name, name, ", ".join(ways)))
+    made = touchstone.build(path, name, pins, cache_dir() / "fits", conducts)
+    main = made.lines[0].split()[1]
+    return Found(path.stem, "X", made.pins, Block("%s|%s" % (path, made.how), main, made.lines), dict(made.params), ["S-parameters as %s." % touchstone.WAYS[made.how]] + made.notes, made.problem,
+                 str(path), [path], ground="GND" if made.how == "ports" else "", labels={"RDC": ("ohm", "DC resistance")}, both_ways=made.how != "ports")
 
 
 def outer_models(lib: library.LibFile) -> List[str]:
@@ -428,6 +458,25 @@ def guess_pins(comp: Component, pins: Sequence[str]) -> List[List[str]]:
     return [row if any(row) or not all(p in comp.pins for p in pins) else list(pins)]  # the last way: the same numbers
 
 
+def guess_ports(comp: Component, pins: Sequence[str]) -> Tuple[List[str], bool]:
+    """Return the KiCad pin of each port of a network, and of its ground, which is the last pin. The second value is False when no name of a pin helped."""
+    free = [p for p in sorted(comp.pins.values(), key=lambda p: (len(p.number), p.number)) if p.type != "no_connect"]
+    ports = len(pins) - 1
+    named = [next((p.number for p in free if norm(p.name) in names or norm(p.name) in {word + str(i) for word in ("P", "PORT", "RF")}), "") for i, names in enumerate((_PORTS + [set()] * ports)[:ports], 1)]
+    ground = [p for p in free if norm(p.name) in _GROUNDS and p.number not in named]
+    earth = min(ground, key=lambda p: p.net is None).number if ground else ""
+    if all(named):
+        return named + [earth], True
+    nets: Dict[str, str] = {}
+    for p in free:
+        if p not in ground:
+            nets.setdefault(p.net or p.number, p.number)
+    rest = list(nets.values())
+    if not earth and len(rest) == ports + 1:
+        earth = rest.pop()
+    return (rest + [""] * ports)[:ports] + [earth], len(free) == 2 or bool(ground) and len(rest) == ports and ports <= 2
+
+
 def _role(pin: str) -> str:
     n = norm(pin)
     for group, role in zip(_SAME[:5], ("+", "-", "V+", "V-", "O")):
@@ -448,7 +497,7 @@ def bind(comp: Component, spec: Dict[str, Any], folder: Path, ltspice: LtspiceLi
         else:
             path = folder / str(spec.get("path") or "")
             files = [path] if path != folder else []
-            found = read_model(path, str(spec.get("name") or ""))
+            found = read_model(path, str(spec.get("name") or ""), comp=comp)
     except (LookupError, OSError, ValueError, RecursionError) as exc:
         m = open_model(comp, str(exc) if isinstance(exc, LookupError) else "KiSpice cannot read this model: %s" % exc, kind, True, _TITLES[kind])
         m.files = files
@@ -458,13 +507,18 @@ def bind(comp: Component, spec: Dict[str, Any], folder: Path, ltspice: LtspiceLi
         m.title, m.mapping = _TITLES[kind], None  # the text names the pins
         return m
     rows = [[str(p) for p in row] for row in spec.get("pins") or []]
-    return connect(comp, found, rows or guess_pins(comp, found.pins), kind, not rows)
+    if not rows and found.ground:
+        row, sure = guess_ports(comp, found.pins)
+        return connect(comp, replace(found, order_is_guess=not sure), [row], kind, True)
+    return connect(comp, found, rows or guess_pins(comp, found.pins), kind, not rows and not (found.both_ways and len(comp.pins) == 2))
 
 
 def connect(comp: Component, found: Found, rows: List[List[str]], kind: str, guess: bool = False) -> Model:
     """Return the model of a part. Each row holds the pins of the part for one instance of the model, in the pin order of the model."""
     m = Model(comp.ref, kind, "user" if kind == "spice" else kind, "%s %s" % (_TITLES[kind], found.name), notes=list(found.notes), files=list(found.files))
     m.mapping = {"pins": found.pins, "rows": rows, "guess": guess}
+    if found.ground:
+        m.mapping["ground"] = found.ground
     if found.problem:
         m.issue = found.problem
         return m
@@ -472,7 +526,7 @@ def connect(comp: Component, found: Found, rows: List[List[str]], kind: str, gue
     if unknown or any(len(row) != len(found.pins) for row in rows):
         m.issue = "The pin table of the model does not fit the part."
         return m
-    open_pins = sorted({found.pins[i] for row in rows for i, p in enumerate(row) if not p})
+    open_pins = sorted({found.pins[i] for row in rows for i, p in enumerate(row) if not p and found.pins[i] != found.ground})
     if open_pins:
         m.issue = "These pins of the model have no pin of the part: %s. Set them in the pin table." % ", ".join(open_pins)
     elif found.order_is_guess and guess:
@@ -481,7 +535,8 @@ def connect(comp: Component, found: Found, rows: List[List[str]], kind: str, gue
         v = number(text)
         if v is None:
             continue
-        m.params[name] = Param(v, "", v / 10 if v > 0 else None, v * 10 if v > 0 else None, v > 0, name.upper())
+        unit, label = found.labels.get(name, ("", name.upper()))
+        m.params[name] = Param(v, unit, v / 10 if v > 0 else None, v * 10 if v > 0 else None, v > 0, label)
     if len(rows) == 1 and len(found.pins) == 2:
         m.two_pin, m.pins = True, tuple(rows[0])
     original = {k: p.value for k, p in m.params.items()}
@@ -491,7 +546,7 @@ def connect(comp: Component, found: Found, rows: List[List[str]], kind: str, gue
         name = w.use(found.tuned(changed) if changed and found.tuned else found.block)
         extra = "" if found.tuned else "".join(" %s=%s" % (param_name(k), num(v)) for k, v in changed.items())
         for i, row in enumerate(rows):
-            nodes = [w.node(p) if p else w.local("open%d_%d" % (i, j)) for j, p in enumerate(row)]
+            nodes = [w.node(p) if p else "0" if found.pins[j] == found.ground else w.local("open%d_%d" % (i, j)) for j, p in enumerate(row)]
             if found.letter == "M" and not _is_vdmos(found.block):
                 nodes.append(nodes[2])
             w.add(found.letter, "" if len(rows) == 1 else str(i + 1), "%s %s%s" % (" ".join(nodes), name, extra))

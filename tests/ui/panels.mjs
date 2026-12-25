@@ -1,11 +1,27 @@
 // End-to-end test for Power, Tune, Parts, Debug and Checks tabs in light and dark themes.
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { bench } from './harness.mjs';
 
 const assert = (ok, message) => {
   if (!ok) throw new Error(message);
 };
+
+/** A Touchstone file of a ferrite bead between two ports: 0.15 ohm and 1.5 uH, with 600 ohm across the coil. */
+function beadFile() {
+  const rows = ['# MHZ S RI R 50'];
+  for (let i = 0; i <= 80; i++) {
+    const f = 1e6 * 10 ** (i / 27);
+    const x = 2 * Math.PI * f * 1.5e-6;
+    const under = 600 ** 2 + x ** 2;
+    const [re, im] = [0.15 + 600 * x ** 2 / under, 600 ** 2 * x / under];
+    const size = (re + 100) ** 2 + im ** 2;
+    const same = [(re * (re + 100) + im ** 2) / size, 100 * im / size];
+    const through = [100 * (re + 100) / size, -100 * im / size];
+    rows.push([f / 1e6, ...same, ...through, ...through, ...same].map((v) => v.toPrecision(8)).join(' '));
+  }
+  return rows.join('\n');
+}
 
 const scenario = (theme) => async ({ page, shot, until, api, click, fill, server }) => {
   const set = async (selector, text, enter = true) => {
@@ -179,6 +195,55 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
     await page.evaluate(() => document.querySelector('#tab-parts .pin-map').scrollIntoView({ block: 'end' }));
     await shot(`panels-parts-text-${theme}`);
   }
+
+  // S-parameters: the list has the ways to use the file, and a file that KiSpice cannot read has a reason.
+  const openPart = async (ref) => {
+    await page.evaluate(() => [...document.querySelectorAll('#tab-parts button')].find((b) => b.textContent.includes('All parts')).click());
+    await set('#tab-parts input[type="search"]', ref);
+    await page.evaluate((r) => [...document.querySelectorAll('#tab-parts .parts-table tbody tr.link')].find((tr) => tr.querySelector('.part-ref')?.textContent === r).click(), ref);
+    await until((r) => document.querySelector('#tab-parts .part-head strong')?.textContent === r, ref);
+    await page.select('#tab-parts select[aria-label="Model source"]', 'file');
+  };
+  const useModel = (text) => page.evaluate((t) => [...document.querySelectorAll('#tab-parts .model-item')].find((b) => b.textContent.includes(t)).click(), text);
+  await openPart('R7');
+  for (const [name, text] of [['bead.s2p', beadFile()], ['broken.s2p', '# GHz S RI R 50\n1 0 0 what']]) {
+    const path = join(server.folder, name);
+    writeFileSync(path, text);
+    await (await page.$('#tab-parts input[type="file"]')).uploadFile(path);
+    await until((n) => [...document.querySelectorAll('#tab-parts .model-list > *')].some((e) => e.textContent.includes(n)), name);
+  }
+  const shown = await page.$$eval('#tab-parts .model-list > *', (rows) => rows.map((r) => r.textContent));
+  assert(JSON.stringify(shown) === JSON.stringify(['A part between the two portsbead.s2pfits the data2 pins', 'A part from the line to groundbead.s2p2 pins', 'All ports, and their common groundbead.s2p3 pins',
+    'broken.s2p KiSpice cannot read this line of the file: 1 0 0 what']), `the list of files: ${JSON.stringify(shown)}`);
+  // The fit of a big file takes some seconds: the page says that it works, and the message goes away with the answer.
+  let go = null;
+  const hold = (request) => {
+    if (request.url().includes('/api/part')) go = () => request.continue();
+    else request.continue();
+  };
+  await page.setRequestInterception(true);
+  page.on('request', hold);
+  await useModel('A part between the two ports');
+  await until(() => /computes the new model/.test(document.querySelector('#tab-parts .model-section.working .model-wait')?.textContent || ''));
+  await shot(`panels-parts-wait-${theme}`);
+  go();
+  await until(() => !document.querySelector('#tab-parts .model-wait'));
+  page.off('request', hold);
+  await page.setRequestInterception(false);
+  await until(() => document.querySelector('#tab-parts .pin-map') && !document.querySelector('#tab-parts .pin-map .note')
+    && document.querySelector('#tab-parts .model-section .hint').textContent === 'Uses the S-parameters of kispice-models/bead.s2p.');
+  await until(() => /DC resistance/.test(document.querySelector('#tab-parts').textContent));
+  await page.evaluate(() => document.querySelectorAll('#toasts .toast').forEach((t) => t.remove()));
+  await shot(`panels-parts-network-${theme}`);
+  // The symbol for KiCad gets the letter of the part.
+  await page.evaluate(() => [...document.querySelectorAll('#tab-parts button')].find((b) => b.textContent === 'Make a KiCad symbol').click());
+  await until(() => /Symbol KiSpice:bead created\./.test(document.querySelector('#toasts').textContent));
+  assert(/\(symbol "bead"[^]*?\(property "Reference" "R"/.test(readFileSync(join(server.folder, 'kispice.kicad_sym'), 'utf8')), 'the reference of the new symbol');
+  await openPart('Q1');
+  await useModel('All ports');
+  await until(() => [...document.querySelectorAll('#tab-parts .pin-map select')].map((s) => s.selectedOptions[0].textContent).join() === '1 B,3 C,2 E');
+  await core((c) => Promise.all(['R7', 'Q1'].map((ref) => c.setPart(ref, { model: null }))));
+
   // Restore R1 to automatic so the board simulates cleanly for Debug and Checks.
   await core((c) => c.setPart('R1', { model: null }));
   await until(() => import('/js/core.js').then((c) => c.app.op?.ok === true));

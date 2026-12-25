@@ -43,6 +43,12 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(fields["Sim.Library"], "${KIPRJMOD}/kispice-models/MYAMP.lib")
         self.assertIn(".subckt myamp inp inn vcc vee out", (self.folder / "kispice-models" / "MYAMP.lib").read_text(encoding="utf-8").lower())
 
+    def test_letters_of_the_references(self) -> None:
+        for name, ref, letters in (("MYAMP", "", "U"), ("QX", "", "Q"), ("MYAMP", "ic", "IC"), ("QX", "T12", "T"), ("QX", " ? ", "Q")):
+            with self.subTest(name=name, ref=ref):
+                add_part(self.folder, LTSPICE, name, "my.lib", ref=ref)
+                self.assertEqual(next(p[2] for p in children(self.symbols()[name], "property") if p[1] == "Reference"), letters)
+
     def test_second_import_replaces_the_symbol_and_keeps_the_others(self) -> None:
         for name in ("MYAMP", "QX", "MYAMP"):
             made = add_part(self.folder, LTSPICE, name, "my.lib")

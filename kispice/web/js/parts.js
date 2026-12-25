@@ -22,8 +22,11 @@ let searching = false;
 let paintModels = () => {}; // draws the list of the models that the search found
 let modelFiles = null;
 let modelFilesLoading = false;
+let changesOfModels = 0; // the number of the newest change of a model: the end of an older one does not count
+let working = ''; // the part whose new model takes a while
 let spiceDraft = '';
 let stubAmps = 0.01;
+const MODEL_ENDINGS = '.lib,.sub,.mod,.cir,.mdl,.spice,.spi,.sp,.ckt,.inc,.txt,.bjt,.mos,.jft,.dio,.s1p,.s2p,.s3p,.s4p,.s5p,.s6p,.s7p,.s8p,.ts';
 let lastModelRef = null;
 const pinLive = new Map();
 
@@ -210,6 +213,7 @@ function limitsText(limits) {
 function presentModelSentence(part) {
   const m = part.entry?.model;
   if (m?.type === 'ltspice') return `Uses LTspice model ${m.name}.`;
+  if (m?.type === 'file' && /\.(s\d+p|ts)$/i.test(m.path)) return `Uses the S-parameters of ${m.path}.`;
   if (m?.type === 'file') return `Uses model ${m.name || 'from file'} from ${m.path}.`;
   if (m?.type === 'spice') return 'Uses own SPICE text.';
   if (m?.type === 'open') return 'Left open (not fitted).';
@@ -230,13 +234,23 @@ function presentModelSentence(part) {
   return map[part.origin] || 'No simulation model is assigned.';
 }
 
+/** Give a part another model. A model from S-parameters can take some seconds, and then the page says what it waits for. */
 async function applyPartModel(part, model) {
+  const mine = ++changesOfModels;
   modelError = '';
+  const slow = setTimeout(() => {
+    if (mine !== changesOfModels) return;
+    working = part.ref;
+    view.draw();
+  }, 300);
   try {
     await setPart(part.ref, { model }, everywhere);
     lastModelRef = null;
   } catch (err) {
     modelError = err.message || String(err);
+  } finally {
+    clearTimeout(slow);
+    if (mine === changesOfModels) working = '';
   }
   view.draw();
 }
@@ -304,8 +318,9 @@ async function uploadModelFile(file) {
   modelError = '';
   try {
     const data = await fileToBase64(file);
-    await api('POST', '/api/upload', { name: file.name, data });
-    toast('ok', `Added ${file.name}.`);
+    const added = await api('POST', '/api/upload', { name: file.name, data });
+    if (added.error) toast('warning', `${file.name}: ${added.error}`);
+    else toast('ok', `Added ${file.name}.`);
     await loadModelFiles();
   } catch (err) {
     modelError = err.message || String(err);
@@ -334,7 +349,9 @@ function renderPinMapping(part) {
           'aria-label': `Model pin ${map.pins[ci]} row ${ri + 1}`,
           value: String(num),
           onchange: (e) => updateCell(ri, ci, e.target.value),
-        }, kicadPins.map((kp) => h('option', { value: kp.num, selected: kp.num === String(num) }, kp.label))))))))));
+        },
+        (map.pins[ci] === map.ground || !num) && h('option', { value: '', selected: !num }, map.pins[ci] === map.ground ? 'ground' : 'none'),
+        kicadPins.map((kp) => h('option', { value: kp.num, selected: kp.num === String(num) }, kp.label))))))))));
 }
 
 function renderModelSection(part) {
@@ -385,7 +402,7 @@ function renderModelSection(part) {
   } else if (modelMode === 'file') {
     const fileInput = h('input', {
       type: 'file',
-      accept: '.lib,.cir,.sub,.mod,.spi,.txt,.asc',
+      accept: MODEL_ENDINGS,
       hidden: true,
       onchange: (e) => {
         const f = e.target.files?.[0];
@@ -401,13 +418,16 @@ function renderModelSection(part) {
     else if (Array.isArray(modelFiles)) {
       const items = [];
       for (const f of modelFiles) {
-        for (const m of f.models || []) {
+        const name = f.path.split('/').pop();
+        if (f.error) items.push(h('p', { class: 'hint' }, h('strong', null, name), ` ${f.error}`));
+        for (const m of f.models) {
           items.push(h('button', {
             class: 'model-item',
             type: 'button',
             onclick: () => applyPartModel(part, { type: 'file', path: f.path, name: m.name }),
           },
-          h('span', { class: 'grow' }, h('strong', null, m.name), h('small', null, f.file)),
+          h('span', { class: 'grow' }, h('strong', null, m.text ? m.text[0].toUpperCase() + m.text.slice(1) : m.name), h('small', null, name)),
+          m.best && h('span', { class: 'badge good', title: 'The data in the file has this form.' }, 'fits the data'),
           m.pins?.length > 0 && h('span', { class: 'badge' }, `${m.pins.length} pins`)));
         }
       }
@@ -442,7 +462,7 @@ function renderModelSection(part) {
     class: 'btn small',
     type: 'button',
     onclick: (e) => act(e.currentTarget, async () => {
-      const res = await api('POST', '/api/models/symbol', m.type === 'ltspice' ? { name: m.name } : { file: m.path, name: m.name || '' });
+      const res = await api('POST', '/api/models/symbol', { ref: part.ref, ...(m.type === 'ltspice' ? { name: m.name } : { file: m.path, name: m.name || '' }) });
       const note = res.notes?.length ? ` ${res.notes.join(' ')}` : '';
       toast('ok', `Symbol ${res.symbol} created.${note}`);
     }),
@@ -450,8 +470,10 @@ function renderModelSection(part) {
 
   const group = h('div', { class: 'group model-drop' },
     h('header', null, h('h3', null, 'Model'), symbolBtn),
-    h('div', { class: 'model-section' },
-      h('p', { class: 'hint' }, presentModelSentence(part)),
+    h('div', { class: ['model-section', working === part.ref && 'working'] },
+      working === part.ref
+        ? h('p', { class: 'model-wait', role: 'status' }, 'KiSpice computes the new model. This can take some seconds.')
+        : h('p', { class: 'hint' }, presentModelSentence(part)),
       modeSel,
       body,
       (modelError || (part.entry?.model?.type === 'spice' && app.op && !app.op.ok && app.op.error)) &&

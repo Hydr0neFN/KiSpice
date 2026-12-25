@@ -104,6 +104,9 @@
 .model-search input { flex: 1; min-width: 0; }
 .model-list { max-height: 220px; overflow: auto; border-top: 1px solid var(--line-weak); border-bottom: 1px solid var(--line-weak); }
 .model-list > p { padding: 6px 4px; }
+.model-section.working .model-list { opacity: 0.6; cursor: progress; }
+.model-section.working .model-item { cursor: progress; }
+.model-wait { font-weight: 600; font-size: 13px; }
 .model-item { display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 6px 4px; border: 0; border-top: 1px solid var(--line-weak); background: none; text-align: left; cursor: pointer; }
 .model-item:first-child { border-top: 0; }
 .model-item:hover:not(:disabled) { background: var(--raised); }

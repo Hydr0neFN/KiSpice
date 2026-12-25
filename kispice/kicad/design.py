@@ -12,6 +12,12 @@ _GROUND_LIKE = re.compile(r"(^|[/_+-])([A-Z]{0,4}GND[A-Z0-9]{0,4}|VSS[A-Z]?|0V|E
 _RESERVED = {"time", "temper", "hertz", "gnd", "null", "pi", "e", "c", "i", "yes", "no", "true", "false", "all", "boltz", "echarge", "kelvin", "planck"}
 
 
+def letters_of(ref: str) -> str:
+    """Return the letters of a reference, for example FB for FB12."""
+    m = re.match(r"[^\d?]*", ref.strip())
+    return (m.group() if m else "").upper()
+
+
 @dataclass
 class Pin:
     """A pin of a component."""
@@ -50,8 +56,7 @@ class Component:
 
     @property
     def prefix(self) -> str:
-        m = re.match(r"[^\d?]*", self.ref)
-        return (m.group() if m else "").upper()
+        return letters_of(self.ref)
 
     def set_units(self, units: List[Tuple[str, List[str]]]) -> None:
         """Take the units, each with its name and pin numbers. A pin of more than one unit belongs to the first."""

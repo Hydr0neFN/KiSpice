@@ -15,6 +15,7 @@ from xml.sax.saxutils import escape, quoteattr
 from . import __version__, bench, kicad
 from .kicad.schematic import find_root
 from .ngspice.engine import GET_CODE_MODELS, EngineError
+from .parts.attach import MODEL_ENDINGS
 from .project import LTSPICE, Project
 from .session import USER_ERRORS, Session, _text
 from .sim.analysis import Simulator, operating_point
@@ -269,8 +270,8 @@ def add(args: argparse.Namespace) -> int:
     from .ltspice.symgen import add_part
 
     folder = find_root(Path(args.project)).parent
-    is_file = Path(args.model).suffix.lower() in (".lib", ".sub", ".mod", ".cir", ".sp", ".spi", ".spice", ".ckt", ".bjt", ".mos", ".jft", ".dio", ".txt")
-    got = add_part(folder, LTSPICE, args.name if is_file else args.model, str(Path(args.model).expanduser().resolve()) if is_file else "", args.symbol)
+    is_file = Path(args.model).suffix.lower() in MODEL_ENDINGS
+    got = add_part(folder, LTSPICE, args.name if is_file else args.model, str(Path(args.model).expanduser().resolve()) if is_file else "", args.symbol, args.ref)
     print("New symbol: %s" % got["symbol"])
     print("Files: %s" % ", ".join(got["files"]))
     for note in got["notes"]:
@@ -368,12 +369,14 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("text")
     p.add_argument("--limit", type=int, default=50)
     p.add_argument("--json", action="store_true")
-    p = commands.add_parser("import", help="Make a KiCad symbol from an LTspice model or a SPICE file.", description="Make a KiCad symbol with a simulation model from an LTspice model or a SPICE file.")
+    p = commands.add_parser("import", help="Make a KiCad symbol from an LTspice model, a SPICE file or a Touchstone file.",
+                            description="Make a KiCad symbol with a simulation model from an LTspice model, a SPICE file or a Touchstone file (.s2p).")
     p.set_defaults(work=add)
     p.add_argument("model", help="name of an LTspice model, or a model file")
     p.add_argument("project", nargs="?", default=".", help="project folder (default: this folder)")
-    p.add_argument("--name", default="", help="name of the model when the file holds more than one")
+    p.add_argument("--name", default="", help="name of the model when the file holds more than one. For a Touchstone file: series, shunt or ports")
     p.add_argument("--symbol", default="", metavar="FILE.asy", help="LTspice symbol that gives the pin names")
+    p.add_argument("--ref", default="", metavar="LETTERS", help="letters of the reference, for example FB. A Touchstone file of an FB, L or R gets a model that conducts DC")
     command("doctor", doctor, "Test the installation.", project=False)
     return top
 

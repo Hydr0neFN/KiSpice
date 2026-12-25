@@ -39,6 +39,7 @@ flowchart TD
 | | `model.py`, `discrete.py`, `ics.py` | the generic models: passives, diodes, transistors, amplifiers, regulators |
 | | `partdb.py` | typical data of common parts, see [the sources](PART-DATA.md) |
 | | `attach.py` | connect a model file to the pins of a part |
+| | `touchstone.py`, `rational.py` | read [S-parameter files](TOUCHSTONE.md); vector fitting: make a circuit from the numbers |
 | | `imported.py` | the parts and texts of an LTspice schematic that KiCad imported |
 | `kispice.ngspice` | `deck.py` | write the circuit for ngspice |
 | | `engine.py`, `worker.py` | start the worker processes and read their results |

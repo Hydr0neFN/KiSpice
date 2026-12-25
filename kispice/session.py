@@ -33,7 +33,7 @@ from .kicad.schematic import page_svg
 from .kicad.writeback import WriteBackError
 from .ngspice.deck import DeckError
 from .ngspice.engine import Cancelled, EngineError
-from .parts.attach import list_models
+from .parts.attach import MODEL_ENDINGS, list_models
 from .project import LTSPICE, Project
 from .sim.analysis import Point, Result, Simulator, failure, operating_point, title
 from .sim.checks import assumptions, empty_row, influences_of, judge, preflight, run_checks, stress
@@ -46,7 +46,7 @@ KEEP_UNDO = 100
 KEEP_POINTS = 3000000  # numbers in the cache of calculated traces
 RUN_LIMIT = 600.0
 UPLOADS = "kispice-models"
-MODEL_FILES = (".lib", ".sub", ".mod", ".cir", ".mdl", ".spice", ".spi", ".sp", ".ckt", ".inc", ".txt", ".asy")
+MODEL_FILES = MODEL_ENDINGS + (".asy",)
 TABLE_FILES = (".csv", ".tsv")
 _CIRCUIT = ("ground", "temperature", "sources", "loads", "instruments", "parts", "models", "vars", "options")
 
@@ -860,14 +860,7 @@ class Session:
     def model_files(self) -> List[Dict[str, Any]]:
         """Return the model files in the KiSpice folder of the project."""
         folder = self.project.folder / UPLOADS
-        out = []
-        for f in sorted(folder.glob("*")) if folder.is_dir() else []:
-            if f.suffix.lower() in MODEL_FILES and f.suffix.lower() != ".asy":
-                try:
-                    out.append({"path": "%s/%s" % (UPLOADS, f.name), "models": list_models(f), "error": ""})
-                except (OSError, ValueError) as exc:
-                    out.append({"path": "%s/%s" % (UPLOADS, f.name), "models": [], "error": str(exc)})
-        return out
+        return [_models_of(f) for f in sorted(folder.glob("*")) if f.suffix.lower() in MODEL_ENDINGS] if folder.is_dir() else []
 
     def upload(self, name: str, data: bytes) -> Dict[str, Any]:
         """Save a model file or a table in the KiSpice folder of the project."""
@@ -895,16 +888,15 @@ class Session:
                     pass
                 n += 1
                 target = folder / ("%s-%d%s" % (Path(clean).stem, n, Path(clean).suffix))
-        path = "%s/%s" % (UPLOADS, target.name)
-        return {"path": path, "models": list_models(target) if suffix in MODEL_FILES and suffix != ".asy" else []}
+        return _models_of(target)
 
     # ---- schematic -----------------------------------------------------------------------------------------------------------
 
-    def make_symbol(self, name: str, file: str = "") -> Dict[str, Any]:
-        """Put a model into the project as a KiCad symbol with simulation fields."""
+    def make_symbol(self, name: str, file: str = "", ref: str = "") -> Dict[str, Any]:
+        """Put a model into the project as a KiCad symbol with simulation fields. ref is the reference of a part that the symbol is for."""
         from .ltspice.symgen import add_part
 
-        return add_part(self.project.folder, LTSPICE, name, file)
+        return add_part(self.project.folder, LTSPICE, name, file, ref=ref)
 
     def write_back(self, refs: Sequence[str]) -> Dict[str, Any]:
         """Write bench values into the schematic. The bench then uses the schematic value again."""
@@ -1015,6 +1007,17 @@ def _slider(path: str, label: str, raw: Any, unit: str, known: Dict[str, float],
 
 def _key(check: Dict[str, Any]) -> str:
     return json.dumps(check, sort_keys=True)
+
+
+def _models_of(file: Path) -> Dict[str, Any]:
+    """Return a file of the KiSpice folder with its models. error is the reason when KiSpice cannot read the file."""
+    row: Dict[str, Any] = {"path": "%s/%s" % (UPLOADS, file.name), "models": [], "error": ""}
+    if file.suffix.lower() in MODEL_ENDINGS:
+        try:
+            row["models"] = list_models(file)
+        except (LookupError, OSError, ValueError) as exc:
+            row["error"] = _text(exc)
+    return row
 
 
 def _text(exc: BaseException) -> str:
