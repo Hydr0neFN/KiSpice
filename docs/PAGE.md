@@ -8,7 +8,13 @@ no other host. [API.md](API.md) describes the server.
 | File | What it does |
 |---|---|
 | css/style.css | the tokens (colours, type) and the controls that all modules use |
-| js/core.js | the shared state `app`, the events, access to the server, numbers, colours, and the controls that all modules use |
+| js/core.js | gives the names of the next five files to all modules |
+| js/numbers.js | numbers with units, as text and back |
+| js/api.js | access to the server |
+| js/elements.js | `h()`, icons, messages, dialogs, menus |
+| js/state.js | the shared state `app`, the events, changes of the bench, jobs, selection, traces, colours |
+| js/controls.js | panels, number boxes, sliders, lists, the menu of a net |
+| js/tabs.js | the list of the tabs: their order, names and files |
 | js/main.js | the frame: top bar, meter, banner, tabs, splitters, keys, help |
 | js/sheet.js, js/board.js, css/views.css | the schematic and the PCB |
 | js/plot.js, js/charts.js, css/plot.css | the plot, and small charts for the panels |
@@ -37,7 +43,7 @@ Modules use only `core.js` (and `charts.js`). They do not import each other. A m
 | tab | {name, detail} | `openTab()`: detail is null or {ref}, {id}, {expr} |
 | fit | | the key F: show everything |
 | kicad-select | {refs, pads, nets} | the user selected something in the PCB editor: move the view to it |
-| job, checks, heat, link, live, online, theme, closed | | see core.js. After `theme`, canvas code draws again (`cssVar()` gives the new colours) |
+| job, checks, heat, link, live, online, theme, closed | | see state.js. After `theme`, canvas code draws again (`cssVar()` gives the new colours) |
 
 ## Rules
 
@@ -56,7 +62,7 @@ Modules use only `core.js` (and `charts.js`). They do not import each other. A m
 
 `h(tag, props, ...children)`, `icon(name)`, `panel(root, render)`, `runStudy(state, draw, path, body)`, `numberBox({value, unit, title, onChange, empty, min, max})`, `slider(item, {onReset})`, `picker({value, options, onChange, title, placeholder, free})`,
 `netOptions({ground})`, `menu(x, y, items)`, `netMenu(net, x, y)`, `dialog({title, body, buttons, wide})`, `toast(level, text, action)`, `act(button, work)`, `report(error)`.
-Numbers: `fmt(value, unit, digits, fixed)`, `fmtVolts(volts)`, `editText(value)`, `parseNumber(text)`. The comments in core.js give the details.
+Numbers: `fmt(value, unit, digits, fixed)`, `fmtVolts(volts)`, `editText(value)`, `parseNumber(text)`. The comments in these files give the details.
 
 CSS classes that exist: `btn` (`primary`, `danger`, `quiet`, `small`, `icon-only`, attribute `aria-pressed`), `seg`, `group` with `header` and `h3`, `row`, `grow`, `fields`, `table` with `num` and `tr.link`, `tr.marked`,
 `badge` (`good`, `warn`, `bad`), `note` (`warning`, `error`), `empty`, `hint`, `code`, `ref` (a net or a part in a text), `tick`, `tip`, `log`.

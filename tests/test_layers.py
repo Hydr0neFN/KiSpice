@@ -113,5 +113,37 @@ class Layers(unittest.TestCase):
         self.assertNotIn("sim.analysis", self.uses["sim.checks"])  # only for the types
 
 
+class Page(unittest.TestCase):
+    """The scripts of the page: which names each file gives and takes."""
+
+    SHARED = ["numbers", "api", "elements", "state", "controls"]  # core.js gives all of them; each uses only the ones before it
+
+    def setUp(self):
+        self.text = {f.stem: f.read_text(encoding="utf-8") for f in (PACKAGE / "web" / "js").glob("*.js")}
+        self.gives = {n: set(re.findall(r"^export (?:async )?(?:function|const|let|class) (\w+)", t, re.M)) for n, t in self.text.items()}
+        self.gives["core"] = set().union(*(self.gives[n] for n in self.SHARED))
+
+    def test_core_gives_each_shared_file(self):
+        self.assertEqual(re.findall(r"^export \* from '\./(\w+)\.js';", self.text["core"], re.M), self.SHARED)
+        self.assertEqual(len(self.gives["core"]), sum(len(self.gives[n]) for n in self.SHARED))  # the same name twice would hide both
+
+    def test_shared_files_use_only_the_ones_before(self):
+        for place, name in enumerate(self.SHARED):
+            with self.subTest(name):
+                self.assertLessEqual(set(re.findall(r"from '\./(\w+)\.js'", self.text[name])), set(self.SHARED[:place]))
+
+    def test_each_imported_name_exists(self):
+        for name, text in self.text.items():
+            for names, source in re.findall(r"^import \{([^}]*)\} from '\./(\w+)\.js';", text, re.M):
+                with self.subTest(name, source=source):
+                    self.assertLessEqual({n.split(" as ")[0].strip() for n in names.split(",") if n.strip()}, self.gives[source])
+
+    def test_each_tab_has_its_file(self):
+        tabs = re.findall(r"^  \['(\w+)', '\w+'\],", self.text["tabs"], re.M)
+        self.assertGreater(len(tabs), 5)
+        for name in tabs:
+            self.assertIn("init", self.gives[name])
+
+
 if __name__ == "__main__":
     unittest.main()

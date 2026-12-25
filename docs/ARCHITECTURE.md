@@ -81,6 +81,7 @@ A module imports only from its own layer and the layers above it in this table, 
 1. The work on a project goes into `sim/`, without the server or the session.
 2. One module in `features/` gives it its requests (`ROUTES`), its commands (`add_commands`) and, when it keeps results, a class for `session.part()`.
 3. Put the name of the module into `FEATURES` in `features/__init__.py`. The server and the command line read this list.
+4. For a tab on the page, add a line to `web/js/tabs.js` and write `web/js/NAME.js` with `init(root)`. [The page](PAGE.md) has the rules.
 
 ## Names and signs
 
