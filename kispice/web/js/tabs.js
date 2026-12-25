@@ -4,6 +4,7 @@
 export const TABS = [
   ['power', 'Power'],
   ['tune', 'Tune'],
+  ['analyze', 'Analyze'],
   ['parts', 'Parts'],
   ['debug', 'Debug'],
   ['heat', 'Heat'],

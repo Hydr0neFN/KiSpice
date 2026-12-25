@@ -231,6 +231,22 @@ class BalanceTest(unittest.TestCase):
         self.assertAlmostEqual(bal.efficiency, 0.5, delta=0.001)
         self.assertLess(abs(bal.error) / bal.input, 0.001)
 
+        # A source that takes less than 1 uW is no load, so there is no efficiency.
+        r2 = Component("R2", "1k", part="R")
+        r2.pins = {"1": Pin("R2", "1", "1", net="A"), "2": Pin("R2", "2", "2", net="GND")}
+        design.components["R2"] = r2
+        _wire_nets(design)
+        design.set_ground("GND")
+        proj_leak = _fake_project(design, {"R1": _res("R1", 1e8), "R2": _res("R2", 1e3)}, b)
+        bal_leak = power_balance(proj_leak, operating_point(self.sim, proj_leak).result)
+        self.assertTrue(any(s["id"] == "BAT1" and s["charging"] for s in bal_leak.supplies))
+        self.assertIsNone(bal_leak.efficiency)
+        self.assertFalse(any("BAT1" in n for n in bal_leak.notes))
+        del design.components["R2"]
+        _wire_nets(design)
+        design.nets["GND"] = []
+        design.set_ground("GND")
+
         # Input below 1 uW -> efficiency is None.
         b_tiny = benchmod.normalize({"sources": [{"id": "PSU1", "type": "psu", "plus": "A", "volts": 1e-4, "rout": 1e-6}]})
         proj_tiny = _fake_project(design, {"R1": _res("R1", 1e6)}, b_tiny)

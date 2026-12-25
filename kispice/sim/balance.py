@@ -87,6 +87,7 @@ def power_balance(project: Project, result: Result, load_refs: Iterable[str] = (
     unknown: List[str] = []
     notes: List[str] = []
 
+    charged = False
     input_power = 0.0
     load_power = 0.0
     all_taken = 0.0
@@ -105,7 +106,9 @@ def power_balance(project: Project, result: Result, load_refs: Iterable[str] = (
             load_power += taken
             all_taken += taken
             supplies.append({"id": name, "watts": watts, "charging": True})
-            notes.append("%s takes %.3g W (charging): counted as a load." % (name, taken))
+            if taken >= MIN_INPUT:  # a signal source can take some nW over the window: that is no load
+                charged = True
+                notes.append("%s takes %.3g W (charging): counted as a load." % (name, taken))
         else:
             input_power += watts
             supplies.append({"id": name, "watts": watts, "charging": False})
@@ -144,7 +147,7 @@ def power_balance(project: Project, result: Result, load_refs: Iterable[str] = (
         all_taken += watts
         parts.append({"ref": ref, "watts": watts, "load": is_load})
 
-    marked = bool(bench_loads) or any(p["load"] for p in parts) or any(s["charging"] for s in supplies)
+    marked = bool(bench_loads) or any(p["load"] for p in parts) or charged
     for ref in sorted(load_set - {p["ref"] for p in parts}):
         notes.append("%s is no part with a known power, so it does not count as a load." % ref)
     if not marked:

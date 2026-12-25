@@ -19,7 +19,7 @@ no other host. [API.md](API.md) describes the server.
 | js/report.js | the problem report dialog: shows the files, saves the zip, links to the issue page |
 | js/sheet.js, js/board.js, css/views.css | the schematic and the PCB |
 | js/plot.js, js/charts.js, css/plot.css | the plot, and small charts for the panels |
-| js/power.js, js/tune.js, js/parts.js, js/debug.js, js/heat.js, js/checks.js, css/panels.css | the tabs |
+| js/power.js, js/tune.js, js/analyze.js, js/parts.js, js/debug.js, js/heat.js, js/checks.js, css/panels.css | the tabs |
 
 Each module exports `init(root)`. `main.js` calls it once after the first load: `app.info`, `app.state` and `app.op` are set. The module draws into `root` and then follows the events.
 Modules use only `core.js` (and `charts.js`). They do not import each other. A module owns the content of its `root` and its CSS file, and nothing else.
