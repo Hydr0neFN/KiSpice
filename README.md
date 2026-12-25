@@ -1,5 +1,7 @@
 # KiSpice
 
+![The shadow of a race car drifts in, and the flame of its exhaust lights the name KiSpice in copper](docs/images/kispice.gif)
+
 English | [繁體中文](README.zh-TW.md)
 
 A virtual test bench for KiCad projects. Give power to the schematic that you have, click a net, and read what it does, on the schematic and on the PCB.
