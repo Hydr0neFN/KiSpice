@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import ctypes
 import http.client
 import json
 import os
@@ -56,6 +57,15 @@ def _copy_example(dest: Path) -> Path:
 
 
 def _pid_alive(pid: int) -> bool:
+    if os.name == "nt":  # there os.kill(pid, 0) sends Ctrl+C
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel.OpenProcess(0x100000, False, pid)  # with the right to wait for its end
+        if not handle:
+            return False
+        ended = kernel.WaitForSingleObject(ctypes.c_void_p(handle), 0) == 0
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+        return not ended
     try:
         os.kill(pid, 0)
     except OSError:
