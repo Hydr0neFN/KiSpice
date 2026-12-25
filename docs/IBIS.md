@@ -49,7 +49,8 @@ KiCad and runs them as they are. For the chips on your board, use the file as th
 ## How good the models are
 
 - Against the numbers of the makers: a file tells the loads for its waveforms. KiSpice ran the chips of 22 files with these loads, 726 waveforms in all. The largest difference during an
-  edge is below 1.7 % of its height in half of them. It is large, up to 60 %, for some open-drain outputs: the capacitance in these files does not fit their own waveforms.
+  edge is below 1.7 % of its height in half of them, and above 28 % in a tenth of them. It is up to 60 % for some open-drain outputs: the capacitance in these files does not fit
+  their own waveforms. It is up to 100 % for three files that only show the format: their waveforms have 3 or 4 points and end at other voltages than their own tables give.
 - Against KiCad: 12 chips with 33 ohm in series, 10 pF and an input. At the worst moment, the voltages differ by 0.2 % to 3 % of the supply, and by 7 % for the 74AXP1T14, whose
   waveforms have a load of 5 kohm.
 - Two more files have only one waveform for each edge. With the loads of the files, KiSpice differs by 3 % and 6 % from the waveforms, and KiCad by 35 % and 44 %.
