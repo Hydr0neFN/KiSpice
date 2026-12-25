@@ -118,6 +118,19 @@
 .pin-map { margin-top: 6px; }
 .pin-map select { width: 100%; min-width: 72px; min-height: 24px; padding: 1px 4px; font-size: 12px; }
 .pin-map th, .pin-map td { padding: 3px 4px; }
+.over { text-decoration: overline; }
+.chip-table { margin-top: 6px; }
+.chip-table table { table-layout: fixed; }
+.chip-table th, .chip-table td { padding: 4px; }
+.chip-table th:first-child { width: 21%; }
+.chip-table th:last-child { width: 33%; }
+.chip-table th:nth-child(3):last-child { width: 39%; }
+.chip-table td { vertical-align: top; }
+.chip-table td:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip-table td small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); font-size: 12px; }
+.chip-table td select, .chip-table td input { display: block; width: 100%; min-height: 24px; padding: 1px 4px; font-size: 12px; }
+.chip-table td select + select, .chip-table td select + input { margin-top: 3px; }
+.chip-table > .hint { margin-top: 6px; }
 
 /* ---- Debug ------------------------------------------------------------------------------------------------------------------------ */
 

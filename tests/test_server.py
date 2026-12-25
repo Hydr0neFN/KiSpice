@@ -389,6 +389,7 @@ class ServerAndSessionTests(unittest.TestCase):
         self.assertEqual(bad, {"path": "kispice-models/bad.S2P", "models": [], "error": "KiSpice cannot read this line of the file: 1 0 0 what"})
         self.assertEqual(session.upload("table.csv", b"0,1\n1,2\n"), {"path": "kispice-models/table.csv", "models": [], "error": ""})
         self.assertEqual(session.model_files(), [good, bad])
+        self.assertEqual(session.model_files("NO SUCH PART"), [good, bad])
         with self.assertRaisesRegex(ValueError, "KiSpice reads the files"):
             session.upload("a.osdi", b"")
 

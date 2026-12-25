@@ -320,7 +320,7 @@ def _search(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 
 def _files(s: Session, m: Any, q: Query, b: Any) -> Any:
-    return s.model_files()
+    return s.model_files(str(_one(q, "ref", "")))
 
 
 def _upload(s: Session, m: Any, q: Query, b: Any) -> Any:

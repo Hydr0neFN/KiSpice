@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from ..kicad import cache_dir, fingerprint
 from ..kicad.design import Component, letters_of
@@ -14,12 +15,12 @@ from ..kicad.spicefile import KicadNetlist, KicadPart
 from ..ltspice import library
 from ..ltspice.translate import ANALYSES, LOGIC_SUPPLY, NOTES, needs_device, number, param_name, safe_name, translate
 from ..safety import first_fault, full_paths, normalize, safe_lines
-from . import ics, touchstone
+from . import chip, ibis, ics, touchstone
 from .model import Block, Model, Param, Writer, norm, num, open_model
 
-# The endings of the SPICE files that KiSpice reads. The S-parameters have endings of their own.
+# The endings of the SPICE files that KiSpice reads. S-parameters and IBIS files have endings of their own.
 SPICE_ENDINGS = (".lib", ".sub", ".mod", ".cir", ".mdl", ".spice", ".spi", ".sp", ".ckt", ".inc", ".txt", ".bjt", ".mos", ".jft", ".dio")
-MODEL_ENDINGS = SPICE_ENDINGS + tuple(".s%dp" % n for n in range(1, touchstone.MOST_PORTS + 1)) + (".ts",)
+MODEL_ENDINGS = SPICE_ENDINGS + tuple(".s%dp" % n for n in range(1, touchstone.MOST_PORTS + 1)) + (".ts", ".ibs", ".ibis")
 
 _LETTER = {"d": "D", "npn": "Q", "pnp": "Q", "lpnp": "Q", "nmos": "M", "pmos": "M", "vdmos": "M", "njf": "J", "pjf": "J", "sw": "S", "csw": "W"}
 _MODEL_PINS = {"D": ["A", "K"], "Q": ["C", "B", "E"], "M": ["D", "G", "S"], "J": ["D", "G", "S"]}
@@ -67,6 +68,7 @@ class Found:
     ground: str = ""  # the pin of the model that is on the ground of the circuit when it has no pin of the part
     labels: Dict[str, Tuple[str, str]] = field(default_factory=dict)  # the unit and the label of a parameter
     both_ways: bool = False  # two pins that can change places, as those of a resistor
+    made: Optional[chip.Made] = None  # the chip of an IBIS file
 
 
 class Part(NamedTuple):
@@ -158,14 +160,19 @@ def _keep(key: Tuple[str, ...], read: Callable[[], Found]) -> Found:
         return old[0]
     found = read()
     if found.whole:
+        if len(_known) > 999:  # each change of a chip makes a new model
+            _known.clear()
         _known[key] = found, fingerprint(found.files)
     return found
 
 
-def list_models(path: Path) -> List[Dict[str, Any]]:
-    """Return the names, kinds and pins of the models in a file."""
+def list_models(path: Path, comp: Optional[Component] = None) -> List[Dict[str, Any]]:
+    """Return the names, kinds and pins of the models in a file. best marks the chips of an IBIS file whose pins fit a part, and they are first."""
     if touchstone.is_touchstone(path):
         return touchstone.choices(path)
+    if ibis.is_ibis(path):
+        rows = [{"name": c.name, "kind": "chip", "mtype": "", "pins": [p.signal for p in c.pins.values()], "best": comp is not None and chip.pins_fit(c, comp)} for c in ibis.read(path).chips.values()]
+        return sorted(rows, key=lambda row: not row["best"])
     lib = library.load(path)
     return [{"name": d.name, "kind": d.kind, "mtype": d.mtype, "pins": d.pins} for d in lib.defs.values()]
 
@@ -176,6 +183,8 @@ def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Option
     comp is the part of the schematic. Without one, ref can give the letters of a reference. A file with S-parameters needs them: the number of pins
     tells how to use the file when name does not, and the letters tell if the part conducts DC.
     """
+    if ibis.is_ibis(path):
+        raise LookupError("KiSpice does not make a symbol from the IBIS file %s. Choose the file as the model of a part that has the pins of the chip." % path.name)
     if touchstone.is_touchstone(path):
         pins, conducts = len(comp.pins) if comp else 0, _CONDUCTS.get(letters_of(comp.ref if comp else ref))
         return _keep((str(path), name.lower(), "pins", str(pins), str(conducts)), lambda: _network(path, name.lower(), pins, conducts))
@@ -485,8 +494,31 @@ def _role(pin: str) -> str:
     return ""
 
 
-def bind(comp: Component, spec: Dict[str, Any], folder: Path, ltspice: LtspiceLibrary) -> Model:
-    """Return the model of a part that uses a model file, the LTspice library or SPICE text of the user."""
+def _chip(comp: Component, spec: Dict[str, Any], path: Path, volts: Mapping[str, float]) -> Model:
+    """Return the model of a part that uses a chip of an IBIS file."""
+    pins = [(p.number, p.name, p.type, p.net) for p in comp.pins.values()]
+    own = {net: v for net, v in sorted(volts.items()) if any(p[3] == net for p in pins)}
+    key = (str(path), "chip", json.dumps([spec, comp.value, comp.part, pins, own], sort_keys=True))
+
+    def read() -> Found:
+        made = chip.build(ibis.read(path), comp, spec, own)
+        return Found(made.name, "X", made.pins, Block("|".join(key), made.lines[0].split()[1], made.lines), made.params, made.notes, path=str(path), files=[path], labels=made.labels, made=made)
+
+    found = _keep(key, read)
+    made = found.made
+    assert made is not None
+    m = connect(comp, found, [found.pins], "file") if found.pins else open_model(comp, made.problem, "file", True)
+    m.title, m.mapping = "IBIS model %s" % found.name, {"pins": [], "rows": [], "guess": False, "chip": made.table}
+    m.issue, m.files = made.problem, [path]
+    m.two_pin, m.pins, m.outputs, m.clocks = False, (), tuple(made.outputs), tuple(name for name in m.params if name[:2] == "f_")
+    for name, p in m.params.items():
+        if name[:2] == "d_":
+            p.low, p.high, p.log = 0.01, 0.99, False
+    return m
+
+
+def bind(comp: Component, spec: Dict[str, Any], folder: Path, ltspice: LtspiceLibrary, volts: Optional[Mapping[str, float]] = None) -> Model:
+    """Return the model of a part that uses a model file, the LTspice library or SPICE text of the user. volts has the voltages of the nets that the bench supplies."""
     kind, own, files = spec["type"], [], []
     try:
         if kind == "spice":
@@ -497,6 +529,8 @@ def bind(comp: Component, spec: Dict[str, Any], folder: Path, ltspice: LtspiceLi
         else:
             path = folder / str(spec.get("path") or "")
             files = [path] if path != folder else []
+            if ibis.is_ibis(path):
+                return _chip(comp, spec, path, volts or {})
             found = read_model(path, str(spec.get("name") or ""), comp=comp)
     except (LookupError, OSError, ValueError, RecursionError) as exc:
         m = open_model(comp, str(exc) if isinstance(exc, LookupError) else "KiSpice cannot read this model: %s" % exc, kind, True, _TITLES[kind])

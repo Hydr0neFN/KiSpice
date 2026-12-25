@@ -110,7 +110,7 @@ class Project:
                 self.imported = Imported(design, schematic.pages, self.root, LTSPICE)
                 self.notes += self.imported.notes
             if any(c.explicit_model() for c in own) or self.imported is None and self._has_directives():
-                names = dict.fromkeys(c.fields.get("Sim.Library", "").strip() for c in own)
+                names = dict.fromkeys(c.fields.get("Sim.Library", "").strip().replace("${KIPRJMOD}", str(self.folder)) for c in own)
                 files = [self.folder / name for name in names if name and not re.search(r"\$|://", name)]
                 try:
                     self.netlist = read_netlist(exports.spice(files), design)
@@ -240,7 +240,8 @@ class Project:
 
     def context(self, bench: Dict[str, Any]) -> Context:
         setting = self._setting(bench)
-        return Context(self.netlist.parts, bool(bench["options"].get("fit_dnp")), lambda comp, spec: bind(comp, spec, self.folder, LTSPICE),
+        volts = benchmod.source_voltages(self.design, bench)
+        return Context(self.netlist.parts, bool(bench["options"].get("fit_dnp")), lambda comp, spec: bind(comp, spec, self.folder, LTSPICE, volts),
                        setting.model if setting else None)
 
     def settings_of(self, bench: Dict[str, Any], ref: str) -> Dict[str, Any]:

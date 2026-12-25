@@ -159,6 +159,7 @@ def run(args: argparse.Namespace) -> int:
             return ERROR
         number = job.result["run"]
         rows = session.values(number, args.measure or [])
+        warnings = [w for w in preflight(session.project) if w["level"] != "info"]
         if args.csv:
             names = args.trace or session.project.bench["probes"]
             text = session.csv(number, names)
@@ -167,10 +168,12 @@ def run(args: argparse.Namespace) -> int:
             else:
                 Path(args.csv).write_text(text, encoding="utf-8")
         if args.json:
-            _show({"analysis": analysis, "error": job.result["error"], "values": [{"expr": r["expr"], "value": r["values"][0], "unit": r["unit"], "error": r["error"]} for r in rows]})
+            _show({"analysis": analysis, "error": job.result["error"], "values": [{"expr": r["expr"], "value": r["values"][0], "unit": r["unit"], "error": r["error"]} for r in rows], "warnings": warnings})
         else:
             for r in rows:
                 print("%s = %s" % (r["expr"], r["error"] or _unit(r["values"][0], r["unit"] or "")))
+            for w in warnings:
+                print("%s: %s" % (w["level"], w["text"]), file=sys.stderr)
         if job.result["error"]:
             print("error: %s" % job.result["error"], file=sys.stderr)
         return ERROR if job.result["error"] or any(r["error"] for r in rows) else 0

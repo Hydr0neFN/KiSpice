@@ -52,6 +52,7 @@ _CLOCK = re.compile(r"(V\S*_beat\d+ \S+ 0) PULSE\(0 1 \S+ \S+ \S+ \S+ (\S+?)(?: 
 _SINE = re.compile(r"[VI]\S*\s.*?\sSIN\s*\(\s*\S+\s+\S+\s+([^\s(){}]+)", re.IGNORECASE)
 _EXP = re.compile(r"[VI]\S*\s.*?\sEXP\s*\(([^(){}]*)\)", re.IGNORECASE)
 PERIODS = 20000  # the most periods of a source that get their own time points: 16 or more in each period
+CLOCKS = 5000  # the periods of a clock in a chip from which there is a warning. Each one takes 100 time steps or more
 
 # A lossless line takes a time step for each of its delays, see lossless() of the translator. LTspice has this limit for element T, but not for its
 # function delay(). A run that is much longer than the delay does not show it: four RC filters then have the same mean delay without the limit.
@@ -510,6 +511,10 @@ class Builder:
                 continue
         if missed:
             self.deck.warnings.append("A source has more than %d periods in this run. KiSpice does not show all of them. Choose a shorter stop time." % PERIODS)
+        for ref, m in self.models.items():
+            count = max([stop * m.p(name) for name in m.clocks], default=0.0) if m.write is not None else 0.0
+            if count > CLOCKS:
+                self.deck.warnings.append("The clock of %s has %d periods in this run, which takes long. Choose a shorter stop time." % (ref, count))
         if points:
             spots: List[float] = []
             for t in sorted(points):

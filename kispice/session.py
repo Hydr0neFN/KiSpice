@@ -28,6 +28,7 @@ from . import kicad
 from .bench import BenchError
 from .expr import FUNCTIONS, ExprError, Wave, _window, evaluate, number, parse, unit_of, unwrap_degrees
 from .kicad import KiCadError, writeback
+from .kicad.design import Component
 from .kicad.link import LinkError
 from .kicad.schematic import page_svg
 from .kicad.writeback import WriteBackError
@@ -857,10 +858,10 @@ class Session:
             raise LookupError("LTspice was not found on this computer. Install LTspice, or set KISPICE_LTSPICE to its lib folder.")
         return [dict(e._asdict(), file=Path(e.file).name, symbol=bool(e.symbol), problem=LTSPICE.problem(e)) for e in LTSPICE.search(text, limit)]
 
-    def model_files(self) -> List[Dict[str, Any]]:
-        """Return the model files in the KiSpice folder of the project."""
-        folder = self.project.folder / UPLOADS
-        return [_models_of(f) for f in sorted(folder.glob("*")) if f.suffix.lower() in MODEL_ENDINGS] if folder.is_dir() else []
+    def model_files(self, ref: str = "") -> List[Dict[str, Any]]:
+        """Return the model files in the KiSpice folder of the project. With a part, the chips whose pins fit it are marked."""
+        folder, comp = self.project.folder / UPLOADS, self.project.design.components.get(ref)
+        return [_models_of(f, comp) for f in sorted(folder.glob("*")) if f.suffix.lower() in MODEL_ENDINGS] if folder.is_dir() else []
 
     def upload(self, name: str, data: bytes) -> Dict[str, Any]:
         """Save a model file or a table in the KiSpice folder of the project."""
@@ -1009,12 +1010,12 @@ def _key(check: Dict[str, Any]) -> str:
     return json.dumps(check, sort_keys=True)
 
 
-def _models_of(file: Path) -> Dict[str, Any]:
+def _models_of(file: Path, comp: Optional[Component] = None) -> Dict[str, Any]:
     """Return a file of the KiSpice folder with its models. error is the reason when KiSpice cannot read the file."""
     row: Dict[str, Any] = {"path": "%s/%s" % (UPLOADS, file.name), "models": [], "error": ""}
     if file.suffix.lower() in MODEL_ENDINGS:
         try:
-            row["models"] = list_models(file)
+            row["models"] = list_models(file, comp)
         except (LookupError, OSError, ValueError) as exc:
             row["error"] = _text(exc)
     return row

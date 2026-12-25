@@ -407,9 +407,8 @@ def held_nets(design: Design, models: Dict[str, Model], bench: Optional[Dict[str
     return out
 
 
-def supply_voltages(design: Design, models: Dict[str, Model], bench: Dict[str, Any]) -> Dict[str, Optional[float]]:
-    """Return the voltages that the bench supplies give to nets, also behind fuses, beads and diodes. Drops do not count."""
-    groups = _groups(design, models)
+def source_voltages(design: Design, bench: Dict[str, Any]) -> Dict[str, float]:
+    """Return the voltages of the nets that have a supply or a battery of the bench."""
     level: Dict[str, float] = {}
     known = values(bench)
     for item in bench["sources"]:
@@ -420,9 +419,16 @@ def supply_voltages(design: Design, models: Dict[str, Model], bench: Dict[str, A
             except (KeyError, ExprError):
                 continue
             if minus == design.ground:
-                level[groups[plus]] = volts
+                level[plus] = volts
             elif plus == design.ground:
-                level[groups[minus]] = -volts
+                level[minus] = -volts
+    return level
+
+
+def supply_voltages(design: Design, models: Dict[str, Model], bench: Dict[str, Any]) -> Dict[str, Optional[float]]:
+    """Return the voltages that the bench supplies give to nets, also behind fuses, beads and diodes. Drops do not count."""
+    groups = _groups(design, models)
+    level = {groups[net]: volts for net, volts in source_voltages(design, bench).items()}
     out: Dict[str, Optional[float]] = {net: level[g] for net, g in groups.items() if g in level}
     if design.ground:
         out[design.ground] = 0.0
