@@ -1,6 +1,6 @@
 // PCB canvas view with spatial hit index and offscreen static copper cache.
 
-import { app, cssVar, currentOf, fmt, fmtVolts, h, hover, icon, needBoard, netColor, netMenu, on, openTab, partOf, pick, report, select, showInKiCad } from './core.js';
+import { app, cssVar, currentOf, fmt, fmtVolts, h, hover, icon, needBoard, netColor, netMenu, on, openTab, partOf, pick, report, select, setHeatMap, showInKiCad } from './core.js';
 import {
   SCALE_ROOM, buildProblems, clamp, createTooltip, createVoltScale, displayVoltage, distToSegment, mixRgb,
   parseTraces, partMenu, partPowers, rectsOverlap, reducedMotion, selectedNetOf, worstLevel,
@@ -323,6 +323,20 @@ export async function init(root) {
   const emptyEl = h('p', { class: 'board-empty', hidden: true }, 'This project has no PCB file.');
   const voltScale = createVoltScale();
   const tip = createTooltip();
+  const heatTipEl = h('div', { class: 'tip view-tip heat-tip', role: 'tooltip', hidden: true });
+  const heatCanvas = document.createElement('canvas');
+  const hctx = heatCanvas.getContext('2d');
+  let heatCache = { map: null, layer: '', theme: '' };
+  let heatVersion = 0;
+
+  const heatLowEl = h('span', null, '');
+  const heatHighEl = h('span', null, '');
+  const heatStaleEl = h('span', { class: 'heat-scale-stale', hidden: true }, 'out of date');
+  const heatScaleEl = h('div', { class: 'heat-scale', hidden: true },
+    heatLowEl,
+    h('div', { class: 'heat-scale-bar' }),
+    heatHighEl,
+    heatStaleEl);
 
   let layerMode = readStored(STORE_LAYERS, 'both');
   if (!['front', 'back', 'both'].includes(layerMode)) layerMode = 'both';
@@ -372,8 +386,19 @@ export async function init(root) {
     onclick: () => app.sel && showInKiCad(app.sel),
   }, icon('link'));
 
+  const heatBtn = h('button', {
+    type: 'button',
+    class: 'btn small heat-toggle',
+    title: 'Show temperature map on the PCB',
+    'aria-label': 'Show temperature map on the PCB',
+    'aria-pressed': String(Boolean(app.heatMap)),
+    hidden: !app.heat?.map,
+    onclick: () => setHeatMap(!app.heatMap),
+  }, 'Heat');
+
   const controls = h('div', { class: 'view-controls' },
     h('div', { class: 'seg', role: 'group', 'aria-label': 'Copper layers' }, layerButtons),
+    heatBtn,
     h('div', { class: 'view-buttons' },
       flipBtn,
       h('button', { type: 'button', class: 'btn small icon-only', title: 'Zoom in', 'aria-label': 'Zoom in', onclick: () => zoomBy(1.25) }, icon('plus')),
@@ -381,12 +406,109 @@ export async function init(root) {
       h('button', { type: 'button', class: 'btn small icon-only', title: 'Show all (F)', 'aria-label': 'Show all', onclick: () => fit() }, icon('fit')),
       kicadBtn));
 
-  root.replaceChildren(canvas, emptyEl, voltScale.el, controls);
+  root.replaceChildren(canvas, emptyEl, voltScale.el, heatScaleEl, controls);
+
+  const heatLayer = () => {
+    const layers = app.heat?.map?.layers;
+    if (!layers?.length) return null;
+    if (layerMode === 'front') return layers[0];
+    if (layerMode === 'back') return layers.at(-1);
+    const topName = activeBoard ? layerOrder().at(-1) : 'F.Cu';
+    return layers.find((l) => l.name === topName) || layers[0];
+  };
+
+  const ensureHeatCanvas = (map, layer) => {
+    if (heatCache.map === map && heatCache.layer === layer.name && heatCache.theme === app.theme) return;
+    heatCache = { map, layer: layer.name, theme: app.theme };
+    heatCanvas.width = map.nx;
+    heatCanvas.height = map.ny;
+    const stops = Array.from({ length: 8 }, (_, i) => cssVar(`--heat-${i}`).match(/[\d.]+/g).slice(0, 3).map(Number));
+    const span = (map.high - map.low) || 1;
+    const img = hctx.createImageData(map.nx, map.ny);
+    const data = img.data;
+    const values = layer.values || [];
+    for (let i = 0; i < map.nx * map.ny; i++) {
+      const v = values[i];
+      if (v === null || v === undefined) continue;
+      const share = Math.min(1, Math.max(0, (v - map.low) / span));
+      const at = share * (stops.length - 1);
+      const idx = Math.min(Math.floor(at), stops.length - 2);
+      const t = at - idx;
+      const a = stops[idx];
+      const b = stops[idx + 1];
+      const o = i * 4;
+      data[o] = Math.round(a[0] + (b[0] - a[0]) * t);
+      data[o + 1] = Math.round(a[1] + (b[1] - a[1]) * t);
+      data[o + 2] = Math.round(a[2] + (b[2] - a[2]) * t);
+      data[o + 3] = 255;
+    }
+    hctx.putImageData(img, 0, 0);
+  };
+
+  const heatTextAt = (lx, ly) => {
+    const map = app.heat?.map;
+    if (!app.heatMap || !map) return '';
+    const layer = heatLayer();
+    if (!layer) return '';
+    const [mx, my] = localToMm(lx, ly);
+    const ix = Math.floor((mx - map.x) / map.cell);
+    const iy = Math.floor((my - map.y) / map.cell);
+    if (ix < 0 || iy < 0 || ix >= map.nx || iy >= map.ny) return '';
+    const v = layer.values[iy * map.nx + ix];
+    if (v === null || v === undefined) return '';
+    return `${v.toFixed(1)} °C, ${layer.name}`;
+  };
+
+  const hideHeatTip = () => {
+    heatTipEl.hidden = true;
+    document.querySelector('.tip.view-tip:not(.heat-tip) .tip-heat')?.remove();
+  };
+
+  const showHeatTip = (hit, heatText, x, y) => {
+    if (!heatText) {
+      hideHeatTip();
+      return;
+    }
+    if (hit) {
+      heatTipEl.hidden = true;
+      const tipEl = document.querySelector('.tip.view-tip:not(.heat-tip)');
+      if (tipEl && !tipEl.hidden) {
+        let sub = tipEl.querySelector('.tip-heat');
+        if (!sub) {
+          sub = h('div', { class: 'tip-sub tip-heat' });
+          tipEl.append(sub);
+        }
+        sub.textContent = heatText;
+      }
+      return;
+    }
+    if (!heatTipEl.isConnected) document.body.append(heatTipEl);
+    heatTipEl.textContent = heatText;
+    heatTipEl.hidden = false;
+    const w = heatTipEl.offsetWidth;
+    const ht = heatTipEl.offsetHeight;
+    let left = x + 12;
+    let top = y + 12;
+    if (left + w > innerWidth - 6) left = Math.max(6, x - w - 12);
+    if (top + ht > innerHeight - 6) top = Math.max(6, y - ht - 12);
+    heatTipEl.style.left = `${left}px`;
+    heatTipEl.style.top = `${top}px`;
+  };
 
   const updateControls = () => {
     for (const b of layerButtons) b.setAttribute('aria-pressed', String(b.dataset.layer === layerMode));
     flipBtn.setAttribute('aria-pressed', String(flip));
     kicadBtn.hidden = !(app.link.status === 'on' && app.sel);
+    const map = app.heat?.map;
+    heatBtn.hidden = !map;
+    heatBtn.setAttribute('aria-pressed', String(Boolean(app.heatMap)));
+    const showScale = Boolean(app.heatMap && map && activeBoard);
+    heatScaleEl.hidden = !showScale;
+    if (showScale) {
+      heatLowEl.textContent = fmt(map.low, 'degC', 3);
+      heatHighEl.textContent = fmt(map.high, 'degC', 3);
+      heatStaleEl.hidden = !app.heat.stale;
+    }
     voltScale.update();
   };
 
@@ -624,6 +746,18 @@ export async function init(root) {
     }
     sctx.globalAlpha = 1;
 
+    // 3b. Heat map (under pads and references so parts stay readable)
+    if (app.heatMap && app.heat?.map) {
+      const layer = heatLayer();
+      if (layer) {
+        ensureHeatCanvas(app.heat.map, layer);
+        sctx.save();
+        sctx.globalAlpha = 0.75;
+        sctx.drawImage(heatCanvas, app.heat.map.x, app.heat.map.y, app.heat.map.nx * app.heat.map.cell, app.heat.map.ny * app.heat.map.cell);
+        sctx.restore();
+      }
+    }
+
     // Selected net halo under pads and vias
     if (dimOther) {
       sctx.fillStyle = marker;
@@ -752,6 +886,7 @@ export async function init(root) {
   const currentCacheKey = (w, ht, dpr) => [
     activeBoard?.file || '', w, ht, dpr, layerMode, flip, app.mode, app.minus,
     app.op?.rev ?? -1, app.theme, selectedNetOf(app.sel),
+    app.heatMap ? heatVersion : 0, app.heat?.stale ? 's' : '',
   ].join('|');
 
   // ---- values on the picture ------------------------------------------------------------------------------------------------------
@@ -1100,6 +1235,7 @@ export async function init(root) {
       canvas.hidden = true;
       controls.hidden = true;
       voltScale.el.hidden = true;
+      heatScaleEl.hidden = true;
       return;
     }
     emptyEl.hidden = true;
@@ -1199,6 +1335,7 @@ export async function init(root) {
     const hit = hitAt(lx, ly);
     hover(hit);
     tip.show(hit, e.clientX, e.clientY);
+    showHeatTip(hit, heatTextAt(lx, ly), e.clientX, e.clientY);
   });
 
   const endPointer = (e) => {
@@ -1223,6 +1360,7 @@ export async function init(root) {
     if (!dragging) {
       hover(null);
       tip.hide();
+      hideHeatTip();
     }
   });
 
@@ -1275,11 +1413,17 @@ export async function init(root) {
 
   on('view', () => {
     tip.hide();
+    hideHeatTip();
     if (app.view === 'pcb' || app.view === 'both') ensureLoaded();
   });
   on('board', (b) => {
     loaded = true;
     applyBoard(b);
+  });
+  on('heat', () => {
+    heatVersion++;
+    updateControls();
+    if (activeBoard && !root.hidden) render(true);
   });
   on('op', () => {
     voltScale.update();

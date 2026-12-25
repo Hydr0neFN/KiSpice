@@ -22,6 +22,7 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 - **使用原廠提供的模型檔。** SPICE 檔可以直接用，PSpice 和 HSPICE 的語法也支援。磁珠、電感、電容和濾波器可以用 [S 參數檔](docs/TOUCHSTONE.md)，數位 IC 可以用 [IBIS 檔](docs/IBIS.md)模擬接腳上的波形。
   SPICE 模型和 S 參數檔還可以拿來產生 KiCad 符號。
 - **實體電路板除錯。** PCB 的銅箔上會標出應該量到的電壓。把三用電表量到的值填進去，KiSpice 就會列出可能的故障，並建議下一步該量哪裡。
+- **看溫度。** 依元件功率和 PCB 鋪銅估算每顆元件有多熱，並在板子上畫出溫度分布。拿來[比較不同的 layout](docs/HEAT.md#how-good-it-is) 很適合，算出來的溫度數字本身只能參考。
 - **檢查規格。** 量測值可以設上下限，在網頁上或 CI 裡檢查。元件的電壓、電流或功率太高時，KiSpice 會警告。
 
 ![Tune：C6 用七個值做 AC 掃描，右邊是滑桿](docs/images/tune.png)
@@ -41,7 +42,7 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 
 ![KiCad 10 的 PCB 編輯器裡的按鈕](docs/images/button.png)
 
-按下去就會在瀏覽器打開 KiSpice。PCB 編輯器開著的時候，在 KiCad 選了哪顆元件，KiSpice 也會跟著選；從 KiSpice 也能選取 KiCad 裡的元件和 net。
+按下去就會在瀏覽器打開 KiSpice。PCB 編輯器開著的時候，在 KiCad 選了哪顆元件，KiSpice 也會跟著選；反過來，在 KiSpice 也能選取 KiCad 裡的元件和 net。
 
 ### 在終端機使用
 
@@ -90,13 +91,15 @@ LTspice 的電路圖（`.asc`）也能跑：[先匯入 KiCad](docs/LTSPICE.md#an
 - 同樣的電路用 LTspice 26 和 KiSpice 各跑一次：工作點 390 個裡有 387 個、暫態分析 101 個裡有 95 個，兩邊差距不到 2%。
   另外把 LTspice 內附的 198 張範例電路圖匯入 KiCad 比對工作點，KiSpice 有 176 張和 LTspice 一致，KiCad 的模擬器則是 18 張。不一致的都列在[比較結果](docs/LTSPICE.md#compared-with-ltspice)裡。
 - 浮接的 net 沒有確定的電壓，KiSpice 就不顯示數字。ngspice 算出來的電壓如果有效位數不足，KiSpice 也會警告。這兩種狀況 ngspice 本身都不會提醒你。
+- 溫度部分用實測過的板子驗證過：判斷兩種 layout 哪個比較涼，220 組全對。但要看溫度的絕對值就沒那麼準：53 筆溫升資料中，39 筆誤差在 25% 以內，最差的一筆高估了 67%。
+  詳見[比對結果](docs/HEAT.md#how-good-it-is)。
 
 ## 限制
 
 - 能做的分析有工作點、暫態、AC 和 DC 掃描。要跑雜訊分析、S 參數分析或自己的 ngspice 指令，請用 KiCad 的模擬器。
 - 切換式穩壓器和微控制器沒有通用模型。可以在穩壓器的輸出端接一組電源代替，或自己指定模型。
   微控制器有 IBIS 檔的話，可以模擬接腳上的波形，但是韌體不會跑。
-- 銅箔當作理想導體，不考慮走線電阻、串音和電磁效應。
+- 模擬電路時，銅箔當作理想導體，不考慮走線電阻、串音和電磁效應。
 - 每個專案都要有一條接地的 net。
 
 ## 安全性
@@ -111,6 +114,7 @@ kispice check                                    # 檢查工作台設定的上�
 kispice op                                       # 印出工作點
 kispice run --ac 10 10k --measure "bw(V(/OUT))"
 kispice run --set R4=47k --measure "pp(V(/OUT))"
+kispice heat --power U1=0.8 --png heat.png       # 算出元件溫度，並畫出板子的溫度分布
 kispice search ADP7102                           # 搜尋 LTspice 元件庫
 kispice import model.lib                         # 用模型產生 KiCad 符號
 kispice import bead.s2p --ref FB                 # 用 S 參數檔產生磁珠的符號
@@ -120,6 +124,7 @@ kispice import bead.s2p --ref FB                 # 用 S 參數檔產生磁珠�
 
 - [LTspice 和其他 SPICE 檔](docs/LTSPICE.md)：哪些能用、怎麼匯入電路圖、跟 LTspice 比較的結果
 - [S 參數檔](docs/TOUCHSTONE.md)和 [IBIS 檔](docs/IBIS.md)：怎麼用、模型準不準、有哪些限制
+- [溫度](docs/HEAT.md)：怎麼用、怎麼算、和實測電路板的比對結果
 - [KiSpice 怎麼運作](docs/ARCHITECTURE.md)：有哪些模組、一次模擬從頭到尾的流程、測試
 - [HTTP API](docs/API.md)、[網頁介面](docs/PAGE.md)、[元件資料的來源](docs/PART-DATA.md)
 

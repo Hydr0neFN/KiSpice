@@ -66,6 +66,16 @@
   --silk: light-dark(#6d7f7e, #a9bcb9);
   --edge: light-dark(#13262a, #e4ece9);
 
+  /* heat map (from kispice/thermal/picture.py) */
+  --heat-0: #000004;
+  --heat-1: #280b54;
+  --heat-2: #65156e;
+  --heat-3: #9f2a63;
+  --heat-4: #d44842;
+  --heat-5: #f57d15;
+  --heat-6: #fac127;
+  --heat-7: #fcffa4;
+
   --text: "Barlow Semi Condensed", "Avenir Next Condensed", "Arial Narrow", "Segoe UI", sans-serif;
   --code: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
   --bar: 44px;
@@ -270,11 +280,11 @@ dialog footer { display: flex; justify-content: flex-end; gap: 8px; padding: 10p
 
 #side { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; border-left: 1px solid var(--line); background: var(--panel); }
 #tabs { display: flex; padding: 0 6px; border-bottom: 1px solid var(--line); }
-#tabs button { position: relative; flex: 1; min-height: 52px; padding: 0 4px; border: 0; background: none; color: var(--ink-2); font-weight: 500; cursor: pointer; }
+#tabs button { position: relative; flex: 1; min-width: 0; min-height: 52px; padding: 0 2px; border: 0; background: none; color: var(--ink-2); font-size: 13px; font-weight: 500; white-space: nowrap; cursor: pointer; }
 #tabs button:hover { color: var(--ink); }
 #tabs button[aria-selected="true"] { color: var(--ink); font-weight: 600; }
-#tabs button[aria-selected="true"]::after { content: ""; position: absolute; left: 6px; right: 6px; bottom: 0; height: 3px; background: var(--ink); }
-#tabs .count { display: inline-block; min-width: 17px; margin-left: 5px; padding: 0 4px; border-radius: 9px; background: var(--warn-weak); color: var(--warn); font-size: 12px; line-height: 17px; }
+#tabs button[aria-selected="true"]::after { content: ""; position: absolute; left: 4px; right: 4px; bottom: 0; height: 3px; background: var(--ink); }
+#tabs .count { display: inline-block; min-width: 16px; margin-left: 3px; padding: 0 3px; border-radius: 9px; background: var(--warn-weak); color: var(--warn); font-size: 11px; line-height: 16px; }
 #tabs .count.bad { background: var(--bad-weak); color: var(--bad); }
 .panel { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 

@@ -112,6 +112,34 @@
   border: 1px solid var(--line-weak);
 }
 
+.heat-scale {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 7px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--raised);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1;
+  box-shadow: 0 1px 4px var(--shadow);
+  pointer-events: none;
+}
+.heat-scale-name { font-weight: 600; color: var(--ink); }
+.heat-scale-bar {
+  width: 110px;
+  height: 8px;
+  border-radius: 2px;
+  border: 1px solid var(--line-weak);
+  background: linear-gradient(to right, var(--heat-0), var(--heat-1), var(--heat-2), var(--heat-3), var(--heat-4), var(--heat-5), var(--heat-6), var(--heat-7));
+}
+.heat-scale-stale { color: var(--warn); font-weight: 600; }
+
 .also-on {
   position: absolute;
   left: 50%;

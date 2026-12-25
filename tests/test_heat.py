@@ -1,0 +1,422 @@
+"""The heat of a project: the loop of power and temperature, and the answer for each part."""
+import contextlib
+import io
+import json
+import math
+import random
+import shutil
+import struct
+import tempfile
+import threading
+import unittest
+import zlib
+from pathlib import Path
+
+from tests import ngrun
+from kispice import bench as benchmod
+from kispice.__main__ import main
+from kispice.ngspice.engine import Cancelled, EngineError, Worker
+from kispice.project import Project
+from kispice.sim.analysis import Simulator, operating_point
+from kispice.session import Session
+from kispice.sim.heat import HeatStudy, _short, iterate
+from kispice.thermal.picture import png
+
+EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
+KICAD = ngrun.installed()
+TA = 25.0
+
+
+def board(matrix):
+    return lambda watts: [TA + sum(a * p for a, p in zip(row, watts)) for row in matrix]
+
+
+def solve(power, matrix, ceiling=250.0):
+    return iterate(power, board(matrix), len(matrix), ceiling)
+
+
+def lowest(power, k, top=250.0):
+    """Return the lowest temperature at which one part and its board agree, found by a scan, or None."""
+    f = lambda t: TA + k * power([t])[0] - t
+    steps = 20000
+    for i in range(steps):
+        a, b = (TA + (top - TA) * j / steps for j in (i, i + 1))
+        if f(a) >= 0 > f(b):
+            return (a + b) / 2
+    return None
+
+
+class Iterate(unittest.TestCase):
+    def test_a_resistor_at_a_fixed_current(self):
+        power = lambda t: [0.9 * (1 + 0.005 * (t[0] - TA))]
+        for k in (50, 100, 150, 180):  # the gain is 0.0045 k
+            end = solve(power, [[k]], 5000)
+            self.assertEqual(end.state, "settled", k)
+            self.assertAlmostEqual(end.rise[0], TA + 0.9 * k / (1 - 0.0045 * k), delta=1.0, msg=k)
+            self.assertAlmostEqual(end.gain, 0.0045 * k, delta=0.01)
+        self.assertEqual(solve(power, [[230]]).state, "runaway")
+        self.assertEqual(solve(power, [[215]]).state, "too hot")  # the end is near 6000 degC, so the loop stops at the ceiling
+
+    def test_a_falling_power_does_not_swing(self):
+        power = lambda t: [2 * math.exp(-0.12 * (t[0] - TA))]
+        for k in (5, 40, 200, 1000):
+            end = solve(power, [[k]])
+            self.assertEqual(end.state, "settled", k)
+            self.assertLess(end.gain, 0)
+            self.assertAlmostEqual(end.rise[0], lowest(power, k), delta=1.0, msg=k)
+
+    def test_two_parts_that_heat_each_other(self):
+        power = lambda t: [0.2 * (1 + 0.004 * (x - TA)) for x in t]
+        for other in (0, 60, 200):
+            a = 0.2 * (250 + other)
+            end = solve(power, [[250, other], [other, 250]])
+            for t in end.rise:
+                self.assertAlmostEqual(t, TA + a / (1 - 0.004 * a), delta=1.0)
+
+    def test_random_laws_end_at_the_lowest_solution(self):
+        rng = random.Random(20261225)
+        wrong = []
+        for _ in range(300):
+            p0, slope, k = rng.uniform(0.02, 1), rng.uniform(-0.05, 0.05), rng.uniform(10, 300)
+            power = lambda t: [p0 * math.exp(slope * (min(t[0], 400) - TA))]
+            truth, end = lowest(power, k), solve(power, [[k]])
+            if (truth is None) != (end.state != "settled") or truth is not None and abs(truth - end.rise[0]) > 2:
+                near = truth is not None and k * power([truth])[0] * slope > 0.9 or truth is None and lowest(lambda t: [0.95 * power(t)[0]], k) is not None
+                if not near:
+                    wrong.append((p0, slope, k, truth, end))
+        self.assertEqual(wrong, [])
+
+    def test_a_circuit_that_stops_is_not_an_answer(self):
+        def power(t):
+            raise EngineError("no convergence")
+        end = solve(power, [[10]])
+        self.assertEqual((end.state, end.trouble), ("not settled", "no convergence"))
+
+
+@unittest.skipUnless(KICAD, "KiCad is not installed")
+class Transistor(unittest.TestCase):
+    """A BJT with a fixed base voltage in ngspice."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.worker = Worker(KICAD)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.worker.stop()
+
+    def power(self, volts, emitter=1e-3, collector=1e-3):
+        def f(t):
+            lines = ["* t", ".options temp=25 tnom=25", "VC s 0 12", "VM s x 0", "RC x c %g" % collector, "VB b 0 %g" % volts, "Q1 c b e qn temp=%.9g" % t[0], "RE e 0 %g" % emitter,
+                     ".model qn NPN(IS=1e-14 BF=200 EG=1.11 XTI=3 VAF=100)", ".end"]
+            with self.worker.run(lines, ["op"], timeout=20) as run:
+                self.assertTrue(run.ok, run.messages())
+                c, e, i = (run.plots[0].read(n)[0] for n in ("c", "e", "vm#branch"))
+            return [(c - e) * i]
+        return f
+
+    def test_runaway_and_what_stops_it(self):
+        self.assertEqual(solve(self.power(0.70), [[250]]).state, "runaway")
+        for power in (self.power(0.60), self.power(1.70, emitter=100), self.power(0.70, collector=1000)):
+            end = solve(power, [[250]])
+            self.assertEqual(end.state, "settled")
+            self.assertAlmostEqual(end.rise[0], TA + 250 * power(end.rise)[0], delta=1.0)
+
+
+@unittest.skipUnless(KICAD, "KiCad is not installed")
+class Study(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.sim = Simulator()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.sim.close()
+
+    def project(self, heat, analysis=None, bare=False):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        shutil.copytree(str(EXAMPLE), str(folder / "b"))
+        if bare:
+            for f in (folder / "b").glob("*.kicad_pcb"):
+                f.unlink()
+        p = Project(folder / "b")
+        p.set_bench(dict(p.bench, heat=heat, analysis=analysis or {"type": "op"}), save=False)
+        return p
+
+    def run_study(self, *args, **more):
+        p = self.project(*args, **more)
+        return p, HeatStudy(self.sim, p).run()
+
+    def test_typed_power_on_the_board(self):
+        _, r = self.run_study({"cell": 1.0, "ambient": 40, "parts": {"U1": {"power": 1, "jb": 10}, "U2": {"power": 0.1}}})
+        u1 = r.parts["U1"]
+        self.assertEqual((r.state, r.ambient, u1.source, u1.how, u1.typical), ("settled", 40.0, "typed", "junction", False))
+        self.assertAlmostEqual(u1.high, u1.board + 10, places=6)
+        self.assertGreater(u1.board, 55)
+        self.assertLess(abs(r.field.balance), 1e-3)
+        cooler = [p.board for ref, p in r.parts.items() if ref != "U1" and p.board is not None]
+        self.assertTrue(cooler and all(40 < t < u1.board for t in cooler))
+        self.assertEqual(r.parts["TP1"].state, "none")
+
+    def test_more_air_is_cooler_and_the_limit_counts(self):
+        part = {"U1": {"power": 1, "jb": 10}}
+        still = self.run_study({"cell": 1.0, "parts": part})[1].parts["U1"].high
+        self.assertLess(self.run_study({"cell": 1.0, "h": 50, "parts": part})[1].parts["U1"].high, still - 5)
+        part["U1"]["limit"] = still - 1
+        r = self.run_study({"cell": 1.0, "parts": part})[1]
+        self.assertEqual((r.state, r.parts["U1"].state, r.parts["U1"].limit_typical), ("too hot", "too hot", False))
+
+    def test_a_project_without_a_board_uses_only_rthja(self):
+        _, r = self.run_study({"parts": {"U1": {"power": 0.5, "ja": 60}}}, bare=True)
+        self.assertIsNone(r.field)
+        self.assertAlmostEqual(r.parts["U1"].high, r.ambient + 30, places=6)
+        self.assertTrue(any("no board file" in n for n in r.notes))
+
+    def test_the_loop_agrees_with_the_circuit(self):
+        p, r = self.run_study({"parts": {"R1": {"ja": 4000, "tc": 0.004}}}, bare=True)
+        self.assertEqual(r.state, "settled")
+        self.assertGreater(r.runs, 2)
+        part = r.parts["R1"]
+        self.assertGreater(part.high, r.ambient + 10)
+        again = operating_point(self.sim, p, heat=({"R1": part.high}, {"R1": 0.004})).powers["R1"]
+        self.assertAlmostEqual(part.high, r.ambient + 4000 * again, delta=1.0)
+        cold = operating_point(self.sim, p).powers["R1"]
+        self.assertGreater(abs(cold - again), 0.02 * cold)
+
+    def test_a_thermal_network_gives_the_peak_of_the_junction(self):
+        what = {"type": "tran", "stop": 20e-3}
+        for tau, swing in ((1e-7, True), (1e4, False)):
+            _, r = self.run_study({"parts": {"R1": {"pairs": [[500, tau]]}, "C1": {"pairs": [[1000, tau]]}}, "cell": 1.0}, what)
+            for ref, k in (("R1", 500), ("C1", 1000)):
+                p = r.parts[ref]
+                self.assertEqual(len(p.curve[0]), len(p.curve[1]))
+                self.assertAlmostEqual(p.high, p.board + k * p.power, places=6)
+                want = k * (p.peak - p.power) if swing else 0.0
+                self.assertAlmostEqual(p.top - p.high, want, delta=0.05 * abs(want) + 1e-2, msg="%s %g" % (ref, tau))
+
+    def swap(self, p, ref, footprint):
+        """Change the package in the design only: the pads on the board stay."""
+        p.design.components[ref].footprint = footprint
+        return HeatStudy(self.sim, p)
+
+    def with_law(self, heat, laws, analysis=None):
+        """Run a study in which laws give the power of some parts for a temperature."""
+        study = HeatStudy(self.sim, self.project(heat, analysis))
+        plain = study._circuit
+        def circuit(t):
+            out = plain(t)
+            study.acts.update({ref: "" for ref in laws})
+            return {**out, **{ref: law(t.get(ref, study.ambient)) for ref, law in laws.items()}}
+        study._circuit = circuit
+        return study.run()
+
+    def test_only_the_board_under_a_hot_part_is_not_an_ok(self):
+        _, r = self.run_study({"cell": 1.0, "parts": {"Q1": {"power": 0.5}}})
+        q1 = r.parts["Q1"]
+        self.assertEqual((q1.how, q1.state, q1.margin, r.blind), ("board", "no data", None, ["Q1"]))
+        _, r = self.run_study({"cell": 1.0, "parts": {"Q1": {"power": 0.002}}})
+        self.assertEqual((r.parts["Q1"].state, r.blind), ("ok", []))
+
+    def test_a_power_without_a_thermal_resistance_is_not_an_ok(self):
+        r = self.run_study({"parts": {"D1": {"power": 20}}}, bare=True)[1]
+        self.assertEqual((r.parts["D1"].state, r.parts["D1"].high), ("no data", None))
+        self.assertIn("D1", r.blind)
+        self.assertNotIn("D1", self.run_study({"parts": {"D1": {"power": 0.002}}}, bare=True)[1].blind)
+
+    def test_a_tab_on_the_board_heats_the_board(self):
+        p = self.project({"cell": 1.0, "ambient": 25, "parts": {"U1": {"jb": 5, "power": 1}}})
+        r = self.swap(p, "U1", "Package_TO_SOT_THT:TO-220-3_Horizontal_TabDown").run()
+        self.assertGreater(r.parts["U2"].board, 35)
+        self.assertIn("RthJB", r.parts["U1"].basis)
+
+    def test_a_tab_without_copper_is_not_cooler_than_in_the_air(self):
+        for own in ({}, {"jc": 1}, {"pairs": [[1, 0.01]]}):
+            p = self.project({"cell": 1.0, "ambient": 25, "parts": {"U1": dict(own, power=1.8)}})
+            r = self.swap(p, "U1", "Package_TO_SOT_THT:TO-220-3_Horizontal_TabDown").run()
+            u1 = r.parts["U1"]
+            self.assertEqual(r.state, "too hot", own)
+            self.assertGreater(u1.high, 140, own)
+            self.assertGreater(r.parts["U2"].board, 35, own)
+            self.assertEqual(any("RthJC does not count" in n for n in u1.notes), "jc" in own)
+
+    def test_the_heat_of_the_other_parts_adds_to_rthja(self):
+        def q1(u1, q1):
+            return self.run_study({"cell": 1.0, "ambient": 25, "parts": {"U1": {"power": u1, "limit": 300}, "Q1": {"power": q1, "ja": 200, "limit": 130}}})[1].parts["Q1"]
+        off, alone, cold, both = q1(0, 0), q1(0, 0.4), q1(3, 0), q1(3, 0.4)
+        self.assertLess(off.board, 26)  # the small parts of the circuit warm the board a little
+        self.assertTrue(105 < alone.high <= 105 + off.board - 25, alone.high)  # a warm board loses heat better, so they add less than alone
+        self.assertAlmostEqual(both.high - alone.high, cold.board - off.board, delta=4)
+        self.assertEqual((alone.state, both.state), ("ok", "too hot"))
+        self.assertTrue(any("other parts" in n for n in both.notes))
+
+    def test_a_network_to_the_case_does_not_replace_rthjb(self):
+        plain, typed = (self.run_study({"cell": 1.0, "parts": {"U2": dict(more, power=0.5)}})[1].parts["U2"] for more in ({}, {"pairs": [[15, 0.001]]}))
+        self.assertAlmostEqual(plain.high, typed.high, places=6)
+        self.assertTrue(any("pulses only" in n for n in typed.notes))
+
+    def test_a_typed_rthja_is_not_cooler_than_the_board(self):
+        r = self.run_study({"cell": 1.0, "ambient": 25, "parts": {"U1": {"power": 3}, "Q1": {"power": 0.002, "ja": 100, "limit": 50}}})[1]
+        q1 = r.parts["Q1"]
+        self.assertGreaterEqual(q1.high, q1.board)
+        self.assertLess(q1.high, q1.board + 0.5)
+        self.assertEqual(q1.state, "too hot")
+
+    def test_a_part_that_stands_in_the_air_does_not_heat_the_board(self):
+        for own in ({}, {"jc": 1}, {"ja": 62}, {"pairs": [[1, 0.01]]}):
+            p = self.project({"cell": 1.0, "ambient": 25, "parts": {"U1": dict(own, power=1)}})
+            r = self.swap(p, "U1", "Package_TO_SOT_THT:TO-220-3_Vertical").run()
+            self.assertGreater(r.parts["U1"].high, 80, own)
+            self.assertLess(r.parts["U2"].board, 30, own)
+            self.assertEqual(any("stands in the air" in n for n in r.parts["U1"].notes), bool(own) and "ja" not in own)
+
+    def test_rthjc_does_not_count_for_a_package_without_a_pad(self):
+        plain, typed = (self.run_study({"cell": 1.0, "parts": {"U2": dict(more, power=0.5)}})[1].parts["U2"] for more in ({}, {"jc": 15}))
+        self.assertAlmostEqual(plain.high, typed.high, places=6)
+        self.assertTrue(any("RthJC does not count" in n for n in typed.notes))
+
+    def test_a_transient_that_runs_away_is_not_settled(self):
+        heat = {"cell": 1.0, "ambient": 25, "parts": {"U1": {"jc": 34}}}
+        r = self.with_law(heat, {"U1": lambda t: 0.2 * 2 ** ((t - 25) / 10)}, {"type": "tran", "stop": 1e-3})
+        self.assertIn(r.state, ("runaway", "not settled", "too hot"))
+        r = self.with_law(heat, {"U1": lambda t: 0.2 * 1.002 ** (t - 25)}, {"type": "tran", "stop": 1e-3})
+        self.assertEqual(r.state, "settled")
+
+    def test_a_runaway_names_the_part_that_runs_away(self):
+        r = self.with_law({"cell": 1.0, "ambient": 25}, {"U1": lambda t: 0.5 * 2 ** ((t - 25) / 8), "R1": lambda t: 0.02})
+        self.assertEqual((r.state, r.parts["U1"].state, r.answer()["parts"][0]["ref"]), ("runaway", "runaway", "U1"))
+        self.assertNotEqual(r.parts["R1"].state, "runaway")
+
+    def test_a_part_that_leaks_only_when_it_is_hot(self):
+        r = self.with_law({"cell": 1.0, "ambient": 25, "parts": {"U1": {"power": 3}}}, {"Q1": lambda t: 0.9e-3 * 2 ** ((t - 25) / 10)})
+        self.assertGreater(r.parts["Q1"].power, 5e-3)
+
+    def test_an_ic_that_the_simulation_leaves_out_has_an_unknown_power(self):
+        p = self.project({"cell": 1.0})
+        study = HeatStudy(self.sim, p)
+        plain, model = study._circuit, study.models["U1"]
+        study.models = {**study.models, "U1": study.models["H1"]}
+        study._circuit = lambda t: {k: v for k, v in plain(t).items() if k != "U1"}
+        r = study.run()
+        self.assertEqual((r.parts["U1"].source, r.parts["H1"].source, model.kind != "excluded"), ("unknown", "none", True))
+
+    def test_too_many_cells_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "too many cells"):
+            self.run_study({"cell": 0.1})
+
+    def test_a_power_that_nobody_knows_stays_unknown(self):
+        p = self.project({"cell": 1.0})
+        study = HeatStudy(self.sim, p)
+        plain = study._circuit
+        study._circuit = lambda t: {**plain(t), "R1": None}
+        r = study.run()
+        self.assertIn("R1", r.unknown)
+        self.assertEqual((r.parts["R1"].power, r.parts["R1"].source, r.parts["R1"].state), (None, "unknown", "no data"))
+
+    def test_numbers_that_make_no_sense(self):
+        for heat, word in (({"h": 0}, "h must"), ({"h": -5}, "h must"), ({"thickness": 0}, "thickness must"), ({"copper": "1e6"}, "copper must"), ({"parts": {"U1": {"power": -1}}}, "U1: power must")):
+            with self.subTest(heat), self.assertRaisesRegex(ValueError, word):
+                HeatStudy(self.sim, self.project(heat))
+
+    def test_a_large_typed_power_is_not_a_runaway(self):
+        _, r = self.run_study({"cell": 1.0, "parts": {"U1": {"power": 50}}})
+        self.assertEqual((r.state, r.parts["U1"].state), ("too hot", "too hot"))
+
+    def test_thick_copper_is_cooler(self):
+        thin, thick = (self.run_study({"cell": 1.0, "copper": um, "parts": {"U1": {"power": 1}}})[1].parts["U1"].board for um in (35, 105))
+        self.assertAlmostEqual(thin, self.run_study({"cell": 1.0, "parts": {"U1": {"power": 1}}})[1].parts["U1"].board, places=3)  # 35 um is the assumed value
+        self.assertLess(thick, thin - 2)
+
+    def test_cancel(self):
+        stop = threading.Event()
+        study = HeatStudy(self.sim, self.project({"cell": 0.5}), lambda text, share: stop.set() if share > 0.2 else None, stop)
+        with self.assertRaises(Cancelled):
+            study.run()
+
+
+    def test_the_session_keeps_the_answer_until_something_changes(self):
+        s = Session(self.project({"cell": 1.0, "parts": {"U1": {"power": 1}}}), self.sim, watch=False)
+        self.assertEqual(s.heat(), {"ready": False})
+        circuit, job = s.circuit, s.start_heat()
+        self.assertTrue(job.finished.wait(60))
+        self.assertEqual((job.status, job.result["state"]), ("done", "settled"), job.text)
+        found = s.heat()
+        self.assertEqual((found["ready"], found["stale"], found["parts"][0]["ref"]), (True, False, "U1"))
+        self.assertEqual({len(face["values"]) for face in found["map"]["layers"]}, {found["map"]["nx"] * found["map"]["ny"]})
+        s.set_bench(dict(s.project.bench, heat={"cell": 1.0, "ambient": 50}))
+        self.assertEqual((s.heat()["stale"], s.circuit), (True, circuit))  # the circuit results stay valid
+        with self.assertRaisesRegex(benchmod.BenchError, "nope"):
+            s.set_bench(dict(s.project.bench, heat={"h": "nope"}))
+        s.set_bench(dict(s.project.bench, heat={"h": 0}))
+        job = s.start_heat()
+        self.assertTrue(job.finished.wait(60))
+        self.assertEqual(job.status, "failed")
+        self.assertIn("h must be between", job.text)
+
+    def test_a_network_from_text_or_from_a_plecs_file(self):
+        s = Session(self.project({}), self.sim, watch=False)
+        self.assertEqual(s.network("0.5 1m; 2 100m"), [[0.5, 0.001], [2.0, 0.1]])
+        self.assertEqual(s.network('<x><ThermalModel><Branch type="Foster"><RTauElement R="0.5" Tau="0.01"/></Branch></ThermalModel></x>'), [[0.5, 0.01]])
+        with self.assertRaises(ValueError):
+            s.network("0.5")
+
+    def test_the_command(self):
+        p = self.project({})
+        def run(*args):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = main(["heat", str(p.folder), "--cell", "1"] + list(args))
+            return code, out.getvalue(), err.getvalue()
+        picture = p.folder / "heat.png"
+        code, text, _ = run("--power", "U1=1", "--png", str(picture))
+        self.assertEqual(code, 0)
+        self.assertIn("typical RthJB", text)
+        self.assertEqual(picture.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        code, text, _ = run("--power", "U1=20", "--json")
+        self.assertEqual((code, json.loads(text)["state"]), (1, "too hot"))
+        code, _, err = run("--power", "U77=1")
+        self.assertEqual(code, 2)
+        self.assertIn("U77", err)
+
+
+class Output(unittest.TestCase):
+    def test_a_picture_has_the_colours_of_the_cells(self):
+        data = png([[0.0, None, 5.0, 10.0]], 2, 2, 0.0, 10.0, zoom=1)
+        self.assertEqual(struct.unpack(">II", data[16:24]), (2, 2))
+        size = struct.unpack(">I", data[33:37])[0]
+        rows = zlib.decompress(data[41:41 + size])
+        self.assertEqual((rows[1:5], rows[5:9], rows[14:18]), (bytes((0, 0, 4, 255)), bytes(4), bytes((252, 255, 164, 255))))
+
+    def test_a_short_curve_keeps_its_peak(self):
+        y = [0.0] * 10000
+        y[4321] = 9.0
+        x, short = _short(([float(i) for i in range(10000)], y), 100)
+        self.assertLess(len(x), 120)
+        self.assertEqual((x[0], x[-1], max(short), x[short.index(9.0)]), (0.0, 9999.0, 9.0, 4321.0))
+
+
+class Bench(unittest.TestCase):
+    def test_the_settings_of_the_heat(self):
+        good = {"ambient": "40", "position": "flat", "cell": "auto", "h": None, "parts": {"Q1": {"jb": "rth*2", "pairs": [[1, 0.01]]}}}
+        self.assertEqual(benchmod.normalize({"heat": good})["heat"], good)
+        self.assertEqual(benchmod.normalize({})["heat"], {})
+        for bad in ({"x": 1}, {"position": "up"}, {"cell": 0}, {"cell": "big"}, {"ambient": []}, {"h": True}, {"parts": []}, {"parts": {"Q1": 1}}, {"parts": {"Q1": {"rth": 1}}},
+                    {"parts": {"Q1": {"pairs": [[1]]}}}, {"parts": {"Q1": {"pairs": [[1, 0]]}}}, {"parts": {"Q1": {"pairs": [[1, "a"]]}}}):
+            with self.subTest(bad), self.assertRaises(benchmod.BenchError):
+                benchmod.normalize({"heat": bad})
+        bench = benchmod.normalize({"heat": good, "vars": [{"name": "rth", "value": 3}]})
+        self.assertEqual(benchmod.check_values(bench), [])
+        self.assertEqual(benchmod.unused_variables(bench), [])
+        bench["vars"] = []
+        self.assertEqual(len(benchmod.check_values(bench)), 1)
+
+    def test_a_file_without_heat_stays_readable_for_older_versions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "a.kispice.json"
+            benchmod.save(path, benchmod.empty())
+            self.assertNotIn("heat", path.read_text(encoding="utf-8"))
+            self.assertEqual(benchmod.load(path), benchmod.empty())
+
+
+if __name__ == "__main__":
+    unittest.main()

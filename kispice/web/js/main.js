@@ -198,7 +198,7 @@ const banner = panel($('banner'), () => {
 
 // ---- tabs -------------------------------------------------------------------------------------------------------------------------------------------
 
-const TABS = [['power', 'Power'], ['tune', 'Tune'], ['parts', 'Parts'], ['debug', 'Debug'], ['checks', 'Checks']];
+const TABS = [['power', 'Power'], ['tune', 'Tune'], ['parts', 'Parts'], ['debug', 'Debug'], ['heat', 'Heat'], ['checks', 'Checks']];
 
 const tabs = TABS.map(([id, label]) => {
   const count = h('span', { class: 'count', hidden: true });
@@ -285,7 +285,7 @@ function buildSplitters() {
 const HELP = [
   ['Point', 'The meter shows the net, the pin or the part under the pointer.'], ['Click', 'Select it, and move the free probe there.'], ['Shift + click', 'Add one more probe.'], ['Alt + click', 'Measure the power of a part.'],
   ['Right click', 'Attach a supply, a generator or a load to a net.'], ['Double click', 'Show the part in the tab Parts.'], ['Wheel, drag', 'Zoom and move.'], ['V  D  I  P', 'Voltage, difference, current, power.'],
-  ['F', 'Show all.'], ['Space', 'Run the analysis.'], ['Esc', 'Clear the selection.'], ['Ctrl + Z', 'Undo. Ctrl + Shift + Z is redo.'], ['1 to 5', 'The tabs on the right.'],
+  ['F', 'Show all.'], ['Space', 'Run the analysis.'], ['Esc', 'Clear the selection.'], ['Ctrl + Z', 'Undo. Ctrl + Shift + Z is redo.'], ['1 to 6', 'The tabs on the right.'],
 ];
 
 const help = () => dialog({
@@ -312,7 +312,7 @@ function keys(e) {
   else if (key === 'escape') {
     if (app.minus) core.liftMinus();
     core.select(null);
-  } else if (key >= '1' && key <= '5') openTab(TABS[key - 1][0]);
+  } else if (key >= '1' && key <= '6') openTab(TABS[key - 1][0]);
   else return;
   e.preventDefault();
 }
@@ -364,7 +364,7 @@ async function boot() {
     if (currentRun() && $('plot').hidden && currentRun().created * 1000 > Date.now() - 4000) showPlot(true);
   });
   on('closed', () => document.body.append(h('div', { id: 'ended' }, h('h2', null, 'KiSpice has ended'), h('p', { class: 'hint' }, 'Open it again from KiCad or from the terminal. You can close this page.'))));
-  await Promise.all([load('sheet', $('sheet')), load('board', $('board')), load('plot', $('plot')), load('power', $('tab-power')), load('tune', $('tab-tune')), load('parts', $('tab-parts')), load('debug', $('tab-debug')), load('checks', $('tab-checks'))]);
+  await Promise.all([load('sheet', $('sheet')), load('board', $('board')), load('plot', $('plot')), load('power', $('tab-power')), load('tune', $('tab-tune')), load('parts', $('tab-parts')), load('debug', $('tab-debug')), load('heat', $('tab-heat')), load('checks', $('tab-checks'))]);
   document.body.dataset.ready = 'true';
 }
 

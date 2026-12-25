@@ -9,6 +9,7 @@ API. All samples come from the example project in `examples/sensor-board`. `"...
 | [Change the bench](#change-the-bench) | `PUT` bench; `POST` set, part, supplies, undo, redo |
 | [Simulate](#simulate) | `POST` op, run, sweep, montecarlo, sensitivity, solve, checks |
 | [Debug a board](#debug-a-board) | `GET` debug/bringup; `POST` debug/find |
+| [Temperature](#temperature) | `GET`, `POST` heat; `POST` heat/network |
 | [Jobs and runs](#jobs-and-runs) | `GET`, `DELETE` jobs/ID; `POST`, `DELETE` runs/ID |
 | [Model files](#model-files) | `GET` models/search, models/files; `POST` upload, models/symbol |
 | [KiCad](#kicad) | `GET`, `POST` writeback; `POST` kicad/select |
@@ -42,7 +43,7 @@ What a bench can hold, with the default values.
 
 ```json
 {
-  "version": "0.2.0", "root": "/home/me/sensor-board/sensor-board.kicad_sch",
+  "version": "0.3.0", "root": "/home/me/sensor-board/sensor-board.kicad_sch",
   "sources": {"psu": {"volts": 5.0, "limit": 1.0, "rout": 0.01, "ramp": 0.0}, "...": "2 more"},
   "loads": {"r": {"ohms": 100.0}, "...": "2 more"}, "instruments": {"dmm": "Multimeter, 10 Mohm", "...": "2 more"},
   "shapes": ["dc", "sine", "square", "triangle", "pwl", "csv"],
@@ -495,6 +496,36 @@ Compares `bench.readings` with all single faults. `next` tells where to measure 
     "text": "The fault is one of these. A DC measurement cannot tell them apart.", "floating": []
   },
   "log": []
+}
+```
+
+## Temperature
+
+`bench.heat` holds the settings: `ambient` (degC, default: `bench.temperature`), `position` (`upright` or `flat`), `h` (W/m2K for both faces instead of still air), `cell` (`auto` or mm),
+`copper` (um), `thickness` (mm) and `parts`: `{REF: {"power", "ja", "jb", "jc", "limit", "tc", "pairs"}}` in W, K/W, degC, 1/K and pairs of K/W and seconds. All are optional. A change of them does
+not make older runs out of date.
+
+- `POST /api/heat` starts a job of the kind `heat` for `bench.analysis`. Its result has `state`, `notes`, `unknown`, `blind` and `runs`. `unknown` lists the parts without a known power, `blind` the parts that can be too hot while their thermal resistance is not known.
+- `GET /api/heat` returns the last study, or `{"ready": false}`. `stale` is true when the bench or the board changed after it.
+- `POST /api/heat/network {"text": "0.5 1m; 2 100m"}` returns `{"pairs": [[0.5, 0.001], [2.0, 0.1]]}`. The text can also be a PLECS XML file.
+
+`state` is `settled`, `too hot`, `runaway` or `not settled`. The `state` of a part is `ok`, `near limit`, `too hot`, `runaway`, `none` (it takes no power) or `no data`. `source` of the power
+is `simulation`, `typed`, `unknown` or `none`. `low` and `high` differ when the thermal resistance is a typical range. `how` is `junction` or `board` (no RthJB is known). `top` and `curve`
+(times and temperatures) exist for a transient and a part with `pairs`. In `map`, `values` go row by row from the corner `x`, `y` (mm); null is outside the board.
+
+```json
+{
+  "ready": true, "stale": false, "state": "settled", "ambient": 27.0, "notes": [], "unknown": [], "blind": [], "runs": 3, "gain": 0.0,
+  "window": "at the operating point",
+  "parts": [
+    {
+      "ref": "U1", "power": 1.0, "source": "typed", "peak": null, "top": null, "curve": null, "board": 70.5, "low": 71.8, "high": 78.5, "how": "junction",
+      "basis": "typical RthJC, DPAK: TI LM1117, onsemi NCP1117, onsemi MC7800, ST L78", "typical": true, "limit": 125.0, "limit_typical": true, "state": "ok",
+      "acts": "the model does not depend on the temperature", "notes": [], "margin": 46.5
+    },
+    "... 31 more"
+  ],
+  "map": {"x": 100.0, "y": 100.0, "nx": 60, "ny": 40, "cell": 1.0, "low": 40.4, "high": 74.1, "layers": [{"name": "F.Cu", "values": [null, 43.8, "..."]}]}
 }
 ```
 

@@ -39,7 +39,9 @@ from .project import LTSPICE, Project
 from .sim.analysis import Point, Result, Simulator, failure, operating_point, title
 from .sim.checks import assumptions, empty_row, influences_of, judge, preflight, run_checks, stress
 from .sim.faults import FaultFinder, bring_up
+from .sim.heat import work_out
 from .sim.studies import Step, batch, monte_carlo, points, sensitivity, solve
+from .thermal.data import foster_text, plecs
 from .values import format_eng
 
 KEEP_RUNS = 30
@@ -149,6 +151,7 @@ class Session:
         self._rows: Dict[str, Dict[str, Any]] = {}
         self._waves: "OrderedDict[Tuple[int, int, str], Wave]" = OrderedDict()
         self._finder: Optional[FaultFinder] = None
+        self._heat: Optional[Tuple[Dict[str, Any], Any]] = None  # the last heat study and what it is based on
         self._board_text: Tuple[str, bytes] = ("", b"")
         self._closed = threading.Event()
         base = kicad.cache_dir() / "runs"
@@ -585,6 +588,45 @@ class Session:
             self._finder = FaultFinder(self.sim, self.project)
         finder = self._finder
         return self.start("find", "Fault finder", lambda job: finder.search(job.cancel, job.progress, seconds))
+
+    def _heat_mark(self) -> Any:
+        """Return all that the heat of the board depends on."""
+        p = self.project
+        return self.circuit, copy.deepcopy(p.bench["heat"]), copy.deepcopy(p.bench["analysis"]), kicad.fingerprint([p.board_path]) if p.board_path.exists() else ""
+
+    def start_heat(self) -> Job:
+        """Work out the temperature of the parts for the analysis of the bench."""
+        with self.project.lock:
+            mark = self._heat_mark()
+
+        def work(job: Job) -> Dict[str, Any]:
+            def tell(text: str, share: float) -> None:
+                job.text = text
+                job.progress(share, 1.0)
+
+            found = work_out(self.sim, self.project, tell, job.cancel).answer()
+            with self.project.lock:
+                if job.cancel.is_set() or mark[0] != self.circuit:
+                    raise Cancelled("a newer bench is in use")
+                self._heat = found, mark
+            job.text = ""
+            return {k: found[k] for k in ("state", "notes", "unknown", "blind", "runs")}
+
+        return self.start("heat", "Temperature", work)
+
+    @staticmethod
+    def network(text: str) -> List[List[float]]:
+        """Read a thermal network: pairs of K/W and seconds, or a PLECS XML file."""
+        found = plecs(text) if text.lstrip("\ufeff \t\r\n").startswith("<") else foster_text(text)
+        return [[r, tau] for r, tau in zip(found.r, found.tau)]
+
+    def heat(self) -> Dict[str, Any]:
+        """Return the last heat study. stale: the bench or the board changed after it."""
+        with self.project.lock:
+            if self._heat is None:
+                return {"ready": False}
+            found, mark = self._heat
+            return dict(found, ready=True, stale=mark != self._heat_mark())
 
     def bring_up(self) -> List[Dict[str, Any]]:
         """Return the voltages to expect, in the order for a first power-up."""
