@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import math
 import re
 from dataclasses import dataclass, field
@@ -59,6 +60,10 @@ CLOCKS = 5000  # the periods of a clock in a chip from which there is a warning.
 # function delay(). A run that is much longer than the delay does not show it: four RC filters then have the same mean delay without the limit.
 _DELAY = re.compile(r"\.model (\S+)_(line|late) ltra\(g=0 r=0 l=(\S+) c=(\S+) len=1 ")
 DELAYS, MANY_DELAYS = 100000, 200000  # the delays in one run from which delay() gets the filters, and from which there is a warning for a line
+
+
+# The elements of an imported schematic that the user wrote with a formula or a value. The other model text can come from a library of LTspice.
+_OWN = re.compile(r"[ABEFGHT](?![a-z0-9])", re.IGNORECASE)
 
 
 class DeckError(ValueError):
@@ -129,6 +134,7 @@ class Deck:
     acts: Dict[str, str] = field(default_factory=dict)  # for a part with its own temperature: "", or why the temperature does not act on it
     left_out: List[str] = field(default_factory=list)  # bench devices that are not in the circuit
     sweep: str = ""
+    external: Dict[str, Tuple[str, str, str]] = field(default_factory=dict)  # deck name -> (model name, file name, sha256)
 
     def text(self) -> str:
         """Return a deck that ngspice can run alone. It holds only lines that KiSpice gives to ngspice, so a user can run it without risk."""
@@ -183,6 +189,7 @@ class Builder:
         self.tags = self.deck.tags
         self.used: Set[str] = set(design.nodes.values()) | {"flt"}
         self.blocks: Dict[str, str] = {}
+        self._model: Optional[Model] = None
 
     def number(self, value: Any, what: str) -> float:
         try:
@@ -198,6 +205,11 @@ class Builder:
             name = "k%d_%s" % (len(self.blocks) + 1, re.sub(r"[^a-z0-9]+", "_", block.name.lower()))
             self.deck.lines += block.renamed(name)
             self.blocks[block.key] = name
+            model = self._model
+            if model is None or model.origin != "kicad" or model.files or not _OWN.match(block.name):
+                digest = hashlib.sha256("\n".join(block.lines).encode("utf-8")).hexdigest()
+                file_name = model.files[0].name if model is not None and model.files else ""
+                self.deck.external[name.lower()] = (block.name, file_name, digest)
         return self.blocks[block.key]
 
     def _writer(self, ref: str, tag: str, node: Callable[[str], str], lines: List[str]) -> Writer:
@@ -254,7 +266,12 @@ class Builder:
 
         assert model.write is not None
         writer = self._writer(comp.ref, tag, node, lines)
-        model.write(writer, model)
+        old_model = self._model
+        self._model = model
+        try:
+            model.write(writer, model)
+        finally:
+            self._model = old_model
         if self.warmer is not None:
             lines = self.warmer.part(comp.ref, tag, lines, model.kind == "R")
             deck.acts = self.warmer.why
@@ -420,6 +437,32 @@ class Builder:
             self.deck.lines.append("C_%s %s %s %s" % (tag, ends[2], ends[3], num(farads)))
 
     # ---- text of the schematic -------------------------------------------------------------------------------------------------
+
+    def _record_library(self) -> None:
+        """Record the .subckt and .model definitions that KiCad gave. Nobody can tell which of them a part maker wrote, so all of them count."""
+        file_name = ", ".join(Path(p).name for p in self.netlist.includes)
+        depth, start, current = 0, -1, ""
+        for i, raw in enumerate(self.library):
+            line = raw.strip()
+            low = line.lower()
+            if low.startswith(".subckt "):
+                if depth == 0:
+                    parts = line.split()
+                    current, start = (parts[1] if len(parts) > 1 else ""), i
+                depth += 1
+            elif low.startswith(".ends"):
+                if depth > 0:
+                    depth -= 1
+                    if depth == 0 and current:
+                        digest = hashlib.sha256("\n".join(self.library[start:i + 1]).encode("utf-8")).hexdigest()
+                        self.deck.external[current.lower()] = (current, file_name, digest)
+                        current = ""
+            elif depth == 0 and low.startswith(".model "):
+                parts = line.split()
+                if len(parts) > 1:
+                    name = parts[1].split("(")[0]
+                    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+                    self.deck.external[name.lower()] = (name, file_name, digest)
 
     def _schematic_text(self) -> None:
         """Add the parameters, initial conditions and couplings of the schematic with our node names."""
@@ -600,6 +643,7 @@ class Builder:
         deck.lines.append(options_line("temp=" + num(temperature), OPTIONS[preset], special, options))
         self._schematic_text()
         deck.lines += self.library
+        self._record_library()
         for ref, comp in self.design.components.items():
             model = self.models[ref]
             if model.write is not None:

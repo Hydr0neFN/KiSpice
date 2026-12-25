@@ -18,15 +18,14 @@ import socket
 import sys
 import threading
 import time
-import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import __version__
+from . import __version__, log
+from . import features as _features
 from .api import Problem, Query, Raw, Route, analysis_in, as_list, as_object, need, number_of, one
-from .features import FEATURES
 from .kicad import cache_dir, writeback
 from .session import USER_ERRORS, Conflict, Session, _text, to_json
 from .sim.analysis import NotMeasured, title
@@ -280,7 +279,20 @@ ROUTES: List[Route] = [
     ("POST", r"/api/writeback", _write_back),
     ("POST", r"/api/kicad/select", _select),
 ]
-_COMPILED = [(method, re.compile(pattern + r"\Z"), route) for method, pattern, route in ROUTES + [r for f in FEATURES for r in getattr(f, "ROUTES", [])]]
+_REQUEST_QUERY = re.compile(r"([A-Z]+\s+[^\s?#]*)[?#][^\s]*")
+
+
+def _clean_log(text: str, token: str) -> str:
+    """Remove query text, fragments and the server token from a request log line."""
+    out = _REQUEST_QUERY.sub(r"\1", text)
+    return out.replace(token, "<token>") if token else out
+
+
+def _compile_routes() -> List[Tuple[str, "re.Pattern[str]", Any]]:
+    return [(method, re.compile(pattern + r"\Z"), route) for method, pattern, route in ROUTES + [r for f in _features.FEATURES for r in getattr(f, "ROUTES", [])]]
+
+
+_COMPILED = _compile_routes()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -304,8 +316,10 @@ class Handler(BaseHTTPRequestHandler):
         self._handle("DELETE")
 
     def log_message(self, format: str, *args: Any) -> None:
+        text = _clean_log(format % args, self.server.token)
+        log.note(text)
         if self.server.verbose:
-            super().log_message(format, *args)
+            sys.stderr.write("%s - - [%s] %s\n" % (self.address_string(), self.log_date_time_string(), text))
 
     # ---- access --------------------------------------------------------------------------------------------------------------
 
@@ -350,7 +364,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, to_json({"ok": True}), "application/json")
                 self.server.quit()
                 return
-            for wanted, pattern, route in _COMPILED:
+            for wanted, pattern, route in self.server.routes:
                 found = pattern.match(path) if wanted == method else None
                 if found:
                     answer = route(self.server.session, found, query, body)
@@ -370,8 +384,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._fail(422, _text(exc), parts=list(getattr(exc, "parts", [])), **({"rerun": True} if isinstance(exc, NotMeasured) else {}))
         except Exception as exc:
-            traceback.print_exc()
-            self._fail(500, "KiSpice has a fault (%s: %s). The terminal shows the details." % (type(exc).__name__, exc))
+            code = log.failed(exc)
+            self._fail(500, log.fault_text(code), code=code)
 
     def _body(self, method: str) -> Any:
         length = self.headers.get("Content-Length") or "0"
@@ -511,6 +525,8 @@ class Server(ThreadingHTTPServer):
         self.session, self.verbose, self.idle = session, verbose, idle
         self.port: int = self.server_address[1]
         self.token = secrets.token_urlsafe(24)
+        log.hide(self.token)
+        self.routes = _compile_routes()
         self.cookie = "kispice_%d" % self.port
         self.touched = time.monotonic()
         self._ending = threading.Event()
@@ -546,5 +562,6 @@ class Server(ThreadingHTTPServer):
             pass
         finally:
             self._ending.set()
+            log.unhide(self.token)
             self.session.close()
             self.server_close()

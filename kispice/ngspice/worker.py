@@ -53,6 +53,8 @@ class Ngspice(object):
             home = os.getcwd()
             for path in sorted(glob.glob(os.path.join(glob.escape(codemodels), "*.cm"))):
                 name = os.path.basename(path)
+                if name.startswith("._"):
+                    continue
                 if "'" in path:  # ngspice has no way to write this character
                     os.chdir(codemodels)
                     self.command("codemodel ./" + name)

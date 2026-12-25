@@ -13,7 +13,6 @@ import shutil
 import tempfile
 import threading
 import time
-import traceback
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -22,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, TypeVar
 
 from . import bench as benchmod
-from . import kicad
+from . import kicad, log
 from .bench import BenchError
 from .expr import FUNCTIONS, ExprError, Wave, _window, number, parse, unit_of, unwrap_degrees
 from .kicad import KiCadError, writeback
@@ -244,8 +243,8 @@ class Session:
             status, job.text = "stopped" if job.cancel.is_set() else "failed", _text(exc)
             job.parts, job.log = list(getattr(exc, "parts", [])), list(getattr(exc, "log", []))[-80:]
         except Exception as exc:
-            traceback.print_exc()
-            status, job.text = "failed", "KiSpice has a fault in this step (%s: %s). The terminal shows the details." % (type(exc).__name__, exc)
+            code = log.failed(exc)
+            status, job.text = "failed", log.fault_text(code, "KiSpice has a fault in this step")
         job.seconds = round(time.time() - job.started, 3)
         job.status = status
         job.finished.set()
@@ -797,7 +796,7 @@ class Session:
     def model_files(self, ref: str = "") -> List[Dict[str, Any]]:
         """Return the model files in the KiSpice folder of the project. With a part, the chips whose pins fit it are marked."""
         folder, comp = self.project.folder / UPLOADS, self.project.design.components.get(ref)
-        return [_models_of(f, comp) for f in sorted(folder.glob("*")) if f.suffix.lower() in MODEL_ENDINGS] if folder.is_dir() else []
+        return [_models_of(f, comp) for f in sorted(folder.glob("*")) if not f.name.startswith("._") and f.suffix.lower() in MODEL_ENDINGS] if folder.is_dir() else []
 
     def upload(self, name: str, data: bytes) -> Dict[str, Any]:
         """Save a model file or a table in the KiSpice folder of the project."""
@@ -865,8 +864,8 @@ class Session:
             try:
                 self.check_files()
             except Exception as exc:
-                traceback.print_exc()
-                self.note("error", "KiSpice cannot read a changed file: %s" % exc)
+                code = log.failed(exc)
+                self.note("error", log.fault_text(code, "KiSpice cannot read a changed file"))
                 self._closed.wait(5.0)
 
     def _settled(self, name: str, mark: str) -> bool:

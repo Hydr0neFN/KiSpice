@@ -6,6 +6,6 @@ A feature module can have:
 A class that keeps results for a session gets the session: session.part(Heat).
 """
 
-from . import faults, heat, studies
+from . import faults, heat, report, studies
 
-FEATURES = (studies, faults, heat)
+FEATURES = (studies, faults, heat, report)

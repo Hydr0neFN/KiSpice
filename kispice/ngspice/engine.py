@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set
 
-from .. import kicad, safety
+from .. import kicad, log, safety
 
 GET_CODE_MODELS = "On Ubuntu and Debian they are in the package ngspice: sudo apt install ngspice."
 _NO_MEMORY = re.compile("can't allocate|memory required")
@@ -236,6 +236,7 @@ class Worker:
                 continue
             if message is None:
                 self.stop()
+                log.ngspice(errors[-20:], error="ngspice crashed during the run", ok=False, stage="crash")
                 raise EngineError("ngspice crashed during the run. The next run starts it again." + "".join(" " + e for e in errors[-3:]))
             if "progress" in message:
                 if progress:
@@ -269,6 +270,7 @@ class Worker:
         elif not answer.get("ok"):
             self.runs += 1000
         run = Run(where, answer, temporary)
+        log.ngspice(run.log, error=run.error, ok=run.ok, stage=str(answer.get("stage") or ""))
         if answer.get("fatal") and any(_NO_MEMORY.search(line) for line in run.log):
             run.close()
             raise EngineError("The run needs more memory than this computer has free. Make the run shorter or its longest step larger.")

@@ -23,13 +23,14 @@ flowchart TD
 | Package | Module | Content |
 |---|---|---|
 | `kispice` | `__main__.py` | the command line |
+| | `log.py` | the last log lines, error codes and recent ngspice output |
 | | `project.py` | one project with its design, board, models and bench |
 | | `bench.py` | the bench file: defaults, tests, changes |
 | | `values.py`, `expr.py` | numbers with units, part values, E-series; expressions and measurements |
 | | `safety.py` | the gate for each line, command and file that ngspice gets |
 | | `api.py`, `terminal.py` | what the features share: reading a request; arguments, tables and exit codes of the commands |
-| | `session.py`, `server.py`, `web/` | an open project with its jobs and results; the [HTTP API](API.md); the [page](PAGE.md) |
-| `kispice.features` | `studies.py`, `faults.py`, `heat.py` | one module for each feature: its part of the HTTP API, its commands and what it keeps for a session |
+| | `session.py`, `report.py`, `server.py`, `web/` | an open project with its jobs and results; the problem report; the [HTTP API](API.md); the [page](PAGE.md) |
+| `kispice.features` | `studies.py`, `faults.py`, `heat.py`, `report.py` | one module for each feature: its part of the HTTP API, its commands and what it keeps for a session |
 | `kispice.kicad` | `cli.py` | find KiCad, run kicad-cli, keep its exports |
 | | `sexpr.py`, `design.py`, `schematic.py`, `board.py` | the KiCad files: parts and nets, click targets, copper |
 | | `spicefile.py` | the parts with `Sim.*` fields, from the SPICE netlist of KiCad |
@@ -65,13 +66,13 @@ A module imports only from its own layer and the layers above it in this table, 
 
 | Layer | Modules |
 |---|---|
-| numbers and text | `kispice`, `values`, `safety`, `expr` |
+| numbers and text | `kispice`, `values`, `safety`, `expr`, `log` |
 | files | `kicad`, `kicad.cli`, `kicad.sexpr`, `kicad.design`, `kicad.schematic`, `kicad.board`, `kicad.link`, `ltspice`, `ltspice.library`, `ltspice.schematic` |
 | models | `ltspice.translate`, `kicad.spicefile`, `parts`, `parts.*` |
 | engines | `bench`, `ngspice`, `ngspice.*`, `thermal`, `thermal.*` |
 | project | `project` |
 | work on a project | `sim`, `sim.*`, `kicad.writeback`, `ltspice.symgen` |
-| open project | `session` |
+| open project | `session`, `report` |
 | features | `api`, `terminal`, `features`, `features.*` |
 | server | `server` |
 | command line | `__main__` |

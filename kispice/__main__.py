@@ -11,10 +11,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 from xml.sax.saxutils import escape, quoteattr
 
-from . import __version__, kicad
-from .features import FEATURES
+from . import __version__, log, report
+from . import features as _features
 from .kicad.schematic import find_root
-from .ngspice.engine import GET_CODE_MODELS, EngineError
+from .ngspice.engine import EngineError
 from .parts.attach import MODEL_ENDINGS
 from .project import LTSPICE, Project
 from .session import USER_ERRORS, Session, _text
@@ -239,48 +239,12 @@ def add(args: argparse.Namespace) -> int:
 
 def doctor(args: argparse.Namespace) -> int:
     """Test everything that KiSpice needs."""
-    from .kicad.link import NO_MODULE, installed
-
-    good = True
-
-    def row(ok: Optional[bool], name: str, text: str) -> None:
-        print("%-5s %-22s %s" % ({True: "ok", False: "FAIL", None: "-"}[ok], name, text))
-
     print("KiSpice %s, Python %s on %s" % (__version__, sys.version.split()[0], sys.platform))
-    info = kicad.find()
-    new = [int(x) for x in info.version.split(".")[:1] if x.isdigit()]
-    fine = bool(info.cli) and bool(new) and new[0] >= 9
-    good &= fine
-    row(fine, "kicad-cli", "%s (%s)" % (info.version or "no version", " ".join(info.cli)) if info.cli else "not found. Install KiCad 9 or later, or set KISPICE_KICAD_CLI.")
-    row(bool(info.ngspice), "ngspice library", info.ngspice or "not found. Install KiCad 9 or later, or set KISPICE_NGSPICE.")
-    row(True if info.codemodels else None, "ngspice code models", info.codemodels or "not found: logic gates and some other models do not work. %s" % GET_CODE_MODELS)
-    try:
-        volts = _trial(info)
-        fine = abs(volts - 2.5) < 1e-6
-        row(fine, "simulation", "a divider of 5 V gives %s" % unit_text(volts, "V"))
-    except USER_ERRORS as exc:
-        fine = False
-        row(False, "simulation", _text(exc))
-    good &= fine
-    folder = LTSPICE.folder
-    row(True if folder else None, "LTspice library", str(folder) if folder else "not found (optional). Set KISPICE_LTSPICE to its lib folder.")
-    row(True if installed() else None, "PCB editor link", "kicad-python is installed" if installed() else NO_MODULE)
-    row(None, "cache", str(kicad.cache_dir()))
+    rows = report.doctor_rows()
+    for ok, name, text in rows:
+        print("%-5s %-22s %s" % ({True: "ok", False: "FAIL", None: "-"}[ok], name, text))
+    good = all(ok is not False for ok, name, _ in rows if name in ("kicad-cli", "simulation"))
     return 0 if good else ERROR
-
-
-def _trial(info: kicad.KiCad) -> float:
-    from .ngspice.engine import Worker
-
-    worker = Worker(info)
-    try:
-        result = worker.run(["* trial", "V1 a 0 5", "R1 a b 1k", "R2 b 0 1k", ".end"], ["op"])
-        try:
-            return result.plots[-1].scalar("b")
-        finally:
-            result.close()
-    finally:
-        worker.stop()
 
 
 # ---- arguments -------------------------------------------------------------------------------------------------------------------
@@ -317,7 +281,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--junit", metavar="FILE", help="write a JUnit report")
     p.add_argument("--allow-generic", action="store_true", help="accept results that depend on generic models")
     p.add_argument("--json", action="store_true")
-    for feature in FEATURES:
+    for feature in _features.FEATURES:
         if hasattr(feature, "add_commands"):
             feature.add_commands(command)
     p = command("parts", parts, "List the parts and their models.")
@@ -356,6 +320,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return ERROR
     except KeyboardInterrupt:
         return 130
+    except Exception as exc:
+        code = log.failed(exc)
+        print("error: %s" % log.fault_text(code), file=sys.stderr)
+        return ERROR
 
 
 if __name__ == "__main__":
