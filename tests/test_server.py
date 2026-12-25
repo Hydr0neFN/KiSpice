@@ -45,7 +45,7 @@ LONG_DECK = [
     "C1 b 0 1n",
     ".end",
 ]
-LONG_CMD = ["tran 1n 2"]
+LONG_CMD = ["tran 1u 2"]
 
 KICAD = ngrun.installed()
 
@@ -172,6 +172,23 @@ class EngineAndWorkerTests(unittest.TestCase):
         p2.stdin.close()
         code = p2.wait(timeout=3.0)
         self.assertEqual(code, 0)
+
+    @unittest.skipUnless(KICAD and KICAD.ngspice, "ngspice is not installed")
+    def test_a_small_first_number_of_tran_is_not_the_step_of_the_run(self) -> None:
+        # ngspice on Windows estimates 2 s / 1 ns = 48 GB for this run of about 500 points
+        worker = Worker(KICAD)
+        self.addCleanup(worker.stop)
+        run = worker.run(["* t", "V1 a 0 SIN(0 1 5)", "R1 a 0 1k", ".end"], ["tran 1n 2 0 4m"])
+        self.addCleanup(run.close)
+        self.assertTrue(run.ok, run.messages())
+        self.assertLess(len(run.plots[0].read("time")), 2000)
+
+    def test_a_run_without_memory_gives_the_reason(self) -> None:
+        for line in ("stderr realloc: Internal Error: can't allocate 8000000000 bytes.", "stderr Error: memory required (59.605 GB), made of"):
+            worker = Worker(kicad.KiCad([], "10.0.9", "ngspice.dll", ""))
+            answer = {"ok": False, "fatal": True, "error": "ngspice stopped (status 1)", "log": ["stdout Circuit: * t", line]}
+            with mock.patch.object(worker, "_start"), mock.patch.object(worker, "_ask", return_value=answer), self.assertRaisesRegex(EngineError, "more memory than this computer has free"):
+                worker.run(["* t", "R1 a 0 1k", ".end"], ["tran 1u 1"])
 
 
 class FileSafetyTests(unittest.TestCase):

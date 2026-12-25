@@ -8,6 +8,7 @@ import json
 import mmap
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set
 from .. import kicad, safety
 
 GET_CODE_MODELS = "On Ubuntu and Debian they are in the package ngspice: sudo apt install ngspice."
+_NO_MEMORY = re.compile("can't allocate|memory required")
 
 
 class EngineError(RuntimeError):
@@ -267,6 +269,9 @@ class Worker:
         elif not answer.get("ok"):
             self.runs += 1000
         run = Run(where, answer, temporary)
+        if answer.get("fatal") and any(_NO_MEMORY.search(line) for line in run.log):
+            run.close()
+            raise EngineError("The run needs more memory than this computer has free. Make the run shorter or its longest step larger.")
         if not run.ok and not self.info.codemodels and any("MIF-ERROR" in line for line in run.log):
             run.close()
             raise EngineError("This circuit needs the code models of ngspice, for example for a logic gate or a POLY source. KiSpice did not find them. %s "

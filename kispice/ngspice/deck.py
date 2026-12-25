@@ -462,6 +462,8 @@ class Builder:
                 raise DeckError("The stop time must be more than the start time.")
             step = n("step") if analysis.get("step") else (stop - start) / 1000
             top = self._pace(stop, n("max_step") if analysis.get("max_step") else max((stop - start) / 500, step))
+            if stop / top > 1e8:
+                raise DeckError("This run has more than 100 million time steps. Make it shorter or its longest step larger.")
             self._delays(stop)
             deck.commands = ["tran %s %s %s %s%s" % (num(step), num(stop), num(start), num(top), " uic" if analysis.get("uic") else "")]
         elif kind == "ac":

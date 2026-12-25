@@ -213,10 +213,10 @@ const overlays = async ({ page, shot, until }) => {
   await page.mouse.move((label.x1 + label.x2) / 2, (label.y1 + label.y2) / 2);
   await until(() => import('/js/core.js').then((c) => c.app.hover?.net === '/SENSE_F'));
 
-  /** A new result can move the sheet between two questions to the page, so ask again for a second. */
+  /** A new result can move the sheet between two questions to the page, so ask again for three seconds. */
   const soon = async (test, message) => {
     for (let tries = 0; !(await test()); tries++) {
-      assert(tries < 20, message);
+      assert(tries < 60, message);
       await new Promise((r) => setTimeout(r, 50));
     }
   };
@@ -237,10 +237,10 @@ const overlays = async ({ page, shot, until }) => {
   // A new source is visible in the first view, also beside the PCB
   await edit((b) => { b.sources.push({ id: 'SIG1', type: 'generator', shape: 'sine', plus: '/SENSE_IN', minus: 'GND', amplitude: 0.1, frequency: 1000 }); });
   await until(() => document.querySelectorAll('#sheet .view-chip.bench').length === 2);
-  const seen = async (what) => {
+  const seen = (what) => soon(async () => {
     const [view] = await boxes('#sheet');
-    for (const chip of await boxes('#sheet .view-chip.bench')) assert(within(chip, view), `${what}: ${chip.text} is outside the view`);
-  };
+    return (await boxes('#sheet .view-chip.bench')).every((chip) => within(chip, view));
+  }, `${what}: a source is outside the view`);
   await seen('schematic');
   await page.$eval('#top .seg button:nth-child(3)', (b) => b.click());
   await until(() => import('/js/core.js').then((c) => c.app.view === 'both' && Boolean(c.app.board)));

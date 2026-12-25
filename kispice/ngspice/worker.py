@@ -65,6 +65,7 @@ class Ngspice(object):
         self.command("set nomoremode")
         self.command("set no_auto_bridge_family")  # else a circuit can make ngspice include a file
         self.command("set num_threads=1")  # _no_programs() also stops new threads on Linux
+        self.command("set no_mem_check")  # its estimate takes the first number of .tran for the step of the run, and refuses good runs on Windows
         _no_programs()
 
     def _text(self, text, ident, user):

@@ -8,7 +8,7 @@ from tests import ngrun
 from kispice.expr import Wave
 from kispice.kicad.spicefile import KicadPart
 from kispice.ltspice.translate import translate_lines
-from kispice.ngspice.deck import OPTIONS, TRAN_OPTIONS, options_line
+from kispice.ngspice.deck import OPTIONS, TRAN_OPTIONS, DeckError, options_line
 from kispice.ngspice.engine import Worker
 from kispice.parts.choose import _kicad_model
 from kispice.project import Project
@@ -133,6 +133,12 @@ class TransientOptions(unittest.TestCase):
         self.assertEqual([x for x in deck.lines if x.startswith("V__points")], ["V__points _points 0 PWL(0 0 0.001 1 0.001001 0 0.005 1 0.005002 0)"])
 
         self.assertAlmostEqual(tran("10m", "V9 a 0 SIN(0 1 1M)")[0], 2e-5)  # 1M is 1 mHz here
+
+    def test_a_run_has_a_limit_of_time_steps(self):
+        # Without the limit such a run fills the memory for ten minutes, and then it ends without a result
+        self.assertAlmostEqual(self.tran("10m", max_step="1n")[0], 1e-9)
+        with self.assertRaisesRegex(DeckError, "more than 100 million time steps"):
+            self.tran("2", max_step="1n")
 
     def test_a_long_run_replaces_a_short_delay(self):
         # A lossless line needs a time step for each of its delays. LTspice has no such limit for delay().
