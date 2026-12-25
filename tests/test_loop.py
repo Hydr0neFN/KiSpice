@@ -150,12 +150,22 @@ class MarginTest(unittest.TestCase):
         self.assertGreater(unity[0]["margin"], 100)
         self.assertTrue(any("around" in n for n in notes))
 
-    def test_a_stable_loop_has_no_note(self) -> None:
+    def test_a_band_that_stops_above_0_db_asks_for_more(self) -> None:
+        loop = lambda s: 100 * s / ((1 + s) * (1 + s / 1e3) ** 3)  # not stable; the gain is still above 1 at 3 kHz
+        for points, want in ((325, "higher stop frequency"), (451, "not stable")):
+            freqs = [1e-3 * 10 ** (k / 50.0) for k in range(points)]
+            t = [loop(1j * f) for f in freqs]
+            notes = margins(freqs, [20 * math.log10(abs(v)) for v in t], unwrap_degrees(t))[2]
+            self.assertTrue(any(want in n for n in notes), notes)
+
+    def test_a_stable_loop_has_no_false_note(self) -> None:
         stage = lambda s: (s / 0.1) / (1 + s / 0.1) * 1e8 * (1 + s / 100) ** 2 / ((1 + s) ** 3 * (1 + s / 1e7))
         freqs = [1e-9 * 10 ** (k / 50.0) for k in range(525)]  # the band stops at 30 Hz, where the gain is above 1
         t = [stage(1j * f) for f in freqs]
         self.assertGreater(abs(t[-1]), 1)
-        self.assertEqual(margins(freqs, [20 * math.log10(abs(v)) for v in t], unwrap_degrees(t))[2], [])
+        notes = margins(freqs, [20 * math.log10(abs(v)) for v in t], unwrap_degrees(t))[2]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("higher stop frequency", notes[0])
         peak = lambda s: 170.33 / ((1 + s / 19.23) * (1 + s / 690.35) * (1 + s / 4163.86 / 12.56 + (s / 4163.86) ** 2))
         self.assertEqual(self._notes(peak)[2], [])  # a sharp peak above the crossover, all closed-loop poles in the left half plane
 
