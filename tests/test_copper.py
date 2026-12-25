@@ -6,10 +6,12 @@ import math
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from kispice.expr import Wave
 from kispice.kicad.board import Board
+from kispice.thermal import copper
 from kispice.thermal.copper import (
     ALPHA,
     RHO_20,
@@ -536,6 +538,84 @@ class TestCopperTopology(unittest.TestCase):
         )
         res = solve_net(_wrap_board(body, w=30.0, h=10.0), "N1", [{"A.1": 1.0, "B.1": -1.0}], Settings(cell=0.5, copper=0.035))
         self.assertAlmostEqual(res.loss / (RHO_20 * (8.25 + 9.0) / (0.8 * 0.035) * 1e3), 1.0, delta=0.03)
+
+    def _ohms(self, body: str, a: str = "A.1", b: str = "B.1", **size: float) -> float:
+        board = _wrap_board(body, w=size.get("w", 40.0), h=size.get("h", 20.0))
+        return solve_net(board, "N1", [{a: 1.0, b: -1.0}], Settings(cell=0.5, copper=0.035)).loss * 1e3
+
+    @staticmethod
+    def _seg(ax: float, ay: float, bx: float, by: float, w: float) -> str:
+        return '  (segment (start %s %s) (end %s %s) (width %s) (layer "F.Cu") (net 1))\n' % (ax, ay, bx, by, w)
+
+    def test_a_narrow_slanted_slot_keeps_two_zones_apart(self) -> None:
+        pads = _pad_fp("A", "1", 5.6, 4.0, 0.8, 0.8) + _pad_fp("B", "1", 34.4, 11.4, 0.6, 0.6)
+        for gap in (0.1, 0.2):
+            zones = _zone_poly("F.Cu", [(5, 3), (35, 3), (35, 9), (5, 6)]) + _zone_poly("F.Cu", [(5, 6 + gap), (35, 9 + gap), (35, 12), (5, 12)])
+            with self.subTest(gap=gap), self.assertRaises(CopperError) as caught:
+                self._ohms(zones + pads)
+            self.assertEqual(caught.exception.kind, "open")
+
+    def test_overlapping_pads_are_joined(self) -> None:
+        body = _pad_fp("A", "1", 5.0, 10.0, 1.0, 1.0) + _pad_fp("Q", "1", 20.0, 10.0, 2.0, 2.0) + _pad_fp("B", "1", 21.5, 10.0, 2.0, 2.0)
+        self.assertAlmostEqual(self._ohms(body + self._seg(5, 10, 20, 10, 0.5)) / (RHO_20 * 13.5 / (0.5 * 0.035) * 1e6), 1.0, delta=0.005)
+
+    def test_stacked_vias_are_joined(self) -> None:
+        layers = '    (0 "F.Cu" signal)\n    (1 "In1.Cu" signal)\n    (2 "In2.Cu" signal)\n    (31 "B.Cu" signal)\n    (44 "Edge.Cuts" user)\n'
+        body = _pad_fp("A", "1", 5, 10, 1, 1) + _pad_fp("B", "1", 25, 10, 1, 1, layer="B.Cu", layers='"B.Cu"')
+        body += self._seg(5, 10, 15, 10, 0.5) + self._seg(15, 10, 25, 10, 0.5).replace("F.Cu", "B.Cu")
+        for a, b in (("F.Cu", "In1.Cu"), ("In1.Cu", "B.Cu")):
+            body += '  (via blind (at 15 10) (size 0.6) (drill 0.3) (layers "%s" "%s") (net 1))\n' % (a, b)
+        res = solve_net(_wrap_board(body, w=30, h=20, layers=layers), "N1", [{"A.1": 1.0, "B.1": -1.0}], Settings(cell=0.5))
+        self.assertGreater(res.loss, 0.018)
+
+    def test_tracks_that_touch_only_with_their_width(self) -> None:
+        pads = _pad_fp("A", "1", 5, 10, 0.6, 0.6) + _pad_fp("B", "1", 25, 10, 0.6, 0.6)
+        ends = self._ohms(pads + self._seg(5, 10, 15, 10, 0.5) + self._seg(15.4, 10, 25, 10, 0.5))
+        whole = self._ohms(pads + self._seg(5, 10, 25, 10, 0.5))
+        self.assertAlmostEqual(ends / whole, 1.0, delta=0.03)
+        with self.assertRaises(CopperError):
+            self._ohms(pads + self._seg(5, 10, 15, 10, 0.5) + self._seg(15.6, 10, 25, 10, 0.5))
+
+    def test_a_track_that_touches_a_zone_only_with_its_width(self) -> None:
+        zone = _zone_poly("F.Cu", [(14, 5), (30, 5), (30, 15), (14, 15)]) + _pad_fp("B", "1", 28, 10, 1, 1)
+        for name, y, track in (("end", 10.0, self._seg(5, 10, 13.9, 10, 1.0)), ("side", 4.7, self._seg(5, 4.7, 25, 4.7, 1.0))):
+            with self.subTest(name):
+                self.assertLess(self._ohms(zone + track + _pad_fp("A", "1", 5, y, 1, 1)), 6.5)
+
+    def test_a_track_over_a_gap_between_two_zones(self) -> None:
+        for x in (20.0, 20.03, 20.08, 20.13):
+            zones = _zone_poly("F.Cu", [(5, 5), (x, 5), (x, 15), (5, 15)]) + _zone_poly("F.Cu", [(x + 0.1, 5), (35, 5), (35, 15), (x + 0.1, 15)])
+            pads = _pad_fp("A", "1", 6, 10, 1, 1) + _pad_fp("B", "1", 34, 10, 1, 1)
+            with self.subTest(x=x):
+                self.assertLess(self._ohms(zones + pads + self._seg(x - 3, 10, x + 3, 10, 2.0)), 3.0)
+
+    def test_copper_that_is_drawn_twice_counts_once(self) -> None:
+        pads = _pad_fp("A", "1", 5, 10, 0.2, 0.2) + _pad_fp("B", "1", 25, 10, 0.2, 0.2)
+        one = self._ohms(pads + self._seg(5, 10, 25, 10, 0.5))
+        self.assertAlmostEqual(self._ohms(pads + self._seg(5, 10, 25, 10, 0.5) + self._seg(25, 10, 5, 10, 0.5)) / one, 1.0, places=6)
+        self.assertAlmostEqual(self._ohms(pads + self._seg(5, 10, 18, 10, 0.5) + self._seg(12, 10, 25, 10, 0.5)) / one, 1.0, places=6)
+
+    def test_a_track_crosses_a_long_pad_near_its_end(self) -> None:
+        body = _pad_fp("A", "1", 20, 10, 10, 1) + _pad_fp("B", "1", 35, 17, 1, 1)
+        self.assertGreater(self._ohms(body + self._seg(22, 5, 26, 15, 0.3) + self._seg(26, 15, 35, 17, 0.3)), 1.0)
+
+    def test_a_large_net_gets_a_note_when_its_cells_grow(self) -> None:
+        body = _zone_poly("F.Cu", [(5, 5), (35, 5), (35, 15), (5, 15)]) + _pad_fp("A", "1", 6, 10, 1, 1) + _pad_fp("B", "1", 34, 10, 1, 1)
+        board = _wrap_board(body, w=40, h=20)
+        with mock.patch.object(copper, "MOST_CELLS", 2000):
+            res = solve_net(board, "N1", [{"A.1": 1.0, "B.1": -1.0}], Settings(cell=0.5))
+        self.assertTrue(any("very large" in n for n in res.notes), res.notes)
+        self.assertFalse(any("very large" in n for n in solve_net(board, "N1", [], Settings(cell=0.5)).notes))
+
+    def test_the_density_of_a_strip_that_is_narrower_than_a_cell(self) -> None:
+        body = _zone_poly("F.Cu", [(5, 10), (25, 10), (25, 10.25), (5, 10.25)]) + _pad_fp("A", "1", 5, 10.125, 0.25, 0.25) + _pad_fp("B", "1", 25, 10.125, 0.25, 0.25)
+        res = solve_net(_wrap_board(body, w=30, h=20), "N1", [{"A.1": 1.0, "B.1": -1.0}], Settings(cell=0.5, copper=0.035))
+        middle = [j for (_li, x, _y), j in res.zone.items() if 12 < x < 18]
+        self.assertAlmostEqual(max(middle) * 0.25 * 0.035, 1.0, delta=0.1)
+
+    def test_an_unknown_net_with_currents_is_refused(self) -> None:
+        with self.assertRaises(CopperError):
+            solve_net(_wrap_board(_pad_fp("A", "1", 5, 5, 1, 1), w=10, h=10), "N9", [{"A.1": 1.0}])
 
     def test_currents_that_cannot_be_right_are_refused(self) -> None:
         body = _pad_fp("A", "1", 2.0, 5.0, 0.5, 0.5) + _pad_fp("B", "1", 12.0, 5.0, 0.5, 0.5)
