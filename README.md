@@ -10,14 +10,17 @@ KiCad has a simulator, but it needs a model on each part and the sources drawn i
 KiSpice reads this schematic as it is. Supplies, signals and probes are on a bench that KiSpice keeps in its own file, and each part gets a model or stays open with a note.
 The simulation runs in the ngspice library of your KiCad, on your computer.
 
+To let an AI draw the schematic and lay out the board, see the sister project [KiChow](https://github.com/Hydr0neFN/KiChow).
+
 ## What it does
 
 - **Measure.** Point at a net, a pin or a part to read voltage, current or power. Click to plot it. A second lead gives the voltage between two nets.
 - **Give power.** Attach a supply with a current limit, a battery, a signal generator or a load to a net. Meters and oscilloscope probes load the circuit as the real ones do.
 - **Tune.** Move a slider and see the result at once. Sweep a value, find the value that gives a result, take it from an E-series, and write it back to the schematic.
   Variables move several values together. Monte Carlo and a sensitivity list show what the tolerances do.
-- **Use LTspice models.** Search the library of your LTspice installation, also for ICs. KiSpice translates the model for ngspice and connects it to the pins of your part. SPICE files of
-  part makers work too, and KiSpice can make a KiCad symbol from a model.
+- **Use LTspice models.** Search the library of your LTspice installation, also for ICs. KiSpice translates the model for ngspice and connects it to the pins of your part.
+- **Use the files of part makers.** SPICE files work as they are, also those for PSpice and HSPICE. [S-parameter files](docs/TOUCHSTONE.md) give models of beads, inductors, capacitors
+  and filters. [IBIS files](docs/IBIS.md) give the signals at the pins of digital ICs. KiSpice can make a KiCad symbol from a SPICE model or an S-parameter file.
 - **Debug the real board.** The PCB shows the expected voltage on the copper. Type what your multimeter reads, and KiSpice names the faults that fit and the next point to measure.
 - **Check.** Set limits for a measurement and test them in the page or in CI. KiSpice warns when a part gets too much voltage, current or power.
 
@@ -75,7 +78,7 @@ Leave KiSpice open while you work in KiCad. When you save the schematic, the PCB
 | R, C, L, fuse, ferrite, jumper, switch | ideal, with the value of the schematic. `10uF 16V` or `4k7 1%` is fine |
 | Diode, LED, transistor, op-amp, comparator, linear regulator | generic, with typical numbers. For common types the numbers come from [data sheets](docs/PART-DATA.md) |
 | A part with simulation fields in the schematic | the model of these fields |
-| Any part, when you choose it | a model of your LTspice library, a SPICE file, your own SPICE text, or a constant supply current |
+| Any part, when you choose it | a model of your LTspice library, a SPICE, S-parameter or IBIS file, your own SPICE text, or a constant supply current |
 | All other ICs | open. KiSpice says so and does not invent a model |
 
 KiSpice can use 5,702 of the 9,967 models in the library of LTspice 26. Nearly all others are compiled or encrypted (LT1013 is one of them): only LTspice can run them, and KiSpice does
@@ -91,8 +94,9 @@ not decrypt them. An LTspice schematic (`.asc`) runs too: [import it in KiCad](d
 
 ## Limits
 
-- Analyses: operating point, transient, AC and DC sweep. For noise, S-parameters or your own ngspice commands, use the simulator of KiCad.
-- Switching regulators and microcontrollers have no generic model. Put a supply on the output of the regulator, or choose a model.
+- Analyses: operating point, transient, AC and DC sweep. For noise, an S-parameter analysis or your own ngspice commands, use the simulator of KiCad.
+- Switching regulators and microcontrollers have no generic model. Put a supply on the output of the regulator, or choose a model. An IBIS file gives the signals of a microcontroller,
+  but it does not run its program.
 - The copper is ideal: no track resistance, no crosstalk, no fields.
 - Each project needs one ground net.
 
@@ -110,11 +114,13 @@ kispice run --ac 10 10k --measure "bw(V(/OUT))"
 kispice run --set R4=47k --measure "pp(V(/OUT))"
 kispice search ADP7102                           # search the LTspice library
 kispice import model.lib                         # make a KiCad symbol from a model
+kispice import bead.s2p --ref FB                 # make the symbol of a bead from its S-parameters
 ```
 
 ## Documents
 
-- [LTspice and other model files](docs/LTSPICE.md): what works, how to import a schematic, the comparison with LTspice
+- [LTspice and other SPICE files](docs/LTSPICE.md): what works, how to import a schematic, the comparison with LTspice
+- [S-parameter files](docs/TOUCHSTONE.md) and [IBIS files](docs/IBIS.md): how to use them, how good the models are, the limits
 - [How KiSpice works](docs/ARCHITECTURE.md): the modules, a run from start to end, the tests
 - [HTTP API](docs/API.md), [the page](docs/PAGE.md), [sources of the part data](docs/PART-DATA.md)
 

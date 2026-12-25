@@ -320,7 +320,7 @@ def _search(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 
 def _files(s: Session, m: Any, q: Query, b: Any) -> Any:
-    return s.model_files()
+    return s.model_files(str(_one(q, "ref", "")))
 
 
 def _upload(s: Session, m: Any, q: Query, b: Any) -> Any:
@@ -336,7 +336,7 @@ def _upload(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 def _symbol(s: Session, m: Any, q: Query, b: Any) -> Any:
     b = _dict_arg(b)
-    return s.make_symbol(str(b.get("name") or ""), str(b.get("file") or ""))
+    return s.make_symbol(*(str(b.get(key) or "") for key in ("name", "file", "ref")))
 
 
 def _plan(s: Session, m: Any, q: Query, b: Any) -> Any:

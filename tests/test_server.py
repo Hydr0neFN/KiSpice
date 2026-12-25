@@ -380,6 +380,19 @@ class ServerAndSessionTests(unittest.TestCase):
         self.assertEqual(res["path"], "kispice-models/ln-2.lib")
         self.assertEqual((models_dir / "ln-2.lib").read_bytes(), b"* safe model\n")
 
+    def test_upload_gives_the_models_of_the_file_or_the_reason(self) -> None:
+        _, session = self._make_session()
+        rows = b"# GHz S RI R 50\n" + b"\n".join(b"%d 0 0 1 0 1 0 0 0" % f for f in (1, 2, 3))
+        good = session.upload("a b.s2p", rows)
+        self.assertEqual((good["path"], [m["name"] for m in good["models"]], good["error"]), ("kispice-models/a_b.s2p", ["series", "shunt", "ports"], ""))
+        bad = session.upload("bad.S2P", b"# GHz S RI R 50\n1 0 0 what")
+        self.assertEqual(bad, {"path": "kispice-models/bad.S2P", "models": [], "error": "KiSpice cannot read this line of the file: 1 0 0 what"})
+        self.assertEqual(session.upload("table.csv", b"0,1\n1,2\n"), {"path": "kispice-models/table.csv", "models": [], "error": ""})
+        self.assertEqual(session.model_files(), [good, bad])
+        self.assertEqual(session.model_files("NO SUCH PART"), [good, bad])
+        with self.assertRaisesRegex(ValueError, "KiSpice reads the files"):
+            session.upload("a.osdi", b"")
+
     def test_l3_failed_bench_save_keeps_state(self) -> None:
         _, session = self._make_session()
         session.set_values({"R4": "47k"})

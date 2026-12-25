@@ -42,7 +42,7 @@ What a bench can hold, with the default values.
 
 ```json
 {
-  "version": "0.1.0", "root": "/home/me/sensor-board/sensor-board.kicad_sch",
+  "version": "0.2.0", "root": "/home/me/sensor-board/sensor-board.kicad_sch",
   "sources": {"psu": {"volts": 5.0, "limit": 1.0, "rout": 0.01, "ramp": 0.0}, "...": "2 more"},
   "loads": {"r": {"ohms": 100.0}, "...": "2 more"}, "instruments": {"dmm": "Multimeter, 10 Mohm", "...": "2 more"},
   "shapes": ["dc", "sine", "square", "triangle", "pwl", "csv"],
@@ -110,6 +110,8 @@ The design, the bench and the models.
 - `parts[].issue`: a problem that the user must solve. `states` and `state`: switches and jumpers. `first`: the pin where the current of `I(REF)` goes in.
 - `parts[].params`: the values to tune. `set` is true when the bench holds an own value.
 - `parts[].mapping`, for a model with its own pin names: `{"pins": names of the model pins, "rows": [[KiCad pin numbers], ...], "guess": true}` with one row for each instance.
+  `ground` is the name of a model pin that is on the ground of the project when its place in the row is empty.
+- `parts[].mapping.chip`, for a chip of an [IBIS file](IBIS.md): the table of its pins, see [below](#chips-of-ibis-files).
 
 ### GET /api/op
 
@@ -295,12 +297,12 @@ One number for each measurement and step.
 | Model in `changes` | Meaning |
 |---|---|
 | `{"type": "ltspice", "name": "LT1001"}` | a model of the LTspice library of the user |
-| `{"type": "file", "path": "...", "name": "..."}` | a model file |
+| `{"type": "file", "path": "...", "name": "..."}` | a model file. For an IBIS file also `corner`, `states`, `buffers`, `supplies` and `pins`, see [below](#chips-of-ibis-files) |
 | `{"type": "spice", "text": "..."}` | a `.model` line, a `.subckt`, or lines in which `{1}` or `{VCC}` is a pin of the part |
 | `{"type": "open"}`, `{"type": "short"}` | no part, or a wire |
 | `{"type": "stub", "amps": 0.02}` | the supply current only |
 
-`pins` in the first three can hold the pin table: rows of KiCad pin numbers. KiSpice translates all three, see [LTspice and other model files](LTSPICE.md).
+`pins` in the first three can hold the pin table: rows of KiCad pin numbers. KiSpice translates all three, see [LTspice and other SPICE files](LTSPICE.md).
 
 The bench of the example:
 
@@ -506,10 +508,13 @@ Compares `bench.readings` with all single faults. `next` tells where to measure 
 - `GET /api/models/search?q=TEXT`: the parts of the LTspice library of the user. `status` is `text`, `encrypted` or `binary` (only LTspice can run it), or
   `missing`. `problem` tells why KiSpice cannot use the part; it is empty for a usable part. `model` and `params` tell what the symbol of the part uses:
   ADP7102-3.3 is the model ADP7102 with `Vref=3.3`.
-- `GET /api/models/files`: files that the user added: `[{"file", "path", "models": [{"name", "kind", "mtype", "pins"}]}]`.
-- `POST /api/upload {"name": "opa.lib", "data": BASE64}`: add a model file to the project. The answer is one entry of that list.
-- `POST /api/models/symbol {"name": "LT1001"}` or `{"file": PATH, "name": ""}`: make a KiCad symbol. Answer: `{"symbol": "KiSpice:LT1001", "pins", "files",
-  "notes", "new_library"}`.
+- `GET /api/models/files?ref=U1`: files that the user added: `[{"path", "models": [{"name", "kind", "mtype", "pins"}], "error"}]`. `error` tells why KiSpice cannot read a file; it is empty for a
+  good one. A file with S-parameters has one model for each way to use it: `name` is `series`, `shunt` or `ports`, `text` tells it in words, and `best` is true for the way that
+  [fits the data](TOUCHSTONE.md). An IBIS file has one model for each chip in it, of the `kind` `chip`. With `ref`, `best` is true for the chips that have
+  the pin numbers of that part, and they are first.
+- `POST /api/upload {"name": "opa.lib", "data": BASE64}`: add a model file to the project. The answer is one entry of that list. KiSpice also keeps a file with an `error`.
+- `POST /api/models/symbol {"name": "LT1001"}` or `{"file": PATH, "name": ""}`: make a KiCad symbol. `"ref": "FB1"` gives the letters of its references. For a file with
+  S-parameters, they also tell if the part conducts DC. Answer: `{"symbol": "KiSpice:LT1001", "pins", "files", "notes", "new_library"}`.
 
 ```json
 [
@@ -520,6 +525,43 @@ Compares `bench.readings` with all single faults. `next` tells where to measure 
   "... 5 more"
 ]
 ```
+
+### Chips of IBIS files
+
+The model of a part can have these settings next to `path` and `name` (the chip, `[Component]`). Each one is optional. The keys are pin numbers of the part.
+
+```json
+{
+  "type": "file", "path": "models/hct1g08.ibs", "name": "74HCT1G08_GW", "corner": "slow",
+  "states": {"4": "A&B", "7": "clock"}, "buffers": {"4": "HCT1G08_OUTN_50"}, "supplies": {"4": "+5V"}, "pins": {"8": "5"}
+}
+```
+
+- `corner`: `typical`, `slow` or `fast`.
+- `states`: `off`, `low`, `high`, `clock`, `opposite` (the second pin of a differential pair) or logic, such as `!A` or `A if !OE`.
+- `buffers`: the buffer of a pin that has more than one. `supplies`: the net that supplies a pin. `pins`: the pin of the chip for a pin of the part.
+
+The answer in `parts[].mapping.chip`:
+
+```json
+{
+  "name": "74HCT1G08_GW", "corner": "slow", "corners": ["typical", "slow", "fast"], "fits": true,
+  "rows": [
+    {
+      "pin": "4", "name": "Y", "chip": "4", "signal": "Y", "type": "output", "model": "HCT1G08_OUTN_50", "buffer": "HCT1G08_OUTN_50", "supply": "",
+      "state": "A&B", "drives": true, "pair": "", "wrong": ""
+    },
+    "... 2 more"
+  ],
+  "supplies": [], "choices": {}, "pins": []
+}
+```
+
+- `fits`: the numbers of the pins fit the part, and no pin disagrees with the file. `pins`: `[[number, signal], ...]` of the chip, when the user can choose its pins: the numbers do not fit,
+  some pins do not agree, or the bench has `pins`. Then `rows` also has the supply pins.
+- `rows[].pair`: the other pin of a differential pair. `rows[].wrong`: why KiSpice cannot use a setting of this pin.
+- `choices`: for a `model` with more than one buffer, `[[buffer, text], ...]`. `supplies`: the nets that can supply a pin, when there is more than one.
+- The parameters of the part are `td` (delay of the logic), `f_4` (frequency) and `d_4` (high part) of a clock on pin 4, and `vt_up` and `vt_down` of a Schmitt trigger.
 
 ## KiCad
 

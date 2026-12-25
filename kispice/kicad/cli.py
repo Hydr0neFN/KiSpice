@@ -103,20 +103,23 @@ class KiCad:
     ngspice: Optional[str] = None
     codemodels: Optional[str] = None
 
-    def run(self, *args: str, timeout: float = 120.0) -> None:
-        """Run kicad-cli and raise KiCadError when it fails."""
+    def run(self, *args: str, timeout: float = 120.0, cache: Optional[Path] = None) -> None:
+        """Run kicad-cli and raise KiCadError when it fails. cache is a folder that KiCad uses in place of its own cache."""
         if not self.cli:
             raise KiCadError("kicad-cli was not found. Install KiCad 9 or later, or set KISPICE_KICAD_CLI.")
+        env = dict(os.environ, KICAD_CACHE_HOME=str(cache)) if cache else None
         try:
-            done = subprocess.run(self.cli + list(args), capture_output=True, timeout=timeout)
+            done = subprocess.run(self.cli + list(args), capture_output=True, timeout=timeout, env=env)
         except subprocess.TimeoutExpired as exc:
             raise KiCadError("kicad-cli did not finish in %g s: %s" % (timeout, " ".join(args[:4]))) from exc
         except OSError as exc:
             raise KiCadError("kicad-cli did not start: %s" % exc) from exc
         if done.returncode != 0:
-            text = (done.stderr + b"\n" + done.stdout).decode("utf-8", "replace")
-            lines = [ln for ln in text.splitlines() if ln.strip() and "ontconfig" not in ln]
-            raise KiCadError("kicad-cli %s failed (exit %d): %s" % (" ".join(args[:4]), done.returncode, " | ".join(lines[-3:])))
+            found = [[ln.strip() for ln in out.decode("utf-8", "replace").splitlines() if ln.strip() and "ontconfig" not in ln] for out in (done.stderr, done.stdout)]
+            lines = list(dict.fromkeys(found[0] or found[1]))
+            if len(lines) > 6:  # the first lines tell the reason, the last ones what came of it
+                lines[4:-2] = ["..."]
+            raise KiCadError("kicad-cli %s failed (exit %d): %s" % (" ".join(args[:4]), done.returncode, " | ".join(lines)))
 
 
 _found: Dict[str, KiCad] = {}
@@ -160,6 +163,20 @@ def fingerprint(files: Sequence[Path], extra: str = "", marks: Optional[Dict[Pat
     return h.hexdigest()[:20]
 
 
+def _take_includes(netlist: Path, folder: Path) -> None:
+    """Replace each .include of a file in this folder by the text of the file."""
+    inside = folder.resolve()
+
+    def text_of(line: "re.Match[str]") -> str:
+        path = Path(line.group(1)).resolve()
+        return path.read_text(encoding="utf-8", errors="replace").strip() if inside in path.parents and path.is_file() else line.group()
+
+    old = netlist.read_text(encoding="utf-8", errors="replace")
+    new = re.sub(r'^\.include "([^"\n]+)"[ \t]*$', text_of, old, flags=re.M)
+    if new != old:
+        netlist.write_text(new, encoding="utf-8")
+
+
 class Exports:
     """Netlists and pictures of one schematic, made by kicad-cli and cached on disk."""
 
@@ -170,7 +187,7 @@ class Exports:
         self.base = cache_dir() / "exports" / ("%s-%s" % (re.sub(r"\W+", "_", self.root.stem)[:40], project))
         self.dir = self.base / fingerprint(files, self.kicad.version + settings, marks)
 
-    def _make(self, name: str, args: Sequence[str], is_dir: bool = False) -> Path:
+    def _make(self, name: str, args: Sequence[str], is_dir: bool = False, own_cache: bool = False) -> Path:
         target = self.dir / name
         if target.exists():
             return target
@@ -181,9 +198,11 @@ class Exports:
             made = work / name
             if is_dir:
                 made.mkdir()
-            self.kicad.run(*args, "-o", str(made), str(self.root))
+            self.kicad.run(*args, "-o", str(made), str(self.root), cache=work if own_cache else None)
             if not made.exists():
                 raise KiCadError("kicad-cli wrote no %s for %s" % (name, self.root.name))
+            if own_cache:
+                _take_includes(made, work)
             os.replace(str(made), str(target))
         except OSError:
             if not target.exists():
@@ -203,8 +222,12 @@ class Exports:
         return self._make("netlist.xml", ["sch", "export", "netlist", "--format", "kicadxml"])
 
     def spice(self, libraries: Sequence[Path] = ()) -> Path:
-        """Return the SPICE netlist that KiCad writes for its own simulator. KiCad reads the model files of the schematic for it."""
-        return self._make("netlist-%s.cir" % fingerprint(libraries), ["sch", "export", "netlist", "--format", "spice"])
+        """Return the SPICE netlist that KiCad writes for its own simulator. KiCad reads the model files of the schematic for it.
+
+        KiCad writes the model that it makes from an IBIS file into its cache, for example to ibis/U1.cache, and all projects share this folder.
+        So this export gets a cache of its own, and the netlist gets the text of these files.
+        """
+        return self._make("spice-%s.cir" % fingerprint(libraries), ["sch", "export", "netlist", "--format", "spice"], own_cache=True)
 
     def svg_dir(self) -> Path:
         """Return the folder with one SVG per sheet."""

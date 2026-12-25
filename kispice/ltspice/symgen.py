@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
+from ..kicad.design import letters_of
 from ..kicad.sexpr import children, parse, quote, value
 from ..kicad.writeback import write_file
 from ..parts.attach import Found, LtspiceLibrary, _role, read_model
@@ -41,13 +42,16 @@ class Leg(NamedTuple):
     kind: str
 
 
-def add_part(folder: Path, ltspice: LtspiceLibrary, name: str = "", file: str = "", symbol: str = "") -> Dict[str, Any]:
-    """Put a model into the project as a symbol. Give the name of an LTspice model, or a model file (and the name when it holds more than one)."""
+def add_part(folder: Path, ltspice: LtspiceLibrary, name: str = "", file: str = "", symbol: str = "", ref: str = "") -> Dict[str, Any]:
+    """Put a model into the project as a symbol. Give the name of an LTspice model, or a model file (and the name when it holds more than one).
+
+    ref gives the letters of the references that KiCad makes for the symbol, for example FB. A file with S-parameters also needs them, see read_model().
+    """
     folder = Path(folder)
     entry = None
     if file:
         path = Path(file).expanduser()
-        found = read_model(path if path.is_absolute() else folder / path, name)
+        found = read_model(path if path.is_absolute() else folder / path, name, ref=ref)
     else:
         found = ltspice.find(name)
         index = ltspice.index()
@@ -61,11 +65,12 @@ def add_part(folder: Path, ltspice: LtspiceLibrary, name: str = "", file: str = 
     models = folder / MODELS
     models.mkdir(exist_ok=True)
     model = models / (safe + ".lib")
-    source = Path(found.path).name
-    head = ["* %s for ngspice, translated by KiSpice from %s." % (found.name, source), "* The license of the original model applies to this file."]
-    write_file(model, "\n".join(head + ["* " + n for n in found.notes] + found.block.renamed(inside)) + "\n")
+    source = " ".join(Path(found.path).name.split())
+    head = ["%s for ngspice, translated by KiSpice from %s." % (found.name, source), "The license of the original model applies to this file."] + found.notes
+    # A name can hold a line break, and the text after it would be a command.
+    write_file(model, "\n".join(["* " + " ".join(text.split()) for text in head] + found.block.renamed(inside)) + "\n")
     fields = dict({"Sim.Library": "${KIPRJMOD}/%s/%s" % (MODELS, model.name), "Sim.Name": inside}, **fields)
-    text = draw(safe, shape, legs, fields, entry.description if entry else "Model from %s" % source)
+    text = draw(safe, shape, legs, fields, entry.description if entry else "Model from %s" % source, letters_of(ref))
     _put_symbol(folder / SYMBOLS, safe, text)
     nickname, changed = _put_table(folder / "sym-lib-table")
     files = [model, folder / SYMBOLS] + ([folder / "sym-lib-table"] if changed else [])
@@ -195,10 +200,10 @@ def _box(legs: Sequence[Leg]) -> Tuple[List[str], List[str], float, float, bool]
     return [body], pins, top, half_width, True
 
 
-def draw(name: str, shape: str, legs: Sequence[Leg], fields: Dict[str, str], description: str) -> str:
-    """Return the text of the symbol."""
+def draw(name: str, shape: str, legs: Sequence[Leg], fields: Dict[str, str], description: str, letter: str = "") -> str:
+    """Return the text of the symbol. letter is the start of its references. Without one, the shape decides."""
     lines, pins, top, right, names = _picture(shape, legs)
-    letter = {"D": "D", "NPN": "Q", "PNP": "Q", "NMOS": "Q", "PMOS": "Q", "NJFET": "Q", "PJFET": "Q"}.get(shape, "U")
+    letter = letter or {"D": "D", "NPN": "Q", "PNP": "Q", "NMOS": "Q", "PMOS": "Q", "NJFET": "Q", "PJFET": "Q"}.get(shape, "U")
     rows = [("Reference", letter, right, top + STEP, False), ("Value", name, right, top + STEP / 4, False)] if shape in ("box", "opamp") else [
         ("Reference", letter, right + 1.27, 1.27, False), ("Value", name, right + 1.27, -1.27, False)]
     if shape == "D":

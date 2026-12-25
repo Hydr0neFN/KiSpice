@@ -1,4 +1,4 @@
-# LTspice and other model files
+# LTspice and other SPICE files
 
 The simulator of KiCad (ngspice) reads many LTspice models, but not all. At some lines it stops. At others it gives a wrong number without a message.
 KiSpice translates each model for ngspice before it uses the model. It never leaves out a line in silence: when an important line has no translation, the part gets no model, and KiSpice
@@ -122,4 +122,4 @@ KiSpice shows each difference in the notes of the part ("Approximate translation
 - `.machine` (4 parts) and `.timedomain` (2 parts).
 - `idt()` with a reset, and in PSpice `FREQ` and `CHEBYSHEV` sources, `SCHEDULE()`, `CORE` models and IGBTs with the letter `Z`.
 - A model that needs a value from you, for example the filter `2ndOrderLowpass`. The message names the parameter.
-- IBIS, S-parameter and Verilog-A files are not SPICE models. KiSpice does not read them.
+- Verilog-A files. [S-parameters](TOUCHSTONE.md) and [IBIS files](IBIS.md) have their own documents.

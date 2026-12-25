@@ -1,5 +1,5 @@
 // End-to-end test for Power, Tune, Parts, Debug and Checks tabs in light and dark themes.
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { bench } from './harness.mjs';
 
@@ -7,7 +7,37 @@ const assert = (ok, message) => {
   if (!ok) throw new Error(message);
 };
 
-const scenario = (theme) => async ({ page, shot, until, api, click, fill, server }) => {
+/** A Touchstone file of a ferrite bead between two ports: 0.15 ohm and 1.5 uH, with 600 ohm across the coil. */
+function beadFile() {
+  const rows = ['# MHZ S RI R 50'];
+  for (let i = 0; i <= 80; i++) {
+    const f = 1e6 * 10 ** (i / 27);
+    const x = 2 * Math.PI * f * 1.5e-6;
+    const under = 600 ** 2 + x ** 2;
+    const [re, im] = [0.15 + 600 * x ** 2 / under, 600 ** 2 * x / under];
+    const size = (re + 100) ** 2 + im ** 2;
+    const same = [(re * (re + 100) + im ** 2) / size, 100 * im / size];
+    const through = [100 * (re + 100) / size, -100 * im / size];
+    rows.push([f / 1e6, ...same, ...through, ...through, ...same].map((v) => v.toPrecision(8)).join(' '));
+  }
+  return rows.join('\n');
+}
+
+/** An IBIS file with two chips: SHIFTED has other pin numbers than the comparator U3, DUAL has the same. The outputs have two strengths. */
+function chipFile() {
+  const volts = [-5, -2, -1, -0.6, 0, 1, 2, 3, 4, 5, 7, 10];
+  const table = (name, amps) => [`[${name}]`, ...volts.map((v) => [v, amps(v), 0.7 * amps(v), 1.4 * amps(v)].map((x) => x.toPrecision(5)).join(' '))];
+  const output = (name, size) => [`[Model] ${name}`, 'Model_type 3-state', 'C_comp 5pF 4pF 6pF', '[Voltage Range] 5 4.5 5.5',
+    ...table('Pulldown', (v) => size * Math.tanh(v / 1.5)), ...table('Pullup', (v) => -size * Math.tanh(v / 1.5)),
+    '[Ramp]', 'dV/dt_r 3/1n 2.5/1.5n 3.5/0.8n', 'dV/dt_f 3/1n 2.5/1.5n 3.5/0.8n'];
+  const signals = ['Y1 OUT', 'A1 IN', 'B1 IN', 'GND GND', 'B2 IN', 'A2 IN', 'Y2 OUT', 'VCC POWER'];
+  const chip = (name, first) => [`[Component] ${name}`, '[Manufacturer] none', '[Package]', 'R_pkg 0.1 NA NA', 'L_pkg 3nH NA NA', 'C_pkg 1pF NA NA',
+    '[Pin] signal_name model_name', ...signals.map((s, i) => `${first + i} ${s}`)];
+  return ['[IBIS Ver] 3.2', '[File Name] dual.ibs', '[File Rev] 1', ...chip('SHIFTED', 11), ...chip('DUAL', 1), '[Model Selector] OUT', 'WEAK 4 mA', 'STRONG 24 mA',
+    ...output('WEAK', 0.004), ...output('STRONG', 0.024), '[Model] IN', 'Model_type Input', 'Vinl = 0.8', 'Vinh = 2', 'C_comp 3pF NA NA', '[Voltage Range] 5 4.5 5.5', '[End]'].join('\n');
+}
+
+const scenario = (theme) => async ({ page, shot, until, api, click, fill, server, forgive }) => {
   const set = async (selector, text, enter = true) => {
     await fill(selector, text);
     if (enter) await page.keyboard.press('Enter');
@@ -179,6 +209,151 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
     await page.evaluate(() => document.querySelector('#tab-parts .pin-map').scrollIntoView({ block: 'end' }));
     await shot(`panels-parts-text-${theme}`);
   }
+
+  // S-parameters: the list has the ways to use the file, and a file that KiSpice cannot read has a reason.
+  const openPart = async (ref) => {
+    await page.evaluate(() => [...document.querySelectorAll('#tab-parts button')].find((b) => b.textContent.includes('All parts')).click());
+    await set('#tab-parts input[type="search"]', ref);
+    await page.evaluate((r) => [...document.querySelectorAll('#tab-parts .parts-table tbody tr.link')].find((tr) => tr.querySelector('.part-ref')?.textContent === r).click(), ref);
+    await until((r) => document.querySelector('#tab-parts .part-head strong')?.textContent === r, ref);
+    await page.select('#tab-parts select[aria-label="Model source"]', 'file');
+  };
+  const addFile = async (name, text) => {
+    const path = join(server.folder, name);
+    writeFileSync(path, text);
+    await (await page.$('#tab-parts input[type="file"]')).uploadFile(path);
+    await until((n) => [...document.querySelectorAll('#tab-parts .model-list > *')].some((e) => e.textContent.includes(n)), name);
+  };
+  const useModel = (text) => page.evaluate((t) => [...document.querySelectorAll('#tab-parts .model-item')].find((b) => b.textContent.includes(t)).click(), text);
+  await openPart('R7');
+  await addFile('bead.s2p', beadFile());
+  await addFile('broken.s2p', '# GHz S RI R 50\n1 0 0 what');
+  const shown = await page.$$eval('#tab-parts .model-list > *', (rows) => rows.map((r) => r.textContent));
+  assert(JSON.stringify(shown) === JSON.stringify(['A part between the two portsbead.s2pfits the data2 pins', 'A part from the line to groundbead.s2p2 pins', 'All ports, and their common groundbead.s2p3 pins',
+    'broken.s2p KiSpice cannot read this line of the file: 1 0 0 what']), `the list of files: ${JSON.stringify(shown)}`);
+  // The fit of a big file takes some seconds: the page says that it works, and the message goes away with the answer.
+  let go = null;
+  const hold = (request) => {
+    if (request.url().includes('/api/part')) go = () => request.continue();
+    else request.continue();
+  };
+  await page.setRequestInterception(true);
+  page.on('request', hold);
+  await useModel('A part between the two ports');
+  await until(() => /computes the new model/.test(document.querySelector('#tab-parts .model-section.working .model-wait')?.textContent || ''));
+  await shot(`panels-parts-wait-${theme}`);
+  go();
+  await until(() => !document.querySelector('#tab-parts .model-wait'));
+  page.off('request', hold);
+  await page.setRequestInterception(false);
+  await until(() => document.querySelector('#tab-parts .pin-map') && !document.querySelector('#tab-parts .pin-map .note')
+    && document.querySelector('#tab-parts .model-section .hint').textContent === 'Uses the S-parameters of kispice-models/bead.s2p.');
+  await until(() => /DC resistance/.test(document.querySelector('#tab-parts').textContent));
+  await page.evaluate(() => document.querySelectorAll('#toasts .toast').forEach((t) => t.remove()));
+  await shot(`panels-parts-network-${theme}`);
+  // The symbol for KiCad gets the letter of the part.
+  await page.evaluate(() => [...document.querySelectorAll('#tab-parts button')].find((b) => b.textContent === 'Make a KiCad symbol').click());
+  await until(() => /Symbol KiSpice:bead created\./.test(document.querySelector('#toasts').textContent));
+  assert(/\(symbol "bead"[^]*?\(property "Reference" "R"/.test(readFileSync(join(server.folder, 'kispice.kicad_sym'), 'utf8')), 'the reference of the new symbol');
+  await openPart('Q1');
+  await useModel('All ports');
+  await until(() => [...document.querySelectorAll('#tab-parts .pin-map select')].map((s) => s.selectedOptions[0].textContent).join() === '1 B,3 C,2 E');
+  await core((c) => Promise.all(['R7', 'Q1'].map((ref) => c.setPart(ref, { model: null }))));
+
+  // IBIS: the table of the chip sets what an output does. A text that KiSpice cannot read stays in its box, with the reason.
+  await openPart('U3');
+  await addFile('dual.ibs', chipFile());
+  // The chip that fits the part has a mark, and it is before the other one.
+  await until(() => [...document.querySelectorAll('#tab-parts .model-item')].map((b) => b.textContent).filter((t) => t.includes('dual.ibs')).join() === 'DUALdual.ibspins fit8 pins,SHIFTEDdual.ibs8 pins');
+  await useModel('DUAL');
+  await until(() => document.querySelector('#tab-parts .chip-table'));
+  const saved = (key, value) => until((k, v) => import('/js/core.js').then((c) => JSON.stringify(c.app.state.bench.parts.U3.model[k]) === v), key, JSON.stringify(value));
+  const alarm = (low, high) => until((a, b) => import('/js/core.js').then((c) => {
+    const volts = c.app.op?.ok && parseFloat(document.querySelector('#tab-parts table').rows[1].cells[3].textContent);
+    return volts >= a && volts <= b;
+  }), low, high);
+  const firstCells = await page.$$eval('#tab-parts .chip-table tbody tr', (rows) => rows.map((r) => r.cells[0].textContent));
+  assert(firstCells.join() === '1 Y1,2 -A1,3 +B1,5 +B2,6 -A2', `the pins of the chip: ${firstCells}`);
+  assert(await page.evaluate(() => [...document.querySelectorAll('#tab-parts button')].every((b) => b.textContent !== 'Make a KiCad symbol' || !b.offsetParent)), 'a chip of an IBIS file has no button for a symbol');
+  const state = '#tab-parts select[aria-label="State of the pin 1"]';
+  const logic = '#tab-parts input[aria-label="Logic of the pin 1"]';
+  await page.select(state, 'high');
+  await saved('states', { 1: 'high' });
+  await alarm(4.6, 4.7); // 0.9 mA from an output of 4 mA
+  await page.select('#tab-parts select[aria-label="Buffer of the pin 1"]', 'STRONG');
+  await saved('buffers', { 1: 'STRONG' });
+  await alarm(4.93, 4.95);
+  await page.select('#chip-corner', 'slow');
+  await saved('corner', 'slow');
+  await alarm(4.9, 4.929);
+  await page.select(state, 'logic');
+  await until((box) => document.activeElement === document.querySelector(box), logic);
+  await page.keyboard.type('!A1');
+  await page.keyboard.press('Enter');
+  await saved('states', { 1: '!A1' });
+  await until(() => /^\S+\s*mV/.test(document.querySelector('#tab-parts table').rows[1].cells[3].textContent)); // A1 is on 2.5 V
+  await fill(logic, 'A1 &');
+  await page.keyboard.press('Enter');
+  await until((box) => document.querySelector(box).matches('.wrong') && document.querySelector(box).value === 'A1 &' && /^KiSpice cannot read 'A1 &'/.test(document.querySelector(box).nextSibling.textContent), logic);
+  await page.evaluate(() => document.querySelectorAll('#toasts .toast').forEach((t) => t.remove()));
+  await page.evaluate(() => document.querySelector('#tab-parts .chip-table').scrollIntoView({ block: 'end' }));
+  await shot(`panels-parts-chip-${theme}`);
+  await page.select(state, '');
+  await saved('states', {});
+  await until((s) => document.querySelector(s).value === 'off' && !document.querySelector(s).matches('.own-value'), state);
+  // The new model of U3 takes a while, and the user goes on with R7. Then a second change of U3 has the first one too.
+  const held = [];
+  const holdChip = (request) => {
+    if (request.url().includes('/api/part') && JSON.parse(request.postData()).ref === 'U3') held.push(request);
+    else request.continue();
+  };
+  await page.setRequestInterception(true);
+  page.on('request', holdChip);
+  await page.select(state, 'high');
+  await until(() => document.querySelector('#tab-parts .model-wait'));
+  await openPart('R7');
+  assert(!await page.$('#tab-parts .model-wait'), 'R7 does not wait for U3');
+  await useModel('A part between the two ports');
+  await until(() => import('/js/core.js').then((c) => c.app.state.bench.parts.R7?.model?.path === 'kispice-models/bead.s2p'));
+  await openPart('U3');
+  await until(() => document.querySelector('#tab-parts .model-wait'));
+  await page.select('#chip-corner', 'fast');
+  await until(() => new Promise((done) => setTimeout(() => done(true), 400)));
+  const second = JSON.parse(held[1].postData()).changes.model;
+  assert(second.corner === 'fast' && second.states[1] === 'high', `the second change lost the first one: ${JSON.stringify(second)}`);
+  // An error belongs to its part, also when it comes late.
+  await openPart('R7');
+  await held[0].continue();
+  await held[1].respond({ status: 400, contentType: 'application/json', body: '{"error": "no such corner"}' });
+  await until(() => /U3: no such corner/.test(document.querySelector('#toasts')?.textContent || ''));
+  assert(!await page.$('#tab-parts .error-inline'), 'the page of R7 shows the error of U3');
+  forgive(/400/);
+  page.off('request', holdChip);
+  await page.setRequestInterception(false);
+  await saved('states', { 1: 'high' });
+  await core((c) => c.setPart('R7', { model: null }));
+  await page.evaluate(() => document.querySelectorAll('#toasts .toast').forEach((t) => t.remove()));
+  await openPart('U3');
+  await until(() => document.querySelector('#tab-parts .chip-table') && !document.querySelector('#tab-parts .model-wait'));
+  // A chip with other numbers: the user chooses its pins.
+  await useModel('SHIFTED');
+  await until(() => document.querySelector('#tab-parts .part-head ~ .note.warning')?.textContent === 'The file has no pin for 1, 2 (-), 3 (+), 4 (V-), 5 (+), 6 (-), 8 (V+). Choose the pins of the chip in the table.');
+  for (const [pin, name] of [[1, '11 Y1'], [2, '12 A1'], [4, '14 GND'], [8, '18 VCC']]) {
+    await fill(`#tab-parts input[title="Pin of the chip for the pin ${pin}"]`, name.slice(3));
+    await until((n) => [...document.querySelectorAll('.picker-list [role="option"]')].some((o) => o.textContent === n), name);
+    await page.evaluate((n) => [...document.querySelectorAll('.picker-list [role="option"]')].find((o) => o.textContent === n).dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })), name);
+    await until((p, n) => import('/js/core.js').then((c) => c.app.state.bench.parts.U3.model.pins?.[p] === n), pin, name.slice(0, 2));
+  }
+  await saved('pins', { 1: '11', 2: '12', 4: '14', 8: '18' });
+  const chosen = () => page.$$eval('#tab-parts .chip-table tbody tr', (rows) => rows.map((r) => `${r.cells[0].textContent}=${r.querySelector('input').value}`).join());
+  assert(await chosen() === '1 Y1=11 Y1,2 -=12 A1,3 +=,4 V-=14 GND,5 +=,6 -=,8 V+=18 VCC', `the pins that the user chose: ${await chosen()}`);
+  await fill('#tab-parts input[title="Pin of the chip for the pin 2"]', 'Automatic');
+  await page.keyboard.press('Enter');
+  await saved('pins', { 1: '11', 4: '14', 8: '18' });
+  await until(() => document.querySelector('#tab-parts input[title="Pin of the chip for the pin 2"]').value === '');
+  await shot(`panels-parts-chip-pins-${theme}`);
+  await core((c) => c.setPart('U3', { model: null }));
+
   // Restore R1 to automatic so the board simulates cleanly for Debug and Checks.
   await core((c) => c.setPart('R1', { model: null }));
   await until(() => import('/js/core.js').then((c) => c.app.op?.ok === true));

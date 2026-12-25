@@ -28,12 +28,13 @@ from . import kicad
 from .bench import BenchError
 from .expr import FUNCTIONS, ExprError, Wave, _window, evaluate, number, parse, unit_of, unwrap_degrees
 from .kicad import KiCadError, writeback
+from .kicad.design import Component
 from .kicad.link import LinkError
 from .kicad.schematic import page_svg
 from .kicad.writeback import WriteBackError
 from .ngspice.deck import DeckError
 from .ngspice.engine import Cancelled, EngineError
-from .parts.attach import list_models
+from .parts.attach import MODEL_ENDINGS, list_models
 from .project import LTSPICE, Project
 from .sim.analysis import Point, Result, Simulator, failure, operating_point, title
 from .sim.checks import assumptions, empty_row, influences_of, judge, preflight, run_checks, stress
@@ -46,7 +47,7 @@ KEEP_UNDO = 100
 KEEP_POINTS = 3000000  # numbers in the cache of calculated traces
 RUN_LIMIT = 600.0
 UPLOADS = "kispice-models"
-MODEL_FILES = (".lib", ".sub", ".mod", ".cir", ".mdl", ".spice", ".spi", ".sp", ".ckt", ".inc", ".txt", ".asy")
+MODEL_FILES = MODEL_ENDINGS + (".asy",)
 TABLE_FILES = (".csv", ".tsv")
 _CIRCUIT = ("ground", "temperature", "sources", "loads", "instruments", "parts", "models", "vars", "options")
 
@@ -857,17 +858,10 @@ class Session:
             raise LookupError("LTspice was not found on this computer. Install LTspice, or set KISPICE_LTSPICE to its lib folder.")
         return [dict(e._asdict(), file=Path(e.file).name, symbol=bool(e.symbol), problem=LTSPICE.problem(e)) for e in LTSPICE.search(text, limit)]
 
-    def model_files(self) -> List[Dict[str, Any]]:
-        """Return the model files in the KiSpice folder of the project."""
-        folder = self.project.folder / UPLOADS
-        out = []
-        for f in sorted(folder.glob("*")) if folder.is_dir() else []:
-            if f.suffix.lower() in MODEL_FILES and f.suffix.lower() != ".asy":
-                try:
-                    out.append({"path": "%s/%s" % (UPLOADS, f.name), "models": list_models(f), "error": ""})
-                except (OSError, ValueError) as exc:
-                    out.append({"path": "%s/%s" % (UPLOADS, f.name), "models": [], "error": str(exc)})
-        return out
+    def model_files(self, ref: str = "") -> List[Dict[str, Any]]:
+        """Return the model files in the KiSpice folder of the project. With a part, the chips whose pins fit it are marked."""
+        folder, comp = self.project.folder / UPLOADS, self.project.design.components.get(ref)
+        return [_models_of(f, comp) for f in sorted(folder.glob("*")) if f.suffix.lower() in MODEL_ENDINGS] if folder.is_dir() else []
 
     def upload(self, name: str, data: bytes) -> Dict[str, Any]:
         """Save a model file or a table in the KiSpice folder of the project."""
@@ -895,16 +889,15 @@ class Session:
                     pass
                 n += 1
                 target = folder / ("%s-%d%s" % (Path(clean).stem, n, Path(clean).suffix))
-        path = "%s/%s" % (UPLOADS, target.name)
-        return {"path": path, "models": list_models(target) if suffix in MODEL_FILES and suffix != ".asy" else []}
+        return _models_of(target)
 
     # ---- schematic -----------------------------------------------------------------------------------------------------------
 
-    def make_symbol(self, name: str, file: str = "") -> Dict[str, Any]:
-        """Put a model into the project as a KiCad symbol with simulation fields."""
+    def make_symbol(self, name: str, file: str = "", ref: str = "") -> Dict[str, Any]:
+        """Put a model into the project as a KiCad symbol with simulation fields. ref is the reference of a part that the symbol is for."""
         from .ltspice.symgen import add_part
 
-        return add_part(self.project.folder, LTSPICE, name, file)
+        return add_part(self.project.folder, LTSPICE, name, file, ref=ref)
 
     def write_back(self, refs: Sequence[str]) -> Dict[str, Any]:
         """Write bench values into the schematic. The bench then uses the schematic value again."""
@@ -1015,6 +1008,17 @@ def _slider(path: str, label: str, raw: Any, unit: str, known: Dict[str, float],
 
 def _key(check: Dict[str, Any]) -> str:
     return json.dumps(check, sort_keys=True)
+
+
+def _models_of(file: Path, comp: Optional[Component] = None) -> Dict[str, Any]:
+    """Return a file of the KiSpice folder with its models. error is the reason when KiSpice cannot read the file."""
+    row: Dict[str, Any] = {"path": "%s/%s" % (UPLOADS, file.name), "models": [], "error": ""}
+    if file.suffix.lower() in MODEL_ENDINGS:
+        try:
+            row["models"] = list_models(file, comp)
+        except (LookupError, OSError, ValueError, ArithmeticError, RecursionError) as exc:
+            row["error"] = _text(exc)
+    return row
 
 
 def _text(exc: BaseException) -> str:

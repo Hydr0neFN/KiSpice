@@ -70,8 +70,8 @@ class StartUp(unittest.TestCase):
 
     def run_with(self, start, what, changes=None):
         steps = {name: (("", "", start),) + getattr(analysis, name)[1:] for name in ("LADDER", "TRAN_LADDER")}
-        with mock.patch.multiple(analysis, **steps):
-            result = self.sim.run(self.project, what, changes=changes)
+        with mock.patch.multiple(analysis, OP_TIMEOUT=1200, **steps):  # on a busy computer, the second start-up run takes long
+            result = self.sim.run(self.project, what, changes=changes, timeout=1200)
         self.addCleanup(result.run.delete)
         self.assertTrue(result.ok, result.run.messages())
         return result

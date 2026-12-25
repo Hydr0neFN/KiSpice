@@ -58,6 +58,7 @@ class Model:
     capacitor: bool = False  # the whole current of the part flows through the capacitor C_<tag>
     pins: Tuple[str, ...] = ()
     outputs: Tuple[str, ...] = ()
+    clocks: Tuple[str, ...] = ()  # the parameters that are the frequency of a clock in the model
     element: str = ""  # the letter of the element line <letter>_<tag> that stands for the whole part
     stiff: Tuple[str, ...] = ()  # the pins on an ideal voltage source
     write: Optional[Callable[["Writer", "Model"], None]] = field(default=None, repr=False)

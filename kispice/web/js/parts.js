@@ -1,6 +1,6 @@
 // Parts tab: searchable part list, part detail with live pins, sliders, tolerance, and model chooser.
 
-import { act, api, app, currentOf, fmt, fmtFlow, fmtVolts, h, icon, lostWord, netLabel, numberBox, on, ownValue, panel, partOf, report, select, setPart, setValue, slider, toast, voltageOf } from './core.js';
+import { act, api, app, currentOf, fmt, fmtFlow, fmtVolts, h, icon, lostWord, netLabel, numberBox, on, ownValue, panel, partOf, picker, report, select, setPart, setValue, slider, toast, voltageOf } from './core.js';
 import { starred, toggleStar } from './tune.js';
 
 let rootEl = null;
@@ -21,9 +21,16 @@ let searches = 0; // the number of the newest search: the answer of an older one
 let searching = false;
 let paintModels = () => {}; // draws the list of the models that the search found
 let modelFiles = null;
+let modelFilesFor = ''; // the part whose fitting chips have a mark in the list
 let modelFilesLoading = false;
+const sent = new Map(); // for each part, {model, slow}: the newest model that the server does not have yet. slow: the page says that it takes a while
+let logicPin = ''; // "U1.4": the pin whose box for logic is open and still empty
 let spiceDraft = '';
 let stubAmps = 0.01;
+const MODEL_ENDINGS = '.lib,.sub,.mod,.cir,.mdl,.spice,.spi,.sp,.ckt,.inc,.txt,.bjt,.mos,.jft,.dio,.s1p,.s2p,.s3p,.s4p,.s5p,.s6p,.s7p,.s8p,.ts,.ibs,.ibis';
+const MARKS = { chip: ['pins fit', 'This chip has the pin numbers of the part.'], touchstone: ['fits the data', 'The data in the file has this form.'] };
+const CORNERS = { typical: 'Typical', slow: 'Slow: weak drivers', fast: 'Fast: strong drivers' };
+const PIN_STATES = { off: 'Off', low: 'Low', high: 'High', clock: 'Clock' };
 let lastModelRef = null;
 const pinLive = new Map();
 
@@ -210,6 +217,8 @@ function limitsText(limits) {
 function presentModelSentence(part) {
   const m = part.entry?.model;
   if (m?.type === 'ltspice') return `Uses LTspice model ${m.name}.`;
+  if (m?.type === 'file' && /\.(s\d+p|ts)$/i.test(m.path)) return `Uses the S-parameters of ${m.path}.`;
+  if (part.mapping?.chip) return `Uses the chip ${part.mapping.chip.name} of the IBIS file ${m.path}.`;
   if (m?.type === 'file') return `Uses model ${m.name || 'from file'} from ${m.path}.`;
   if (m?.type === 'spice') return 'Uses own SPICE text.';
   if (m?.type === 'open') return 'Left open (not fitted).';
@@ -230,14 +239,26 @@ function presentModelSentence(part) {
   return map[part.origin] || 'No simulation model is assigned.';
 }
 
-async function applyPartModel(part, model) {
+/** Give a part another model. A model from S-parameters can take some seconds. The page says what it waits for, and the user can go on with other parts. */
+async function applyPartModel({ ref }, model) {
+  const mine = { model, slow: false };
   modelError = '';
+  sent.set(ref, mine);
+  const timer = setTimeout(() => {
+    mine.slow = true;
+    view.draw();
+  }, 300);
+  let failed = '';
   try {
-    await setPart(part.ref, { model }, everywhere);
-    lastModelRef = null;
+    await setPart(ref, { model }, everywhere);
   } catch (err) {
-    modelError = err.message || String(err);
+    failed = err.message || String(err);
   }
+  clearTimeout(timer);
+  if (sent.get(ref) === mine) sent.delete(ref); // the end of an older change does not count
+  if (failed && detailRef !== ref) toast('error', `${ref}: ${failed}`);
+  else if (failed) modelError = failed;
+  else if (lastModelRef === ref) lastModelRef = null;
   view.draw();
 }
 
@@ -274,14 +295,15 @@ function ltspiceItems(part) {
   });
 }
 
-async function loadModelFiles() {
+async function loadModelFiles(ref) {
   modelFilesLoading = true;
   try {
-    modelFiles = await api('GET', '/api/models/files');
+    modelFiles = await api('GET', `/api/models/files?ref=${encodeURIComponent(ref)}`);
   } catch (err) {
     modelError = err.message || String(err);
     modelFiles = [];
   } finally {
+    modelFilesFor = ref;
     modelFilesLoading = false;
     view.later();
   }
@@ -304,13 +326,93 @@ async function uploadModelFile(file) {
   modelError = '';
   try {
     const data = await fileToBase64(file);
-    await api('POST', '/api/upload', { name: file.name, data });
-    toast('ok', `Added ${file.name}.`);
-    await loadModelFiles();
+    const added = await api('POST', '/api/upload', { name: file.name, data });
+    if (added.error) toast('warning', `${file.name}: ${added.error}`);
+    else toast('ok', `Added ${file.name}.`);
+    await loadModelFiles(modelFilesFor);
   } catch (err) {
     modelError = err.message || String(err);
     view.draw();
   }
+}
+
+/** The model of a part with the changes that are on their way. A second change must not take the first one back. */
+const newestModel = ({ ref }) => (sent.has(ref) ? sent.get(ref).model : partOf(ref)?.entry?.model) || {};
+
+/** The name of a pin, with a line over the letters that KiCad has in ~{ }. */
+const pinName = (name) => name.split(/~\{([^{}]*)\}/).map((text, i) => (i % 2 ? h('span', { class: 'over' }, text) : text));
+const lettersOf = (name) => name.replace(/[^\w+-]|_/g, '').toUpperCase();
+
+/** The chip of an IBIS file: its corner, and for each pin the buffer, the supply and what it does. */
+function renderChip(part) {
+  const chip = part.mapping?.chip;
+  if (!chip) return null;
+  const own = (key, row) => part.entry?.model?.[key]?.[row.pin] !== undefined;
+  const words = (row) => ({ ...PIN_STATES, ...(row.pair && { opposite: `Opposite of ${row.pair}` }) });
+  const isLogic = (row) => (row.drives || row.wrong) && (logicPin === `${part.ref}.${row.pin}` || !Object.hasOwn(words(row), row.state));
+
+  /** Change a setting of a pin. "": KiSpice chooses again. */
+  const change = (key, row, value) => {
+    const now = newestModel(part);
+    const table = { ...now[key], [row.pin]: value };
+    if (!value) delete table[row.pin];
+    logicPin = '';
+    applyPartModel(part, { ...now, [key]: table });
+  };
+
+  /** A list for a setting of a pin. A choice of the user has the accent colour, and the entry Automatic takes it back. */
+  const choice = (key, row, title, options, value, onchange = (e) => change(key, row, e.target.value)) => h('select', {
+    class: own(key, row) && 'own-value', 'aria-label': `${title} of the pin ${row.pin}`, title: options.find(([v]) => v === value)?.[1], onchange,
+  },
+  own(key, row) && h('option', { value: '' }, 'Automatic'),
+  options.map(([v, text]) => h('option', { value: v, selected: v === value }, text)));
+
+  const stateOf = (row) => {
+    if (!row.drives && !row.wrong) return null;
+    const input = chip.rows.find((r) => r.signal && !r.drives);
+    const box = h('input', {
+      type: 'text', class: ['code', row.wrong && 'wrong'], hidden: !isLogic(row), spellcheck: 'false', autocomplete: 'off', 'aria-label': `Logic of the pin ${row.pin}`,
+      placeholder: `!${input?.signal || 2}`, value: Object.hasOwn(words(row), row.state) ? '' : row.state, title: row.state,
+      onchange: (e) => change('states', row, e.target.value.trim()),
+    });
+    const list = choice('states', row, 'State', [...Object.entries(words(row)), ['logic', 'Logic']], isLogic(row) ? 'logic' : row.state, (e) => {
+      if (e.target.value !== 'logic') {
+        change('states', row, e.target.value);
+        return;
+      }
+      logicPin = `${part.ref}.${row.pin}`;
+      box.hidden = false;
+      box.focus();
+    });
+    return [list, box, row.wrong && h('p', { class: 'error-inline' }, row.wrong)];
+  };
+
+  // The logic has the names of the chip, so the table shows them where the part has other names.
+  const pinOf = (row) => h('td', { title: `${row.pin} ${row.name || row.signal}` }, row.pin, ' ', pinName(row.name || row.signal),
+    row.name && !chip.pins.length && lettersOf(row.name) !== lettersOf(row.signal) && h('small', { title: row.signal }, row.signal));
+  const buffers = (row) => (chip.choices[row.model] || []).map(([name, text]) => [name, text ? `${text} (${name})` : name]);
+  const pinPicker = (row) => {
+    const chosen = own('pins', row);
+    const options = [...(chosen ? [{ value: '', label: 'Automatic' }] : []), ...chip.pins.map(([number, signal]) => ({ value: number, label: `${number} ${signal}` }))];
+    const box = picker({ value: row.chip, options: () => options, placeholder: 'none', title: `Pin of the chip for the pin ${row.pin}`, onChange: (number) => change('pins', row, number) });
+    box.classList.toggle('own-value', chosen);
+    return box;
+  };
+
+  return h('div', { class: 'chip-table' },
+    h('div', { class: 'row' }, h('label', { class: 'grow hint', for: 'chip-corner' }, 'Corner of the chip'),
+      h('select', { id: 'chip-corner', onchange: (e) => applyPartModel(part, { ...newestModel(part), corner: e.target.value }) },
+        chip.corners.map((name) => h('option', { value: name, selected: name === chip.corner }, CORNERS[name] || name)))),
+    h('table', null,
+      h('thead', null, h('tr', null, h('th', null, 'Pin'), chip.pins.length > 0 && h('th', null, 'Chip'), h('th', null, 'Buffer'), h('th', null, 'State'))),
+      h('tbody', null, chip.rows.map((row) => h('tr', null,
+        pinOf(row),
+        chip.pins.length > 0 && h('td', null, pinPicker(row)),
+        h('td', null, row.type,
+          buffers(row).length > 0 ? choice('buffers', row, 'Buffer', buffers(row), row.buffer) : h('small', { title: row.buffer }, row.buffer),
+          row.supply && chip.supplies.length > 0 && choice('supplies', row, 'Supply', chip.supplies.map((net) => [net, netLabel(net)]), row.supply)),
+        h('td', null, stateOf(row)))))),
+    chip.rows.some(isLogic) && h('p', { class: 'hint' }, 'Logic of other pins: ! not, & and, | or, ^ one of both, with brackets. “A if !OE” drives only while OE is low.'));
 }
 
 function renderPinMapping(part) {
@@ -319,9 +421,10 @@ function renderPinMapping(part) {
   const kicadPins = part.pins.map((p) => ({ num: p.num, label: p.name ? `${p.num} ${p.name}` : p.num }));
 
   const updateCell = (rowIdx, colIdx, val) => {
-    const rows = map.rows.map((r) => [...r]);
+    const now = newestModel(part);
+    const rows = (now.pins || map.rows).map((r) => [...r]);
     rows[rowIdx][colIdx] = val;
-    applyPartModel(part, { ...part.entry.model, pins: rows });
+    applyPartModel(part, { ...now, pins: rows });
   };
 
   return h('div', { class: 'pin-map' },
@@ -334,7 +437,9 @@ function renderPinMapping(part) {
           'aria-label': `Model pin ${map.pins[ci]} row ${ri + 1}`,
           value: String(num),
           onchange: (e) => updateCell(ri, ci, e.target.value),
-        }, kicadPins.map((kp) => h('option', { value: kp.num, selected: kp.num === String(num) }, kp.label))))))))));
+        },
+        (map.pins[ci] === map.ground || !num) && h('option', { value: '', selected: !num }, map.pins[ci] === map.ground ? 'ground' : 'none'),
+        kicadPins.map((kp) => h('option', { value: kp.num, selected: kp.num === String(num) }, kp.label))))))))));
 }
 
 function renderModelSection(part) {
@@ -385,7 +490,7 @@ function renderModelSection(part) {
   } else if (modelMode === 'file') {
     const fileInput = h('input', {
       type: 'file',
-      accept: '.lib,.cir,.sub,.mod,.spi,.txt,.asc',
+      accept: MODEL_ENDINGS,
       hidden: true,
       onchange: (e) => {
         const f = e.target.files?.[0];
@@ -396,18 +501,21 @@ function renderModelSection(part) {
       fileInput,
       h('button', { class: 'btn small', type: 'button', onclick: () => fileInput.click() }, icon('upload'), 'Add a file'),
       h('span', { class: 'hint' }, 'or drop a file here')));
-    if (modelFiles === null && !modelFilesLoading) loadModelFiles();
-    if (modelFilesLoading) body.push(h('p', { class: 'hint' }, 'KiSpice reads the files.'));
-    else if (Array.isArray(modelFiles)) {
+    if ((modelFiles === null || modelFilesFor !== part.ref) && !modelFilesLoading) loadModelFiles(part.ref);
+    if (modelFiles === null) body.push(h('p', { class: 'hint' }, 'KiSpice reads the files.'));
+    else {
       const items = [];
       for (const f of modelFiles) {
-        for (const m of f.models || []) {
+        const name = f.path.split('/').pop();
+        if (f.error) items.push(h('p', { class: 'hint' }, h('strong', null, name), ` ${f.error}`));
+        for (const m of f.models) {
           items.push(h('button', {
             class: 'model-item',
             type: 'button',
             onclick: () => applyPartModel(part, { type: 'file', path: f.path, name: m.name }),
           },
-          h('span', { class: 'grow' }, h('strong', null, m.name), h('small', null, f.file)),
+          h('span', { class: 'grow' }, h('strong', null, m.text ? m.text[0].toUpperCase() + m.text.slice(1) : m.name), h('small', null, name)),
+          m.best && (m.kind !== 'chip' || modelFilesFor === part.ref) && h('span', { class: 'badge good', title: MARKS[m.kind][1] }, MARKS[m.kind][0]),
           m.pins?.length > 0 && h('span', { class: 'badge' }, `${m.pins.length} pins`)));
         }
       }
@@ -437,12 +545,12 @@ function renderModelSection(part) {
   }
 
   const m = part.entry?.model;
-  const canMakeSymbol = m && (m.type === 'ltspice' || m.type === 'file');
+  const canMakeSymbol = m && (m.type === 'ltspice' || m.type === 'file') && !/\.ibi?s$/i.test(m.path || '');
   const symbolBtn = canMakeSymbol && h('button', {
     class: 'btn small',
     type: 'button',
     onclick: (e) => act(e.currentTarget, async () => {
-      const res = await api('POST', '/api/models/symbol', m.type === 'ltspice' ? { name: m.name } : { file: m.path, name: m.name || '' });
+      const res = await api('POST', '/api/models/symbol', { ref: part.ref, ...(m.type === 'ltspice' ? { name: m.name } : { file: m.path, name: m.name || '' }) });
       const note = res.notes?.length ? ` ${res.notes.join(' ')}` : '';
       toast('ok', `Symbol ${res.symbol} created.${note}`);
     }),
@@ -450,8 +558,10 @@ function renderModelSection(part) {
 
   const group = h('div', { class: 'group model-drop' },
     h('header', null, h('h3', null, 'Model'), symbolBtn),
-    h('div', { class: 'model-section' },
-      h('p', { class: 'hint' }, presentModelSentence(part)),
+    h('div', { class: ['model-section', sent.get(part.ref)?.slow && 'working'] },
+      sent.get(part.ref)?.slow
+        ? h('p', { class: 'model-wait', role: 'status' }, 'KiSpice computes the new model. This can take some seconds.')
+        : h('p', { class: 'hint' }, presentModelSentence(part)),
       modeSel,
       body,
       (modelError || (part.entry?.model?.type === 'spice' && app.op && !app.op.ok && app.op.error)) &&
@@ -459,7 +569,8 @@ function renderModelSection(part) {
       h('label', { class: 'tick' },
         h('input', { type: 'checkbox', checked: everywhere, onchange: (e) => { everywhere = e.target.checked; } }),
         `Use it for all parts with the value ${part.value || part.part}`),
-      renderPinMapping(part)));
+      renderPinMapping(part),
+      renderChip(part)));
 
   group.addEventListener('dragover', (e) => {
     e.preventDefault();
@@ -522,7 +633,7 @@ function renderDetail(part) {
     paintPinLive(key);
     return h('tr', null,
       h('td', null, pin.num),
-      h('td', null, pin.name || '—'),
+      h('td', null, pin.name ? pinName(pin.name) : '—'),
       h('td', null, pin.net ? h('button', { class: 'ref', type: 'button', onclick: () => select({ kind: 'net', net: pin.net }, 'link') }, netLabel(pin.net)) : '—'),
       vEl,
       iEl);
