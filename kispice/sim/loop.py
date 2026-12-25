@@ -62,9 +62,9 @@ def tian_ratio(v1: complex, i1: complex, v2: complex, i2: complex) -> complex:
     return -1.0 / inner
 
 
-def _crossings(freqs: Sequence[float], y: Sequence[float], level: float, other: Sequence[float]) -> List[Tuple[float, float]]:
-    """Return (frequency, other_value) at every crossing of level using log-frequency interpolation."""
-    out: List[Tuple[float, float]] = []
+def _crossings(freqs: Sequence[float], y: Sequence[float], level: float, other: Sequence[float]) -> List[Tuple[float, float, bool]]:
+    """Return (frequency, other_value, rises) at every crossing of level using log-frequency interpolation."""
+    out: List[Tuple[float, float, bool]] = []
     for k in range(len(freqs) - 1):
         a, b = y[k] - level, y[k + 1] - level
         if a == b:
@@ -75,7 +75,7 @@ def _crossings(freqs: Sequence[float], y: Sequence[float], level: float, other: 
         f0, f1 = freqs[k], freqs[k + 1]
         fc = f0 * (f1 / f0) ** frac if f0 > 0.0 and f1 > 0.0 else f0 + (f1 - f0) * frac
         oc = other[k] + (other[k + 1] - other[k]) * frac
-        out.append((fc, oc))
+        out.append((fc, oc, b > a))
     return out
 
 
@@ -88,16 +88,20 @@ def margins(freqs: Sequence[float], db: Sequence[float], phase: Sequence[float])
     """Return the crossings of 0 dB with their phase margins, the crossings of -180 deg with their gain margins, and notes.
 
     The first phase can be off by full turns, because a band that starts late does not show the turns before it. So each margin counts to the nearest -180 deg.
+    Where the gain rises through 0 dB, as in a loop with AC coupling, a phase lead is normal and the margin is only the distance to 180 deg.
     """
-    unity = [{"f": f, "phase": p, "margin": _turn(180.0 + p)} for f, p in _crossings(freqs, db, 0.0, phase)]
+    unity = [{"f": f, "phase": p, "margin": 180.0 - abs(_turn(p)) if rises else _turn(180.0 + p)} for f, p, rises in _crossings(freqs, db, 0.0, phase)]
     turns = range(math.floor((min(phase) + 180.0) / 360.0), math.ceil((max(phase) + 180.0) / 360.0) + 1) if phase else range(0)
     half = sorted(c for k in turns for c in _crossings(freqs, phase, 360.0 * k - 180.0, db))
     notes = []
+    around = sum(1 if rises else -1 for _, m, rises in half if m > 0.0)  # how often T goes around -1 (Nyquist)
     if any(c["margin"] < 0.0 for c in unity):
         notes.append("The phase margin is negative: the closed loop is probably not stable.")
-    if phase and db[0] > 0.0 and abs(_turn(phase[0])) > 100.0:
+    elif around and db[0] <= 0.0:
+        notes.append("The loop gain goes around the point -1: the closed loop is probably not stable.")
+    if phase and db[0] > 0.0 and not -179.0 < _turn(phase[0]) < 100.0:
         notes.append("At the start of the band the loop gain is above 1 and its phase is %.0f deg. The feedback is positive there, or the band starts too late: start at a lower frequency." % _turn(phase[0]))
-    return unity, [{"f": f, "db": m, "margin": -m} for f, m in half], notes
+    return unity, [{"f": f, "db": m, "margin": -m} for f, m, _ in half], notes
 
 
 def loop_gain(sim: Simulator, project: Project, pin: str, start: Any, stop: Any,

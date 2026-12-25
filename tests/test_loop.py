@@ -124,6 +124,27 @@ class MarginTest(unittest.TestCase):
         self.assertTrue(any("lower frequency" in n for n in notes))
         self.assertEqual(self._margins(5.0, 1.0)[2], [])
 
+    def _notes(self, t_of, start: float = 0.01):
+        freqs = [start * 10 ** (k / 50.0) for k in range(501)]
+        t = [t_of(1j * f) for f in freqs]
+        return margins(freqs, [20 * math.log10(abs(v)) for v in t], unwrap_degrees(t))
+
+    def test_a_loop_with_ac_coupling(self) -> None:
+        low_pass = lambda s: 1 / ((1 + s / 1e3) * (1 + s / 1e5))
+        unity, _, notes = self._notes(lambda s: 100 * (s / 10) / (1 + s / 10) * low_pass(s))
+        self.assertEqual(len(unity), 2)
+        self.assertAlmostEqual(unity[0]["margin"], 90, delta=2)
+        self.assertGreater(unity[1]["margin"], 0)
+        self.assertEqual(notes, [])
+        three = self._notes(lambda s: 100 * ((s / 10) / (1 + s / 10)) ** 3 * low_pass(s))[2]  # three RC sections in a row oscillate at a low frequency
+        self.assertTrue(any("around" in n for n in three))
+
+    def test_a_lag_at_the_start_or_a_conditionally_stable_loop_has_no_note(self) -> None:
+        self.assertEqual(self._notes(lambda s: 1e3 / (s * (1 + s)) * (1 + s / 10), 1.0)[2], [])
+        turns = lambda s: 1e8 * (1 + s / 100) ** 2 / ((1 + s) ** 3 * (1 + s / 1e7))  # below -180 deg and back before 0 dB
+        _, half, notes = self._notes(turns)
+        self.assertEqual((len(half), notes), (2, []))
+
     def test_positive_feedback_has_a_note(self) -> None:
         unity, _, notes = self._margins(-5.0, 10.0)
         self.assertLess(unity[0]["margin"], 0)

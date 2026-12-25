@@ -104,6 +104,10 @@ class SpectrumTest(unittest.TestCase):
         self.assertEqual(len(notes), 1)
         self.assertIn("false peaks", notes[0])
         self.assertFalse(any("false peaks" in n for n in spectrum(wave).notes))
+        fine = [i * 1e-9 for i in range(3000)]  # many short steps at one edge: the trace still has less steps than points
+        times = fine + [fine[-1] + (i + 1) * 1e-6 for i in range(200)]
+        notes = spectrum(Wave(times, [math.sin(2.0 * math.pi * 2e4 * t) for t in times], "time"), points=4096).notes
+        self.assertFalse(any("false peaks" in n for n in notes))
 
     def test_errors(self) -> None:
         short = Wave([i * 1e-3 for i in range(10)], [0.0] * 10, "time")
