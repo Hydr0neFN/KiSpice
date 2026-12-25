@@ -171,7 +171,8 @@ def list_models(path: Path, comp: Optional[Component] = None) -> List[Dict[str, 
     if touchstone.is_touchstone(path):
         return touchstone.choices(path)
     if ibis.is_ibis(path):
-        rows = [{"name": c.name, "kind": "chip", "mtype": "", "pins": [p.signal for p in c.pins.values()], "best": comp is not None and chip.pins_fit(c, comp)} for c in ibis.read(path).chips.values()]
+        file = ibis.read(path)
+        rows = [{"name": c.name, "kind": "chip", "mtype": "", "pins": [p.signal for p in c.pins.values()], "best": comp is not None and chip.pins_fit(file, c, comp)} for c in file.chips.values()]
         return sorted(rows, key=lambda row: not row["best"])
     lib = library.load(path)
     return [{"name": d.name, "kind": d.kind, "mtype": d.mtype, "pins": d.pins} for d in lib.defs.values()]
@@ -532,8 +533,11 @@ def bind(comp: Component, spec: Dict[str, Any], folder: Path, ltspice: LtspiceLi
             if ibis.is_ibis(path):
                 return _chip(comp, spec, path, volts or {})
             found = read_model(path, str(spec.get("name") or ""), comp=comp)
-    except (LookupError, OSError, ValueError, RecursionError) as exc:
-        m = open_model(comp, str(exc) if isinstance(exc, LookupError) else "KiSpice cannot read this model: %s" % exc, kind, True, _TITLES[kind])
+    except (LookupError, OSError, ValueError, ArithmeticError, RecursionError) as exc:
+        text = str(exc)
+        if isinstance(exc, OSError) and exc.strerror:
+            text = "%s: %s" % (spec.get("path") or Path(str(exc.filename or "")).name or kind, exc.strerror)
+        m = open_model(comp, text if isinstance(exc, LookupError) else "KiSpice cannot read this model: %s" % text, kind, True, _TITLES[kind])
         m.files = files
         return m
     if own:

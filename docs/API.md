@@ -42,7 +42,7 @@ What a bench can hold, with the default values.
 
 ```json
 {
-  "version": "0.1.0", "root": "/home/me/sensor-board/sensor-board.kicad_sch",
+  "version": "0.2.0", "root": "/home/me/sensor-board/sensor-board.kicad_sch",
   "sources": {"psu": {"volts": 5.0, "limit": 1.0, "rout": 0.01, "ramp": 0.0}, "...": "2 more"},
   "loads": {"r": {"ohms": 100.0}, "...": "2 more"}, "instruments": {"dmm": "Multimeter, 10 Mohm", "...": "2 more"},
   "shapes": ["dc", "sine", "square", "triangle", "pwl", "csv"],
@@ -302,7 +302,7 @@ One number for each measurement and step.
 | `{"type": "open"}`, `{"type": "short"}` | no part, or a wire |
 | `{"type": "stub", "amps": 0.02}` | the supply current only |
 
-`pins` in the first three can hold the pin table: rows of KiCad pin numbers. KiSpice translates all three, see [LTspice and other model files](LTSPICE.md).
+`pins` in the first three can hold the pin table: rows of KiCad pin numbers. KiSpice translates all three, see [LTspice and other SPICE files](LTSPICE.md).
 
 The bench of the example:
 
@@ -557,7 +557,8 @@ The answer in `parts[].mapping.chip`:
 }
 ```
 
-- `fits`: the numbers of the pins fit the part. `pins`: `[[number, signal], ...]` of the chip, when the user can choose its pins. Then `rows` also has the supply pins.
+- `fits`: the numbers of the pins fit the part, and no pin disagrees with the file. `pins`: `[[number, signal], ...]` of the chip, when the user can choose its pins: the numbers do not fit,
+  some pins do not agree, or the bench has `pins`. Then `rows` also has the supply pins.
 - `rows[].pair`: the other pin of a differential pair. `rows[].wrong`: why KiSpice cannot use a setting of this pin.
 - `choices`: for a `model` with more than one buffer, `[[buffer, text], ...]`. `supplies`: the nets that can supply a pin, when there is more than one.
 - The parameters of the part are `td` (delay of the logic), `f_4` (frequency) and `d_4` (high part) of a clock on pin 4, and `vt_up` and `vt_down` of a Schmitt trigger.

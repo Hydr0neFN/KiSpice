@@ -6,8 +6,9 @@ An IBIS file has only the electrical side of the pins. What a chip does comes fr
 from __future__ import annotations
 
 import re
+import zlib
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from ..kicad.design import Component, is_ground_name
 from ..kicad.design import Pin as PartPin
@@ -30,6 +31,12 @@ _WITH_ENABLE = ("125", "126", "240", "241", "244", "540", "541")
 _SCHMITT = ("14", "17", "132")  # their inputs switch at two voltages
 _STAGES = 6  # of the delay from input to output
 _ENABLE = re.compile(r"(\d*)N?(?:OE|EN|G)(?:NOT|BAR|N|Z|B)?\d*")
+_POSITIVE = re.compile(r"(?:^|[/_+])[A-Z]{0,4}(?:VCC|VDD|VPP)[A-Z0-9_]*$|(?:^|[/_])V\+$", re.I)
+_BUS = re.compile(r"(.+?)(\d+)")  # a name with a number at its end, for example A12
+_INVERTED = re.compile(r"^[~/!\\]|~\{|[#/\\]$")  # the signs of an inverted pin, for example ~{Q}, /Q or Q#
+_SUPPLY_TYPES = ("power_in", "power_out")  # the kinds of a pin in KiCad
+_OUTPUT_TYPES = ("output", "tri_state", "open_collector", "open_emitter")
+_SIGNAL_TYPES = _OUTPUT_TYPES + ("input", "bidirectional")
 
 
 class Place(NamedTuple):
@@ -41,7 +48,9 @@ class Place(NamedTuple):
 
     @property
     def tag(self) -> str:
-        return re.sub(r"\W", "_", self.number).lower()
+        if re.fullmatch(r"[A-Za-z0-9_]+", self.number):
+            return self.number.lower()
+        return re.sub(r"[^A-Za-z0-9_]", "_", self.number).lower() + "_%08x" % zlib.crc32(self.number.encode())
 
     @property
     def text(self) -> str:
@@ -85,39 +94,110 @@ def _plain(name: str) -> str:
     return re.sub(r"[^A-Z0-9+-]", "", norm(name))
 
 
-def _agree(pin: ibis.Pin, other: PartPin) -> int:
-    """Compare a pin of a chip with a pin of the part. 1: both are supplies, or both are signals. -1: only one is a supply. 0: the part does not tell it."""
-    supply = pin.model.upper() in ("POWER", "GND")
-    if other.type in ("power_in", "power_out"):
-        return 1 if supply else -1
-    return (-1 if supply else 1) if other.type in ("input", "output", "bidirectional", "tri_state", "open_collector", "open_emitter") else 0
+def _positive(name: str) -> bool:
+    text = norm(name)
+    if not text or is_ground_name(text):
+        return False
+    if _POSITIVE.search(text):
+        return True
+    volts = net_voltage(text)
+    return volts is not None and volts > 0
+
+
+def _supply_mismatch(pin: ibis.Pin, other: PartPin) -> bool:
+    """Tell if only one of a pin of the chip and a pin of the part is a supply. A part can leave the kind of its pin open."""
+    return other.type in _SUPPLY_TYPES + _SIGNAL_TYPES and (other.type in _SUPPLY_TYPES) != (pin.model.upper() in ("POWER", "GND"))
+
+
+def _label(pin: PartPin) -> str:
+    """Return the name of a pin of the part, or "". KiCad writes "~" for a pin without a name."""
+    return "" if pin.name in ("~", pin.number) else pin.name
+
+
+def _comparable(raw: Mapping[str, str]) -> Dict[str, str]:
+    """Return the names of pins in a form that can be compared. An inverted pin with a twin, for example ~{Q} beside Q, keeps a mark."""
+    plain = {n: _plain(text) for n, text in raw.items()}
+    twins = {plain[n] for n, text in raw.items() if not _INVERTED.search(text)}
+    return {n: name + "~" if name and name in twins and _INVERTED.search(raw[n]) else name for n, name in plain.items()}
+
+
+def _counts(names: Iterable[str]) -> Dict[str, Set[str]]:
+    """Return the numbers of each bus: A0 to A7 give A with 0 to 7."""
+    out: Dict[str, Set[str]] = {}
+    for m in filter(None, map(_BUS.fullmatch, names)):
+        out.setdefault(m.group(1), set()).add(m.group(2))
+    return out
+
+
+class _Look:
+    """Compares the pins of a chip with the pins of a part, by their kinds and by their names."""
+
+    def __init__(self, file: ibis.File, chip: ibis.Chip, comp: Component) -> None:
+        self.file, self.chip, self.comp = file, chip, comp
+        its, mine = _comparable({n: p.signal for n, p in chip.pins.items()}), _comparable({n: _label(p) for n, p in comp.pins.items()})
+        # Many files count a bus from 1, where KiCad counts it from 0. Then the number in a name does not tell which pin it is.
+        a, b = _counts(its.values()), _counts(mine.values())
+        self.odd = {bus for bus in a if bus in b and a[bus] - b[bus] and b[bus] - a[bus]}
+        self.its, self.mine = ({n: self._short(name) for n, name in names.items()} for names in (its, mine))
+        self.where: Dict[str, List[str]] = {}  # the pins of the chip with each name
+        for n, name in self.its.items():
+            if name:
+                self.where.setdefault(name, []).append(n)
+
+    def _short(self, name: str) -> str:
+        m = _BUS.fullmatch(name)
+        return m.group(1) + "#" if m and m.group(1) in self.odd else name
+
+    def cost(self, n: str, q: str) -> int:
+        """Tell how much the pin n of the part and the pin q of the chip disagree: 3 for a supply, 1 for the direction, and 1 for the name."""
+        pin, other, name = self.chip.pins[q], self.comp.pins[n], self.mine[n]
+        model, text = pin.model.upper(), _label(other) or other.net or ""
+        # The name counts when the chip has it at another pin, unless the part has it there too.
+        out = int(name != self.its[q] and name in self.where and all(self.mine.get(w) != name for w in self.where[name]))
+        if _supply_mismatch(pin, other) or model == "GND" and _positive(text) or model == "POWER" and is_ground_name(text):
+            return out + 3
+        wrong = ("output", "3-state", "open_") if other.type == "input" else ("input",) if other.type in _OUTPUT_TYPES else ()
+        kinds = self.file.kinds(pin.model) if wrong else set()
+        return out + int(bool(kinds) and all(kind.startswith(wrong) for kind in kinds))
+
+    def total(self, pins: Mapping[str, str], free: Sequence[str]) -> int:
+        lost = set(lost_pins(self.chip, self.comp, pins))
+        return sum(2 if n in lost else self.cost(n, pins[n]) if pins[n] else 0 for n in free)
+
+    def by_name(self) -> Dict[str, str]:
+        """Return the pin of the chip with the name of each pin of the part, or "". Only supply pins of the part can share a pin of the chip."""
+        left = {name: list(pins) for name, pins in self.where.items() if not name.endswith("#")}
+        out = {n: n for n, name in self.mine.items() if n in left.get(name, ())}
+        for n in out:
+            left[self.mine[n]].remove(n)
+        for n, name in self.mine.items():
+            if n not in out:
+                same = left.get(name, [])
+                out[n] = same.pop(0) if same else next((q for q in self.where.get(name, ()) if self.chip.pins[q].model.upper() in ("POWER", "GND")), "")
+        return out
 
 
 def best_chip(file: ibis.File, comp: Component) -> ibis.Chip:
     """Return the chip of a file whose pins fit a part best. A file often has one chip for each package."""
     def score(chip: ibis.Chip) -> int:
-        out = -abs(len(chip.pins) - len(comp.pins))
-        for number, other in comp.pins.items():
-            pin = chip.pins.get(number)
-            out += 1 + 2 * _agree(pin, other) + 2 * (_plain(pin.signal) == _plain(other.name)) if pin else -1
-        return out
+        look = _Look(file, chip, comp)
+        return sum(1 + 2 * (look.its[n] == look.mine[n]) - 2 * look.cost(n, n) if n in chip.pins else -1 for n in comp.pins) - abs(len(chip.pins) - len(comp.pins))
 
     return max(file.chips.values(), key=score)
 
 
-def match(chip: ibis.Chip, comp: Component, given: Mapping[str, str]) -> Tuple[Dict[str, str], bool]:
-    """Return the pin of the chip for each pin of the part, or "", and if the numbers of the pins fit. When they do not, the names decide."""
-    both = [(chip.pins[n], p) for n, p in comp.pins.items() if n in chip.pins]
-    fits = bool(both) and all(_agree(a, b) >= 0 for a, b in both)
-    names: Dict[str, List[str]] = {}
-    for pin in chip.pins.values():
-        names.setdefault(_plain(pin.signal), []).append(pin.number)
-    out: Dict[str, str] = {}
-    for number, other in comp.pins.items():
-        same = names.get(_plain(other.name), [])
-        found = given[number] if number in given else number if fits else same.pop(0) if len(same) > 1 else "".join(same)
-        out[number] = found if found in chip.pins else ""
-    return out, fits
+def match(file: ibis.File, chip: ibis.Chip, comp: Component, given: Mapping[str, str]) -> Tuple[Dict[str, str], bool, List[str]]:
+    """Return the pin of the chip for each pin of the part, or "". Tell if the numbers of the pins decide, and which connected pins do not agree.
+
+    The names decide when they fit better, for example because the file is for another package.
+    """
+    look = _Look(file, chip, comp)
+    free = [n for n, p in comp.pins.items() if n not in given and _connected(p)]
+    numbers, names = {n: n if n in chip.pins else "" for n in comp.pins}, look.by_name()
+    fits = any(numbers.values()) and not any(numbers[n] and n not in given and _supply_mismatch(chip.pins[n], p) for n, p in comp.pins.items())
+    fits = fits and look.total(numbers, free) <= look.total(names, free)
+    pins = {n: (given[n] if given[n] in chip.pins else "") if n in given else (numbers if fits else names)[n] for n in comp.pins}
+    return pins, fits, [n for n in free if pins[n] and look.cost(n, pins[n])]
 
 
 def own_supplies(chip: ibis.Chip, comp: Component, pins: Mapping[str, str]) -> Dict[str, ibis.Pin]:
@@ -136,10 +216,10 @@ def lost_pins(chip: ibis.Chip, comp: Component, pins: Mapping[str, str]) -> List
     return [n for n, p in comp.pins.items() if _connected(p) and not pins[n] and p.net not in rails]
 
 
-def pins_fit(chip: ibis.Chip, comp: Component) -> bool:
-    """Tell if the pin numbers fit: the chip has each connected pin of the part, and the part has each pin that the chip uses."""
-    pins, fits = match(chip, comp, {})
-    return fits and not lost_pins(chip, comp, pins) and all(n in comp.pins for n, p in chip.pins.items() if p.model.upper() != "NC")
+def pins_fit(file: ibis.File, chip: ibis.Chip, comp: Component) -> bool:
+    """Tell if the pin numbers fit: the chip has each connected pin of the part, the part has each pin that the chip uses, and no pin disagrees."""
+    pins, fits, odd = match(file, chip, comp, {})
+    return fits and not odd and not lost_pins(chip, comp, pins) and all(n in comp.pins for n, p in chip.pins.items() if p.model.upper() != "NC")
 
 
 # ---- logic -----------------------------------------------------------------------------------------------------------------------
@@ -259,7 +339,8 @@ class _Circuit:
         self.known: Dict[Tuple[str, ...], Any] = {}  # what was made, so that pins with the same buffer share it
         self.uses: Dict[str, Set[str]] = {}  # for an output: the outputs whose value it takes
         self.names = [chip.name] + part_names(comp, {})
-        pins, fits = match(chip, comp, given["pins"])
+        pins, fits, odd = match(file, chip, comp, given["pins"])
+        self.odd = odd if fits else []  # the pins that do not agree with the file, when their numbers decide
         self.pins, self.own, self.empty = pins, own_supplies(chip, comp, pins), []  # empty: the pins for which the file has no data
         self.places = {n: Place(n, comp.pins[n].net or "", self.own[n] if n in self.own else chip.pins[q]) for n, q in pins.items() if (q or n in self.own) and comp.pins[n].net}
         self.power, self.ground = ({p.net: [q for q in self.places.values() if q.net == p.net and q.pin.model.upper() == kind] for p in self.places.values() if p.pin.model.upper() == kind}
@@ -274,7 +355,7 @@ class _Circuit:
         self._die()
         for place in self.signals.values():
             self._signal(place)
-        self._finish(lost, fits, not fits or bool(lost or given["pins"]))
+        self._finish(lost, fits, not fits or bool(lost or self.odd or given["pins"]))
 
     def note(self, text: str) -> None:
         if text not in self.made.notes:
@@ -296,7 +377,24 @@ class _Circuit:
     # ---- supplies ----
 
     def _volts(self, net: str) -> Optional[float]:
-        return self.volts[net] if net in self.volts else net_voltage(net)
+        if net in self.volts:
+            return self.volts[net]
+        found = net_voltage(net)
+        return found if found is not None else (0.0 if is_ground_name(net) else None)
+
+    def _ground_net(self, place: Place) -> str:
+        return min(self.ground, key=lambda g: min(_far(place.pin.number, p.pin.number) for p in self.ground[g]), default="")
+
+    def _supply_volts(self, place: Place) -> Optional[float]:
+        net = self._power_net(place)
+        if not net:
+            return None
+        high = self._volts(net)
+        if high is None:
+            return None
+        earth = self._ground_net(place)
+        low = self._volts(earth) if earth else None
+        return high - (low if low is not None else 0.0)
 
     def _choose(self, place: Place) -> str:
         """Return the name of the buffer of a pin: the choice of the user, or the one for the voltage of its supply, or the first one."""
@@ -306,8 +404,7 @@ class _Circuit:
             raise Wrong("The pin %s has no buffer %r. It can have: %s." % (place.text, own, ", ".join(choices[:8])), "buffers", place.number)
         if own or len(choices) < 2:
             return own or choices[0]
-        net = self._power_net(place)
-        volts = self._volts(net) if net else None
+        volts = self._supply_volts(place)
         ranges = [self.file.supply(name) for name in choices]
         if volts is None or None in ranges:
             if len(set(ranges)) > 1:
@@ -372,7 +469,7 @@ class _Circuit:
         named = self.chip.buses.get(place.pin.number, [""] * 4)
         here = {bus for p in self.places.values() if p.pin.model.upper() in ("POWER", "GND") for bus in self._buses(p)}
         net = self._power_net(place)
-        earth = min(self.ground, key=lambda g: min(_far(place.pin.number, p.pin.number) for p in self.ground[g]), default="")
+        earth = self._ground_net(place)
         ground = self._rail(earth) if earth else "0"
         if not earth:
             self.note("No ground pin of the chip has a net: its buffers use the ground of the project.")
@@ -490,6 +587,7 @@ class _Circuit:
         logic = self._gates()
         first = {b: a for b, a in self.chip.opposite.items() if b != a}
         place_of = {p.pin.number: p for p in self.signals.values()}
+        signal_names = {_plain(p.pin.signal) for p in self.signals.values()}
         for n, place in self.signals.items():
             buffer = self.buffers[n]
             can = buffer.drives and not re.match(r"input|terminator|series", buffer.kind)
@@ -501,7 +599,13 @@ class _Circuit:
                 text = "off"
             elif not text:
                 text = "opposite" if other and self.buffers[other.number].drives else logic.get(n, "")
-                if not text:
+                if text and n in logic and text == logic[n]:
+                    used = [w for w in re.findall(r"[^\s!&|^()]+", text) if w.lower() != "if"]
+                    open_in = list(dict.fromkeys(w for w in used if w not in signal_names))
+                    if open_in:
+                        self.note("The output %s is off, because these inputs are open: %s. Connect them, or set the state of the output." % (place.text, _some(open_in)))
+                        text = "off"
+                elif not text:
                     text = "low" if re.match(r"output", buffer.kind) else "off"
                     self.unknown.append(place)
             if text.lower() == "opposite" and not other:
@@ -513,13 +617,15 @@ class _Circuit:
         return out
 
     def _gates(self) -> Dict[str, str]:
-        """Return the logic of a gate of the 74 family, for each output pin of the part."""
+        """Return the logic of a gate of the 74 family, for each connected output pin of the part."""
         by: Dict[str, List[str]] = {}
-        for n, place in self.signals.items():
-            by.setdefault(_plain(place.pin.signal), []).append(n)
+        part_of = {q: n for n, q in self.pins.items() if q}
+        for q, pin in self.chip.pins.items():
+            if pin.model.upper() not in ibis.NO_BUFFER:
+                by.setdefault(_plain(pin.signal), []).append(part_of.get(q, ""))
         for name in self.names:
             found = usual_logic(name, [s for s, pins in by.items() if len(pins) == 1])
-            found = {by[s][0]: text for s, text in found.items()}
+            found = {by[s][0]: text for s, text in found.items() if by[s][0] in self.signals}
             if found:
                 return found
         return {}
@@ -589,16 +695,21 @@ class _Circuit:
 
     def _no_circle(self) -> None:
         """Refuse outputs whose values depend on each other."""
-        def follow(n: str, way: List[str]) -> None:
-            if n in way:
-                circle = way[way.index(n):]
-                names = ", ".join(self.signals[w].text for w in circle)
-                raise Wrong("The states of these pins depend on each other: %s." % names if len(circle) > 1 else "The state of the pin %s depends on itself." % names, "states", next((w for w in circle if w in self.states), n))
-            for m in self.uses.get(n, ()):
-                follow(m, way + [n])
-
-        for n in self.uses:
-            follow(n, [])
+        done: Set[str] = set()
+        for start in self.uses:
+            way, rest = {start: 0}, [iter(self.uses[start])]  # way: the pins from the start to here, in this order
+            while rest:
+                n = next(rest[-1], None)
+                if n is None:
+                    done.add(way.popitem()[0])
+                    rest.pop()
+                elif n in way:
+                    circle = list(way)[way[n]:]
+                    names = ", ".join(self.signals[w].text for w in circle)
+                    raise Wrong("The states of these pins depend on each other: %s." % names if len(circle) > 1 else "The state of the pin %s depends on itself." % names, "states", next((w for w in circle if w in self.states), n))
+                elif n not in done:
+                    way[n] = len(way)
+                    rest.append(iter(self.uses.get(n, ())))
 
     # ---- the result ----
 
@@ -628,9 +739,19 @@ class _Circuit:
                            state=self.texts[n] if drives else "", drives=drives, pair=self.pairs.get(n, ""))
             rows.append(row)
         models = {p.pin.model for p in self.signals.values()}
-        made.table = {"name": self.chip.name, "corner": CORNERS[self.corner], "corners": CORNERS, "fits": fits, "rows": rows, "supplies": list(self.power) if several else [],
+        made.table = {"name": self.chip.name, "corner": CORNERS[self.corner], "corners": CORNERS, "fits": fits and not self.odd, "rows": rows, "supplies": list(self.power) if several else [],
                       "choices": {m: self.file.choices(m) for m in sorted(models) if len(self.file.choices(m)) > 1}, "pins": [[p.number, p.signal] for p in self.chip.pins.values()] if choose else []}
         self._tell(lost, fits, several)
+
+    def _differs(self, n: str) -> str:
+        """Tell how a pin of the part and its pin in the file differ: by their names, or by their kinds when the names are the same."""
+        other, pin = self.comp.pins[n], self.chip.pins[self.pins[n]]
+        name = _label(other) or other.net or ""
+        if _plain(name) != _plain(pin.signal) or bool(_INVERTED.search(name)) != bool(_INVERTED.search(pin.signal)):
+            return "%s (%s in the part, %s in the file)" % (n, name, pin.signal)
+        here = other.type.replace("_", " ") if other.type in _SIGNAL_TYPES else "ground" if is_ground_name(name) else "supply"
+        there = {"POWER": "supply", "GND": "ground"}.get(pin.model.upper()) or (self._type(self.buffers[n]) if n in self.signals else "signal")
+        return "%s (%s: %s in the part, %s in the file)" % (n, name, here, there)
 
     def _tell(self, lost: List[str], fits: bool, several: bool) -> None:
         """Write the notes, and the problem that the user must solve."""
@@ -652,6 +773,11 @@ class _Circuit:
             self.note("The file leaves out these supply pins, so KiSpice uses the pins of the part: %s." % _names([p for n, p in self.places.items() if n in self.own]))
         if not fits and not lost:
             self.note("The numbers of the pins do not fit the part, so KiSpice used their names. Compare the table with the data sheet.")
+        if self.odd:
+            self.note("These pins do not agree with the file: %s. Compare the table with the data sheet."
+                      % _some([self._differs(n) for n in self.odd]))
+        for text in self.chip.notes:
+            self.note(text)
         if several:
             self.note("The file does not tell the supply of each pin. Compare the table with the data sheet.")
         if "td" in made.params:
@@ -660,7 +786,7 @@ class _Circuit:
         if joined:
             self.note("KiSpice does not use the elements between the pins %s." % ", ".join("%s and %s" % pair for pair in joined[:4]))
         for n, place in self.signals.items():
-            volts, wanted = self._volts(self._power_net(place)), self.file.supply(self.buffers[n].name)
+            volts, wanted = self._supply_volts(place), self.file.supply(self.buffers[n].name)
             if volts is not None and wanted and abs(volts - wanted) > 0.15 * abs(wanted):
                 self.note("The buffer %s is measured at %s V, and its supply has %s V." % (self.buffers[n].name, num(wanted), num(volts)))
 

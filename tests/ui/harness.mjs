@@ -109,7 +109,7 @@ export async function bench(name, scenario, { theme = 'light', width = 1440, hei
       await page.keyboard.type(text);
     };
     /** Forget the errors that a scenario makes on purpose. */
-    const forgive = () => errors.splice(0);
+    const forgive = (pattern = /./) => errors.splice(0, errors.length, ...errors.filter((e) => !pattern.test(e)));
     await scenario({ page, shot, until, api, click, fill, server, forgive });
   } catch (error) {
     errors.push(`scenario: ${error.stack || error}`);

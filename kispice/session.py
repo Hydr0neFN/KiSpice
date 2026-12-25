@@ -1016,7 +1016,7 @@ def _models_of(file: Path, comp: Optional[Component] = None) -> Dict[str, Any]:
     if file.suffix.lower() in MODEL_ENDINGS:
         try:
             row["models"] = list_models(file, comp)
-        except (LookupError, OSError, ValueError) as exc:
+        except (LookupError, OSError, ValueError, ArithmeticError, RecursionError) as exc:
             row["error"] = _text(exc)
     return row
 

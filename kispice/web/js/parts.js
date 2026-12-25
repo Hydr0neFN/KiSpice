@@ -23,9 +23,7 @@ let paintModels = () => {}; // draws the list of the models that the search foun
 let modelFiles = null;
 let modelFilesFor = ''; // the part whose fitting chips have a mark in the list
 let modelFilesLoading = false;
-let changesOfModels = 0; // the number of the newest change of a model: the end of an older one does not count
-let working = ''; // the part whose new model takes a while
-let sent = null; // {ref, model}: the newest model that the server does not have yet
+const sent = new Map(); // for each part, {model, slow}: the newest model that the server does not have yet. slow: the page says that it takes a while
 let logicPin = ''; // "U1.4": the pin whose box for logic is open and still empty
 let spiceDraft = '';
 let stubAmps = 0.01;
@@ -241,28 +239,26 @@ function presentModelSentence(part) {
   return map[part.origin] || 'No simulation model is assigned.';
 }
 
-/** Give a part another model. A model from S-parameters can take some seconds, and then the page says what it waits for. */
-async function applyPartModel(part, model) {
-  const mine = ++changesOfModels;
+/** Give a part another model. A model from S-parameters can take some seconds. The page says what it waits for, and the user can go on with other parts. */
+async function applyPartModel({ ref }, model) {
+  const mine = { model, slow: false };
   modelError = '';
-  sent = { ref: part.ref, model };
-  const slow = setTimeout(() => {
-    if (mine !== changesOfModels) return;
-    working = part.ref;
+  sent.set(ref, mine);
+  const timer = setTimeout(() => {
+    mine.slow = true;
     view.draw();
   }, 300);
+  let failed = '';
   try {
-    await setPart(part.ref, { model }, everywhere);
-    lastModelRef = null;
+    await setPart(ref, { model }, everywhere);
   } catch (err) {
-    modelError = err.message || String(err);
-  } finally {
-    clearTimeout(slow);
-    if (mine === changesOfModels) {
-      working = '';
-      sent = null;
-    }
+    failed = err.message || String(err);
   }
+  clearTimeout(timer);
+  if (sent.get(ref) === mine) sent.delete(ref); // the end of an older change does not count
+  if (failed && detailRef !== ref) toast('error', `${ref}: ${failed}`);
+  else if (failed) modelError = failed;
+  else if (lastModelRef === ref) lastModelRef = null;
   view.draw();
 }
 
@@ -341,7 +337,7 @@ async function uploadModelFile(file) {
 }
 
 /** The model of a part with the changes that are on their way. A second change must not take the first one back. */
-const newestModel = (part) => (sent?.ref === part.ref ? sent.model : partOf(part.ref)?.entry?.model) || {};
+const newestModel = ({ ref }) => (sent.has(ref) ? sent.get(ref).model : partOf(ref)?.entry?.model) || {};
 
 /** The name of a pin, with a line over the letters that KiCad has in ~{ }. */
 const pinName = (name) => name.split(/~\{([^{}]*)\}/).map((text, i) => (i % 2 ? h('span', { class: 'over' }, text) : text));
@@ -562,8 +558,8 @@ function renderModelSection(part) {
 
   const group = h('div', { class: 'group model-drop' },
     h('header', null, h('h3', null, 'Model'), symbolBtn),
-    h('div', { class: ['model-section', working === part.ref && 'working'] },
-      working === part.ref
+    h('div', { class: ['model-section', sent.get(part.ref)?.slow && 'working'] },
+      sent.get(part.ref)?.slow
         ? h('p', { class: 'model-wait', role: 'status' }, 'KiSpice computes the new model. This can take some seconds.')
         : h('p', { class: 'hint' }, presentModelSentence(part)),
       modeSel,

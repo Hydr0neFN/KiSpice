@@ -37,7 +37,7 @@ function chipFile() {
     ...output('WEAK', 0.004), ...output('STRONG', 0.024), '[Model] IN', 'Model_type Input', 'Vinl = 0.8', 'Vinh = 2', 'C_comp 3pF NA NA', '[Voltage Range] 5 4.5 5.5', '[End]'].join('\n');
 }
 
-const scenario = (theme) => async ({ page, shot, until, api, click, fill, server }) => {
+const scenario = (theme) => async ({ page, shot, until, api, click, fill, server, forgive }) => {
   const set = async (selector, text, enter = true) => {
     await fill(selector, text);
     if (enter) await page.keyboard.press('Enter');
@@ -301,6 +301,40 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   await page.select(state, '');
   await saved('states', {});
   await until((s) => document.querySelector(s).value === 'off' && !document.querySelector(s).matches('.own-value'), state);
+  // The new model of U3 takes a while, and the user goes on with R7. Then a second change of U3 has the first one too.
+  const held = [];
+  const holdChip = (request) => {
+    if (request.url().includes('/api/part') && JSON.parse(request.postData()).ref === 'U3') held.push(request);
+    else request.continue();
+  };
+  await page.setRequestInterception(true);
+  page.on('request', holdChip);
+  await page.select(state, 'high');
+  await until(() => document.querySelector('#tab-parts .model-wait'));
+  await openPart('R7');
+  assert(!await page.$('#tab-parts .model-wait'), 'R7 does not wait for U3');
+  await useModel('A part between the two ports');
+  await until(() => import('/js/core.js').then((c) => c.app.state.bench.parts.R7?.model?.path === 'kispice-models/bead.s2p'));
+  await openPart('U3');
+  await until(() => document.querySelector('#tab-parts .model-wait'));
+  await page.select('#chip-corner', 'fast');
+  await until(() => new Promise((done) => setTimeout(() => done(true), 400)));
+  const second = JSON.parse(held[1].postData()).changes.model;
+  assert(second.corner === 'fast' && second.states[1] === 'high', `the second change lost the first one: ${JSON.stringify(second)}`);
+  // An error belongs to its part, also when it comes late.
+  await openPart('R7');
+  await held[0].continue();
+  await held[1].respond({ status: 400, contentType: 'application/json', body: '{"error": "no such corner"}' });
+  await until(() => /U3: no such corner/.test(document.querySelector('#toasts')?.textContent || ''));
+  assert(!await page.$('#tab-parts .error-inline'), 'the page of R7 shows the error of U3');
+  forgive(/400/);
+  page.off('request', holdChip);
+  await page.setRequestInterception(false);
+  await saved('states', { 1: 'high' });
+  await core((c) => c.setPart('R7', { model: null }));
+  await page.evaluate(() => document.querySelectorAll('#toasts .toast').forEach((t) => t.remove()));
+  await openPart('U3');
+  await until(() => document.querySelector('#tab-parts .chip-table') && !document.querySelector('#tab-parts .model-wait'));
   // A chip with other numbers: the user chooses its pins.
   await useModel('SHIFTED');
   await until(() => document.querySelector('#tab-parts .part-head ~ .note.warning')?.textContent === 'The file has no pin for 1, 2 (-), 3 (+), 4 (V-), 5 (+), 6 (-), 8 (V+). Choose the pins of the chip in the table.');

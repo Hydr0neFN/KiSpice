@@ -38,17 +38,22 @@ def _dot(a: Column, b: Column) -> float:
     return sum(map(mul, a, b))
 
 
-def _orthonormal(columns: Sequence[Column], q: List[Column], passes: int = 1) -> List[Column]:
-    """Add the columns to the orthonormal columns q. Return the factors of q that make each column."""
+def _orthonormal(columns: Sequence[Column], q: List[Column], passes: int = 1, least: float = 0.0) -> List[Column]:
+    """Add the columns to the orthonormal columns q. Return the factors of q that make each column.
+
+    least: a column of which no more than this share is left counts as made by the others, and adds 0.
+    """
     out = []
     for col in columns:
         factors = [0.0] * len(q)
+        whole = math.sqrt(_dot(col, col))
         for _ in range(passes):
             for i, u in enumerate(q):
                 k = _dot(u, col)
                 factors[i] += k
                 col = [x - k * y for x, y in zip(col, u)]
         size = math.sqrt(_dot(col, col))
+        size = size if size > least * whole else 0.0
         factors.append(size)
         q.append([x / size for x in col] if size > 1e-300 else [0.0] * len(col))
         out.append(factors)
@@ -95,11 +100,11 @@ def _real(values: Sequence[complex]) -> Column:
 class _Data:
     """The samples: frequencies as s, and the responses with their weights."""
 
-    def __init__(self, omega: Sequence[float], responses: Sequence[Sequence[complex]], weights: Sequence[Sequence[float]], rise: bool, still: bool):
+    def __init__(self, omega: Sequence[float], responses: Sequence[Sequence[complex]], weights: Sequence[Sequence[float]], rise: bool, still: bool, floor: float):
         self.s = [1j * w for w in omega]
         self.responses, self.weights, self.rise, self.still = responses, weights, rise, still
         self.unit = max(omega)
-        self.low = min(w for w in omega if w > 0)
+        self.low = floor * min(w for w in omega if w > 0)
 
     def columns(self, poles: Sequence[complex]) -> List[List[complex]]:
         """Return the values of each term: 1, the poles, s. The last one has a scale."""
@@ -144,7 +149,7 @@ def _relocate(data: _Data, poles: List[complex]) -> List[complex]:
     if abs(c[-1]) < 1e-9 * top:
         c[-1] = 1e-9 * top
     # The samples say nothing about a pole that is far from them. It could only make the model wrong there.
-    return [p * min(max(1.0, 0.1 * data.low / abs(p)), 4 * data.unit / abs(p)) for p in _zeros(poles, c[:-1], c[-1])]
+    return [p * min(max(1.0, data.low / abs(p)), 4 * data.unit / abs(p)) for p in _zeros(poles, c[:-1], c[-1])]
 
 
 def _zeros(poles: Sequence[complex], c: Sequence[float], d: float) -> List[complex]:
@@ -207,7 +212,7 @@ def _factors(data: _Data, poles: Sequence[complex]) -> Tuple[Fit, List[List[Colu
     for h, weight in zip(data.responses, data.weights):
         if id(weight) not in shared:
             q: List[Column] = []
-            r = _orthonormal(data.base(table, weight), q, 2)
+            r = _orthonormal(data.base(table, weight), q, 2, 1e-9)  # two equal poles would get huge factors that cancel each other
             shared[id(weight)] = q, r
         q, r = shared[id(weight)]
         rhs = _real([w * v for w, v in zip(weight, h)])
@@ -245,9 +250,12 @@ def _turns(responses: Sequence[Sequence[complex]]) -> float:
 
 
 def fit(omega: Sequence[float], responses: Sequence[Sequence[complex]], weights: Sequence[Sequence[float]], rise: bool = False, still: bool = False,
-        goal: float = GOAL, most: int = 30) -> Tuple[Fit, List[List[Column]], _Data]:
-    """Fit the responses with as few poles as the goal for the weighted error needs. still leaves H0 out, rise adds a term that grows with the frequency."""
-    data = _Data(omega, responses, weights, rise, still)
+        goal: float = GOAL, most: int = 30, floor: float = 0.1) -> Tuple[Fit, List[List[Column]], _Data]:
+    """Fit the responses with as few poles as the goal for the weighted error needs. still leaves H0 out, rise adds a term that grows with the frequency.
+
+    floor: the lowest place of a pole, as a share of the lowest frequency that is not 0.
+    """
+    data = _Data(omega, responses, weights, rise, still, floor)
     low, high = min(w for w in omega if w > 0), max(omega)
     poles: List[complex] = [complex(-math.sqrt(low * high))]
     count = min(int(_turns(responses)) + 1, most // 2 - 2)

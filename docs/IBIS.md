@@ -22,9 +22,12 @@ A file does not tell what the chip does. KiSpice knows the logic of the usual ga
 | Logic | follows other pins, for example `!A` or `A&B` |
 
 Logic uses the numbers or the names of the pins, with `!` not, `&` and, `|` or, `^` one of both, and brackets. `A if !OE` drives only while OE is low, and is off else.
+When an input of a usual gate has no net, the output is off, and a note names the input.
 
-KiSpice finds the pins of the chip by their numbers. When the numbers do not fit, it uses the names, and the table has a list for each pin. A note tells it: compare the table with
-the data sheet. Many files have only the signal pins, or no ground pin. Then KiSpice uses the supply pins of the part.
+KiSpice finds the pins of the chip by their numbers. When the names fit better, for example because the file is for another package, it uses the names, and a note tells it.
+When some pins still do not agree with the file, a note names them. In both cases the table has a list for each pin: compare the table with the data sheet.
+Some files count a bus from 1, where KiCad counts it from 0. Then KiSpice does not compare the numbers in these names.
+Many files have only the signal pins, or no ground pin. Then KiSpice uses the supply pins of the part.
 
 Some pins have more than one buffer, for example for 1.8 V, 2.5 V and 3.3 V. KiSpice takes the one that fits the supply on the bench. You can choose another one.
 
@@ -52,8 +55,8 @@ KiCad and runs them as they are. For the chips on your board, use the file as th
 
 ## Limits
 
-- TD is the time from the input to the middle of the edge of the output. It is at least half an edge and 0.1 ns. A pulse that is shorter than TD comes out too early: 6 % for a pulse of
-  0.6 TD.
+- TD is the time from the input to the middle of the edge of the output. It is at least half an edge and 0.1 ns. A pulse of 0.6 TD ends about 7 % of TD too early at TD = 5 ns, and
+  14 % too early at TD = 20 ns. A pulse of 0.3 TD gives no output at all.
 - A DC sweep of a Schmitt trigger switches at VT_UP in both directions. A slow triangle in a transient shows both voltages.
 - At the operating point, an oscillator stands still between the two levels. The supply current there is not real.
 - KiSpice does not use pre-emphasis (`[Driver Schedule]`), `[External Model]`, submodels other than clamps, and elements between two pins (`[Series Pin Mapping]`). The part has a note when

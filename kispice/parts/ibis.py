@@ -5,10 +5,11 @@ The format: "I/O Buffer Information Specification", version 1.1 to 7.2 of the IB
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, NamedTuple, Optional, Tuple
+from typing import Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
 from ..ltspice.library import read_text
 from ..safety import check_file
@@ -57,6 +58,7 @@ class Chip:
     buses: Dict[str, List[str]] = field(default_factory=dict)  # for a pin: the names of the supplies of its pulldown, pullup, ground clamp and power clamp
     opposite: Dict[str, str] = field(default_factory=dict)  # the second pin of a differential pair, with its first pin
     joined: List[Tuple[str, str, str]] = field(default_factory=list)  # two pins and the model between them
+    notes: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -86,6 +88,7 @@ class Buffer:
     ends: Dict[str, Three] = field(default_factory=dict)  # the parts of a terminator: rgnd, rpower, rac, cac
     extra: List[Tuple[str, str]] = field(default_factory=list)  # the submodels, with their mode
     unread: List[str] = field(default_factory=list)  # keywords that change the behaviour, and that KiSpice does not use
+    notes: List[str] = field(default_factory=list)
 
     @property
     def drives(self) -> bool:
@@ -100,6 +103,7 @@ class File:
     selectors: Dict[str, List[Tuple[str, str]]] = field(default_factory=dict)  # the buffers that a pin can have, with a text for each
     raw: Dict[str, List[Section]] = field(default_factory=dict)  # the text of each buffer
     raw_extra: Dict[str, List[Section]] = field(default_factory=dict)  # the text of each submodel
+    known: Dict[str, Set[str]] = field(default_factory=dict)  # the kinds of buffers for each model of a pin
 
     def choices(self, model: str) -> List[Tuple[str, str]]:
         """Return the buffers for the model name of a pin. The first one is the usual one."""
@@ -122,6 +126,13 @@ class File:
         """Return the usual supply voltage of a buffer. It does not read the tables."""
         texts = [" ".join([part.text] + part.lines) for part in self.raw[_same_name(self.raw, name)] if part.key == "voltage range"]
         return _three(texts[0])[0] if texts else None
+
+    def kinds(self, model: str) -> Set[str]:
+        """Return the kinds of the buffers that a pin with this model can have, for example input or 3-state. It does not read the tables."""
+        if model not in self.known:
+            parts = [part for name, _ in self.choices(model) for part in self.raw[_same_name(self.raw, name)] if part.key == "model"]
+            self.known[model] = {_pairs(part.lines).get("model_type", "").strip().lower() for part in parts} - {""}
+        return self.known[model]
 
     def submodel(self, name: str) -> Optional[Buffer]:
         found = _same_name(self.raw_extra, name)
@@ -158,7 +169,17 @@ def _same_name(names: Iterable[str], wanted: str) -> str:
 def value(word: str) -> Optional[float]:
     """Read a number with a suffix, for example 5.0pF. Letters behind the suffix are the unit. NA gives None."""
     m = _NUMBER.match(word)
-    return float(m.group(1)) * _SCALE.get(m.group(2), 1.0) if m else None
+    if not m:
+        return None
+    found = float(m.group(1)) * _SCALE.get(m.group(2), 1.0)
+    return found if math.isfinite(found) else None
+
+
+def _nonneg(three: Three, notes: List[str], what: str) -> Three:
+    """Leave out negative values, which no resistance, inductance or capacitance has, and write a note."""
+    if any(v is not None and v < 0 for v in three):
+        notes.append("The file has a negative %s. KiSpice ignores it." % what)
+    return tuple(None if v is None or v < 0 else v for v in three)  # type: ignore
 
 
 def _three(text: str) -> Three:
@@ -220,13 +241,18 @@ def _of_chip(chip: Chip, part: Section) -> None:
     elif part.key == "package":
         for row in rows:
             if row[0].lower() in ("r_pkg", "l_pkg", "c_pkg"):
-                chip.package[row[0][0].upper()] = _three(" ".join(row[1:]))
+                chip.package[row[0][0].upper()] = _nonneg(_three(" ".join(row[1:])), chip.notes, row[0] + " of the package")
     elif part.key == "pin":
-        order = [w.lower() for w in part.text.split()][2:] or ["r_pin", "l_pin", "c_pin"]
+        order, bad = [w.lower() for w in part.text.split()][2:] or ["r_pin", "l_pin", "c_pin"], []
         for row in rows:
             if len(row) >= 3:
                 own = dict(zip(order, (value(w) for w in row[3:])))
-                chip.pins[row[0]] = Pin(row[0], row[1], row[2], own.get("r_pin"), own.get("l_pin"), own.get("c_pin"))
+                found = [own.get(key) for key in ("r_pin", "l_pin", "c_pin")]
+                if any(v is not None and v < 0 for v in found):
+                    bad.append(row[0])
+                chip.pins[row[0]] = Pin(row[0], row[1], row[2], *(None if v is None or v < 0 else v for v in found))
+        if bad:
+            chip.notes.append("The file has negative package values for %d pins, for example %s. KiSpice ignores them." % (len(bad), bad[0]))
     elif part.key == "pin mapping":
         chip.buses.update((row[0], [w if w.upper() != "NC" else "" for w in row[1:5]] + [""] * (5 - len(row))) for row in rows if len(row) >= 3)
     elif part.key == "diff pin":
@@ -260,8 +286,8 @@ def _buffer(name: str, parts: List[Section]) -> Buffer:
         if part.key in ("model", "submodel"):
             own = _pairs(part.lines)
             out.kind = own.get("model_type", own.get("submodel_type", "")).strip().lower()
-            out.c_comp = _three(own.get("c_comp", ""))
-            pieces = [_three(own[k]) for k in ("c_comp_pullup", "c_comp_pulldown", "c_comp_power_clamp", "c_comp_gnd_clamp") if k in own]
+            out.c_comp = _nonneg(_three(own.get("c_comp", "")), out.notes, "C_comp of the buffer %s" % name)
+            pieces = [_nonneg(_three(own[k]), out.notes, "%s of the buffer %s" % (k, name)) for k in ("c_comp_pullup", "c_comp_pulldown", "c_comp_power_clamp", "c_comp_gnd_clamp") if k in own]
             if out.c_comp[0] is None and pieces:
                 out.c_comp = tuple(sum(p[i] or 0.0 for p in pieces) if all(p[i] is not None for p in pieces) else None for i in range(3))  # type: ignore
             out.levels.update((k, (value(v), None, None)) for k, v in own.items() if k in ("vinl", "vinh"))

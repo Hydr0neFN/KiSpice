@@ -65,9 +65,10 @@ def add_part(folder: Path, ltspice: LtspiceLibrary, name: str = "", file: str = 
     models = folder / MODELS
     models.mkdir(exist_ok=True)
     model = models / (safe + ".lib")
-    source = Path(found.path).name
-    head = ["* %s for ngspice, translated by KiSpice from %s." % (found.name, source), "* The license of the original model applies to this file."]
-    write_file(model, "\n".join(head + ["* " + n for n in found.notes] + found.block.renamed(inside)) + "\n")
+    source = " ".join(Path(found.path).name.split())
+    head = ["%s for ngspice, translated by KiSpice from %s." % (found.name, source), "The license of the original model applies to this file."] + found.notes
+    # A name can hold a line break, and the text after it would be a command.
+    write_file(model, "\n".join(["* " + " ".join(text.split()) for text in head] + found.block.renamed(inside)) + "\n")
     fields = dict({"Sim.Library": "${KIPRJMOD}/%s/%s" % (MODELS, model.name), "Sim.Name": inside}, **fields)
     text = draw(safe, shape, legs, fields, entry.description if entry else "Model from %s" % source, letters_of(ref))
     _put_symbol(folder / SYMBOLS, safe, text)

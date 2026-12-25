@@ -18,7 +18,8 @@ AC and DC sweep.
 
 A file with one port (`.s1p`) is a part on this port, or a port with its ground.
 
-Most files take less than a second. A filter with many resonances can take 10 seconds. KiSpice keeps the result in its cache folder, so it computes each file once.
+Most files take less than a second. A filter with many resonances can take 10 seconds, and a file with 8 ports about a minute. KiSpice keeps the result in its cache folder, so it
+computes each file once.
 
 The pin table shows which pin of the part each port has. KiSpice finds the pins by their names (`IN`, `OUT`, `GND`, `RF1`). When the names do not help, it guesses and tells it:
 compare the table with the data sheet. `GND` can also be **ground**, the ground of the project, for a part without a ground pin.
@@ -34,9 +35,9 @@ always give them: [the DC resistance](#the-dc-resistance) depends on them. The b
 
 ## The DC resistance
 
-A file has no number for DC. When it starts at 2 kHz or lower, its first value is a good measure. Most files start higher, at 1 MHz for example. Then the DC resistance of a bead,
-an inductor or a resistor is a guess, and the part has a note. Set **DC resistance** in the settings of the part to the value of the data sheet: it decides how much voltage the
-part loses.
+When the file has a value at 0 Hz, the model uses it. When the file starts at 2 kHz or lower, its first value is a good measure. Most files start higher, at 1 MHz for example. Then
+the DC resistance of a bead, an inductor or a resistor is a guess, and the part has a note. Set **DC resistance** in the settings of the part to the value of the data sheet: it
+decides how much voltage the part loses.
 
 A capacitor blocks DC. Some files of beads and inductors also hold a capacitor in series, for example 48.5 nF in the file of BLM18SP300SN1. A supply would never get through this
 model. KiSpice leaves this capacitor out when the letters of the reference are `FB`, `L` or `R`, and tells its value in a note. For other references, a note tells that the model
@@ -49,7 +50,21 @@ blocks DC.
 - A model that differs by more than 4 % has a note with the number. A model that differs by more than 20 % is refused.
 - When the numbers of a file scatter, for example at the lowest impedance of a capacitor, the model follows their trend. A note tells how much they scatter.
 - When no good model exists for the whole band, KiSpice tries a smaller one. A note tells up to which frequency the model follows the file.
-- The model of a passive part never gives energy, also outside the band of the file. Without this, a transient can grow without end.
+- The model of a passive part never gives energy, also outside the band of the file. Without this, a transient can grow without end. When the file of such a part has a gain up to
+  1.1, KiSpice takes it for an error of the measurement: the model has no gain, and a note tells it.
+- `series` and `shunt` are for parts with two terminals. When a file holds more, for example a capacitor from each end to ground, a note tells how much of the signal the model leaves
+  out. With more than 20 %, KiSpice refuses these two ways: use `ports`.
+
+## Files that KiSpice refuses
+
+A model from a damaged file can look right and be wrong. So KiSpice refuses a file, and names the line, when:
+
+- a frequency has too few or too many numbers, for example because the end of the file is missing;
+- the frequencies do not go up, or their number is not the one that the file gives;
+- a value is not a number, is infinite, or gives no S-parameters;
+- the reference resistance is zero or negative.
+
+When a frequency is in the file more than one time, its first values count, and a note tells it.
 
 ## Limits
 

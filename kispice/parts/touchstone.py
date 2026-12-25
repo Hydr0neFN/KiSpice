@@ -25,9 +25,12 @@ SUFFIX = re.compile(r"\.(?:s(\d+)p|ts)$", re.I)
 MOST_PORTS = 8
 MOST_POINTS = 240
 GOOD, BAD = 0.04, 0.2  # the difference between a model and its file
+_OPEN = 1e6  # ohm. A part with more than this at 0 Hz does not conduct DC
+_FLOOR = (0.1, 1e-3)  # the lowest pole, as a share of the lowest frequency. The second one: the file has a value at 0 Hz, so a part can change below this frequency
 _LOW = 2 * math.pi * 2e3  # a file that starts below this frequency also says what the part does at DC
 _UNITS = {"HZ": 1.0, "KHZ": 1e3, "MHZ": 1e6, "GHZ": 1e9}
-VERSION = 1  # of the circuits. After a change that gives other circuits, count it up: then KiSpice does not use the old ones on the disk
+VERSION = 2  # of the circuits. After a change that gives other circuits, count it up: then KiSpice does not use the old ones on the disk
+_MISFIT = "Line %d of the file does not fit: with %d ports, each frequency has %d numbers. Is the file complete?"
 WAYS = {"series": "a part between the two ports", "shunt": "a part from the line to ground", "ports": "all ports, and their common ground"}
 
 
@@ -39,6 +42,7 @@ class Network:
     omega: List[float] = field(default_factory=list)
     s: List[Matrix] = field(default_factory=list)
     z0: List[float] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
 
 
 def is_touchstone(path: Path) -> bool:
@@ -62,10 +66,10 @@ def parse(text: str, ports: int = 0) -> Network:
     option = False
     second = False
     order, shape = "", "full"
-    numbers: List[float] = []
+    lines: List[Tuple[int, List[float]]] = []  # the number of each line with data, and its values
     where = "data"
     count = 0
-    for raw in text.splitlines():
+    for place, raw in enumerate(text.splitlines(), 1):
         line = raw.split("!", 1)[0].strip()
         if not line:
             continue
@@ -86,7 +90,7 @@ def parse(text: str, ports: int = 0) -> Network:
             elif word == "matrix format":
                 shape = rest.lower()
             elif word == "reference":
-                refs, where = [float(v) for v in rest.split()], "reference"
+                refs, where = _numbers(rest), "reference"
             elif word == "mixed-mode order":
                 raise LookupError("The file has mixed-mode parameters. KiSpice reads single-ended parameters.")
             elif word == "begin information":
@@ -102,32 +106,78 @@ def parse(text: str, ports: int = 0) -> Network:
                 refs = given or refs
                 option = True
             continue
-        try:
-            values = [float(v) for v in line.split()]
-        except ValueError:
-            raise LookupError("KiSpice cannot read this line of the file: %s" % line[:60]) from None
+        values = _numbers(line)
         if where == "reference" and len(refs) < ports:
             refs += values
         else:
-            numbers += values
+            lines.append((place, values))
     if not 1 <= ports <= MOST_PORTS:
         raise LookupError("The file has %d ports. KiSpice reads files with 1 to %d ports." % (ports, MOST_PORTS))
+    if not all(0 < r < math.inf for r in refs):
+        raise LookupError("The reference resistance of the file must be a positive number.")
     cells = ports * ports if shape == "full" else ports * (ports + 1) // 2
-    size = 1 + 2 * cells
+    rows = _rows(lines, ports, 1 + 2 * cells, ports == 2 and not second)
+    if count and count != len(rows):
+        raise LookupError("The file says that it has %d frequencies, but it has %d." % (count, len(rows)))
     refs = (refs * ports)[:ports] if len(refs) < ports else refs[:ports]
     out = Network(ports, z0=refs)
-    last = -1.0
-    for at in range(0, len(numbers) - size + 1, size):
-        f = numbers[at] * unit
-        if f <= last or (count and len(out.omega) >= count):
-            break  # the noise data of a 2-port starts at a lower frequency
+    last, twice = -1.0, 0
+    for place, values in rows:
+        f = values[0] * unit
+        if f == last:
+            twice += 1
+            continue
+        if f < last or f < 0:
+            raise LookupError("The frequencies of the file must go up. They do not in line %d." % place)
         last = f
-        pairs = [_complex(form, numbers[at + i], numbers[at + i + 1]) for i in range(1, size, 2)]
+        try:
+            matrix = _to_s(_matrix([_complex(form, a, b) for a, b in zip(values[1::2], values[2::2])], ports, shape, order), kind, refs, not second)
+            usable = max(abs(v) for row in matrix for v in row) < 1e6
+        except ArithmeticError:
+            usable = False
+        if not usable:
+            raise LookupError("KiSpice cannot make S-parameters from the numbers in line %d of the file." % place)
         out.omega.append(2 * math.pi * f)
-        out.s.append(_to_s(_matrix(pairs, ports, shape, order), kind, refs, not second))
-    if len(out.omega) < 3 or min(refs) <= 0:
+        out.s.append(matrix)
+    if len(out.omega) < 3:
         raise LookupError("The file has too few frequencies: %d. KiSpice needs 3 or more." % len(out.omega))
+    if twice:
+        out.notes.append("Some frequencies are in the file more than one time (%d line%s). KiSpice uses the first values." % (twice, "s" * (twice > 1)))
     return out
+
+
+def _numbers(line: str) -> List[float]:
+    try:
+        values = [float(v) for v in line.split()]
+    except ValueError:
+        values = [math.nan]
+    if not all(map(math.isfinite, values)):
+        raise LookupError("KiSpice cannot read this line of the file: %s" % line[:60])
+    return values
+
+
+def _rows(lines: Sequence[Tuple[int, List[float]]], ports: int, size: int, noise: bool) -> List[Tuple[int, List[float]]]:
+    """Return the number of the line and the values of each frequency. Each one starts a new line, and can go on in more lines.
+
+    noise: noise data can follow, as in version 1 with 2 ports. They have 5 numbers in each line and start at a lower frequency.
+    """
+    end = len(lines)
+    while noise and end and len(lines[end - 1][1]) == 5:
+        end -= 1
+    rows: List[Tuple[int, List[float]]] = []
+    for place, values in lines[:end]:
+        if rows and len(rows[-1][1]) < size:
+            rows[-1][1].extend(values)
+        else:
+            rows.append((place, list(values)))
+        if len(rows[-1][1]) > size:
+            break
+    wrong = [place for place, values in rows if len(values) != size]
+    if end < len(lines) and (not rows or lines[end][1][0] > rows[-1][1][0]):
+        wrong.append(lines[end][0])
+    if wrong:
+        raise LookupError(_MISFIT % (wrong[0], ports, size))
+    return rows
 
 
 def _whole(text: str) -> int:
@@ -223,16 +273,20 @@ def _middle(values: Sequence[float]) -> float:
 
 def way(net: Network) -> str:
     """Return how a file with 2 ports measured a part: "series", "shunt", or "ports" when it is no part with two terminals."""
-    if net.ports == 1:
-        return "series"
     if net.ports != 2:
-        return "ports"
+        return "series" if net.ports == 1 else "ports"
+    best = min(("series", "shunt"), key=lambda how: _off_form(net, how))
+    return best if _off_form(net, best) <= BAD else "ports"
+
+
+def _off_form(net: Network, how: str) -> float:
+    """Return the largest difference between the S-parameters and those of a part with two terminals. 1 is the whole signal."""
+    if net.ports != 2:
+        return 0.0
     a, b = math.sqrt(net.z0[1] / net.z0[0]), math.sqrt(net.z0[0] / net.z0[1])
-    series = _middle([max(abs(m[0][0] + m[1][0] * a - 1), abs(m[1][1] + m[0][1] * b - 1)) for m in net.s])
-    shunt = _middle([max(abs(m[1][0] / a - m[0][0] - 1), abs(m[0][1] / b - m[1][1] - 1)) for m in net.s])
-    if min(series, shunt) > 0.15:
-        return "ports"
-    return "series" if series <= shunt else "shunt"
+    if how == "series":
+        return max(max(abs(m[0][0] + m[1][0] * a - 1), abs(m[1][1] + m[0][1] * b - 1)) for m in net.s)
+    return max(max(abs(m[1][0] / a - m[0][0] - 1), abs(m[0][1] / b - m[1][1] - 1)) for m in net.s)
 
 
 def impedance(net: Network, how: str) -> List[complex]:
@@ -319,30 +373,32 @@ def _percent(error: float) -> str:
 def two_terminals(net: Network, how: str, name: str, conducts: Optional[bool] = None) -> Circuit:
     """Make a part with two pins from the impedance that was measured. conducts is True for a part that conducts DC, as a coil does, and None when nobody knows."""
     z = impedance(net, how)
+    still = next((v for w, v in zip(net.omega, z) if w == 0), None)  # the value at DC, when the file has it
     keep = [i for i in range(len(z)) if net.omega[i] > 0 and 0 < abs(z[i]) < 1e12]
     omega, z = [net.omega[i] for i in keep], [z[i] for i in keep]
     if len(omega) < 3:
         raise LookupError("The file has too few usable frequencies: %d. KiSpice needs 3 or more." % len(omega))
     low = z[:max(1, len(z) // 50)]
-    blocks = _middle([v.imag for v in low]) < 0 and _middle([abs(v.imag) / (abs(v.real) + 1e-30) for v in low]) > 1
+    blocks = _middle([v.imag for v in low]) < 0 and _middle([abs(v.imag) / (abs(v.real) + 1e-30) for v in low]) > 1 if still is None else abs(still) > _OPEN
     notes = []
     if blocks and conducts:
         nano = _series_capacitor(omega, z) * 1e9
         if nano > 0:
-            z, blocks = [v + 1j / (w * nano * 1e-9) for w, v in zip(omega, z)], False
+            z, blocks, still = [v + 1j / (w * nano * 1e-9) for w, v in zip(omega, z)], False, None
             notes.append("The file has a capacitor of %.3g nF in series with the part. The model leaves it out, because the part conducts DC." % nano)
-    if blocks and conducts is not False and omega[0] > _LOW:
-        notes.append("At its lowest frequency, %s, the file has the impedance of a capacitor, so the model blocks DC." % _frequency(omega[0]))
+    if blocks and (conducts or conducts is None and still is None and omega[0] > _LOW):
+        notes.append("At %s, the file has the impedance of a capacitor, so the model blocks DC." % ("0 Hz" if still is not None else "its lowest frequency, " + _frequency(omega[0])))
         if conducts is None:
             notes[-1] += " For a part that conducts DC, use the reference FB, L or R."
     scatter = _scatter(omega, z)
     unit = net.z0[0]
+    at_dc = [] if blocks or still is None else [still]
 
     def judged(circuit: Circuit, value: Callable[[complex], complex]) -> Circuit:
         """Measure the error as a share of the impedance. What the scatter of the numbers explains does not count."""
         assert circuit.fit is not None
         rows = [(abs(value(circuit.fit.value(0, w)) / v - 1), s, w) for w, v, s in zip(omega, z, scatter) if w <= circuit.top]
-        circuit.error = max(_middle([s for _, s, _ in rows]), max(off - 3 * s for off, s, _ in rows))
+        circuit.error = max(_middle([s for _, s, _ in rows]), max(off - 3 * s for off, s, _ in rows), *(abs(value(circuit.fit.value(0, 0.0)) - v) / _size(v, z) for v in at_dc))
         rough, w = max((min(off, s), w) for off, s, w in rows)
         if rough > GOOD:
             circuit.notes.append("The impedance in the file scatters by %s near %s. The model follows its trend." % (_percent(rough), _frequency(w)))
@@ -351,15 +407,20 @@ def two_terminals(net: Network, how: str, name: str, conducts: Optional[bool] = 
     def tries() -> Iterable[Circuit]:
         for top in _bands(omega):
             count = sum(w <= top for w in omega)
-            circuit = _branch(omega[:count], z[:count], scatter, name, blocks)
+            circuit = _branch(omega[:count], z[:count], scatter, name, blocks, at_dc)
             yield judged(circuit, (lambda v: v) if circuit.params else (lambda v: 1 / v))
-            circuit = _ports(Network(1, omega[:count], [[[(v - unit) / (v + unit)]] for v in z[:count]], [unit]), name)
+            circuit = _ports(Network(1, [0.0] * len(at_dc) + omega[:count], [[[(v - unit) / (v + unit)]] for v in at_dc + z[:count]], [unit]), name, True)
             circuit.pins = ["1", "2"]
             yield judged(circuit, lambda v: unit * (1 + v) / (1 - v))
 
     best = _choose(tries())
     best.how, best.notes = how, notes + best.notes
     return best
+
+
+def _size(at_dc: complex, z: Sequence[complex]) -> float:
+    """Return the size by which an error at 0 Hz counts. The value there can be 0."""
+    return max(abs(at_dc), 0.01 * abs(z[0]))
 
 
 def _series_capacitor(omega: Sequence[float], z: Sequence[complex]) -> float:
@@ -393,22 +454,24 @@ def _scatter(omega: Sequence[float], z: Sequence[complex]) -> List[float]:
     return out
 
 
-def _branch(omega: List[float], z: List[complex], scatter: Sequence[float], name: str, blocks: bool) -> Circuit:
+def _branch(omega: List[float], z: List[complex], scatter: Sequence[float], name: str, blocks: bool, at_dc: List[complex]) -> Circuit:
     h = [1 / v for v in z] if blocks else z
     chosen = _thin(omega, [[complex(math.log(abs(v)), math.atan2(v.imag, v.real))] for v in h])
     first = omega[0]
     omega, h = [omega[i] for i in chosen], [h[i] for i in chosen]
     weight = [1 / abs(v) / math.hypot(1, scatter[i] / rational.GOAL) for i, v in zip(chosen, h)]
-    fitted, triangles, data = rational.fit(omega, [h], [weight], rise=True, still=blocks)
+    omega, h, weight = [0.0] * len(at_dc) + omega, at_dc + h, [1 / _size(v, h) for v in at_dc] + weight
+    floor = _FLOOR[bool(at_dc)]
+    fitted, triangles, data = rational.fit(omega, [h], [weight], rise=True, still=blocks, floor=floor)
     if fitted.rows[0][-1] < 0 or fitted.rows[0][0] < 0:
-        fitted, triangles, data = rational.fit(omega, [h], [weight], rise=fitted.rows[0][-1] >= 0, still=blocks or fitted.rows[0][0] < 0)
+        fitted, triangles, data = rational.fit(omega, [h], [weight], rise=fitted.rows[0][-1] >= 0, still=blocks or fitted.rows[0][0] < 0, floor=floor)
     rational.make_passive(fitted, triangles, data)
     row = fitted.rows[0]
     notes, params = [], {}
     if not blocks:
-        row[0] = float("%.6g" % row[0])
+        row[0] = float("%.6g" % max(0.0, at_dc[0].real if at_dc else row[0]))
         params["RDC"] = num(row[0])
-        if first > _LOW:
+        if first > _LOW and not at_dc:
             notes.append("The data of the file starts at %s, so the DC resistance (RDC) is a guess. Set it to the value of the data sheet." % _frequency(first))
     lines = _admittance(name, fitted) if blocks else _impedance(name, fitted, max(map(abs, h)))
     return Circuit(["1", "2"], lines, params, notes, "", 0.0, omega[-1], fit=fitted)
@@ -458,10 +521,11 @@ def all_ports(net: Network, name: str) -> Circuit:
     return best
 
 
-def _ports(net: Network, name: str) -> Circuit:
+def _ports(net: Network, name: str, passive: bool = False) -> Circuit:
     n = net.ports
     top = max(abs(v) for m in net.s for row in m for v in row)
-    equal = all(abs(m[i][j] - m[j][i]) < 0.02 * top for m in net.s for i in range(n) for j in range(i))
+    pairs = {(i, j): max(0.005 * top, 0.02 * max(max(abs(m[i][j]), abs(m[j][i])) for m in net.s)) for i in range(n) for j in range(i)}
+    equal = all(abs(m[i][j] - m[j][i]) <= most for m in net.s for (i, j), most in pairs.items())
     place: Dict[Tuple[int, int], int] = {}
     for i in range(n):
         for j in range(n):
@@ -476,11 +540,14 @@ def _ports(net: Network, name: str) -> Circuit:
     if guess:
         omega, rows = [0.0] + omega, [_at_dc(omega, rows)] + rows
     weight = [1.0] * len(omega)
-    fitted, triangles, data = rational.fit(omega, [list(c) for c in zip(*rows)], [weight] * count, most=40)
+    fitted, triangles, data = rational.fit(omega, [list(c) for c in zip(*rows)], [weight] * count, most=40, floor=_FLOOR[not first])
     notes = []
-    if max(rational.singular(m)[0][0] for m in net.s) > 1.01:
+    gain = max(rational.singular(m)[0][0] for m in net.s)
+    if gain > 1.1 and not passive and (n == 1 or not equal):
         notes.append("The part gives more power than it takes, as an amplifier does. The model has the gain of the file at all signal levels, and no supply current.")
     else:
+        if gain > 1.01 and not passive:
+            notes.append("The file has a small gain (up to %.3g), but the part is passive. The model has no gain." % gain)
         rational.make_bounded(fitted, triangles, data, lambda i, j: place[i, j], n)
     if first > 0.02 * omega[-1]:
         notes.append("The data of the file starts at %s. What the model does at DC and in a transient is a guess." % _frequency(first))
@@ -496,7 +563,10 @@ def _ports(net: Network, name: str) -> Circuit:
             factor = -2 / math.sqrt(net.z0[k] * z)
             terms = [(row[0], "a" + p, 1.0)] + [(c, node, sign) for c, (node, sign) in zip(row[1:-1], nodes)]
             lines += ["G%s_%s_%d n%s GND %s 0 %s" % (q, p, m, q, node, num(c * sign * factor)) for m, (c, node, sign) in enumerate(terms) if c]
-    error = max(abs(fitted.value(q, w) - v) for w, line in zip(omega[guess:], rows[guess:]) for q, v in enumerate(line))
+    error = 0.0
+    for i in chosen:
+        values = [fitted.value(q, net.omega[i]) for q in range(count)]
+        error = max(error, max(abs(values[q] - net.s[i][a][b]) for (a, b), q in place.items()))
     return Circuit(pins + ["GND"], lines + [".ends " + name], {}, notes, "", error, omega[-1], fit=fitted)
 
 
@@ -504,9 +574,10 @@ def _at_dc(omega: Sequence[float], rows: Sequence[Sequence[complex]]) -> List[co
     """Guess the value at DC: the real part is an even function of the frequency, so it is flat there."""
     a, b = omega[0] ** 2, omega[min(3, len(omega) - 1)] ** 2
     out = []
-    for first, later in zip(rows[0], rows[min(3, len(rows) - 1)]):
-        slope = (later.real - first.real) / (b - a)
-        out.append(complex(max(-1.0, min(1.0, first.real - slope * a))))
+    for column in zip(*rows):
+        slope = (column[min(3, len(rows) - 1)].real - column[0].real) / (b - a)
+        most = max(1.0, *map(abs, column))
+        out.append(complex(max(-most, min(most, column[0].real - slope * a))))
     return out
 
 
@@ -543,14 +614,17 @@ def build(path: Path, how: str = "", pins: int = 0, store: Optional[Path] = None
         how = way(net)
     if how != "ports" and net.ports > 2:
         raise LookupError("The file has %d ports, so it is no part with two pins." % net.ports)
-    wrong = "" if how in ("ports", way(net)) else "The data of the file do not have the form of %s. Use it as: %s." % (WAYS[how], WAYS[way(net)])
+    off = 0.0 if how == "ports" else _off_form(net, how)
+    if off > BAD:
+        raise LookupError("The data of the file do not have the form of %s. Use it as: %s." % (WAYS[how], WAYS[way(net)]))
     try:
         made = all_ports(net, name) if how == "ports" else two_terminals(net, how, name, conducts)
-    except LookupError as exc:
-        raise LookupError(wrong or str(exc)) from None
-    if made.problem and wrong:
-        made.problem = wrong
-    elif made.top < 0.98 * net.omega[-1] and not made.problem:
+    except ArithmeticError:
+        raise LookupError("KiSpice finds no model for the numbers of this file.") from None
+    made.notes = net.notes + made.notes
+    if off > GOOD:
+        made.notes.append("The file has more than %s. The model leaves out up to %s of a signal. Use the file as: %s." % (WAYS[how], _percent(off), WAYS["ports"]))
+    if made.top < 0.98 * net.omega[-1] and not made.problem:
         made.notes.append("The model follows the file up to %s. The file ends at %s." % (_frequency(made.top), _frequency(net.omega[-1])))
     if kept:
         _save(kept, made)

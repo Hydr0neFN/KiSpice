@@ -4,6 +4,7 @@ Every .ibs text is made inside this file. Expected values come from the table da
 """
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -236,12 +237,12 @@ def ibs_text(
     return "\n".join(lines) + "\n"
 
 
-def _simple_model(model_type="I/O", vcc=3.3, vinl=0.8, vinh=2.0):
+def _simple_model(model_type="I/O", vcc=3.3, vinl=0.8, vinh=2.0, c_comp="2pF NA NA"):
     return {
         "model_type": model_type,
-        "vinl": "%gV" % vinl,
-        "vinh": "%gV" % vinh,
-        "c_comp": "2pF NA NA",
+        "vinl": vinl if isinstance(vinl, str) else "%gV" % vinl,
+        "vinh": vinh if isinstance(vinh, str) else "%gV" % vinh,
+        "c_comp": c_comp,
         "voltage_range": (vcc, 0.9 * vcc, 1.1 * vcc),
         "pulldown": _sample(lambda v: 0.05 * math.tanh(v / 1.2) + 0.004 * v, -vcc, 2 * vcc, 25),
         "pullup": _sample(lambda v: -(0.05 * math.tanh(v / 1.2) + 0.004 * v), -vcc, 2 * vcc, 25),
@@ -465,6 +466,31 @@ class Reader(Files):
         self.assertEqual(ibis.parse(bad_text).buffer("M").tables["pulldown"], [
             (0.0, (0.0, 0.0, 0.0)), (1.0, (0.01, 0.008, 0.012)), (2.0, (0.02, 0.016, 0.024)),
         ])
+
+    def test_nonfinite_and_negative_values(self):
+        self.assertIsNone(ibis.value("1e400"))
+        self.assertIsNone(ibis.value("-1e400"))
+        self.assertIsNone(ibis.value("1e300G"))
+        text = ibs_text(
+            component="BAD_NUM",
+            package={"L_pkg": (-1e-9, None, None), "C_pkg": (-2e-12, None, None)},
+            pins=[("1", "A", "IN33", "1e400", "NA", "NA"), ("2", "Y", "OUT33", "-1.0", "NA", "NA"), ("3", "GND", "GND"), ("4", "VCC", "POWER")],
+            models={"IN33": _simple_model("Input", vinl="1e400", c_comp="1e400"), "OUT33": _simple_model("Output", c_comp="-2.0pF")},
+        )
+        parsed = ibis.parse(text)
+        self.assertIsNone(parsed.buffer("IN33").c_comp[0])
+        self.assertIsNone(parsed.buffer("IN33").levels["vinl"][0])
+        self.assertIsNone(parsed.buffer("OUT33").c_comp[0])
+        self.assertIsNone(parsed.chips["BAD_NUM"].pins["1"].ohms)
+        self.assertIsNone(parsed.chips["BAD_NUM"].pins["2"].ohms)
+        self.assertIsNone(parsed.chips["BAD_NUM"].package["L"][0])
+        self.assertIsNone(parsed.chips["BAD_NUM"].package["C"][0])
+        comp = part(["A", "Y", "GND", "VCC"], ["input", "output", "power_in", "power_in"])
+        made = chip.build(parsed, comp, {"states": {"2": "high"}}, {"n3": 3.3})
+        deck = "\n".join(made.lines)
+        self.assertIsNone(re.search(r"\b(?:inf|nan)\b", deck, re.I), deck)
+        for text in ("negative C_comp of the buffer OUT33", "negative L_pkg of the package", "negative C_pkg of the package", "negative package values for 1 pins, for example 2."):
+            self.assertTrue(any(text in n for n in made.notes), (text, made.notes))
 
 
 @unittest.skipUnless(ngrun.available(), "needs ngspice")
@@ -941,6 +967,35 @@ class Chips(Files):
         m_user = self.bind_ibis(comp, path, volts={"n2": 3.3}, states={"1": "high"}, buffers={"1": "BUF_18"})
         self.assertEqual(m_user.mapping["chip"]["rows"][0]["buffer"], "BUF_18")
 
+    def test_selector_and_note_use_rail_difference(self):
+        path = self.put("sel5.ibs", ibs_text(
+            component="SEL_GATE",
+            pins=[("1", "Y", "SEL"), ("2", "GND", "GND"), ("3", "VCC", "POWER")],
+            selectors={"SEL": [("BUF_18", "1.8V output"), ("BUF_50", "5V output")]},
+            models={"BUF_18": _simple_model("Output", vcc=1.8), "BUF_50": _simple_model("Output", vcc=5.0)},
+        ))
+        for label, gnd_net, pwr_net, volts in (
+            ("0/5", "n1", "n2", {"n1": 0.0, "n2": 5.0}),
+            ("-2.5/+2.5", "n1", "n2", {"n1": -2.5, "n2": 2.5}),
+            ("-5/0 explicit", "n1", "n2", {"n1": -5.0, "n2": 0.0}),
+            ("-5/0 project ground", "-5V", "GND", {"-5V": -5.0}),
+        ):
+            with self.subTest(label):
+                comp = part(["Y", "GND", "VCC"], ["output", "power_in", "power_in"])
+                comp.pins["2"].net, comp.pins["3"].net = gnd_net, pwr_net
+                m = self.bind_ibis(comp, path, volts=volts, states={"1": "high"})
+                self.assertEqual(m.mapping["chip"]["rows"][0]["buffer"], "BUF_50")
+                self.assertFalse(any("is measured at" in n for n in m.notes), m.notes)
+        path33 = self.put("neg33.ibs", ibs_text(
+            component="G33",
+            pins=[("1", "Y", "OUT33"), ("2", "GND", "GND"), ("3", "VCC", "POWER")],
+            models={"OUT33": _simple_model("Output", vcc=3.3)},
+        ))
+        comp = part(["Y", "GND", "VCC"], ["output", "power_in", "power_in"])
+        comp.pins["2"].net, comp.pins["3"].net = "-3.3V", "GND"
+        m = self.bind_ibis(comp, path33, volts={"-3.3V": -3.3}, states={"1": "high"})
+        self.assertFalse(any("is measured at" in n for n in m.notes), m.notes)
+
 
     def test_the_corner_scales_the_currents_and_the_package(self):
         path = self.put("corner.ibs", ibs_text(component="DRIVER", package={"R_pkg": (5, 2, 10), "L_pkg": (0, 0, 0), "C_pkg": (0, 0, 0)}, pins=[("1", "Y", "IO33"), ("2", "GND", "GND"), ("3", "VCC", "POWER")]))
@@ -1168,6 +1223,249 @@ class Binding(Files):
         path = self._std_file()
         with self.assertRaisesRegex(LookupError, "does not make a symbol from the IBIS file"):
             read_model(path, "")
+
+    def test_pinout_cost_compares_numbers_and_names(self):
+        models = {"IN33": _simple_model("Input"), "OUT33": _simple_model("Output")}
+        same_pins = [("1", "A", "IN33"), ("2", "B", "IN33"), ("3", "GND", "GND"), ("4", "Y", "OUT33"), ("5", "VCC", "POWER")]
+        rot_pins = [("1", "Y", "OUT33"), ("2", "A", "IN33"), ("3", "GND", "GND"), ("4", "B", "IN33"), ("5", "VCC", "POWER")]
+        swap_pwr = [("1", "A", "IN33"), ("2", "B", "IN33"), ("3", "VCC", "POWER"), ("4", "Y", "OUT33"), ("5", "GND", "GND")]
+        for kind, types in (("typed", ["input", "input", "power_in", "output", "power_in"]), ("passive", ["passive"] * 5)):
+            comp = part(["A", "B", "GND", "Y", "VCC"], types)
+            with self.subTest("same", kind=kind):
+                p = self.put("f1_same_%s.ibs" % kind, ibs_text(component="SN74LVC1G08", pins=same_pins, models=models))
+                m = self.bind_ibis(comp, p, volts={"n4": 3.3})
+                self.assertTrue(chip.pins_fit(ibis.read(p), ibis.read(p).chips["SN74LVC1G08"], comp))
+                self.assertTrue(m.mapping["chip"]["fits"])
+                self.assertEqual(m.mapping["chip"]["pins"], [])
+                self.assertFalse(any("compare the table" in n.lower() for n in m.notes), m.notes)
+            for label, file_pins, want_map in (
+                ("rotated", rot_pins, {"1": "2", "2": "4", "3": "3", "4": "1", "5": "5"}),
+                ("swapped supply", swap_pwr, {"1": "1", "2": "2", "3": "5", "4": "4", "5": "3"}),
+            ):
+                with self.subTest(label, kind=kind):
+                    p = self.put("f1_%s_%s.ibs" % (label.replace(" ", "_"), kind), ibs_text(component="SN74LVC1G08", pins=file_pins, models=models))
+                    m = self.bind_ibis(comp, p, volts={"n4": 3.3})
+                    self.assertFalse(chip.pins_fit(ibis.read(p), ibis.read(p).chips["SN74LVC1G08"], comp))
+                    self.assertFalse(m.mapping["chip"]["fits"])
+                    self.assertEqual({r["pin"]: r["chip"] for r in m.mapping["chip"]["rows"]}, want_map)
+                    self.assertTrue(any("used their names" in n for n in m.notes), m.notes)
+        # VEE/VSS on a GND pin, and VCC on net GND with a POWER pin (ECL), are allowed.
+        ecl_file = self.put("f1_ecl.ibs", ibs_text(component="ECL_G", pins=[("1", "A", "IN33"), ("2", "VEE", "GND"), ("3", "VCC", "POWER")], models=models))
+        ecl_comp = part(["A", "VSS", "VCC"], ["input", "power_in", "power_in"])
+        ecl_comp.pins["2"].net, ecl_comp.pins["3"].net = "-5V", "GND"
+        m_ecl = self.bind_ibis(ecl_comp, ecl_file, volts={"-5V": -5.0})
+        self.assertTrue(m_ecl.mapping["chip"]["fits"])
+        self.assertFalse(any("compare the table" in n.lower() for n in m_ecl.notes), m_ecl.notes)
+        # Unnamed part pin uses its net: net GND against POWER pin costs 3.
+        noname = part(["A", "", ""], ["input", "passive", "passive"])
+        noname.pins["2"].net, noname.pins["3"].net = "VCC", "GND"
+        swap_p = self.put("f1_noname.ibs", ibs_text(component="SWAP", pins=[("1", "A", "IN33"), ("2", "GND", "GND"), ("3", "VCC", "POWER")], models=models))
+        m_nn = self.bind_ibis(noname, swap_p)
+        self.assertFalse(chip.pins_fit(ibis.read(swap_p), ibis.read(swap_p).chips["SWAP"], noname))
+        self.assertIn("no pin for 2, 3", m_nn.issue)
+        # 20-pin chip where one part pin is output and its buffer is input: by number, with note.
+        pins20 = [(str(i), "P%d" % i, "IN33") for i in range(1, 19)] + [("19", "GND", "GND"), ("20", "VCC", "POWER")]
+        p20 = self.put("f1_20.ibs", ibs_text(component="C20", pins=pins20, models=models))
+        types20 = ["output"] + ["input"] * 17 + ["power_in", "power_in"]
+        c20 = part(["P%d" % i for i in range(1, 19)] + ["GND", "VCC"], types20)
+        parsed20 = ibis.read(p20)
+        m20 = self.bind_ibis(c20, p20, volts={"n19": 3.3})
+        self.assertFalse(chip.pins_fit(parsed20, parsed20.chips["C20"], c20))
+        self.assertEqual([r["chip"] for r in m20.mapping["chip"]["rows"] if r["pin"] == "1"], ["1"])
+        note20 = [n for n in m20.notes if "compare the table with the data sheet" in n.lower()]
+        self.assertEqual(len(note20), 1, m20.notes)
+        self.assertIn(" 1 (P1: output in the part, input in the file).", note20[0])
+        self.assertEqual(len(m20.mapping["chip"]["pins"]), 20)  # the user can choose other pins in the table
+        self.assertEqual([row["best"] for row in list_models(p20, c20)], [False])
+        self.assertEqual(self.bind_ibis(c20, p20, volts={"n19": 3.3}, pins={"1": "1"}).mapping["chip"]["fits"], True)  # the user is sure
+        # Names that the file does not have (PA0/WKUP against PA0): by number, no note.
+        p_mcu = self.put("f1_mcu.ibs", ibs_text(component="MCU", pins=[("1", "PA0", "IN33"), ("2", "GND", "GND"), ("3", "VCC", "POWER")], models=models))
+        c_mcu = part(["PA0/WKUP", "GND", "VCC"], ["input", "power_in", "power_in"])
+        m_mcu = self.bind_ibis(c_mcu, p_mcu, volts={"n2": 3.3})
+        self.assertTrue(chip.pins_fit(ibis.read(p_mcu), ibis.read(p_mcu).chips["MCU"], c_mcu))
+        self.assertTrue(m_mcu.mapping["chip"]["fits"])
+        self.assertFalse(any("compare the table" in n.lower() for n in m_mcu.notes), m_mcu.notes)
+
+    def test_a_bus_that_the_file_counts_from_1_keeps_its_numbers(self):
+        """KiCad has A0 to A7 where the data sheets of some makers have A1 to A8. The names must not move each bit to the next pin."""
+        models = {"IN33": _simple_model("Input"), "OUT33": _simple_model("3-state"), "IO33": _simple_model("I/O")}
+        up, down = range(1, 9), range(8, 0, -1)
+        transceiver = ["DIR"] + ["A%d" % i for i in up] + ["GND"] + ["B%d" % i for i in down] + ["OE", "VCC"]
+        in_kicad = ["A->B"] + ["A%d" % (i - 1) for i in up] + ["GND"] + ["B%d" % (i - 1) for i in down] + ["CE", "VCC"]
+        # In a 74x244, one half also runs the other way: 2Y0 of KiCad is 2Y4 of the maker.
+        driver = "1OE 1A1 2Y4 1A2 2Y3 1A3 2Y2 1A4 2Y1 GND 2A1 1Y4 2A2 1Y3 2A3 1Y2 2A4 1Y1 2OE VCC".split()
+        driver_in_kicad = "1OE 1A0 2Y0 1A1 2Y1 1A2 2Y2 1A3 2Y3 GND 2A3 1Y3 2A2 1Y2 2A1 1Y1 2A0 1Y0 2OE VCC".split()
+
+        def model(name):
+            return {"GND": "GND", "VCC": "POWER"}.get(name) or ("IO33" if re.fullmatch(r"[AB]\d", name) else "OUT33" if "Y" in name else "IN33")
+
+        for chip_name, theirs, ours in (("SN74HC245", transceiver, in_kicad), ("SN74HC244", driver, driver_in_kicad)):
+            kinds = {"GND": "power_in", "POWER": "power_in", "IO33": "tri_state", "OUT33": "tri_state", "IN33": "input"}
+            types = [kinds[model(name)] for name in theirs]
+            comp = part(ours, types)
+            pins = [(str(i), name, model(name)) for i, name in enumerate(theirs, 1)]
+            path = self.put(chip_name + ".ibs", ibs_text(component=chip_name, pins=pins, models=models))
+            with self.subTest(chip_name, pins="as in the part"):
+                m = self.bind_ibis(comp, path, volts={"n19": 3.3})
+                self.assertEqual({r["pin"]: r["chip"] for r in m.mapping["chip"]["rows"]}, {n: n for n in comp.pins if n not in ("10", "20")})
+                self.assertEqual((m.mapping["chip"]["fits"], m.mapping["chip"]["pins"]), (True, []))
+                self.assertFalse(any("the data sheet" in n and "TD" not in n for n in m.notes), m.notes)
+                self.assertEqual([row["best"] for row in list_models(path, comp)], [True])
+            with self.subTest(chip_name, pins="of another package"):  # the user must choose the pins of the bus: their names would be off by one
+                pins = [(str(i % 20 + 1), name, model(name)) for i, name in enumerate(theirs, 1)]
+                m = self.bind_ibis(comp, self.put(chip_name + "x.ibs", ibs_text(component=chip_name, pins=pins, models=models)), volts={"n19": 3.3})
+                self.assertIn("The file has no pin for", m.issue)
+                self.assertIn("2 (%s), 3 (%s)" % (ours[1], ours[2]), m.issue)
+                self.assertEqual({r["pin"]: r["chip"] for r in m.mapping["chip"]["rows"] if r["pin"] in ("2", "3", "10", "20")}, {"2": "", "3": "", "10": "11", "20": "1"})
+
+    def test_an_inverted_pin_is_not_its_twin(self):
+        """KiCad has Q and ~{Q}, and the file Q and QN. Without the sign both pins of the part have the name Q."""
+        models = {"IN33": _simple_model("Input"), "OUT33": _simple_model("Output")}
+        for sign, other in (("~{Q}", "QN"), ("~{Q}", "NQ"), ("~Q", "QZ"), ("~{Q}", "/Q"), ("~{Q}", "Q#")):
+            comp = part(["CLK", "D", sign, "GND", "Q", "VCC"], ["input", "input", "output", "power_in", "output", "power_in"])
+            for label, order, fits in (("same", "CLK D %s GND Q VCC", True), ("outputs swapped", "CLK D Q GND %s VCC", False), ("another package", "CLK D %s VCC Q GND", None)):
+                with self.subTest(label, sign=sign, other=other):
+                    names = (order % other).split()
+                    pins = [(str(i), name, {"GND": "GND", "VCC": "POWER"}.get(name) or ("OUT33" if "Q" in name else "IN33")) for i, name in enumerate(names, 1)]
+                    m = self.bind_ibis(comp, self.put("twin.ibs", ibs_text(component="FLIPFLOP", pins=pins, models=models)), volts={"n5": 3.3}, states={"3": "low", "5": "high"})
+                    chips = {r["pin"]: r["chip"] for r in m.mapping["chip"]["rows"]}
+                    doubt = [n for n in m.notes if "do not agree" in n]
+                    if fits is None:  # by name: the two outputs never get the same pin of the chip
+                        self.assertEqual((chips["4"], chips["6"], chips["5"]), ("6", "4", "5"))
+                        self.assertIn(chips["3"], ("", "3"))
+                    elif fits:
+                        self.assertEqual((chips, m.issue, doubt), ({n: n for n in "1235"}, "", []))
+                    elif other in ("/Q", "Q#"):  # these names have a sign that KiSpice knows, so they find the right pins
+                        self.assertEqual((chips["3"], chips["5"]), ("5", "3"))
+                    else:
+                        self.assertEqual((chips["3"], chips["5"], len(doubt)), ("3", "5", 1))
+                        self.assertIn("5 (Q in the part, %s in the file)" % other, doubt[0])
+
+    def test_the_note_tells_the_kinds_when_the_names_are_the_same(self):
+        models = {"IN33": _simple_model("Input"), "OUT33": _simple_model("Output")}
+        path = self.put("kinds.ibs", ibs_text(component="KINDS", pins=[("1", "A", "IN33"), ("2", "Y", "OUT33"), ("3", "GND", "POWER"), ("4", "VCC", "GND")], models=models))
+        m = self.bind_ibis(part(["A", "Y", "GND", "VCC"], ["output", "output", "power_in", "power_in"]), path, states={"2": "high"})
+        text = "1 (A: output in the part, input in the file), 3 (GND: ground in the part, supply in the file), 4 (VCC: supply in the part, ground in the file)"
+        self.assertTrue(any(text in n for n in m.notes), m.notes)
+
+    def test_pins_that_only_the_part_has_do_not_change_the_match(self):
+        models = {"IN33": _simple_model("Input"), "OUT33": _simple_model("Output")}
+        path = self.put("pad.ibs", ibs_text(component="PAD", pins=[("1", "A", "IN33"), ("2", "Y", "OUT33"), ("3", "GND", "GND"), ("4", "VCC", "POWER")], models=models))
+        for label, name, kind in (("pad with the name of the ground", "GND", "power_in"), ("pad with its own name", "EP", "passive")):
+            with self.subTest(label):
+                comp = part(["A", "Y", "GND", "VCC", name], ["input", "output", "power_in", "power_in", kind])
+                comp.pins["5"].net = comp.pins["3"].net
+                m = self.bind_ibis(comp, path, volts={"n3": 3.3}, states={"2": "high"})
+                self.assertEqual((m.issue, m.mapping["chip"]["fits"], [n for n in m.notes if "numbers" in n or "agree" in n]), ("", True, []))
+        for name in ("", "~"):  # KiCad writes "~" for a pin without a name: then the net tells what a supply pin is
+            with self.subTest("no names", name=name):
+                comp = part([name] * 4)
+                comp.pins["3"].net, comp.pins["4"].net = "GND", "+3V3"
+                self.assertTrue(self.bind_ibis(comp, path, states={"2": "high"}).mapping["chip"]["fits"])
+                comp.pins["3"].net, comp.pins["4"].net = "+3V3", "GND"
+                m = self.bind_ibis(comp, path, states={"2": "high"})
+                self.assertFalse(m.mapping["chip"]["fits"])
+                self.assertTrue(any("3 (+3V3 in the part, GND in the file), 4 (GND in the part, VCC in the file)" in n for n in m.notes), m.notes)
+
+    def test_no_circle_handles_deep_diamond_and_still_finds_cycle(self):
+        layers = 40
+        pins, names, types, states = [], [], [], {}
+        for i in range(1, layers + 1):
+            for letter in ("A", "B"):
+                num_s = str(len(pins) + 1)
+                sig = "%s%d" % (letter, i)
+                pins.append((num_s, sig, "OUT33"))
+                names.append(sig)
+                types.append("output")
+                states[num_s] = "low" if i == layers else "A%d&B%d" % (i + 1, i + 1)
+        gnd_n, vcc_n = str(len(pins) + 1), str(len(pins) + 2)
+        pins += [(gnd_n, "GND", "GND"), (vcc_n, "VCC", "POWER")]
+        names += ["GND", "VCC"]
+        types += ["power_in", "power_in"]
+        path = self.put("diamond.ibs", ibs_text(component="DIAMOND", pins=pins, models={"OUT33": _simple_model("Output")}))
+        comp = part(names, types)
+        t0 = time.monotonic()
+        m = self.bind_ibis(comp, path, volts={"n%d" % (len(names) - 1): 3.3}, states=states)
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertEqual(m.issue, "")
+        # A real cycle is still caught.
+        states["1"] = "!B1"
+        states["2"] = "!A1"
+        m_cyc = self.bind_ibis(comp, path, volts={"n%d" % (len(names) - 1): 3.3}, states=states)
+        self.assertIn("depend on each other", m_cyc.issue)
+        # Python stops a function that calls itself about 1000 times. A chain of outputs can be longer.
+        count = 1500
+        pins = [(str(i), "Y%d" % i, "OUT33") for i in range(1, count + 1)] + [(str(count + 1), "GND", "GND"), (str(count + 2), "VCC", "POWER")]
+        path = self.put("chain.ibs", ibs_text(component="CHAIN", pins=pins, models={"OUT33": _simple_model("Output")}))
+        comp = part([p[1] for p in pins], ["output"] * count + ["power_in"] * 2)
+        states = {str(i): "Y%d" % (i + 1) if i < count else "low" for i in range(1, count + 1)}
+        self.assertEqual(self.bind_ibis(comp, path, volts={"n%d" % (count + 1): 3.3}, states=states).issue, "")
+        states[str(count)] = "Y1"
+        self.assertIn("depend on each other: 1 (Y1), 2 (Y2),", self.bind_ibis(comp, path, volts={"n%d" % (count + 1): 3.3}, states=states).issue)
+
+    def test_open_gate_input_turns_output_off_with_note(self):
+        models = {"IN33": _simple_model("Input"), "OUT33": _simple_model("Output")}
+        p11 = self.put("g11.ibs", ibs_text(
+            component="SN74LVC1G11",
+            pins=[("1", "A", "IN33"), ("2", "B", "IN33"), ("3", "C", "IN33"), ("4", "GND", "GND"), ("5", "Y", "OUT33"), ("6", "VCC", "POWER")],
+            models=models,
+        ))
+        # C open (no net).
+        comp_open = part(["A", "B", "C", "GND", "Y", "VCC"], ["input", "input", "input", "power_in", "output", "power_in"])
+        comp_open.pins["3"].net = None
+        m_open = self.bind_ibis(comp_open, p11, volts={"n5": 3.3})
+        self.assertEqual(m_open.issue, "")
+        self.assertNotIn("5", m_open.outputs)
+        self.assertEqual([r["state"] for r in m_open.mapping["chip"]["rows"] if r["pin"] == "5"], ["off"])
+        notes = [n for n in m_open.notes if "connect them, or set the state of the output" in n.lower()]
+        self.assertEqual(len(notes), 1, m_open.notes)
+        self.assertIn("C", notes[0])
+        self.assertIn("Y", notes[0])
+        # All connected: normal logic A&B&C.
+        comp_all = part(["A", "B", "C", "GND", "Y", "VCC"], ["input", "input", "input", "power_in", "output", "power_in"])
+        m_all = self.bind_ibis(comp_all, p11, volts={"n5": 3.3})
+        self.assertIn("5", m_all.outputs)
+        self.assertEqual([r["state"] for r in m_all.mapping["chip"]["rows"] if r["pin"] == "5"], ["A&B&C"])
+        self.assertFalse(any("connect them" in n.lower() for n in m_all.notes), m_all.notes)
+        # Quad gate with one unused gate: no note.
+        qpins, qnames, qtypes = [], [], []
+        for g in range(1, 5):
+            for s, mod, t in (("%dA" % g, "IN33", "input"), ("%dB" % g, "IN33", "input"), ("%dY" % g, "OUT33", "output")):
+                qpins.append((str(len(qpins) + 1), s, mod))
+                qnames.append(s)
+                qtypes.append(t)
+        qpins += [("13", "GND", "GND"), ("14", "VCC", "POWER")]
+        qnames += ["GND", "VCC"]
+        qtypes += ["power_in", "power_in"]
+        pq = self.put("q08.ibs", ibs_text(component="SN74HC08", pins=qpins, models=models))
+        cq = part(qnames, qtypes)
+        for pin_no in ("10", "11", "12"):
+            cq.pins[pin_no].net = None
+        mq = self.bind_ibis(cq, pq, volts={"n13": 3.3})
+        self.assertFalse(any("connect them" in n.lower() for n in mq.notes), mq.notes)
+        self.assertEqual(sorted(mq.outputs), ["3", "6", "9"])
+
+    def test_place_tag_keeps_sign_pins_distinct(self):
+        dummy = ibis.Pin("1", "S", "IN33")
+        self.assertEqual(chip.Place("1", "n1", dummy).tag, "1")
+        self.assertEqual(chip.Place("12", "n2", dummy).tag, "12")
+        self.assertEqual(chip.Place("B7", "n3", dummy).tag, "b7")
+        plus = chip.Place("A+", "n4", ibis.Pin("A+", "P", "IN33")).tag
+        minus = chip.Place("A-", "n5", ibis.Pin("A-", "N", "IN33")).tag
+        self.assertNotEqual(plus, minus)
+        path = self.put("sign.ibs", ibs_text(
+            component="SIGN_IC",
+            pins=[("A+", "P", "IN33"), ("A-", "N", "IN33"), ("G", "GND", "GND"), ("V", "VCC", "POWER")],
+            models={"IN33": _simple_model("Input")},
+        ))
+        comp = part(["P", "N", "GND", "VCC"], ["input", "input", "power_in", "power_in"])
+        for old, new in zip(("1", "2", "3", "4"), ("A+", "A-", "G", "V")):
+            pin = comp.pins.pop(old)
+            pin.number = new
+            comp.pins[new] = pin
+        made = chip.build(ibis.read(path), comp, {}, {"n3": 3.3})
+        header_nodes = made.lines[0].split()[2:]
+        self.assertEqual(len(header_nodes), len(set(header_nodes)), made.lines[0])
 
 
 KICADS_OWN = """(kicad_sch (version 20250114) (generator "eeschema") (uuid "11111111-0000-4000-8000-000000000001") (paper "A4")

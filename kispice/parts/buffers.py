@@ -194,7 +194,7 @@ def _middle(data: Data, edge: Edge, way: int) -> float:
 
 def prepare(buffer: Buffer, corner: int = TYPICAL) -> Data:
     """Return the data of a buffer for a corner. A slow chip has large capacitances, which the file lists as the maximum."""
-    notes: List[str] = []
+    notes: List[str] = list(buffer.notes)
     supply = of_corner(buffer.supply, corner)
     c_comp = of_corner(buffer.c_comp, {TYPICAL: TYPICAL, SLOW: FAST, FAST: SLOW}[corner]) or 0.0
     if supply is None:

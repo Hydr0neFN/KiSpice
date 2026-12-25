@@ -4,6 +4,7 @@ The files are made here from circuits with known values, so ngspice can compare 
 """
 import cmath
 import math
+import os
 import random
 import re
 import shutil
@@ -17,6 +18,7 @@ from kispice.ltspice.symgen import add_part
 from kispice.parts import attach, touchstone
 from kispice.parts.attach import LtspiceLibrary, bind, list_models
 from kispice.parts.model import Writer
+from kispice.session import _models_of
 
 J = 2j * math.pi
 
@@ -57,6 +59,11 @@ def file_text(network, frequencies, digits=6, z0=50.0):
         cells = ["%.*g %.*g" % (digits, abs(s), digits, math.degrees(cmath.phase(s))) for s in s_of(network(f), z0)]
         rows.append("%.9g %s" % (f / 1e6, " ".join(cells)))
     return "\n".join(rows) + "\n"
+
+
+def s_text(values, frequencies):
+    """Return the text of a file. values gives S11, S21, S12 and S22 at a frequency."""
+    return "\n".join(["# HZ S RI R 50"] + ["%.9g %s" % (f, " ".join("%.8g %.8g" % (s.real, s.imag) for s in map(complex, values(f)))) for f in frequencies])
 
 
 def bead(f):
@@ -154,6 +161,36 @@ class Reader(Files):
                 touchstone.parse(text, ports)
             self.assertEqual(str(raised.exception), reason)
 
+    def test_a_damaged_file_is_refused(self):
+        """A model from the first half of a file looks right, and it is wrong."""
+        good = ["# GHz S RI R 50"] + ["%d 0.1 0 0.9 0 0.9 0 0.1 0" % f for f in range(1, 9)]
+        fit = "Line %d of the file does not fit: with 2 ports, each frequency has 9 numbers. Is the file complete?"
+        up = "The frequencies of the file must go up. They do not in line %d."
+        for name, line, row, reason in (("a number is missing", 5, "4 0.1 0 0.9 0 0.9 0 0.1", fit % 5), ("one number too many", 5, "4 0.1 0 0.9 0 0.9 0 0.1 0 0", fit % 5), ("the end is missing", 9, "8 0.1 0 0.9", fit % 9),
+                                        ("the end looks like noise", 9, "8 0.1 0 0.9 0", fit % 9), ("the frequency goes back", 5, "2.5 0.1 0 0.9 0 0.9 0 0.1 0", up % 5), ("a negative frequency", 2, "-1 0.1 0 0.9 0 0.9 0 0.1 0", up % 2)):
+            with self.subTest(name), self.assertRaises(LookupError) as raised:
+                touchstone.parse("\n".join(good[:line - 1] + [row] + good[line:]), 2)
+            self.assertEqual(str(raised.exception), reason)
+        self.assertEqual((len(touchstone.parse("\n".join(good), 2).omega), touchstone.parse("\n".join(good), 2).notes), (8, []))
+        twice = touchstone.parse("\n".join(good[:5] + ["4 0.2 0 0.8 0 0.8 0 0.2 0"] + good[5:]), 2)  # rounded frequencies can be equal
+        self.assertEqual((len(twice.omega), twice.s[3][0][0], twice.notes), (8, 0.1, ["Some frequencies are in the file more than one time (1 line). KiSpice uses the first values."]))
+        second = "[Version] 2.0\n# GHz S RI R 50\n[Number of Ports] 1\n[Number of Frequencies] %d\n[Network Data]\n1 0 0\n2 0 0\n3 0 0\n[End]"
+        self.assertEqual(len(touchstone.parse(second % 3).omega), 3)
+        for count in (2, 4):
+            with self.subTest(count=count), self.assertRaisesRegex(LookupError, r"^The file says that it has %d frequencies, but it has 3\.$" % count):
+                touchstone.parse(second % count)
+
+    def test_a_number_without_a_meaning_is_refused(self):
+        rows = "\n2 0.1 0\n3 0.1 0"
+        read, make = "KiSpice cannot read this line of the file: %s", "KiSpice cannot make S-parameters from the numbers in line 2 of the file."
+        refs = "The reference resistance of the file must be a positive number."
+        for head, row, ports, reason in (("# GHz S RI R 50", "1 nan 0", 1, read % "1 nan 0"), ("# GHz S RI R 50", "1 1e400 0", 1, read % "1 1e400 0"), ("# GHz S RI R 50", "inf 0.1 0", 1, read % "inf 0.1 0"),
+                                         ("# GHz S RI R 50", "1 1e300 0", 1, make), ("# GHz S DB R 50", "1 7000 0", 1, make), ("# GHz H RI R 50", "1 0 0 1 0 1 0 1 0", 2, make),
+                                         ("# GHz S RI R nan", "1 0.1 0", 1, refs), ("# GHz S RI R -50", "1 0.1 0", 1, refs), ("# GHz S RI R 0", "1 0.1 0", 1, refs)):
+            with self.subTest(head=head, row=row), self.assertRaises(LookupError) as raised:
+                touchstone.parse(head + "\n" + row + (rows if ports == 1 else ""), ports)
+            self.assertEqual(str(raised.exception), reason)
+
 
 class Circuits(Files):
     """The model of a file against the circuit that the file was made from."""
@@ -214,6 +251,59 @@ class Circuits(Files):
             with self.subTest(analysis):
                 self.compare(path, circuit, deck, analysis, "b", limit)
 
+    def test_a_part_with_more_than_two_terminals_is_no_coil(self):
+        """At most frequencies of these files, only the part between the ports counts. At the high ones, its capacitance to ground takes the signal."""
+        def ends(farad):
+            return chain(shunt(lambda f: 1 / (J * f * farad)), series(lambda f: 10 + J * f * 5e-9), shunt(lambda f: 1 / (J * f * farad)))
+        path = self.put("ends.s2p", file_text(ends(1.5e-12), steps(1e6, 3e9, 201)))
+        self.assertEqual((touchstone.way(touchstone.read(path)), touchstone.build(path, pins=2).how), ("ports", "ports"))
+        for way, text in (("series", "a part between the two ports"), ("shunt", "a part from the line to ground")):
+            with self.assertRaises(LookupError) as raised:
+                touchstone.build(path, way)
+            self.assertEqual(str(raised.exception), "The data of the file do not have the form of %s. Use it as: all ports, and their common ground." % text)
+        made = touchstone.build(self.put("small.s2p", file_text(ends(0.08e-12), steps(1e6, 3e9, 201))))
+        self.assertEqual((made.how, made.problem), ("series", ""))
+        self.assertRegex(" ".join(made.notes), r"The file has more than a part between the two ports\. The model leaves out up to \d+(\.\d)? % of a signal\. Use the file as: all ports, and their common ground\.")
+        self.assertEqual(touchstone.build(self.put("none.s2p", file_text(ends(1e-16), steps(1e6, 3e9, 201)))).notes[:0], [])
+
+    @unittest.skipUnless(ngrun.available(), "needs ngspice")
+    def test_a_small_gain_of_a_passive_part_goes_away(self):
+        """A cable that was measured with 1.5 % too much: with this gain, each reflection makes the voltage larger."""
+        def cable(f):
+            through = 1.015 * cmath.exp(-J * f * 1e-9)
+            return 0.02, through, through, 0.02
+        made = touchstone.build(self.put("cable.s2p", s_text(cable, [1e7 * i for i in range(1, 301)])))
+        self.assertIn("The file has a small gain (up to 1.03), but the part is passive. The model has no gain.", made.notes)
+        values, log, ok = ngrun.run("\n".join(["* t"] + made.lines + ["V1 s 0 PULSE(0 1 1n 0.1n 0.1n 2u)", "R1 s a 0.1", "R2 b 0 1meg", "X1 a b 0 sp_cable", ".tran 0.1n 1u 0 0.1n", ".end"]))
+        self.assertTrue(ok, log)
+        self.assertLess(max(abs(v) for v in values["b"]), 2.6)  # the open end makes the first step two times as large
+        self.assertLess(max(abs(v - 1) for t, v in zip(values["time"], values["b"]) if t > 8e-7), 0.02)
+
+    @unittest.skipUnless(ngrun.available(), "needs ngspice")
+    def test_each_direction_has_its_own_gain(self):
+        """Two amplifiers, and a part that lets almost nothing through: the small signal has one direction."""
+        amplifier = "The part gives more power than it takes, as an amplifier does. The model has the gain of the file at all signal levels, and no supply current."
+        for name, cells, still, notes in (("amp", (0.1, 3, 0.05, 0.2), [], [amplifier]), ("blocked", (0.1, 3, 0.05, 0.2), [0], [amplifier]), ("weak", (0.99, 0.015, 0, 0.99), [], [])):
+            made = touchstone.build(self.put(name + ".s2p", s_text(lambda f: cells if f else (1, 0, 0, 1), still + steps(1e3, 1e9, 61))), "ports")
+            self.assertEqual((made.notes, made.problem), (notes, ""))
+            for deck, probe, want in ((["V1 s 0 AC 2", "R1 s a 50", "R2 b 0 50"], "b", cells[1]), (["V1 s 0 AC 2", "R1 s b 50", "R2 a 0 50"], "a", cells[2])):
+                with self.subTest(name, probe=probe):
+                    values, log, ok = ngrun.run("\n".join(["* t"] + made.lines + ["X1 a b 0 sp_" + name] + deck + [".ac lin 1 10meg 10meg", ".end"]))
+                    self.assertTrue(ok, log)
+                    self.assertAlmostEqual(abs(complex(*values[probe][0])), want, delta=0.001)
+
+    @unittest.skipUnless(ngrun.available(), "needs ngspice")
+    def test_the_value_at_0_hz_is_the_dc_resistance(self):
+        def text(z):
+            return s_text(lambda f: s_of(((1, z(f)), (0, 1))), [0] + steps(1e7, 3e9, 61))
+        for name, z, ohm in (("choke", lambda f: 5 + J * f * 1e-6 / (1 + J * f * 1e-6 / 600), 5), ("other", lambda f: (1 if f else 5) + J * f * 1e-6 / (1 + J * f * 1e-6 / 600), 5), ("block", lambda f: ceramic(f) if f else 1e12, None)):
+            with self.subTest(name):
+                made = touchstone.build(self.put(name + ".s2p", text(z)))
+                self.assertEqual((made.problem, [n for n in made.notes if "guess" in n or "capacitor" in n]), ("", []))
+                values, log, ok = ngrun.run("\n".join(["* t"] + made.lines + ["I1 0 a 1u", "R1 a 0 1e7", "X1 a 0 sp_" + name, ".op", ".end"]))
+                self.assertTrue(ok, log)
+                self.assertAlmostEqual(values["a"][0], 1e-6 * (ohm or 1e7), delta=1e-8 if ohm else 0.1)
+
     def test_a_file_with_noise_gives_the_part_and_not_the_noise(self):
         numbers = random.Random(5)
         rows = ["# MHZ S RI R 50"]
@@ -242,6 +332,7 @@ class Parts(Files):
         self.library._folders = []  # not the LTspice of this computer
         self.put("bead.s2p", file_text(series(bead), steps(1e6, 3e9, 61)))
         self.put("filter.s2p", file_text(FILTER, [1e6 * i for i in range(1, 501, 5)]))
+        self.put("line.s2p", file_text(shunt(ceramic), steps(1e5, 6e9, 61)))
         self.put("three.s3p", "# GHz S RI R 50\n" + "\n".join("%g -0.333 0 0.666 0 0.666 0\n0.666 0 -0.333 0 0.666 0\n0.666 0 0.666 0 -0.333 0" % f for f in (0, 1, 2, 3)))
 
     def model(self, comp, path, **more):
@@ -284,9 +375,9 @@ class Parts(Files):
         self.assertEqual((mine.issue, mine.mapping["guess"]), ("", False))
 
     def test_a_part_with_two_pins_has_no_wrong_way_round(self):
-        for names, name, guess in ((["", ""], "", False), (["A", "K"], "shunt", False), (["", "", "", ""], "series", True), (["", ""], "ports", True)):
+        for names, file, name, guess in ((["", ""], "bead.s2p", "", False), (["A", "K"], "line.s2p", "shunt", False), (["", "", "", ""], "bead.s2p", "series", True), (["", ""], "bead.s2p", "ports", True)):
             with self.subTest(names=names, name=name):
-                self.assertEqual(self.model(part(names), "bead.s2p", name=name).mapping["guess"], guess)
+                self.assertEqual(self.model(part(names), file, name=name).mapping["guess"], guess)
 
     def test_a_coil_whose_file_starts_like_a_capacitor(self):
         coil_ = lambda f: 0.02 + 1 / (1 / (J * f * 150e-9) + 1 / 36) + 1 / (J * f * 48e-9)
@@ -318,6 +409,15 @@ class Parts(Files):
                     self.assertTrue(ok, log)
                     self.assertAlmostEqual(got["b"][0], 0.5, delta=0.02)
 
+    @unittest.skipIf(os.name == "nt", "no file of Windows has such a name")
+    def test_a_line_break_in_the_name_of_a_file_starts_no_command(self):
+        name = "x\n.control\nshell echo\n.endc\n*.s2p"
+        self.put(name, (self.folder / "bead.s2p").read_text("utf-8"))
+        made = add_part(self.folder, self.library, "", name, ref="FB")
+        text = (self.folder / made["files"][0]).read_text("utf-8")
+        head = text[:text.index(".subckt")].splitlines()
+        self.assertEqual((len(head), [line for line in head if line[0] != "*"], "\n.control" in text), (len(made["notes"]) + 2, [], False))
+
     def test_the_file_dialog_of_the_page_has_the_same_endings(self):
         text = (Path(attach.__file__).resolve().parents[1] / "web" / "js" / "parts.js").read_text("utf-8")
         found = re.search(r"const MODEL_ENDINGS = '([^']*)'", text)
@@ -325,16 +425,22 @@ class Parts(Files):
 
     def test_each_problem_has_a_name(self):
         self.put("bad.s2p", "# GHz S RI R 50\n1 0 0 0 0")
+        self.put("short.s2p", "# GHz S RI R 50\n1 0 0 0 0 0 0 0 0\n2 0 0 0 0 0 0 0 0")
+        self.put("zero.s2p", "# GHz H RI R 50\n1 0 0 1 0 1 0 1 0")
         self.put("exact.s2p", "# GHz S RI R 50\n" + "\n".join("%d 0.5 0 0.5 0 0.5 0 0.5 0" % f for f in (1, 2, 3, 4)))  # 100 ohm in the line: as a part to ground it has no value
         wrong = "The data of the file do not have the form of a part from the line to ground. Use it as: a part between the two ports."
-        for comp, path, name, issue in ((part(["", ""]), "bad.s2p", "", "The file has too few frequencies: 0. KiSpice needs 3 or more."), (part(["", ""]), "bead.s2p", "shunt", wrong), (part(["", ""]), "exact.s2p", "shunt", wrong),
+        bad = {"bad.s2p": "Line 2 of the file does not fit: with 2 ports, each frequency has 9 numbers. Is the file complete?", "short.s2p": "The file has too few frequencies: 2. KiSpice needs 3 or more.",
+               "zero.s2p": "KiSpice cannot make S-parameters from the numbers in line 2 of the file."}
+        self.assertEqual({file: _models_of(self.folder / file)["error"] for file in bad}, bad)  # the page shows the list of all files, with the reason at a bad one
+        for comp, path, name, issue in (*((part(["", ""]), file, "", reason) for file, reason in bad.items()), (part(["", ""]), "bead.s2p", "shunt", wrong), (part(["", ""]), "exact.s2p", "shunt", wrong),
                                         (part(["", ""]), "three.s3p", "series", "The file three.s3p cannot be used as 'series'. Use it as: ports."),
                                         (part(["", ""]), "exact.s2p", "all", "The file exact.s2p cannot be used as 'all'. Use it as: series, shunt, ports."),
                                         (part(["", ""]), "three.s3p", "", "These pins of the model have no pin of the part: 3. Set them in the pin table."),
-                                        (part(["", ""]), "none.s2p", "", "KiSpice cannot read this model: ")):
+                                        (part(["", ""]), "none.s2p", "", "KiSpice cannot read this model: none.s2p: ")):
             with self.subTest(path=path, name=name):
                 model = self.model(comp, path, name=name)
                 self.assertTrue(model.issue.startswith(issue), model.issue)
+                self.assertNotIn(str(self.folder), model.issue)
 
 
 if __name__ == "__main__":
