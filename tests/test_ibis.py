@@ -1322,7 +1322,7 @@ class Binding(Files):
         """KiCad has IN0+ and IN0- where the file has IN1+ and IN1-. The names must not move each channel to the next one."""
         models = {"IN33": _simple_model("Input"), "OUT33": _simple_model("Output")}
         kinds = {"VCC": "POWER", "GND": "GND"}
-        for first, second in (("+", "-"), ("_P", "_N"), ("_D0", "_D1")):
+        for first, second in (("+", "-"), ("_P", "_N"), ("_D0", "_D1"), ("_0", "_1"), (".0", ".1")):
             def names(start, signs=(first, second)):
                 return ["VCC", "GND"] + ["%s%d%s" % (word, i + start, sign) for word in ("IN", "OUT") for i in range(4) for sign in signs]
             for ours, theirs, agree in ((names(0), names(1), True), (names(1), names(0), True), (names(0), names(1, (second, first)), False)):
@@ -1332,6 +1332,18 @@ class Binding(Files):
                     m = self.bind_ibis(comp, self.put("lvds.ibs", ibs_text(component="LVDS", pins=pins, models=models)), volts={"n0": 3.3})
                     self.assertEqual({r["pin"]: r["chip"] for r in m.mapping["chip"]["rows"] if int(r["pin"]) > 2}, {n: n for n in comp.pins if int(n) > 2})
                     self.assertEqual((m.mapping["chip"]["fits"], any("do not agree" in n for n in m.notes)), (agree, not agree), m.notes)
+
+    def test_a_very_long_name_takes_no_time(self):
+        """A stranger can write any text into a file. The time must not grow with the square of its length."""
+        blanks = dict(_simple_model(), ramp=("1.9V" + " " * 60000 + "x/0.4ns NA NA", "1.9V/0.4ns NA NA"))
+        for what, signal, number, model in (("signal", "1A" * 6000, "1", _simple_model()), ("number", "A", "N" * 60000, _simple_model()), ("ramp", "A", "1", blanks)):
+            with self.subTest(what):
+                pins = [(number, signal, "IO33"), ("2", "B", "IO33"), ("3", "GND", "GND"), ("4", "Y", "IO33"), ("5", "VCC", "POWER")]
+                path = self.put("long.ibs", ibs_text(component="SN74LVC1G08", pins=pins, models={"IO33": model}))
+                start = time.perf_counter()
+                m = self.bind_ibis(part("A B GND Y VCC".split(), ["input", "input", "power_in", "output", "power_in"]), path, volts={"n4": 3.3})
+                self.assertEqual(m.issue, "")
+                self.assertLess(time.perf_counter() - start, 3)
 
     def test_two_buses_with_the_same_first_number_are_compared(self):
         """Each side has a pin that the other one does not have. This does not make A1 and A2 the same pin."""

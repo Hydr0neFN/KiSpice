@@ -307,7 +307,7 @@ def _buffer(name: str, parts: List[Section]) -> Buffer:
         elif part.key == "ramp":
             for key, text in _pairs(part.lines).items():
                 if key in ("dv/dt_r", "dv/dt_f"):
-                    out.ramps[key[-1] == "r"] = [_slope(w) for w in (re.sub(r"\s*/\s*", "/", text).split() + ["NA"] * 3)[:3]]
+                    out.ramps[key[-1] == "r"] = [_slope(w) for w in (re.sub(r" ?/ ?", "/", " ".join(text.split())).split() + ["NA"] * 3)[:3]]
         elif part.key in ("rising waveform", "falling waveform"):
             out.waves.append(_wave(part))
         elif part.key == "add submodel":

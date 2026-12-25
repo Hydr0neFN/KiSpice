@@ -200,7 +200,7 @@ def _options(line: str) -> Tuple[float, str, str, List[float]]:
         elif word in ("MA", "DB", "RI"):
             form = word
         elif word == "R":
-            for v in words[i + 1:]:
+            for v in words[i + 1:i + 1 + MOST_PORTS]:
                 try:
                     refs.append(float(v))
                 except ValueError:

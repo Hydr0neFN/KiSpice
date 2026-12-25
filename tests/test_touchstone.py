@@ -9,6 +9,7 @@ import random
 import re
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -191,6 +192,13 @@ class Reader(Files):
             with self.subTest(head=head, row=row), self.assertRaises(LookupError) as raised:
                 touchstone.parse(head + "\n" + row + (rows if ports == 1 else ""), ports)
             self.assertEqual(str(raised.exception), reason)
+
+    def test_a_very_long_option_line_takes_no_time(self):
+        """A stranger can write any text into a file. The time must not grow with the square of its length."""
+        rows = "".join("\n%d 0.1 5 0.9 -9 0.9 -9 0.1 5" % f for f in (1, 2, 3))
+        start = time.perf_counter()
+        self.assertEqual(touchstone.parse("# HZ S MA " + "R 75 " * 100000 + rows, 2).z0[:2], [75, 75])
+        self.assertLess(time.perf_counter() - start, 3)
 
     def test_no_signal_can_be_minus_infinite_decibels(self):
         """Some programs write 20*log10(0) as -inf, for example for a capacitor at 0 Hz."""

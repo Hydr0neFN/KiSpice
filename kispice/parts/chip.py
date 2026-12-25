@@ -116,8 +116,8 @@ def _label(pin: PartPin) -> str:
 
 
 def _comparable(raw: Mapping[str, str]) -> Dict[str, str]:
-    """Return the names of pins in a form that can be compared. An inverted pin with a twin, for example ~{Q} beside Q, keeps a mark."""
-    plain = {n: _plain(text) for n, text in raw.items()}
+    """Return the names of pins in a form that can be compared. Two numbers stay apart, as in P1.0, and an inverted pin with a twin, for example ~{Q} beside Q, keeps a mark."""
+    plain = {n: ".".join(map(_plain, re.split(r"(?<=\d)[^A-Z0-9+-]+(?=\d)", norm(text)))) for n, text in raw.items()}
     twins = {plain[n] for n, text in raw.items() if not _INVERTED.search(text)}
     return {n: name + "~" if name and name in twins and _INVERTED.search(raw[n]) else name for n, name in plain.items()}
 
@@ -126,8 +126,9 @@ def _counts(names: Iterable[str]) -> Dict[Tuple[str, int], Set[int]]:
     """Return the numbers at each place of the names: OUT0+ to OUT3+ give ("OUT#+", 0) with 0 to 3."""
     out: Dict[Tuple[str, int], Set[int]] = {}
     for name in names:
+        bus = _COUNT.sub("#", name)
         for i, number in enumerate(_COUNT.findall(name)):
-            out.setdefault((_COUNT.sub("#", name), i), set()).add(int(number))
+            out.setdefault((bus, i), set()).add(int(number))
     return out
 
 
@@ -149,7 +150,7 @@ class _Look:
     def _short(self, name: str) -> str:
         """Write # in the place of each number that the two sides count in another way."""
         bus, place = _COUNT.sub("#", name), itertools.count()
-        return _COUNT.sub(lambda m: "#" if (bus, next(place)) in self.odd else m.group(), name)
+        return _COUNT.sub(lambda m: "#" if (bus, next(place)) in self.odd else m.group(), name).replace(".", "")
 
     def cost(self, n: str, q: str) -> int:
         """Tell how much the pin n of the part and the pin q of the chip disagree: 3 for a supply, 1 for the direction, and 1 for the name."""
@@ -823,7 +824,7 @@ def _far(a: str, b: str) -> float:
     """Return the distance of two pins from their numbers, such as 12 or AB7."""
     place = []
     for text in (a, b):
-        m = re.fullmatch(r"([A-Za-z]*)(\d*)", text)
+        m = re.fullmatch(r"([A-Za-z]{0,3})(\d{0,6})", text)
         row = 0
         for c in m.group(1).upper() if m else "":
             row = 26 * row + ord(c) - 64

@@ -57,7 +57,7 @@ blocks DC.
 
 ## Files that KiSpice refuses
 
-A model from a damaged file can look right and be wrong. So KiSpice refuses a file in these cases. The message has the reason, and the number of a wrong line.
+A model from a damaged file can look right and be wrong. So KiSpice refuses a file in these cases. The message has the reason, and often the wrong line or its number.
 
 - a frequency has too few or too many numbers, for example because the end of the file is missing;
 - the frequencies do not go up, or their number is not the one that the file gives;
