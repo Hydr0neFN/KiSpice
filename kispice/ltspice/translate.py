@@ -58,10 +58,12 @@ GMIN: Node = ("n", 1e-12)
 _RESERVED = set("""and or not div mod if else end while macro funct defined include for to downto is var sqr sqrt sin cos
 exp ln log arctan abs pow pwr max min int log10 sinh cosh tanh ternary_fcn agauss gauss unif aunif limit ceil floor asin
 acos atan asinh acosh atanh tan sgn nint v i time temper hertz pi e c kelvin echarge boltz planck temp ddt pwl u stp uramp
-true false no yes vec const""".split())
+true false no yes vec const tc""".split())
 # ngspice looks for these words in the whole text of a line. It replaces a diode by its own ideal diode of 1 ohm when the model has one of the first nine,
-# also as a parameter in an expression, and it stops at the other two.
-_TRAPS = frozenset("ron roff rrev vfwd vrev revepsilon epsilon revilimit ilimit temper value".split())
+# also as a parameter in an expression, and it stops at the next two. It puts functions of the temperature in the place of temp and vt. On the line of a transistor
+# it takes the last three for a flag.
+_TRAPS = frozenset("ron roff rrev vfwd vrev revepsilon epsilon revilimit ilimit temper value temp vt off thermal tnodeout".split())
+_OWN_TEMP = "p_temp"  # a parameter temp of a subcircuit: for LTspice it is not the temperature
 _LEVELS = re.compile(r"(?i)(?<![\w.])(ac|dc)\s*=\s*(\{[^{}]*\}|'[^']*'|[^\s,={}()']+)(?:\s*,\s*(\{[^{}]*\}|'[^']*'|[^\s,={}()']+))?")
 
 
@@ -241,10 +243,17 @@ def _sgn(x: float) -> float:
     return (x > 0) - (x < 0)
 
 
+_EXP_END = 230.1249  # above this argument exp() of LTspice is a straight line
+
+
+def _exp(x: float) -> float:
+    return math.exp(min(x, _EXP_END)) * (1 + max(x - _EXP_END, 0))
+
+
 _FOLD1: Dict[str, Callable[[float], float]] = {
     "sin": math.sin, "cos": math.cos, "tan": math.tan, "asin": lambda x: math.asin(x) if abs(x) < 1 else 0.0,
     "acos": lambda x: math.acos(x) if abs(x) < 1 else 0.0, "atan": math.atan, "sinh": math.sinh, "cosh": math.cosh,
-    "tanh": math.tanh, "asinh": math.asinh, "acosh": lambda x: math.acosh(max(1, x)), "atanh": math.atanh, "exp": math.exp,
+    "tanh": math.tanh, "asinh": math.asinh, "acosh": lambda x: math.acosh(max(1, x)), "atanh": math.atanh, "exp": _exp,
     "ln": lambda x: math.log(abs(x) or 1e-100), "log10": lambda x: math.log10(abs(x) or 1e-100),
     "sqrt": lambda x: math.sqrt(max(x, 0)), "abs": abs, "int": lambda x: float(int(x)), "floor": math.floor,
     "ceil": math.ceil, "sgn": _sgn,
@@ -573,7 +582,6 @@ class Scope:
         self.names: Dict[Tuple[str, str], str] = dict(parent.names) if parent else {}
         self.default: Dict[str, Node] = dict(parent.default) if parent else {}
         self.texts: Dict[str, str] = dict(parent.texts) if parent else {}
-        self.formal: Dict[str, Set[str]] = parent.formal if parent else {}
         self.optional: Dict[str, Tuple[int, List[str]]] = parent.optional if parent else {}  # the number of pins and the usual supply of each optional node
         self.local: Set[str] = set()
 
@@ -593,6 +601,8 @@ class Scope:
                 name = item[1]
                 if bound is not None and name in bound:
                     return bound[name]
+                if name == "temp" and _OWN_TEMP in self.params:
+                    name, item = _OWN_TEMP, ("id", _OWN_TEMP)
                 if name in self.const and name not in self.local:
                     return self.const[name]
                 if name in self.params or name in ("time", "temp", "temper", "x", "s"):
@@ -728,9 +738,9 @@ _MODEL_TYPES = {"D": "d", "NPN": "q", "PNP": "q", "LPNP": "q", "NMOS": "m", "PMO
                 "SW": "s", "VSWITCH": "s", "CSW": "w", "ISWITCH": "w", "RES": "r", "R": "r", "CAP": "c", "C": "c", "IND": "l", "L": "l", "LTRA": "o",
                 "URC": "u"}
 WAVES = {"pulse": "PULSE", "sine": "SIN", "sin": "SIN", "exp": "EXP", "sffm": "SFFM", "pwl": "PWL", "am": "AM"}
-_ANALYSES = {".tran", ".ac", ".dc", ".op", ".noise", ".tf", ".four", ".step", ".temp", ".meas", ".measure", ".save", ".probe",
-             ".print", ".plot", ".backanno", ".end", ".options", ".option", ".wave", ".net", ".sens", ".pz", ".disto", ".title",
-             ".lib", ".include", ".inc", ".text", ".width", ".savestate", ".savebias", ".loadbias", ".loadstate", ".ferret"}
+ANALYSES = {".tran", ".ac", ".dc", ".op", ".noise", ".tf", ".four", ".step", ".temp", ".meas", ".measure", ".save", ".probe",
+            ".print", ".plot", ".backanno", ".end", ".options", ".option", ".wave", ".net", ".sens", ".pz", ".disto", ".title",
+            ".lib", ".include", ".inc", ".text", ".width", ".savestate", ".savebias", ".loadbias", ".loadstate", ".ferret"}  # they define no circuit
 _GATES = {"buf", "inv", "and", "or", "xor"}
 _LINE = ".model %s ltra(g=0 %s lininterp rel=0.5)"  # with rel below 1 ngspice puts a time step where a corner of the signal comes out
 _LAW_KS = [(2e-5, 0.02722), (2e-4, 0.02722), (2e-3, 0.05969), (2e-2, 0.17115), (0.2, 0.4549)]
@@ -1013,7 +1023,10 @@ class Translator:
             if name == "acosh":
                 return self.write(fn("ln", add(a, fn("sqrt", sub(mul(a, a), ONE)))))
             if name == "exp" and not (a[0] == "neg" and a[1][0] == "op" and a[1][2][:2] == ("f", "max")):
-                return "pow(%s,min(%s,600))" % (fmt(math.e), self.write(a))
+                text = self.write(a)  # in the mode ps, exp() of ngspice is a straight line above 14
+                return "(pow(%s,min(%s,%s))+%s*max(%s-%s,0))" % (fmt(math.e), text, fmt(_EXP_END), fmt(_exp(_EXP_END)), text, fmt(_EXP_END))
+            if name in ("sinh", "cosh"):
+                a = clamp(a, num(-_EXP_END), num(_EXP_END))
             return "%s(%s)" % (name, self.write(a))
         if name == "ddt" and len(args) == 1:
             return self.write(mul(num(1e9), self.slope(self.fresh("c"), args[0], "1n")))
@@ -1278,6 +1291,15 @@ class Translator:
         self.emit("B%s 0 %s I=(time<=0)?(%s):0" % (copy, copy, self.write(sub(("v", a, b), volts))), "R%s %s 0 1 noisy=0" % (copy, copy),
                   "C%s %s 0 1e18" % (copy, copy), "B%s_ic %s %s I=(time<=0)?(1e6*v(%s)):0" % (name, a, b, copy))
 
+    def force(self, a: str, amps: Node, stiff: Node) -> str:
+        """Fix the current of an inductor in the operating point only, as hold() does it for a voltage. Return the node after this part."""
+        self.note("initial condition", "ic", "resistance of %s ohm to another current while time is 0" % self.write(stiff))
+        name = self.elem + "_ic"
+        copy = name + "h"
+        self.emit("V%s %s %s_1 0" % (name, a, name), "B%s 0 %s I=(time<=0)?(%s):0" % (copy, copy, self.write(mul(stiff, sub(("i", "i", "v" + name), amps)))),
+                  "R%s %s 0 1 noisy=0" % (copy, copy), "C%s %s 0 1e18" % (copy, copy), "B%s %s_1 %s_2 V=(time<=0)?v(%s):0" % (name, name, name, copy))
+        return name + "_2"
+
     @staticmethod
     def _over(node: Optional[Node], many: Node) -> Optional[Node]:
         return None if node is None else div(node, many)
@@ -1297,6 +1319,11 @@ class Translator:
             loss = num(1e-3)
             self.note("default Rser", text, "1 mOhm in series, as LTspice adds it")
         inner = self.series(a, self._over(loss, many), "R", "rser")
+        if keys.get("ic"):
+            # LTspice has 1e5 ohm here for a coupled or a Flux inductor and 1e9 ohm for the others. With 1e9 ngspice finds no operating
+            # point for some op-amps of TI (OPA170), with 1e6 it finds that of LTspice. The current is that of all m parts together.
+            stiff = 1e5 if keys.get("flux") or words[0].lower() in self.coupled else 1e6
+            inner = self.force(inner, self.expr(keys["ic"]), div(num(stiff), many))
         if keys.get("flux"):
             probe = self.elem + "_f"
             self.emit("V%s %s %s 0" % (probe, inner, probe))
@@ -1305,8 +1332,7 @@ class Translator:
             self.note("flux expression", "Flux=" + keys["flux"], "V=ddt(flux)")
             self.behave(probe, b, "V", ("f", "ddt", (flux,)))
             return
-        tail = self.drift(keys) + (" ic=%s" % brace(self.expr(keys["ic"])) if keys.get("ic") else "")
-        self.emit("%s %s %s%s %s%s" % (self.elem, inner, b, model, brace(div(mul(self.expr(keys.get("l") or rest[0]), factor), many)), tail))
+        self.emit("%s %s %s%s %s%s" % (self.elem, inner, b, model, brace(div(mul(self.expr(keys.get("l") or rest[0]), factor), many)), self.drift(keys)))
 
     def do_k(self, text: str) -> None:
         words = text.split(None, 1)[1]
@@ -1750,7 +1776,8 @@ class Translator:
         if z0 is None or self.const(wait) == 0:
             raise Unsupported("line without an impedance or a delay")
         inner = self.elem + "_a"
-        self.emit("R%s %s %s %s" % (inner, nodes[0], inner, brace(mul(num(1e-6), z0))))  # without it, two lines in parallel have no operating point
+        # LTspice has this resistance at the operating point. Without it, two lines in parallel have none. Element R would hide the small conductances at the node.
+        self.emit("H%s %s %s H%s %s" % (inner, nodes[0], inner, inner, brace(mul(GMIN, z0))))
         self.lossless(self.elem, " ".join([inner] + nodes[1:]), z0, wait)
 
     def do_o(self, text: str) -> None:
@@ -1872,12 +1899,14 @@ class Translator:
                 return
         size = self.guess(half)
         if not smooth and (size is None or size >= 0):
-            law = ".model %s_m sw(vt=%s vh=%s ron=%s roff=%s)"
             control = "%s %s" % (drive[1], drive[2])
             flag = " on" if start_on else ""
             if limit is None and push is None:
-                self.emit("S%s %s %s %s %s_m%s" % (self.elem[1:], a, b, control, self.elem, flag),
-                          law % (self.elem, brace(centre), brace(half), brace(ron), brace(roff)))
+                own = self.elem + "_m"
+                while own in self.scope.models:
+                    own += "_"
+                self.emit("S%s %s %s %s %s%s" % (self.elem[1:], a, b, control, own, flag),
+                          ".model %s sw(vt=%s vh=%s ron=%s roff=%s)" % (own, brace(centre), brace(half), brace(ron), brace(roff)))
                 return
             self.note("switch with Ilimit or Vser", "SW model %s" % model.name, "S and B source")
             state = self.latch(control, centre, half, start_on)
@@ -2460,7 +2489,7 @@ def _directive(worker: Translator, line: str) -> None:
             worker.refuse("initial condition", line, "only V(node)=value is translated: " + rest)
     elif word == ".global":
         worker.emit(".global " + " ".join(node_name(n) for n in line.split()[1:]))
-    elif word in _ANALYSES:
+    elif word in ANALYSES:
         worker.note("directive", line, "", "dropped")
     else:
         worker.refuse("directive", line, "no translation for %s" % word)
@@ -2495,10 +2524,12 @@ def _translate_body(result: Translation, scope: Scope, where: str, lines: Sequen
             formal[key] = texts.get(key, key if key in scope.params else "0")
     for key in formal:
         texts.pop(key, None)
+    for own in (formal, texts):
+        if "temp" in own:
+            own[_OWN_TEMP] = own.pop("temp")
     scope.local = set(formal) | set(texts)
     if "temper" in scope.local:
         worker.refuse("parameter", "temper", "ngspice uses this name for the temperature")
-    scope.formal[name.lower()] = set(formal)
     scope.params |= scope.local
     scope.texts.update(texts)
     scope.texts.update(formal)
