@@ -323,6 +323,27 @@ def _grid(omega: Sequence[float], poles: Sequence[complex]) -> List[float]:
     return sorted(w for w in out if w > 0)
 
 
+def _between(grid: Sequence[float], poles: Sequence[complex], below: Callable[[float, float], bool], limit: float) -> List[float]:
+    """Return frequencies between the points of the grid at which a value is above the limit. below(w, x) tells if the value at w is below x.
+
+    Between two points, a value grows by about the square of the step, compared with the distance to the next pole. So divide a step only while this growth can pass the limit."""
+    out = []
+    for ends in zip(grid, grid[1:]):
+        todo = [ends]
+        while todo:
+            a, c = todo.pop()
+            far = min((math.hypot(p.real, max(a - abs(p.imag), abs(p.imag) - c, 0.0)) for p in poles), default=math.inf)
+            growth = min(0.1, 0.5 * ((c - a) / far) ** 2)
+            if growth < 1e-5 or below(a, limit - growth) and below(c, limit - growth):
+                continue
+            b = 0.5 * (a + c)
+            if not below(b, limit):
+                out.append(b)
+                break
+            todo += [(a, b), (b, c)]
+    return out
+
+
 def _correct(rows: List[List[float]], triangles: List[List[Column]], data: _Data, wanted: Sequence[Tuple[Dict[int, Column], float]]) -> None:
     """Change the factors as little as possible, so that each linear condition of them grows by its amount."""
     start = 1 if data.still else 0
@@ -386,12 +407,23 @@ def make_passive(model: Fit, triangles: List[List[Column]], data: _Data) -> bool
     grid = _grid([s.imag for s in data.s], model.poles)
     terms = [_terms(model.poles, 1j * w) for w in grid]
     real = [[t.real for t in line] for line in terms]
+
+    def loss(line: List[complex]) -> float:
+        return (_dot(row, [t.real for t in line]) - row[0]) / (abs(sum(map(mul, row, line))) + 1e-30)
+
     for turn in range(40):
-        size = [abs(sum(map(mul, row, line))) + 1e-30 for line in terms]
-        ratio = [(_dot(row, line) - row[0]) / m for line, m in zip(real, size)]
+        ratio = [loss(line) for line in terms]
         low = _dips(ratio, -1e-9)
         if not low:
-            return True
+            more = _between(grid, model.poles, lambda w, x: -loss(_terms(model.poles, 1j * w)) < x, 1e-9)
+            if not more:
+                return True
+            grid = sorted(set(grid + more))
+            terms = [_terms(model.poles, 1j * w) for w in grid]
+            real = [[t.real for t in line] for line in terms]
+            ratio = [loss(line) for line in terms]
+            low = _dips(ratio, -1e-9)
+        size = [abs(sum(map(mul, row, line))) + 1e-30 for line in terms]
         keep = row[0]
         margin = min(1e-5 * 2.0 ** turn, 3e-3)
         wanted = []
@@ -448,7 +480,7 @@ def _below(matrix: Sequence[Sequence[complex]], limit: float) -> bool:
         for j, done in enumerate(triangle):
             row.append(-(sum(map(mul, columns[j], others[i])) + sum(map(mul, row, done))) / done[j])
         rest = limit ** 2 - sum(abs(v) ** 2 for v in col) - sum(abs(v) ** 2 for v in row)
-        if rest <= 0:
+        if not rest > 0:  # also for a value that is not a number
             return False
         triangle.append([v.conjugate() for v in row] + [complex(math.sqrt(rest))])
     return True
@@ -462,11 +494,31 @@ def make_bounded(model: Fit, data: _Data, place: Callable[[int, int], int], port
     rows = [_terms(model.poles, s)[:-1] for s in data.s] + [[_OUTSIDE * v for v in line[:-1]] for line in terms]
     triangles = [_orthonormal([_real(col) for col in zip(*rows)], [], 2, 1e-9)] * len(model.rows)
 
+    def matrix(line: List[complex]) -> List[List[complex]]:
+        at = [complex(sum(map(mul, row, line))) for row in model.rows]
+        return [[at[place(i, j)] for j in range(ports)] for i in range(ports)]
+
     def look() -> List[List[Tuple[float, List[complex], List[complex]]]]:
         """Return the singular values for each frequency at which one is above the limit, and nothing for the others."""
-        values = [[complex(sum(map(mul, row, line))) for row in model.rows] for line in terms]
-        found = [[[at[place(i, j)] for j in range(ports)] for i in range(ports)] for at in values]
-        return [[] if _below(m, limit + 1e-9) else singular(m) for m in found]
+        nonlocal grid, terms
+        found = [matrix(line) for line in terms]
+        out = [[] if _below(m, limit + 1e-9) else singular(m) for m in found]
+        if any(out):
+            return out
+        known = dict(zip(grid, found))
+
+        def below(w: float, x: float) -> bool:
+            if w not in known:
+                known[w] = matrix(_terms(model.poles, 1j * w))
+            return _below(known[w], x)
+
+        new = _between(grid, model.poles, below, limit + 1e-9)
+        if new:
+            both = dict(zip(grid, terms))
+            both.update((w, _terms(model.poles, 1j * w)) for w in new)
+            grid = sorted(both)
+            terms = [both[w] for w in grid]
+        return [singular(known[w]) if w in new else [] for w in grid]
 
     tops: List[float] = []
     for turn in range(40):
@@ -474,7 +526,7 @@ def make_bounded(model: Fit, data: _Data, place: Callable[[int, int], int], port
         if not any(found):
             return 1.0
         tops.append(max(f[0][0] for f in found if f) - limit)
-        if turn > 7 and (min(tops) > 1 or min(tops[-8:]) > 0.5 * min(tops[:-8])):
+        if turn > 7 and (min(tops) > 1 or min(tops[-8:]) > 0.5 * min(tops[:-8]) and not 1e-3 < tops[-1] < 0.03):
             break  # some files hold numbers that no passive part has
         wanted = []
         margin = min(2e-6 * 2.0 ** turn, 1e-3)
@@ -491,10 +543,14 @@ def make_bounded(model: Fit, data: _Data, place: Callable[[int, int], int], port
                         parts[q] = [x + y for x, y in zip(parts[q], col)] if q in parts else col
                 wanted.append((parts, limit - margin - value))
         _correct(model.rows, triangles, data, wanted)
-    top = max([f[0][0] for f in look() if f] + [limit])
-    if top > limit:
+    factor = 1.0
+    for _ in range(4):  # after the first time, look() also finds the frequencies between the points
+        top = max([f[0][0] for f in look() if f] + [limit])
+        if top == limit:
+            break
+        factor *= limit / top
         model.rows[:] = [[v * limit / top for v in row] for row in model.rows]
-    return limit / top
+    return factor
 
 
 # ---- circuits --------------------------------------------------------------------------------------------------------------------

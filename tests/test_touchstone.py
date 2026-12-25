@@ -17,7 +17,7 @@ from unittest import mock
 from tests import ngrun
 from tests.test_own_text import part
 from kispice.ltspice.symgen import add_part
-from kispice.parts import attach, touchstone
+from kispice.parts import attach, rational, touchstone
 from kispice.parts.attach import LtspiceLibrary, bind, list_models
 from kispice.parts.model import Writer
 from kispice.session import _models_of
@@ -196,9 +196,9 @@ class Reader(Files):
     def test_a_very_long_option_line_takes_no_time(self):
         """A stranger can write any text into a file. The time must not grow with the square of its length."""
         rows = "".join("\n%d 0.1 5 0.9 -9 0.9 -9 0.1 5" % f for f in (1, 2, 3))
-        start = time.perf_counter()
+        start = time.process_time()
         self.assertEqual(touchstone.parse("# HZ S MA " + "R 75 " * 100000 + rows, 2).z0[:2], [75, 75])
-        self.assertLess(time.perf_counter() - start, 3)
+        self.assertLess(time.process_time() - start, 3)
 
     def test_no_signal_can_be_minus_infinite_decibels(self):
         """Some programs write 20*log10(0) as -inf, for example for a capacitor at 0 Hz."""
@@ -298,6 +298,20 @@ class Circuits(Files):
         self.assertEqual((made.problem, [n for n in made.notes if "follows the file" in n]), ("", []))
         self.assertLess(made.error, 0.04)
         self.assertAlmostEqual(made.top / (2e10 * math.pi), 1, delta=0.001)
+
+    def test_a_model_gives_no_energy_between_the_points_of_the_check(self):
+        """A filter with little loss. The highest value of its first model is at 2.4 times the last frequency, far from the points that KiSpice looks at first."""
+        network = chain(series(lambda f: 1 + J * f * 0.87e-9), shunt(lambda f: 1 + 1 / (J * f * 8.8e-12)), series(lambda f: 0.1 + J * f * 3.5e-9),
+                        shunt(lambda f: 0.1 + 1 / (J * f * 2.1e-12)), series(lambda f: 0.1 + J * f * 4e-9))
+        made = touchstone.build(self.put("ladder.s2p", s_text(lambda f: s_of(network(f)), [1e9 * i / 61 for i in range(1, 62)])), "ports")
+        self.assertEqual((made.problem, made.notes), ("", []))
+        self.assertLess(made.error, 0.02)
+        top = 0.0
+        for i in range(1, 4001):
+            terms = rational._terms(made.fit.poles, J * 1e9 * i / 1000)
+            cells = [sum(x * y for x, y in zip(row, terms)) for row in made.fit.rows]
+            top = max(top, rational.singular([[cells[0], cells[1]], [cells[-2], cells[-1]]])[0][0])
+        self.assertLess(top, 1 + 1e-6)
 
     @unittest.skipUnless(ngrun.available(), "needs ngspice")
     def test_a_small_gain_of_a_passive_part_goes_away(self):

@@ -107,9 +107,8 @@ class Names(Dict[str, _T]):
         """Return the name as the table writes it, or "". The table must be complete."""
         if wanted in self:
             return wanted
-        if not self._lower:
-            for name in self:
-                self._lower.setdefault(name.lower(), name)
+        if not self._lower:  # set it in one step: a second thread can be here too
+            self._lower = {name.lower(): name for name in reversed(list(self))}
         return self._lower.get(wanted.lower(), "")
 
 
@@ -129,19 +128,19 @@ class File:
             self.known[key] = make()
         return self.known[key]
 
-    def _group(self, model: str) -> Tuple[str, str]:
-        """Return the selector for the model name of a pin, and the buffer that the pin has itself. Some files give a pin one buffer of a selector."""
+    def _group(self, model: str) -> Tuple[Optional[str], str]:
+        """Return the selector for the model name of a pin, or None, and the buffer that the pin has itself. Some files give a pin one buffer of a selector."""
         group = self.selectors.find(model)
         if group:
             return group, ""
         name = self.raw.find(model)
         first = self._once("first", "", lambda: {m: group for group, rows in reversed(list(self.selectors.items())) for m, _ in rows})
-        return first.get(name, "") if name else "", name
+        return first.get(name) if name else None, name
 
     def choices(self, model: str) -> List[Tuple[str, str]]:
         """Return the buffers for the model name of a pin. The first one is the usual one."""
         group, name = self._group(model)
-        if not group:
+        if group is None:
             return [(name, "")] if name else []
         rows = self._once("rows", group, lambda: [row for row in self.selectors[group] if self.raw.find(row[0])])
         return sorted(rows, key=lambda row: row[0] != name) if name else rows

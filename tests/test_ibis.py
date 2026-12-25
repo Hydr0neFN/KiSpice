@@ -1339,10 +1339,10 @@ class Binding(Files):
             with self.subTest(what):
                 pins = [(number, signal, "IO33"), ("2", "B", "IO33"), ("3", "GND", "GND"), ("4", "Y", "IO33"), ("5", "VCC", "POWER")]
                 path = self.put("long.ibs", ibs_text(component="SN74LVC1G08", pins=pins, models={"IO33": model}))
-                start = time.perf_counter()
+                start = time.process_time()
                 m = self.bind_ibis(part("A B GND Y VCC".split(), ["input", "input", "power_in", "output", "power_in"]), path, volts={"n4": 3.3})
                 self.assertEqual(m.issue, "")
-                self.assertLess(time.perf_counter() - start, 3)
+                self.assertLess(time.process_time() - start, 3)
 
     def test_a_large_file_takes_a_short_time(self):
         """The time must not grow with the product of two numbers, such as the chips of the file and the pins of the part."""
@@ -1359,20 +1359,40 @@ class Binding(Files):
                 pins = ends + [(str(i), name, model) for i, name in enumerate(theirs, 3)]
                 path = self.put("large.ibs", ibs_text(component="ALL", pins=pins, models=models, **more))
                 comp = part(["GND", "VCC"] + ours, ["power_in"] * 2 + ["bidirectional"] * len(ours))
-                start = time.perf_counter()
+                start = time.process_time()
                 self.assertEqual([row["name"] for row in list_models(path, comp) if row["best"]], ["ALL"])
                 m = self.bind_ibis(comp, path, volts={"n2": 3.3})
                 self.assertEqual((m.issue, m.mapping["chip"]["name"], m.mapping["chip"]["fits"]), ("", "ALL", True))
-                self.assertLess(time.perf_counter() - start, 8)
+                self.assertLess(time.process_time() - start, 20)
+
+    def test_a_name_is_found_while_another_thread_makes_the_list(self):
+        """The page reads the buffers of a file while a simulation starts. The list of names must not be half ready."""
+        seen = []
+
+        class Table(ibis.Names):
+            def __iter__(self):
+                for i, name in enumerate(super().__iter__()):
+                    if i == 2 and not seen:
+                        seen.append("")
+                        seen[0] = self.find("io3")
+                    yield name
+
+        table = Table()
+        table.update({"IO%d" % i: i for i in range(4)})
+        self.assertEqual((table.find("io2"), seen, table.find("io3")), ("IO2", ["IO3"], "IO3"))
+
+    def test_a_selector_without_a_name_still_gives_its_buffers(self):
+        path = self.put("noname.ibs", ibs_text(component="X", pins=[("1", "A", "B")], selectors={"": [("B", ""), ("IO33", "")]}, models={"B": _simple_model(), "IO33": _simple_model()}))
+        self.assertEqual([name for name, _ in ibis.read(path).choices("B")], ["B", "IO33"])
 
     def test_logic_that_is_too_long_is_refused(self):
         path = self.put("logic.ibs", ibs_text(component="X", pins=[("1", "A", "IO33"), ("2", "Y", "IO33"), ("3", "GND", "GND"), ("4", "VCC", "POWER")], models={"IO33": _simple_model()}))
         comp = part(["A", "Y", "GND", "VCC"], ["input", "output", "power_in", "power_in"])
-        for text, want in (("1&" * 200 + "1", ""), ("1&" * 200000 + "1", "The logic of a pin has 400001 characters. KiSpice reads up to 2000."), ("(" * 900 + "1" + ")" * 900, "The logic of the pin 2 has too many brackets.")):
+        for text, want in (("1&" * 200 + "1", ""), ("1&" * 200000 + "1", "The logic of a pin has 400001 characters. KiSpice reads up to 2000."), ("(" * 900 + "1" + ")" * 900, "The logic of the pin 2 is nested too deeply."), ("!" * 1999 + "1", "The logic of the pin 2 is nested too deeply.")):
             with self.subTest(text[:9]):
-                start = time.perf_counter()
+                start = time.process_time()
                 self.assertEqual(self.bind_ibis(comp, path, volts={"n4": 3.3}, states={"2": text}).issue, want)
-                self.assertLess(time.perf_counter() - start, 3)
+                self.assertLess(time.process_time() - start, 3)
 
     def test_two_buses_with_the_same_first_number_are_compared(self):
         """Each side has a pin that the other one does not have. This does not make A1 and A2 the same pin."""

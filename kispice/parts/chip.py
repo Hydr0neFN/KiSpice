@@ -676,7 +676,7 @@ class _Circuit:
         try:
             return Drive("logic", *translate(text, lambda word: self._level(word, n)))
         except (LookupError, RecursionError) as exc:
-            raise Wrong(str(exc) if isinstance(exc, LookupError) else "The logic of the pin %s has too many brackets." % n, "states", n) from None
+            raise Wrong(str(exc) if isinstance(exc, LookupError) else "The logic of the pin %s is nested too deeply." % n, "states", n) from None
 
     def _find(self, word: str, user: str) -> str:
         """Return the pin of the part for a number or a name in the logic of an output. A number counts before a name.
@@ -734,7 +734,7 @@ class _Circuit:
         """Refuse outputs whose values depend on each other."""
         done: Set[str] = set()
         for start in self.uses:
-            way, rest = {start: 0}, [iter(self.uses[start])]  # way: the pins from the start to here, in this order
+            way, rest = {start: 0}, [iter(sorted(self.uses[start]))]  # way: the pins from the start to here, in this order
             while rest:
                 n = next(rest[-1], None)
                 if n is None:
@@ -746,7 +746,7 @@ class _Circuit:
                     raise Wrong("The states of these pins depend on each other: %s." % names if len(circle) > 1 else "The state of the pin %s depends on itself." % names, "states", next((w for w in circle if w in self.states), n))
                 elif n not in done:
                     way[n] = len(way)
-                    rest.append(iter(self.uses.get(n, ())))
+                    rest.append(iter(sorted(self.uses.get(n, ()))))
 
     # ---- the result ----
 
