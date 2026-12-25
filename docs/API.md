@@ -5,9 +5,9 @@ API. All samples come from the example project in `examples/sensor-board`. `"...
 
 | Group | Requests |
 |---|---|
-| [Read](#read) | `GET` info, state, op, sheet, board, runs, trace, measure, at, csv, deck, explain; `POST` values |
+| [Read](#read) | `GET` info, state, op, sheet, board, runs, trace, measure, at, csv, deck, explain, runs/ID/balance; `POST` values, runs/ID/spectrum, runs/ID/spectrum/csv |
 | [Change the bench](#change-the-bench) | `PUT` bench; `POST` set, part, supplies, undo, redo |
-| [Simulate](#simulate) | `POST` op, run, sweep, montecarlo, sensitivity, solve, checks |
+| [Simulate](#simulate) | `POST` op, run, sweep, montecarlo, sensitivity, solve, checks, noise, loop |
 | [Debug a board](#debug-a-board) | `GET` debug/bringup; `POST` debug/find |
 | [Temperature](#temperature) | `GET`, `POST` heat; `POST` heat/network |
 | [Jobs and runs](#jobs-and-runs) | `GET`, `DELETE` jobs/ID; `POST`, `DELETE` runs/ID |
@@ -274,6 +274,16 @@ One number for each measurement and step.
 ]
 ```
 
+### POST /api/runs/ID/spectrum, POST /api/runs/ID/spectrum/csv
+
+Computes the single-sided FFT spectrum of a transient trace of run `ID`. Body: `{"expr", "low", "high", "window", "points"}`. `window` is `rect`, `hann` (default), `blackman` or `flattop`. `points` is `0` (automatic, 1024 to 65536) or a power of 2.
+
+Returns `{"unit", "resolution", "top", "notes", "peaks": [{"f", "value"}], "traces": [{"label", "x", "y"}]}` with `y` as magnitude, one entry for each step. `/api/runs/ID/spectrum/csv` takes the same body and returns `text/csv`.
+
+### GET /api/runs/ID/balance?from=&to=&loads=R1,R2
+
+Returns the power balance of a finished transient run (or operating point): `{"input", "loads", "losses", "efficiency", "error", "parts": [{"ref", "watts", "load"}], "supplies": [{"id", "watts", "charging"}], "bench_loads": [{"id", "watts"}], "unknown", "notes", "window"}`. `input` counts the supplies of the bench and the sources of the schematic. The loads are the bench loads and the parts in `loads`. Parts without a model are listed in `unknown`. `efficiency` is `null` when no load is known or `input` is below 1 uW.
+
 ### Others
 
 - `GET /api/csv?run=ID&expr=A&expr=B`: all points as CSV. `GET /api/deck`: the circuit for ngspice.
@@ -427,6 +437,18 @@ on both sides of the jump.
   "log": []
 }
 ```
+
+### POST /api/noise {"output", "source", "start", "stop", "points"}
+
+Starts a job that runs ngspice noise analysis with `output` (a net, pin or pair of nets), `source` (an active bench source or a schematic voltage or current source), and frequency band `start` to `stop` with `points` per decade (default 20).
+
+Result: `{"output", "source", "output_unit", "input_unit", "output_total_unit", "input_total_unit", "frequency", "onoise", "inoise", "onoise_total", "inoise_total", "parts": [{"ref", "rms", "share"}], "silent", "notes"}`. `share` is the part of the noise power, so all shares add up to 1. `silent` lists the parts whose model does not have the noise of the real part.
+
+### POST /api/loop {"pin", "start", "stop", "points"}
+
+Starts a job that measures the loop gain at `pin` (for example `U1.6` or `R1.1`) using Tian's method over `start` to `stop` with `points` per decade (default 40).
+
+Result: `{"pin", "f", "db", "phase", "crossover", "phase_margin", "gain_margin", "unity_crossings", "phase_crossings", "notes"}`.
 
 ### POST /api/checks, GET /api/checks
 

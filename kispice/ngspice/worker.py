@@ -45,6 +45,7 @@ class Ngspice(object):
         self.lib.ngGet_Vec_Info.restype = C.POINTER(_VecInfo)
         self.lib.ngGet_Vec_Info.argtypes = [C.c_char_p]
         self.lib.ngSpice_CurPlot.restype = C.c_char_p
+        self.lib.ngSpice_AllPlots.restype = C.POINTER(C.c_char_p)
         self.lib.ngSpice_AllVecs.restype = C.POINTER(C.c_char_p)
         self.lib.ngSpice_AllVecs.argtypes = [C.c_char_p]
         self.lib.ngSpice_Command.argtypes = [C.c_char_p]
@@ -94,6 +95,14 @@ class Ngspice(object):
         name = self.lib.ngSpice_CurPlot()
         return name.decode("utf-8", "replace") if name else ""
 
+    def plots(self):
+        names, found = [], self.lib.ngSpice_AllPlots()
+        i = 0
+        while found and found[i]:
+            names.append(found[i].decode("utf-8", "replace"))
+            i += 1
+        return names
+
     def vectors(self, plot):
         names, found = [], self.lib.ngSpice_AllVecs(plot.encode("utf-8"))
         i = 0
@@ -118,18 +127,20 @@ class Ngspice(object):
         plots, ok, error = [], True, ""
         with open(path, "wb") as out:
             for text in commands:
-                before = self.plot()
+                before_plots = set(self.plots())
                 mark = len(self.log)
                 code = self.command(text)
-                after = self.plot()
                 bad = [ln for ln in self.log[mark:] if "aborted" in ln.lower() or "no such vector" in ln.lower()]
                 if text.startswith(("alter ", "optran ")):
                     continue
-                if after == before or after in ("", "const"):
+                new_plots = [p for p in self.plots() if p not in before_plots and p != "const"]
+                new_plots.reverse()  # ngSpice_AllPlots returns newest first; save in creation order (e.g. noise spectrum then total)
+                if not new_plots:
                     ok, error = False, "no result from: " + text
                     break
-                plots.append(self._save(after, text, out))
-                if code != 0 or bad or not plots[-1]["vectors"]:
+                for name in new_plots:
+                    plots.append(self._save(name, text, out))
+                if code != 0 or bad or not any(p["vectors"] for p in plots[-len(new_plots):]):
                     ok, error = False, (bad[0] if bad else "failed: " + text)
                     plots[-1]["partial"] = True
                     break

@@ -1,0 +1,273 @@
+"""Noise analysis using ngspice's .noise command."""
+
+from __future__ import annotations
+
+import csv
+import io
+import math
+import re
+import threading
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+from ..expr import number
+from ..ngspice.deck import Deck, DeckError
+from ..project import Project
+from ..safety import join_lines
+from .analysis import Simulator, small_signal
+
+_NOISY_DEVICES = frozenset("rdqmj")
+_PASSIVE_KINDS = frozenset(("R", "C", "L", "bead", "fuse", "nettie", "short", "jumper", "switch", "thermistor", "battery", "open", "wire"))
+_JUNCTIONS = frozenset(("diode", "led", "zener", "schottky", "tvs", "bjt", "mosfet", "jfet", "bridge", "thermistor"))  # ngspice knows the noise of these devices
+_NOISE_SUB = frozenset((
+    "1overf", "thermal", "id", "ig", "ib", "ic", "is",
+    "rs", "rd", "rb", "rc", "re", "rg", "rbb", "rds", "rgd", "rgs", "rbs", "rbd", "rbi", "rbo", "rgi",
+    "fn", "fnoi", "tnoi", "shot", "flicker", "gds", "gm", "cor", "unc", "fl", "th",
+    "igi", "igs", "igd", "igb",
+))
+_PREFIX = "onoise_total_"
+
+
+@dataclass
+class NoiseResult:
+    """Result of a noise analysis."""
+
+    output: str
+    source: str
+    input_unit: str
+    frequency: List[float]
+    onoise: List[float]
+    inoise: List[float]
+    onoise_total: float
+    inoise_total: float
+    parts: List[Dict[str, Any]] = field(default_factory=list)
+    silent: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+
+    def answer(self) -> Dict[str, Any]:
+        return {
+            "output": self.output,
+            "source": self.source,
+            "output_unit": "V/sqrt(Hz)",
+            "input_unit": self.input_unit,
+            "output_total_unit": "V",
+            "input_total_unit": "A" if self.input_unit.startswith("A") else "V",
+            "frequency": self.frequency,
+            "onoise": self.onoise,
+            "inoise": self.inoise,
+            "onoise_total": self.onoise_total,
+            "inoise_total": self.inoise_total,
+            "parts": self.parts,
+            "silent": self.silent,
+            "notes": self.notes,
+        }
+
+
+def _collect_subckts(lines: Iterable[str]) -> Dict[str, List[str]]:
+    """Collect subcircuit bodies by lowercase subcircuit name."""
+    out: Dict[str, List[str]] = {}
+    stack: List[Tuple[str, List[str]]] = []
+    for line in join_lines("\n".join(lines)):
+        low = line.lower()
+        if low.startswith(".subckt "):
+            parts = line.split()
+            name = parts[1].lower() if len(parts) > 1 else ""
+            if stack:
+                stack[-1][1].append(line)
+            stack.append((name, []))
+        elif low.startswith(".ends"):
+            if stack:
+                name, body = stack.pop()
+                if name:
+                    out[name] = body
+                if stack:
+                    stack[-1][1].append(line)
+        elif stack:
+            stack[-1][1].append(line)
+    return out
+
+
+def _subckt_name(line: str) -> str:
+    """Return the subcircuit name called by an X element line."""
+    words = line.split()
+    end = len(words)
+    for i, word in enumerate(words[1:], 1):
+        if "=" in word or word.lower() == "params:":
+            end = i
+            break
+    return words[end - 1].lower() if end > 2 else ""
+
+
+def _has_noise_device(lines: Sequence[str], subckts: Dict[str, List[str]], seen: Optional[Set[str]] = None) -> bool:
+    """Return True when the lines (or a subcircuit they call) contain an R, D, Q, M or J device."""
+    visited = set() if seen is None else seen
+    depth = 0
+    for raw in lines:
+        line = raw.strip()
+        if not line or line[0] in ("*", ";"):
+            continue
+        low = line.lower()
+        if low.startswith(".subckt "):
+            depth += 1
+            continue
+        if low.startswith(".ends"):
+            if depth > 0:
+                depth -= 1
+            continue
+        if depth > 0 or line[0] == ".":
+            continue
+        head = low[0]
+        if head in _NOISY_DEVICES:
+            return True
+        if head == "x":
+            name = _subckt_name(line)
+            if name and name not in visited and name in subckts:
+                visited.add(name)
+                if _has_noise_device(subckts[name], subckts, visited):
+                    return True
+    return False
+
+
+def _silent_parts(project: Project, deck: Deck) -> List[str]:
+    """Return the active parts whose model has no noise of its own: a generic IC, or lines without an R, D, Q, M or J device."""
+    subckts = _collect_subckts(deck.lines)
+    silent: List[str] = []
+    for ref, comp in project.design.components.items():
+        model = project.models.get(ref)
+        if model is None or model.write is None:
+            continue
+        active = model.element not in ("V", "I") and (
+            len(comp.pins) > 2 or model.kind not in _PASSIVE_KINDS)  # a source is ideal
+        if not active:
+            continue
+        lines = deck.part_lines.get(ref, ())
+        generic = model.origin in ("generic", "stub") and model.element not in ("D", "Q", "M", "J") and model.kind not in _JUNCTIONS
+        if generic or not _has_noise_device(lines, subckts):
+            silent.append(ref)
+    return sorted(silent)
+
+
+def _map_device(dev: str, by_tag: Dict[str, str]) -> str:
+    """Map an ngspice noise device name back to a KiCad reference."""
+    low = dev.lower()
+    # Inside a subcircuit: e.g. r.x_u1.r.x_in.r_sub or q.x_u1.q1
+    for part in low.split("."):
+        if part.startswith("x_"):
+            tail = part[2:]
+            while tail:
+                if tail in by_tag:
+                    return by_tag[tail]
+                tail = tail.rpartition("_")[0]
+    # Top-level element: e.g. r_r1, r_c1_esr, q_q1, d_d1, m_m1, r_psu1
+    stripped = re.sub(r"^[a-z]_", "", low)
+    tail = stripped
+    while tail:
+        if tail in by_tag:
+            return by_tag[tail]
+        tail = tail.rpartition("_")[0]
+    # Handle bench-added or unmapped elements cleanly.
+    return dev
+
+
+def _device_totals(plot: Any, deck: Deck) -> List[Dict[str, Any]]:
+    """Extract per-device RMS output noise totals without double-counting sub-components."""
+    raw: Dict[str, float] = {}
+    for name in plot.names:
+        if not name.startswith(_PREFIX):
+            continue
+        dev = name[len(_PREFIX):]
+        val = float(plot.read(name)[0])
+        raw[dev] = val
+
+    by_tag = {tag.lower(): ref for ref, tag in deck.tags.items()}
+    # Drop sub-component breakdown vectors (e.g. r_r1_thermal, q.x_u1.q1_ic).
+    top_devs: List[str] = []
+    for dev in raw:
+        is_sub = False
+        for other in raw:
+            if dev != other and dev.startswith(other + "_"):
+                suffix = dev[len(other) + 1:]
+                if suffix in _NOISE_SUB:
+                    is_sub = True
+                    break
+        if not is_sub:
+            top_devs.append(dev)
+
+    by_ref: Dict[str, float] = {}
+    for dev in top_devs:
+        val = raw[dev]
+        if not (math.isfinite(val) and val > 0.0) or dev.startswith("r__"):  # r__N: the resistor of 1 Tohm that KiSpice puts at each net
+            continue
+        ref = _map_device(dev, by_tag)
+        prev = by_ref.get(ref, 0.0)
+        by_ref[ref] = math.hypot(prev, val)
+
+    total = float(plot.read("onoise_total")[0]) if "onoise_total" in plot else 0.0
+    rows = [
+        {"ref": ref, "rms": rms, "share": (rms / total) ** 2 if total > 0.0 else 0.0}
+        for ref, rms in by_ref.items()
+    ]
+    rows.sort(key=lambda r: -r["rms"])
+    return rows
+
+
+def noise(sim: Simulator, project: Project, output: str, source: str, start: Any, stop: Any,
+          points: int = 20, cancel: Optional[threading.Event] = None) -> NoiseResult:
+    """Run ngspice noise analysis and return densities, totals, per-part shares and silent parts."""
+    f_start = number(start) if not isinstance(start, (int, float)) else float(start)
+    f_stop = number(stop) if not isinstance(stop, (int, float)) else float(stop)
+    pts = int(points)
+    if not 0 < f_start < f_stop or pts < 1:
+        raise DeckError("Noise analysis needs 0 < start < stop and 1 point or more per decade.")
+    analysis = {
+        "type": "noise",
+        "output": str(output),
+        "source": str(source),
+        "start": f_start,
+        "stop": f_stop,
+        "points": pts,
+    }
+    worker = sim.pool.take()
+    try:
+        deck, run = small_signal(worker, project, analysis, cancel)
+        try:
+            spec_plot, tot_plot = run.plots[0], run.plots[1]
+            freq = [float(v.real if isinstance(v, complex) else v) for v in spec_plot.read("frequency")]
+            onoise = [float(v.real if isinstance(v, complex) else v) for v in spec_plot.read("onoise_spectrum")]
+            inoise = [float(v.real if isinstance(v, complex) else v) for v in spec_plot.read("inoise_spectrum")]
+            onoise_total = float(tot_plot.read("onoise_total")[0])
+            inoise_total = float(tot_plot.read("inoise_total")[0])
+            parts = _device_totals(tot_plot, deck)
+        finally:
+            run.close()
+        src_token = deck.commands[0].split()[2].lower()
+        input_unit = "A/sqrt(Hz)" if src_token.startswith("i") else "V/sqrt(Hz)"
+        silent = _silent_parts(project, deck)
+        notes: List[str] = list(deck.warnings)
+        if silent:
+            notes.append("The model of %s does not have the noise of the real part, so the real noise is higher." % ", ".join(silent))
+        return NoiseResult(
+            output=str(output),
+            source=str(source),
+            input_unit=input_unit,
+            frequency=freq,
+            onoise=onoise,
+            inoise=inoise,
+            onoise_total=onoise_total,
+            inoise_total=inoise_total,
+            parts=parts,
+            silent=silent,
+            notes=notes,
+        )
+    finally:
+        sim.pool.give(worker)
+
+
+def noise_csv(result: Dict[str, Any]) -> str:
+    """Format noise spectral densities as CSV text."""
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["frequency", "onoise_" + result["output_unit"], "inoise_" + result["input_unit"]])
+    for f, o, i in zip(result["frequency"], result["onoise"], result["inoise"]):
+        writer.writerow(["%.12g" % f, "%.12g" % o, "%.12g" % i])
+    return buf.getvalue()

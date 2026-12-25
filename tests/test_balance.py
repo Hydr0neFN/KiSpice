@@ -1,0 +1,249 @@
+"""Tests for kispice.sim.balance and kispice.features.balance."""
+
+from __future__ import annotations
+
+import math
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from kispice import bench as benchmod
+from kispice.__main__ import parser
+from kispice.expr import ExprError
+from kispice.kicad.design import Component, Design, Pin
+from kispice.kicad.spicefile import KicadNetlist
+from kispice.ngspice.deck import Builder
+from kispice.parts.model import Model, Param
+from kispice.sim.analysis import Simulator, operating_point
+from kispice.sim.balance import power_balance
+from tests import ngrun
+
+
+def _wire_nets(design: Design) -> None:
+    design.nets = {}
+    for comp in design.components.values():
+        for pin in comp.pins.values():
+            if pin.net:
+                design.nets.setdefault(pin.net, []).append(pin)
+
+
+def _res(ref: str, ohms: float) -> Model:
+    m = Model(ref, "R", "ideal", two_pin=True, pins=("1", "2"))
+    m.params["R"] = Param(ohms, "ohm", 1.0, 1e9, True, "R")
+    m.write = lambda w, mm: w.add("R", "", "%s %s %s" % (w.node("1"), w.node("2"), ohms))
+    return m
+
+
+def _cap(ref: str, farads: float) -> Model:
+    m = Model(ref, "C", "ideal", two_pin=True, capacitor=True, pins=("1", "2"))
+    m.params["C"] = Param(farads, "F", 1e-15, 1.0, True, "C")
+    m.write = lambda w, mm: w.add("C", "", "%s %s %s" % (w.node("1"), w.node("2"), farads))
+    return m
+
+
+def _fake_project(design: Design, models: dict, b: dict) -> SimpleNamespace:
+    proj = SimpleNamespace(
+        design=design,
+        models=models,
+        bench=b,
+        netlist=KicadNetlist(),
+        library=[],
+        folder=Path("."),
+        lock=threading.RLock(),
+        _setting=lambda bench: None,
+        choose_models=lambda bench: models,
+    )
+
+    def make_deck(analysis=None, sense=None, changes=None, float_test=False, options="", bench=None, models=None,
+                  lifted=(), bridges=(), probe=None, heat=None):
+        used_b = bench or proj.bench
+        used_m = models or proj.models
+        what = benchmod.normalize({"analysis": dict(analysis or used_b["analysis"])})["analysis"]
+        return Builder(proj.design, used_m, used_b, proj.netlist, proj.library, proj.folder, lifted, bridges, None, heat).build(what, sense, float_test, options, probe)
+
+    proj.deck = make_deck
+    return proj
+
+
+@unittest.skipUnless(ngrun.available(), "ngspice is not installed")
+class BalanceTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.sim = Simulator()
+        self.addCleanup(self.sim.close)
+
+    def test_divider_at_5v_and_unknown_part(self) -> None:
+        design = Design("div")
+        r1 = Component("R1", "1k", part="R")
+        r1.pins = {"1": Pin("R1", "1", "1", net="VIN"), "2": Pin("R1", "2", "2", net="MID")}
+        r2 = Component("R2", "4k", part="R")
+        r2.pins = {"1": Pin("R2", "1", "1", net="MID"), "2": Pin("R2", "2", "2", net="GND")}
+        u9 = Component("U9", "MYSTERY", part="MYSTERY")
+        u9.pins = {"1": Pin("U9", "1", "1", net="MID"), "2": Pin("U9", "2", "2", net="GND")}
+        design.components = {"R1": r1, "R2": r2, "U9": u9}
+        _wire_nets(design)
+        design.set_ground("GND")
+        b = benchmod.normalize({"sources": [{"id": "PSU1", "type": "psu", "plus": "VIN", "volts": 5.0, "rout": 1e-6}]})
+        m_open = Model("U9", "unknown", "open", pins=("1", "2"))
+        proj = _fake_project(design, {"R1": _res("R1", 1000.0), "R2": _res("R2", 4000.0), "U9": m_open}, b)
+
+        point = operating_point(self.sim, proj)
+        bal = power_balance(proj, point.result, load_refs=["R2"])
+        expected_in = 5.0 ** 2 / 5000.0
+        self.assertLess(abs(bal.input - expected_in) / expected_in, 0.001)
+        self.assertLess(abs(bal.error) / bal.input, 0.001)
+        self.assertEqual(bal.parts[0]["ref"], "R2")
+        self.assertAlmostEqual(bal.efficiency, 0.8, delta=0.001)
+        self.assertEqual(bal.unknown, ["U9"])
+        no_load = power_balance(proj, point.result, load_refs=["U9"])
+        self.assertIsNone(no_load.efficiency)
+        self.assertTrue(any("U9" in note for note in no_load.notes))
+        self.assertTrue(any("No load is known" in note for note in no_load.notes))
+        m_open.kind = "connector"
+        self.assertEqual(power_balance(proj, point.result).unknown, [])
+
+    def test_a_source_of_the_schematic_gives_the_input(self) -> None:
+        design = Design("src")
+        v1 = Component("V1", "10", part="V")
+        v1.pins = {"1": Pin("V1", "1", "1", net="A"), "2": Pin("V1", "2", "2", net="GND")}
+        r1 = Component("R1", "100", part="R")
+        r1.pins = {"1": Pin("R1", "1", "1", net="A"), "2": Pin("R1", "2", "2", net="GND")}
+        design.components = {"V1": v1, "R1": r1}
+        _wire_nets(design)
+        design.set_ground("GND")
+        source = Model("V1", "kicad", "kicad", two_pin=True, pins=("1", "2"), element="V")
+        source.write = lambda w, mm: w.add("V", "", "%s %s DC 10" % (w.node("1"), w.node("2")))
+        proj = _fake_project(design, {"V1": source, "R1": _res("R1", 100.0)}, benchmod.normalize({}))
+        bal = power_balance(proj, operating_point(self.sim, proj).result, load_refs=["R1"])
+        self.assertAlmostEqual(bal.input, 1.0, delta=1e-3)
+        self.assertAlmostEqual(bal.efficiency, 1.0, delta=1e-3)
+        self.assertEqual([s["id"] for s in bal.supplies], ["V1"])
+
+    def test_linear_regulator_efficiency(self) -> None:
+        design = Design("ldo")
+        u1 = Component("U1", "LDO3V3", part="LDO")
+        u1.pins = {
+            "1": Pin("U1", "1", "IN", net="VIN"),
+            "2": Pin("U1", "2", "GND", net="GND"),
+            "3": Pin("U1", "3", "OUT", net="VOUT"),
+        }
+        design.components = {"U1": u1}
+        _wire_nets(design)
+        design.set_ground("GND")
+        m_ldo = Model("U1", "regulator", "generic", pins=("1", "2", "3"))
+
+        def write_ldo(w, mm):
+            i_pin, g_pin, o_pin = w.node("1"), w.node("2"), w.node("3")
+            w.add("V", "reg", "%s %s 3.3" % (o_pin, g_pin))
+            w.add("B", "pass", "%s %s I=-i(V_%s_reg)+1e-3" % (i_pin, g_pin, w.tag))
+
+        m_ldo.write = write_ldo
+        b = benchmod.normalize({
+            "sources": [{"id": "PSU1", "type": "psu", "plus": "VIN", "volts": 5.0, "rout": 1e-6}],
+            "loads": [{"id": "LOAD1", "type": "r", "plus": "VOUT", "ohms": 33.0}],
+        })
+        proj = _fake_project(design, {"U1": m_ldo}, b)
+        point = operating_point(self.sim, proj)
+        bal = power_balance(proj, point.result)
+        vin = point.voltages["VIN"]
+        vout = point.voltages["VOUT"]
+        iin = point.supplies["PSU1"]["amps"]
+        iout = point.supplies["LOAD1"]["amps"]
+        expected_eff = (vout * iout) / (vin * iin)
+        self.assertLess(abs(bal.efficiency - expected_eff), 0.001)
+        self.assertLess(abs(bal.error) / bal.input, 0.001)
+
+    def test_transient_sine_and_resistor(self) -> None:
+        design = Design("sine")
+        r1 = Component("R1", "100", part="R")
+        r1.pins = {"1": Pin("R1", "1", "1", net="IN"), "2": Pin("R1", "2", "2", net="GND")}
+        design.components = {"R1": r1}
+        _wire_nets(design)
+        design.nets["GND"] = []
+        design.set_ground("GND")
+        b = benchmod.normalize({
+            "sources": [{"id": "SIG1", "type": "generator", "plus": "IN", "shape": "sine", "offset": 0, "amplitude": 2.0, "frequency": 1000.0, "rout": 1e-6}],
+        })
+        proj = _fake_project(design, {"R1": _res("R1", 100.0)}, b)
+        res = self.sim.run(proj, {"type": "tran", "stop": "5m"})
+        self.addCleanup(res.run.delete)
+        bal = power_balance(proj, res, load_refs=["R1"], low=0.001, high=0.005)
+        expected = (2.0 / math.sqrt(2.0)) ** 2 / 100.0
+        self.assertLess(abs(bal.input - expected) / expected, 0.01)
+        self.assertLess(abs(bal.error) / bal.input, 0.01)
+        self.assertAlmostEqual(bal.efficiency, 1.0, delta=0.005)
+        self.assertEqual(power_balance(proj, res, low=0.005, high=0.001).window, bal.window)
+        for low, high in ((0.006, None), (1.0, 0.0), (0.002, 0.002)):
+            with self.assertRaisesRegex(ExprError, "outside the run"):
+                power_balance(proj, res, low=low, high=high)
+
+    def test_transient_energy_storage_note(self) -> None:
+        from kispice.expr import Wave
+
+        design = Design("rc")
+        r1 = Component("R1", "1k", part="R")
+        r1.pins = {"1": Pin("R1", "1", "1", net="IN"), "2": Pin("R1", "2", "2", net="MID")}
+        c1 = Component("C1", "1u", part="C")
+        c1.pins = {"1": Pin("C1", "1", "1", net="MID"), "2": Pin("C1", "2", "2", net="GND")}
+        design.components = {"R1": r1, "C1": c1}
+        _wire_nets(design)
+        design.set_ground("GND")
+        b = benchmod.normalize({
+            "sources": [{"id": "SIG1", "type": "generator", "plus": "IN", "shape": "sine", "offset": 0, "amplitude": 5.0, "frequency": 1000.0, "rout": 1e-3}],
+        })
+        proj = _fake_project(design, {"R1": _res("R1", 1000.0), "C1": _cap("C1", 1e-6)}, b)
+        res = self.sim.run(proj, {"type": "tran", "stop": "0.5m"})
+        self.addCleanup(res.run.delete)
+        bal = power_balance(proj, res, low=0.0, high=0.00025)
+        self.assertLess(abs(bal.error) / bal.input, 0.01)
+
+        # Verify the > 2 % transient balance error note triggers when input != taken.
+        fake_res = SimpleNamespace(
+            kind="tran",
+            models=proj.models,
+            deck=SimpleNamespace(supplies={"SIG1": ("v_s_sig1#branch", "IN", "GND")}),
+            axis=lambda: ("time", [0.0, 1e-3]),
+            _power=lambda name: Wave([0.0, 1e-3], [1.0, 1.0], "time") if name == "SIG1" else Wave([0.0, 1e-3], [0.4, 0.4], "time"),
+        )
+        bal_err = power_balance(proj, fake_res)
+        self.assertGreater(abs(bal_err.error), 0.02 * bal_err.input)
+        self.assertTrue(any("2 %" in note for note in bal_err.notes))
+
+    def test_charging_supply_and_low_power_efficiency(self) -> None:
+        design = Design("chg")
+        r1 = Component("R1", "10", part="R")
+        r1.pins = {"1": Pin("R1", "1", "1", net="A"), "2": Pin("R1", "2", "2", net="B")}
+        design.components = {"R1": r1}
+        _wire_nets(design)
+        design.nets["GND"] = []
+        design.set_ground("GND")
+        b = benchmod.normalize({
+            "sources": [
+                {"id": "PSU1", "type": "psu", "plus": "A", "volts": 10.0, "rout": 1e-6},
+                {"id": "BAT1", "type": "psu", "plus": "B", "volts": 5.0, "limit": 0, "rout": 1e-6},
+            ],
+        })
+        proj = _fake_project(design, {"R1": _res("R1", 10.0)}, b)
+        point = operating_point(self.sim, proj)
+        bal = power_balance(proj, point.result)
+        self.assertTrue(any(s["id"] == "BAT1" and s["charging"] for s in bal.supplies))
+        self.assertTrue(any("BAT1" in n and "load" in n for n in bal.notes))
+        self.assertAlmostEqual(bal.efficiency, 0.5, delta=0.001)
+        self.assertLess(abs(bal.error) / bal.input, 0.001)
+
+        # Input below 1 uW -> efficiency is None.
+        b_tiny = benchmod.normalize({"sources": [{"id": "PSU1", "type": "psu", "plus": "A", "volts": 1e-4, "rout": 1e-6}]})
+        proj_tiny = _fake_project(design, {"R1": _res("R1", 1e6)}, b_tiny)
+        point_tiny = operating_point(self.sim, proj_tiny)
+        bal_tiny = power_balance(proj_tiny, point_tiny.result)
+        self.assertLess(bal_tiny.input, 1e-6)
+        self.assertIsNone(bal_tiny.efficiency)
+
+    def test_cli_parser(self) -> None:
+        args = parser().parse_args(["power", "proj", "--tran", "5m", "--from", "1m", "--to", "5m", "--load", "R1", "--load", "R2", "--json"])
+        self.assertEqual((args.work.__module__, args.tran, args.low, args.high, args.load, args.json),
+                         ("kispice.features.balance", "5m", "1m", "5m", ["R1", "R2"], True))
+
+
+if __name__ == "__main__":
+    unittest.main()

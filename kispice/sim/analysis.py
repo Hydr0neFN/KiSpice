@@ -13,7 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from .. import bench as benchmod
 from ..expr import Env, ExprError, Value, Wave, evaluate, parse, signals
 from ..kicad.design import Design
-from ..ngspice.deck import Deck, describe
+from ..ngspice.deck import Builder, Deck, describe
 from ..ngspice.engine import Cancelled, EngineError, Pool, Run, Worker
 from ..ngspice.warm import Heat
 from ..parts.model import Model
@@ -628,6 +628,41 @@ def _find_causes(point: Point, worker: Worker, deck_for: Callable[[Dict[str, flo
     floats = [n for i, n in enumerate(test) if moves[n][i]]
     point.floating |= set(floats)
     point.depends = {n: [m for m, moved in zip(test, moves[n]) if moved and m in floats] for n in test if n not in floats}
+
+
+def build_deck(project: Project, analysis: Dict[str, Any], sense: Optional[Set[str]] = None, options: str = "",
+               loop_pin: str = "") -> Deck:
+    """Build a deck directly, including analysis types not in bench.ANALYSES (such as noise or loop gain)."""
+    with project.lock:
+        bench = project.bench
+        used = project.models
+        setting = project._setting(bench)
+        builder = Builder(project.design, used, bench, project.netlist, project.library, project.folder,
+                          texts=setting.write if setting else None)
+        out = builder.build(analysis, sense=sense, options=options, loop_pin=loop_pin)
+        out.warnings += setting.warnings if setting else []
+        return out
+
+
+def small_signal(worker: Worker, project: Project, analysis: Dict[str, Any], cancel: Optional[threading.Event] = None, loop_pin: str = "") -> Tuple[Deck, Run]:
+    """Run a noise analysis or the two AC analyses of a loop gain. The caller closes the run. It has two plots."""
+    trouble: Optional[EngineError] = None
+    for _, options, start in LADDER:
+        deck = build_deck(project, analysis, sense=set(), options=options, loop_pin=loop_pin)
+        try:
+            run = worker.run(deck.to_worker(small_signal=True), [start] + deck.commands, timeout=120.0, cancel=cancel)
+        except Cancelled:
+            raise
+        except EngineError as exc:
+            trouble = exc
+            continue
+        if run.ok and started_up(run) and not steady(worker, project, {"bench": project.bench, "models": project.models, "heat": None}, options, start, OP_TIMEOUT, cancel):
+            run.refuse(UNSETTLED)
+        if run.ok and len(run.plots) >= 2:
+            return deck, run
+        trouble = failure("ngspice did not finish the analysis", project, deck, run)
+        run.close()
+    raise trouble or EngineError("ngspice gave no result")
 
 
 def title(analysis: Dict[str, Any]) -> str:
