@@ -18,6 +18,7 @@ from .kicad.design import Component, Design, load_xml
 from .kicad.schematic import Schematic, find_root, project_settings
 from .kicad.spicefile import KicadNetlist, no_package, read_netlist, spice_net_name
 from .ngspice.deck import Builder, Deck
+from .ngspice.warm import Heat
 from .parts.attach import LtspiceLibrary, bind, schematic_models
 from .parts.choose import Context, choose
 from .parts.imported import Imported, Setting, is_imported, restore_blocks
@@ -303,11 +304,12 @@ class Project:
 
     def deck(self, analysis: Optional[Dict[str, Any]] = None, sense: Optional[Set[str]] = None, changes: Optional[Dict[str, Any]] = None,
              float_test: bool = False, options: str = "", bench: Optional[Dict[str, Any]] = None, models: Optional[Dict[str, Model]] = None,
-             lifted: Iterable[str] = (), bridges: Iterable[Tuple[str, str]] = (), probe: Optional[Dict[str, float]] = None) -> Deck:
+             lifted: Iterable[str] = (), bridges: Iterable[Tuple[str, str]] = (), probe: Optional[Dict[str, float]] = None,
+             heat: Optional[Heat] = None) -> Deck:
         """Return the deck of the project.
 
         changes holds other values for this deck only, for example {"R1": 4700}. lifted pins have no contact, and bridges join two nets.
-        float_test and probe: see Builder.build.
+        float_test and probe: see Builder.build. heat: the temperatures of the parts, see Warmer.
         """
         with self.lock:
             bench = bench or self.bench
@@ -317,7 +319,7 @@ class Project:
             what = benchmod.normalize({"analysis": dict(analysis or bench["analysis"])})["analysis"]
             used = models or self.models
             setting = self._setting(bench)
-            deck = Builder(self.design, used, bench, self.netlist, self.library, self.folder, lifted, bridges, setting.write if setting else None)
+            deck = Builder(self.design, used, bench, self.netlist, self.library, self.folder, lifted, bridges, setting.write if setting else None, heat)
             out = deck.build(what, sense, float_test, options, probe)
             out.warnings += setting.warnings if setting else []
             return out

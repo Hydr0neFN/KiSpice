@@ -17,6 +17,7 @@ from ..ltspice.translate import number as spice_number
 from ..parts.model import Block, Model, Writer, num, rise, sink, smooth_positive
 from ..safety import check_deck, check_file, full_paths, join_lines
 from ..values import net_voltage, with_unit
+from .warm import Heat, Warmer
 
 # ngspice accepts a solution when the last step changed no voltage by more than reltol. With 1e-3 that is too early for some op-amp models: of 384
 # LTspice parts, 5 then had a wrong operating point, by up to 11 V. With 1e-4 it was 2, and no part got worse.
@@ -125,6 +126,7 @@ class Deck:
     meters: Dict[str, Tuple[str, str]] = field(default_factory=dict)  # for a pin or a bench device: the two nodes of the 0 V source that measures its current
     tags: Dict[str, str] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
+    acts: Dict[str, str] = field(default_factory=dict)  # for a part with its own temperature: "", or why the temperature does not act on it
     left_out: List[str] = field(default_factory=list)  # bench devices that are not in the circuit
     sweep: str = ""
 
@@ -170,13 +172,14 @@ class Builder:
 
     def __init__(self, design: Design, models: Dict[str, Model], bench: Dict[str, Any], netlist: Optional[KicadNetlist] = None,
                  library: Iterable[str] = (), folder: Optional[Path] = None, lifted: Iterable[str] = (), bridges: Iterable[Tuple[str, str]] = (),
-                 texts: Optional[Callable[[Writer], None]] = None):
+                 texts: Optional[Callable[[Writer], None]] = None, heat: Optional[Heat] = None):
         self.design, self.models, self.bench, self.netlist = design, models, bench, netlist or KicadNetlist()
         self.library, self.folder, self.texts = list(library), folder, texts
         self.startup = False
         self.lifted, self.bridges = set(lifted), list(bridges)
         self.known = benchmod.values(bench)
         self.deck = Deck(design.name)
+        self.warmer = Warmer(self.deck.lines, *heat) if heat else None
         self.tags = self.deck.tags
         self.used: Set[str] = set(design.nodes.values()) | {"flt"}
         self.blocks: Dict[str, str] = {}
@@ -252,6 +255,9 @@ class Builder:
         assert model.write is not None
         writer = self._writer(comp.ref, tag, node, lines)
         model.write(writer, model)
+        if self.warmer is not None:
+            lines = self.warmer.part(comp.ref, tag, lines, model.kind == "R")
+            deck.acts = self.warmer.why
         deck.lines += lines
         deck.warnings += writer.warnings
         first_pin = next(iter(model.pins), "") if model.pins else (ends[0] if ends else "")

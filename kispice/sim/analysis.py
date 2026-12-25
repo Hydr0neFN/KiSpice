@@ -15,6 +15,7 @@ from ..expr import Env, ExprError, Value, Wave, evaluate, parse, signals
 from ..kicad.design import Design
 from ..ngspice.deck import Deck, describe
 from ..ngspice.engine import Cancelled, EngineError, Pool, Run, Worker
+from ..ngspice.warm import Heat
 from ..parts.model import Model
 from ..project import Project
 from .checks import blockers
@@ -254,19 +255,19 @@ class Simulator:
 
     def run(self, project: Project, analysis: Optional[Dict[str, Any]] = None, expressions: Sequence[str] = (), changes: Optional[Dict[str, Any]] = None,
             folder: Optional[Path] = None, timeout: float = 120.0, progress: Optional[Callable[[str], None]] = None,
-            cancel: Optional[threading.Event] = None) -> Result:
+            cancel: Optional[threading.Event] = None, heat: Optional[Heat] = None) -> Result:
         """Run one analysis. When ngspice stops, try again with more robust settings."""
         worker = self.pool.take()
         try:
-            return self.run_on(worker, project, analysis, expressions, changes, folder, timeout, progress, cancel)
+            return self.run_on(worker, project, analysis, expressions, changes, folder, timeout, progress, cancel, heat=heat)
         finally:
             self.pool.give(worker)
 
     def run_on(self, worker: Worker, project: Project, analysis: Optional[Dict[str, Any]] = None, expressions: Sequence[str] = (),
                changes: Optional[Dict[str, Any]] = None, folder: Optional[Path] = None, timeout: float = 120.0,
                progress: Optional[Callable[[str], None]] = None, cancel: Optional[threading.Event] = None,
-               only: Optional[Tuple[str, str, str]] = None) -> Result:
-        """Run one analysis on a given worker. only: the name, the options and the start-up command of the one step to use instead of the ladder."""
+               only: Optional[Tuple[str, str, str]] = None, heat: Optional[Heat] = None) -> Result:
+        """Run one analysis on a given worker. heat: the temperatures of the parts. only: the name, the options and the start-up command of the one step to use instead of the ladder."""
         analysis = dict(analysis or project.bench["analysis"])
         with project.lock:
             bench = benchmod.with_values(project.bench, changes, project.models) if changes else project.bench
@@ -279,7 +280,7 @@ class Simulator:
         end = time.monotonic() + min(timeout, OP_TIMEOUT)
         trouble: Optional[EngineError] = None
         for i, (name, options, start) in enumerate(steps):
-            deck = project.deck(analysis, sense, options=options, bench=bench, models=models, float_test=point)
+            deck = project.deck(analysis, sense, options=options, bench=bench, models=models, float_test=point, heat=heat)
             place = folder / ("try%d" % (i + 1)) if folder is not None else None  # a later try must not write over the data of the best one
             try:
                 run = worker.run(deck.to_worker(), [start] + deck.commands, place, _share(end, len(steps) - i) if point else timeout, progress, cancel)
@@ -292,7 +293,7 @@ class Simulator:
                 continue
             result = Result(design, models, deck, run, values)
             result.attempt = name
-            if run.ok and started_up(run) and not steady(worker, project, {"bench": bench, "models": models}, options, start,
+            if run.ok and started_up(run) and not steady(worker, project, {"bench": bench, "models": models, "heat": heat}, options, start,
                                                          _share(end, len(steps) - i) if point else timeout, cancel):
                 if analysis["type"] == "tran":
                     deck.warnings.append("ngspice found no operating point. The transient starts while the circuit still settles, so the first part of the curves can be wrong.")
@@ -310,7 +311,7 @@ class Simulator:
                     best.run.delete()
                 if result.gap[0] and not only:
                     again = name, options + " " + OTHER_PIVOT[analysis["type"]], start
-                    result = _better(result, lambda: self.run_on(worker, project, analysis, expressions, changes, folder and folder / "again", timeout, progress, cancel, again))
+                    result = _better(result, lambda: self.run_on(worker, project, analysis, expressions, changes, folder and folder / "again", timeout, progress, cancel, again, heat))
                     if result.gap[0]:
                         result.deck.warnings.append(LOST % result.gap)
                 if "cshunt" in options and not point and not only:
@@ -531,7 +532,7 @@ def _finite(v: Any) -> float:
 
 def operating_point(sim: Simulator, project: Project, changes: Optional[Dict[str, Any]] = None, worker: Optional[Worker] = None,
                     models: Optional[Dict[str, Model]] = None, lifted: Sequence[str] = (), bridges: Sequence[Tuple[str, str]] = (),
-                    timeout: float = OP_TIMEOUT, cancel: Optional[threading.Event] = None, causes: bool = False) -> Point:
+                    timeout: float = OP_TIMEOUT, cancel: Optional[threading.Event] = None, causes: bool = False, heat: Optional[Heat] = None) -> Point:
     """Calculate the operating point and find the nets without a defined voltage.
 
     The second run puts 1 pA into each net. A net without a DC path then moves by about 1 V (1 pA times the 1 Tohm of rshunt).
@@ -546,7 +547,7 @@ def operating_point(sim: Simulator, project: Project, changes: Optional[Dict[str
             bench = benchmod.with_values(project.bench, changes, project.models) if changes else project.bench
             models = models or (project.choose_models(bench) if changes else project.models)
             design, values = project.design, benchmod.values(bench)
-        board = {"bench": bench, "models": models, "lifted": lifted, "bridges": bridges}
+        board = {"bench": bench, "models": models, "lifted": lifted, "bridges": bridges, "heat": heat}
         for i, (name, options, start) in enumerate(LADDER):
             deck = project.deck({"type": "op"}, None, options=options, float_test=True, **board)
             try:
