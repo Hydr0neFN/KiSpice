@@ -46,21 +46,26 @@ const scenario = (theme) => async ({ page, shot, until, click }) => {
   await until(() => [...document.querySelectorAll('dialog[open] .report-file code')].some((el) => el.textContent.endsWith('.kicad_sch')));
 
   // Save zip and verify the server answer is a real zip archive.
-  const zipAnswer = new Promise((resolve) => {
-    const onResponse = async (res) => {
-      if (!res.url().includes('/api/report/zip')) return;
-      page.off('response', onResponse);
-      const buffer = await res.buffer();
-      resolve({ status: res.status(), url: res.url(), type: res.headers()['content-type'] || '', buffer });
+  // Read the bytes in the page, as the page itself gets them.
+  await page.evaluate(() => {
+    const real = window.fetch;
+    window.fetch = async (...args) => {
+      const answer = await real(...args);
+      if (answer.url.includes('/api/report/zip')) {
+        window.fetch = real;
+        const bytes = new Uint8Array(await answer.clone().arrayBuffer());
+        window.zipSeen = { status: answer.status, url: answer.url, type: answer.headers.get('content-type') || '', size: bytes.length, start: [...bytes.slice(0, 4)] };
+      }
+      return answer;
     };
-    page.on('response', onResponse);
+    [...document.querySelectorAll('dialog[open] button')].find((b) => b.textContent.trim() === 'Save zip')?.click();
   });
-  await page.evaluate(() => [...document.querySelectorAll('dialog[open] button')].find((b) => b.textContent.trim() === 'Save zip')?.click());
-  const zip = await zipAnswer;
+  await until(() => window.zipSeen);
+  const zip = await page.evaluate(() => window.zipSeen);
   assert(zip.status === 200, `Expected 200 from zip route, got ${zip.status}`);
   assert(zip.url.includes('files=1'), `Expected zip URL to include files=1, got ${zip.url}`);
   assert(zip.type.includes('application/zip'), `Expected application/zip content type, got ${zip.type}`);
-  assert(zip.buffer.length > 4 && zip.buffer[0] === 0x50 && zip.buffer[1] === 0x4b && zip.buffer[2] === 0x03 && zip.buffer[3] === 0x04, 'Zip answer does not start with PK\\x03\\x04');
+  assert(zip.start.join() === '80,75,3,4', `Zip answer does not start with PK\\x03\\x04: ${zip.size} bytes, start ${zip.start}`);
 
   // Check there is no horizontal overflow in the dialog at 1100 px width.
   const overflow = await page.$eval('dialog[open]', (el) => el.scrollWidth - el.clientWidth);

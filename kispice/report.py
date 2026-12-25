@@ -918,6 +918,15 @@ def _project_files(project: Project) -> Iterable[Tuple[str, Path]]:
         yield "files/" + rel, path
 
 
+_NAME_MARK = re.compile(r"<(user|host|token)>")
+_FILE_REF = re.compile(r'"[^"\n]*\.kicad_(?:sch|pcb|pro)"', re.IGNORECASE)
+
+
+def _file_marks(text: str) -> str:
+    """Write <user> as _user_: Windows permits no angle brackets in a file name."""
+    return _NAME_MARK.sub(r"_\1_", text)
+
+
 def _guard(name: str, make) -> str:
     try:
         return make()
@@ -971,7 +980,7 @@ def build(project: Optional[Project] = None, *, session: Optional[Session] = Non
             raw[rel] = _guard(rel, _read_project_file)
     cleaned: "OrderedDict[str, str]" = OrderedDict()
     for name, content in raw.items():
-        clean_name = cleaner.clean(name)
+        clean_name = _file_marks(cleaner.clean(name))
         if clean_name in cleaned:
             stem, dot, ext = clean_name.rpartition(".")
             n = 2
@@ -981,7 +990,10 @@ def build(project: Optional[Project] = None, *, session: Optional[Session] = Non
                     clean_name = candidate
                     break
                 n += 1
-        cleaned[clean_name] = cleaner.clean(content)
+        text = cleaner.clean(content)
+        if name.startswith("files/"):  # a sheet must still find the file of its child sheet
+            text = _FILE_REF.sub(lambda ref: _file_marks(ref.group(0)), text)
+        cleaned[clean_name] = text
     return cleaned
 
 

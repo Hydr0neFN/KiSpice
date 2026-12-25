@@ -127,12 +127,12 @@ class FromReport(unittest.TestCase):
             ("ngspice.txt", b"ok\n", 0o100644),
             ("bench.json", b"{}\n", 0o100644),
             ("files/error.txt", b"err\n", 0o100644),
-            ("files/sub/<user>-board.kicad_sch", b"(kicad_sch)\n", 0o100644),
+            ("files/sub/_user_-board.kicad_sch", b"(kicad_sch)\n", 0o100644),
             ("files/board.kicad_pcb", b"(kicad_pcb)\n", 0o100644),
             ("files/board.kicad_pro", b"{}\n", 0o100644),
         ])
         out = from_report.import_report(archive, "full-case", dest_root=self.dest)
-        self.assertTrue((out / "files" / "sub" / "<user>-board.kicad_sch").is_file())
+        self.assertTrue((out / "files" / "sub" / "_user_-board.kicad_sch").is_file())
         self.assertTrue((out / "files" / "error.txt").is_file())
 
     def test_refuses_unexpected_hidden_colon_ctrl_win_device_and_trailing(self) -> None:

@@ -306,6 +306,7 @@ class ReportTests(unittest.TestCase):
                 "proj=%s" % proj_dir,
                 "user=zorauser ZORAUSER",
                 "keep=myzorauser",
+                '(property "Sheetfile" "ZoraUser-child.kicad_sch")',
                 "host=%s studiobox99.local" % fake_host,
                 "tok=%s" % fake_token,
             ]),
@@ -339,7 +340,9 @@ class ReportTests(unittest.TestCase):
             parts = report.build(proj, files=True)
 
         # File names and contents must not leak user, home, resolved home, host or token.
-        self.assertTrue(any("<user>-board.kicad_sch" in name for name in parts))
+        self.assertTrue(any("_user_-board.kicad_sch" in name for name in parts))
+        for name in parts:
+            self.assertNotRegex(name, r'[<>:"|?*]', "Windows cannot make this file")
         for name, text in parts.items():
             for secret in ("zorauser", fake_host.lower(), str(real_home).lower(), str(link_home).lower(), back_home.lower(), dbl_home.lower(), url_home.lower(), fake_token.lower()):
                 self.assertNotIn(secret, name.lower(), "leaked %r in name %r" % (secret, name))
@@ -351,6 +354,7 @@ class ReportTests(unittest.TestCase):
         self.assertIn("<user>", sch_text)
         self.assertIn("<host>", sch_text)
         self.assertIn("<token>", sch_text)
+        self.assertIn('"Sheetfile" "_user_-child.kicad_sch"', sch_text)  # the name that the zip gives the child sheet
         self.assertIn("keep=myzorauser", sch_text)  # substring, not a whole word
 
     def test_short_user_name_is_not_replaced(self):
