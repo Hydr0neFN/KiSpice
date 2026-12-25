@@ -15,6 +15,7 @@ from pathlib import Path
 
 from tests import ngrun
 from tests.test_own_text import part
+from kispice.kicad.spicefile import no_package
 from kispice.parts import buffers, chip, ibis
 from kispice.parts.attach import LtspiceLibrary, bind, list_models, read_model
 from kispice.parts.model import Writer
@@ -1419,9 +1420,10 @@ class Binding(Files):
                 rows = {r["pin"]: r["state"] for r in m.mapping["chip"]["rows"]}
                 self.assertEqual((m.issue, rows["B1"], rows["C1"]), ("",) + texts)
                 self.assertEqual(sum("is the pin with this number" in n and "has the number C2" in n for n in m.notes), told, m.notes)
-                values, log, ok = ngrun.run("\n".join(["* t"] + self.render(comp, m) + sources + [".op", ".end"]))
-                self.assertTrue(ok, log)
-                self.assertEqual((values["sa1"][0] > 3, values["sa2"][0] > 3), high)
+                if ngrun.available():
+                    values, log, ok = ngrun.run("\n".join(["* t"] + self.render(comp, m) + sources + [".op", ".end"]))
+                    self.assertTrue(ok, log)
+                    self.assertEqual((values["sa1"][0] > 3, values["sa2"][0] > 3), high)
 
     def test_an_inverted_pin_is_not_its_twin(self):
         """KiCad has Q and ~{Q}, and the file Q and QN. Without the sign both pins of the part have the name Q."""
@@ -1592,6 +1594,13 @@ KICADS_OWN = """(kicad_sch (version 20250114) (generator "eeschema") (uuid "1111
 """
 
 
+class NoPackage(unittest.TestCase):
+    def test_only_the_lines_that_kicad_9_writes(self):
+        minus = " -1.000000e+00"
+        self.assertEqual(no_package([".SUBCKT U1.X GND PIN", "RPIN 1 PIN" + minus, "LPIN DIE0 1 2.000000e-09", "CPIN PIN GND" + minus]), ["R_pkg", "C_pkg"])
+        self.assertEqual(no_package(["RPIN 1 PIN 1.000000e-01", "R1 1 PIN" + minus, "RPIN a b" + minus, "LPIN DIE0 1 -1", ""]), [])
+
+
 @unittest.skipUnless(ngrun.installed(), "KiCad is not installed")
 class KiCadsOwn(Files):
     """KiCad makes a circuit from one pin of an IBIS file. It keeps these circuits in a folder that all projects share, with the names of the parts."""
@@ -1649,6 +1658,15 @@ class KiCadsOwn(Files):
         notes = " ".join(Project(self.write_project("a", "2pF NA NA")).notes)
         self.assertIn("KiCad cannot write the SPICE netlist", notes)
         self.assertIn("R_pkg", notes)
+
+    def test_a_file_without_one_package_value(self):
+        """KiCad 9 makes a circuit with -1 ohm, -1 H or -1 F from it. The output is then 0 V."""
+        for name in self.package:
+            with self.subTest(name):
+                self.package = {k: v for k, v in type(self).package.items() if k != name}
+                project = Project(self.write_project(name, "2pF NA NA"))
+                self.assertIn(name, " ".join(project.notes))
+                self.assertEqual([project.models[ref].origin for ref in ("U1", "U2")], ["open"] * 2)
 
     def test_the_command_run_tells_that_a_part_has_no_model(self):
         self.package = None

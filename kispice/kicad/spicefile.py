@@ -66,6 +66,13 @@ def _pins(comp: Component, tokens: List[str]) -> List[str]:
     return out
 
 
+def no_package(models: List[str]) -> List[str]:
+    """Return the names of the package values that an IBIS file does not have. KiCad 9 then writes -1 into the circuit, KiCad 10 refuses the file."""
+    lines = {("rpin", "1", "pin"): "R_pkg", ("lpin", "die0", "1"): "L_pkg", ("cpin", "pin", "gnd"): "C_pkg"}
+    found = {lines.get(tuple(t[:3])) for t in (line.lower().split() for line in models) if len(t) == 4 and t[3] == "-1.000000e+00"}
+    return [name for name in lines.values() if name in found]
+
+
 def read_netlist(path: Path, design: Design) -> KicadNetlist:
     """Read the exported netlist. Only parts with an explicit model are used."""
     out = KicadNetlist()

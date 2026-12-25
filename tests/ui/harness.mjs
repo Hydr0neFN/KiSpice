@@ -105,7 +105,7 @@ export async function bench(name, scenario, { theme = 'light', width = 1440, hei
     /** Replace the text of a field: click, select all, type. The keys go to the field with the focus, also after a new drawing. */
     const fill = async (selector, text) => {
       await click(selector);
-      await page.$eval(selector, (field) => field.select());
+      await page.evaluate((s) => document.querySelector(s).select(), selector); // $eval finds the field first and selects later: a new drawing can come between
       await page.keyboard.type(text);
     };
     /** Forget the errors that a scenario makes on purpose. */

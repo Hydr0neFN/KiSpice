@@ -16,7 +16,7 @@ from .expr import ExprError
 from .kicad.board import Board
 from .kicad.design import Component, Design, load_xml
 from .kicad.schematic import Schematic, find_root, project_settings
-from .kicad.spicefile import KicadNetlist, read_netlist, spice_net_name
+from .kicad.spicefile import KicadNetlist, no_package, read_netlist, spice_net_name
 from .ngspice.deck import Builder, Deck
 from .parts.attach import LtspiceLibrary, bind, schematic_models
 from .parts.choose import Context, choose
@@ -113,7 +113,11 @@ class Project:
                 names = dict.fromkeys(c.fields.get("Sim.Library", "").strip().replace("${KIPRJMOD}", str(self.folder)) for c in own)
                 files = [self.folder / name for name in names if name and not re.search(r"\$|://", name)]
                 try:
-                    self.netlist = read_netlist(exports.spice(files), design)
+                    netlist = read_netlist(exports.spice(files), design)
+                    absent = no_package(netlist.models)
+                    if absent:
+                        raise kicad.KiCadError("An IBIS file of the schematic has no value for %s." % ", ".join(absent))
+                    self.netlist = netlist
                     if self.imported:  # it reads the texts itself
                         parts = {ref: p for ref, p in self.netlist.parts.items() if not is_imported(design.components[ref])}
                         self.netlist = KicadNetlist(parts, self.netlist.models, self.netlist.includes, self.netlist.params)
