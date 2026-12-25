@@ -1,5 +1,7 @@
 # KiSpice
 
+![賽車的黑影甩尾進場，排氣管噴出的火把銅箔走線拼成的 KiSpice 燒亮](docs/images/kispice.gif)
+
 [English](README.md) | 繁體中文
 
 KiCad 專案用的虛擬工作台。現成的電路圖不用改就能上電模擬，點一下 net 就能看電壓和波形，電路圖和 PCB 上都可以量測。
