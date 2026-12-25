@@ -20,7 +20,8 @@ def files():
     json.loads(out["metadata.json"])
     for name in ("plugin.json", "open_kispice.py", "requirements.txt", "icons/kispice-24.png", "icons/kispice-48.png"):
         out["plugins/" + name] = (HERE / name).read_bytes()
-    out["plugins/LICENSE"] = (ROOT / "LICENSE").read_bytes()
+    for name in ("LICENSE", "NOTICE"):
+        out["plugins/" + name] = (ROOT / name).read_bytes()
     for path in sorted((ROOT / "kispice").rglob("*")):
         if path.is_file() and "__pycache__" not in path.parts and path.name != ".DS_Store":
             out["plugins/" + path.relative_to(ROOT).as_posix()] = path.read_bytes()

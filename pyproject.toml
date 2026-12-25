@@ -6,8 +6,8 @@ build-backend = "setuptools.build_meta"
 name = "kispice"
 description = "A virtual test bench for KiCad projects: give power, click a net, read what it does."
 readme = "README.md"
-license = "MIT"
-license-files = ["LICENSE", "kispice/web/fonts/OFL.txt"]
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "kispice/web/fonts/OFL.txt"]
 authors = [{ name = "Hydr0neFN" }]
 requires-python = ">=3.9"
 dynamic = ["version"]

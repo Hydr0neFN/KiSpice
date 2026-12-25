@@ -6,7 +6,7 @@
   "identifier": "com.github.hydr0nefn.kispice",
   "type": "plugin",
   "author": { "name": "Hydr0neFN", "contact": { "web": "https://github.com/Hydr0neFN" } },
-  "license": "MIT",
+  "license": "Apache-2.0",
   "resources": { "homepage": "https://github.com/Hydr0neFN/KiSpice", "issues": "https://github.com/Hydr0neFN/KiSpice/issues" },
   "tags": ["simulation", "spice", "ngspice", "ltspice", "debug", "test"],
   "versions": [

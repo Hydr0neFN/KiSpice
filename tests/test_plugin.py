@@ -85,7 +85,7 @@ class Package(unittest.TestCase):
         self.assertEqual(metadata["identifier"], plugin["identifier"])
         self.assertIn(metadata["versions"][0]["version"], one.name)
         action = plugin["actions"][0]
-        for name in [action["entrypoint"], "requirements.txt", "LICENSE", "kispice/__main__.py", "kispice/ngspice/worker.py"] + action["icons-light"] + action["icons-dark"]:
+        for name in [action["entrypoint"], "requirements.txt", "LICENSE", "NOTICE", "kispice/__main__.py", "kispice/ngspice/worker.py"] + action["icons-light"] + action["icons-dark"]:
             self.assertIn("plugins/" + name, names)
         code = {p.relative_to(ROOT).as_posix() for p in (ROOT / "kispice").rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.name != ".DS_Store"}
         self.assertEqual({n[len("plugins/"):] for n in names if n.startswith("plugins/kispice/")}, code)
