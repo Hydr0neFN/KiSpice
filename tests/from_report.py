@@ -28,7 +28,7 @@ _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _ALLOWED_FILES = frozenset({"report.txt", "log.txt", "deck.cir", "ngspice.txt", "bench.json", "files/error.txt"})
 _ALLOWED_SUFFIXES = (".kicad_sch", ".kicad_pcb", ".kicad_pro")
 _WIN_DEVICES = frozenset(
-    {"NUL", "CON", "AUX", "PRN"}
+    {"NUL", "CON", "AUX", "PRN", "CONIN$", "CONOUT$"}
     | {"COM%d" % i for i in range(1, 10)}
     | {"LPT%d" % i for i in range(1, 10)}
 )
@@ -69,6 +69,8 @@ def _validate_entry_path(raw: str) -> str:
             raise ReportError("Refused hidden path component in zip: %s" % raw)
         if ":" in part:
             raise ReportError("Refused colon in zip path: %s" % raw)
+        if any(ch in part for ch in '<>"|?*'):
+            raise ReportError("Refused character that Windows does not permit in zip path: %s" % raw)
         if part.endswith((" ", ".")):
             raise ReportError("Refused trailing space or dot in zip path: %s" % raw)
         if _is_win_device(part):
@@ -116,8 +118,8 @@ def find_omitted_bench_models(bench_text: str) -> List[str]:
     """Return descriptions of omitted model entries found in bench.json."""
     try:
         data = json.loads(bench_text)
-    except ValueError:
-        return []
+    except (ValueError, RecursionError):
+        raise ReportError("Refused zip: cannot read bench.json.") from None
     out: List[str] = []
 
     def _walk(obj: Any) -> None:
@@ -222,6 +224,10 @@ def import_report(zip_path: Path, name: str, dest_root: Path = REPORTS_DIR) -> P
         raise ReportError("Target already exists: %s" % target)
 
     with zipfile.ZipFile(zip_path, "r") as zf:
+        if any(info.flag_bits & 0x1 for info in zf.infolist()):
+            raise ReportError("Refused encrypted zip.")
+        if any(info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) for info in zf.infolist()):
+            raise ReportError("Refused zip: unknown compression method.")
         entries, omitted = _inspect_zip(zf)
         if omitted:
             lines = ["Report cannot run without the missing model text:"]

@@ -150,6 +150,9 @@ class FromReport(unittest.TestCase):
             "files/COM1.kicad_sch",
             "files/LPT9.kicad_pro",
             "files/dot. ",
+            "files/CONIN$.kicad_sch",
+            "files/a<b>.kicad_sch",
+            "files/what?.kicad_sch",
             "files/other.txt",
             "extra.txt",
             "DECK.CIR",
@@ -202,6 +205,22 @@ class FromReport(unittest.TestCase):
         self.assertIn("MKOWN", str(ctx.exception))
         self.assertIn("--models", str(ctx.exception))
         self.assertFalse((self.dest / "bench-missing").exists())
+
+    def test_refuses_archives_that_python_cannot_read(self) -> None:
+        deep = _write_zip(self.tmp / "deep.zip", [("deck.cir", GOOD_DECK.encode("utf-8"), 0o100644), ("bench.json", b"[" * 200000, 0o100644)])
+        locked = _write_zip(self.tmp / "locked.zip", [("deck.cir", GOOD_DECK.encode("utf-8"), 0o100644)])
+        data = bytearray(locked.read_bytes())
+        data[6] |= 1  # the flag "encrypted" in the local header and in the directory
+        data[data.index(b"PK\x01\x02") + 8] |= 1
+        locked.write_bytes(bytes(data))
+        packed = self.tmp / "lzma.zip"
+        with zipfile.ZipFile(packed, "w", zipfile.ZIP_LZMA) as zf:
+            zf.writestr("deck.cir", GOOD_DECK)
+        for archive in (deep, locked, packed):
+            with self.subTest(archive=archive.name):
+                with self.assertRaises(from_report.ReportError):
+                    from_report.import_report(archive, "unreadable", dest_root=self.dest)
+                self.assertFalse((self.dest / "unreadable").exists())
 
 
 if __name__ == "__main__":

@@ -76,28 +76,36 @@ def doctor_rows() -> List[Tuple[Optional[bool], str, str]]:
 
 # ---- cleaning --------------------------------------------------------------------------------------------------------------------
 
-_FORMAT_WORDS = frozenset({"kicad", "kispice", "ngspice", "spice"})
+_FORMAT_WORDS = frozenset({"kicad", "kispice", "ngspice", "spice", "user"})  # KiCad has a layer Dwgs.User
 _FQDN_TIMEOUT = 1.0
 _fqdn_lock = threading.Lock()
 _fqdn_cache: Dict[str, str] = {}
 
-_UNIX_ROOTS = r"(?:Users|home|root|Volumes|mnt|media|private|tmp|var|srv)"
+_UNIX_ROOTS = r"(?-i:[Uu]sers|home|root|[Vv]olumes|mnt|media|private|tmp|var|srv|run/media|System/Volumes)"  # /Media/OUT is a net
+_MORE_ROOTS = r"(?:data|run|net|nas|export|share|shares|storage|work|opt|cygdrive)"  # also the names of sheets: a path only with a file ending
 _SEP = r"(?:\\/|\\\\|\\|/)"
 _WIN_PROGRAM = re.compile(r"^[A-Za-z]:(?:\\\\|\\|/)Program Files(?: \(x86\))?(?:\\\\|\\|/|$)", re.IGNORECASE)
+_AFTER_ESCAPE = r"(?<=(?<!\\)\\[nrt])"  # the n of an escaped line end is no part of the next word
+_REST = r"(?:[^\"'<>\|\r\n\\]|\\\\|\\(?!\")|(?<=\w)'(?=\w))*"  # an apostrophe in a word does not end a path, an escaped quote does
 _OTHER_PATH = re.compile(
     r"(?P<file>file://(?:localhost)?(?:"
     r"(?:/+" + _UNIX_ROOTS + r"/)"
     r"|(?:/+[A-Za-z]:" + _SEP + r")"
     r"|(?:[A-Za-z]:" + _SEP + r")"
     r"|(?:[^/<>\s\"'|]+/)"
-    r")[^\"'<>\|\r\n]*)"
-    r"|(?P<unix>(?<![A-Za-z0-9/])(?:\\/|/)" + _UNIX_ROOTS + r"(?:\\/|/)[^\"'<>\|\r\n]*)"
-    r"|(?P<drive>(?<![A-Za-z0-9])[A-Za-z]:(?:\\\\|\\|/)[^\"'<>\|\r\n]*)"
-    r"|(?P<unc>(?<![A-Za-z0-9\\])(?:\\\\\\\\|\\\\)[^\\/\s\"'<>|]+(?:\\\\|\\)[^\\/\s\"'<>|]+(?:\\\\|\\)[^\"'<>\|\r\n]*)",
+    r")" + _REST + r")"
+    r"|(?P<share>(?<![A-Za-z0-9])(?:smb|cifs|afp|nfs|sftp|ssh|ftp)://" + _REST + r")"
+    r"|(?P<coded>(?:(?<![A-Za-z0-9])[A-Za-z](?:%3A|:))?%(?:2F|5C)" + _UNIX_ROOTS + r"%(?:2F|5C)[^\s\"'<>|]*)"
+    r"|(?P<unix>(?:(?<![A-Za-z0-9/])|" + _AFTER_ESCAPE + r")(?:\\/|/)" + _UNIX_ROOTS + r"(?:\\/|/)" + _REST + r")"
+    r"|(?P<more>(?:(?<![A-Za-z0-9/])|" + _AFTER_ESCAPE + r")(?:\\/|/)" + _MORE_ROOTS + r"(?:\\/|/)[^\"'<>|\r\n:]*\.[A-Za-z][A-Za-z0-9_]{1,11}(?![A-Za-z0-9_]))"
+    r"|(?P<drive>(?:(?<![A-Za-z0-9])|" + _AFTER_ESCAPE + r")[A-Za-z]:(?:\\\\|\\|/)" + _REST + r")"
+    r"|(?P<unc>(?<![A-Za-z0-9\\])(?:\\\\\\\\|\\\\)[^\\/\s\"'<>|]+(?:\\\\|\\)[^\\/\"'<>|\r\n]+(?:\\\\|\\)" + _REST + r")"
+    r"|(?P<slashes>(?<![A-Za-z0-9:/\\+=])//[^\\/\s\"'<>|]+/[^\"'<>|\r\n:]*\.[A-Za-z][A-Za-z0-9_]{1,11}(?![A-Za-z0-9_]))",  # base64 text has // too, but no dot
     re.IGNORECASE,
 )
+_ABSOLUTE = re.compile(r"^(?:[\\/]{1,2}[^\\/]|~[\\/]|[A-Za-z]:[\\/]|[A-Za-z]+://)")  # a whole text that is a path
 _HOME_ONLY = re.compile(r"^/*(?:[A-Za-z]:)?[\\/]+(?:Users|home)[\\/]+[^\\/]*$", re.IGNORECASE)  # the last name is a user name
-_LAST_SEP = re.compile(r"\\/|\\\\|\\|/")
+_LAST_SEP = re.compile(r"\\/|\\\\|\\|/|%2F|%5C", re.IGNORECASE)
 
 
 def _strip_win_prefix(path: str) -> Optional[str]:
@@ -352,7 +360,7 @@ def _reduce_other_paths(text: str) -> str:
     return _OTHER_PATH.sub(_swap, text)
 
 
-_WORD = r"(?:(?<![^\W_])|(?<=%%[0-9A-Fa-f]{2}))%s(?![^\W_])"  # a whole word, underscore or URL escape borders it
+_WORD = r"(?:(?<![^\W_])|(?<=%%[0-9A-Fa-f]{2})|(?<=(?<!\\)\\[nrt]))%s(?![^\W_])"  # a whole word; an underscore, a URL escape or an escaped line end borders it
 
 
 class Cleaner:
@@ -406,7 +414,11 @@ _MODEL_TEXT_RE = re.compile(
     r")",
     re.IGNORECASE | re.MULTILINE,
 )
-_SCH_SPICE_RE = re.compile(r"^\s*\.(?:model|subckt|ends|param|params|func|lib|include|incl|inc)\b", re.IGNORECASE | re.MULTILINE)
+_IBIS_TEXT_RE = re.compile(
+    r"^\s*(?:\[\s*(?:ibis\s+ver|component|pin|model|model\s+selector|package|pulldown|pullup|gnd\s+clamp|power\s+clamp|ramp|rising\s+waveform|falling\s+waveform)\s*\]"
+    r"|#\s*(?:g|m|k)?hz\s+[szygh]\s+(?:ma|db|ri)\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
 _MODEL_NAME_RE = re.compile(
     r"^\s*(?:\.(?:subckt|model)\s+(\S+)|\[\s*(?:component|model)\s*\]\s+(\S+))",
     re.IGNORECASE | re.MULTILINE,
@@ -647,44 +659,71 @@ def _embedded_spans(text: str) -> List[Tuple[int, int]]:
     return spans
 
 
-def _redact_kicad_sexp(text: str, is_sch: bool) -> str:
-    """Remove (embedded_files ...) and, for schematics, blank SPICE model text items and fields."""
+_FILE_MODEL_RE = re.compile(r"^[\s*;!]*\.(?:model|subckt|ends|param|params|func|lib|include|incl|inc)\b|^[\s*;!]*model\s+\S+\s+\w+\s*\(|^\s*\+\s*[A-Za-z_]\w*\s*=", re.IGNORECASE | re.MULTILINE)
+_PLAIN_DEVICES = frozenset({"r", "c", "l", "k", "v", "i", "tline", "subckt", "ibis"})  # Sim.Params of these are values of the user, not of a part maker
+_OLD_PARAMS = re.compile(r'\s*type\s*=\s*"(\w+)"\s+model\s*=\s*"([^"]*)"\s+lib\s*=\s*"[^"]*"\s*', re.IGNORECASE)  # what KiCad makes of a legacy field
+
+
+def _user_params(device: str, params: str) -> bool:
+    """Tell whether Sim.Params hold values of the user only. The parameters of a built-in diode or transistor can be a copy of a model."""
+    old = _OLD_PARAMS.fullmatch(params)
+    if old:
+        return "=" not in old.group(2) and (old.group(1).lower() in ("r", "c", "l", "v", "i") or "(" not in old.group(2))
+    return (device in _PLAIN_DEVICES or device.startswith("kibis")) and not re.search(r"\bmodel\s*=", params, re.IGNORECASE)
+
+
+def _holds_model(text: str) -> bool:
+    return bool(_FILE_MODEL_RE.search(text) or _IBIS_TEXT_RE.search(text))
+
+
+def _redact_kicad_json(text: str) -> str:
+    """Blank each string of a .kicad_pro file that holds model text."""
+    def _swap(match: "re.Match[str]") -> str:
+        try:
+            value = json.loads(match.group(0), strict=False)
+        except ValueError:
+            value = match.group(0)[1:-1].replace("\\n", "\n")
+        return '"omitted model text"' if _holds_model(value) else match.group(0)
+
+    return re.sub(r'"(?:[^"\\]|\\.)*"', _swap, text, flags=re.DOTALL)
+
+
+def _redact_kicad_sexp(text: str) -> str:
+    """Remove (embedded_files ...) and blank each string of a schematic or a board that holds model text."""
+    text = "(%s)" % text  # so that text after the first expression counts too
     try:
         tree = sexpr.parse_spans(text)
+        if any(type(item) is not list for item in tree) or len(tree) != 1:
+            raise ValueError("not one S-expression")
     except (ValueError, RecursionError) as exc:
         return "KiSpice cannot read this file, so it cannot remove model text from it: %s. A report with model text has the file.\n" % type(exc).__name__
-    remove_spans = _embedded_spans(text)
-    edits: List[Tuple[int, int, str]] = [(s, e, "") for s, e in remove_spans]
+    edits: List[Tuple[int, int, str]] = [(s, e, "") for s, e in _embedded_spans(text)]
+    replacement = sexpr.quote("omitted model text")
 
-    def _inside_removed(start: int, end: int) -> bool:
-        return any(rs <= start and end <= re_ for rs, re_ in remove_spans)
+    def _fields(node: List[Any]) -> Dict[str, "sexpr.Atom"]:
+        return {c[1].value.lower(): c[2] for c in node
+                if type(c) is list and len(c) >= 3 and all(isinstance(x, sexpr.Atom) for x in c[:3]) and c[0].value == "property"}
 
-    if is_sch:
-        replacement = sexpr.quote("omitted model text")
-
-        def _walk(node: Any) -> None:
-            if type(node) is not list or not node:
-                return
-            head = node[0]
-            if isinstance(head, sexpr.Atom):
-                if head.value in ("text", "text_box") and len(node) >= 2 and isinstance(node[1], sexpr.Atom):
-                    atom = node[1]
-                    if _SCH_SPICE_RE.search(atom.value) and not _inside_removed(atom.start, atom.end):
-                        edits.append((atom.start, atom.end, replacement))
-                elif head.value == "property" and len(node) >= 3 and isinstance(node[1], sexpr.Atom) and isinstance(node[2], sexpr.Atom):
-                    prop_name = node[1].value
-                    val_atom = node[2]
-                    if prop_name.lower() != "sim.params" and _MODEL_TEXT_RE.search(val_atom.value):
-                        if not _inside_removed(val_atom.start, val_atom.end):
-                            edits.append((val_atom.start, val_atom.end, replacement))
-            for child in node:
-                if type(child) is list:
-                    _walk(child)
-
-        _walk(tree)
+    todo: List[Any] = [tree]
+    while todo:
+        node = todo.pop()
+        fields = _fields(node)
+        params = fields.get("sim.params")
+        if params is not None and params.value.strip():
+            device = fields.get("sim.device")
+            if not _user_params(device.value.strip().lower() if device is not None else "", params.value):
+                edits.append((params.start, params.end, '""'))
+        legacy = fields.get("spice_model")
+        if legacy is not None and re.search(r"\w\s*=", legacy.value):
+            edits.append((legacy.start, legacy.end, replacement))
+        for child in node:
+            if type(child) is list:
+                todo.append(child)
+            elif _holds_model(child.value):
+                edits.append((child.start, child.end, replacement))
 
     if not edits:
-        return text
+        return text[1:-1]
     # Drop nested/overlapping edits (keep outermost spans).
     edits.sort(key=lambda item: (item[0], -(item[1] - item[0])))
     chosen: List[Tuple[int, int, str]] = []
@@ -697,14 +736,19 @@ def _redact_kicad_sexp(text: str, is_sch: bool) -> str:
     out = text
     for start, end, repl in reversed(chosen):
         out = out[:start] + repl + out[end:]
-    return out
+    return out[1:-1]
 
 
 # ---- deck ------------------------------------------------------------------------------------------------------------------------
 
+_PASSIVE_MODEL_RE = re.compile(r"^([RCL]\S*[ \t]+\S+[ \t]+\S+)[ \t]+(?:\.[a-z]|[a-z_]\w*[ \t]*\([^\n]*=)[^\n]*(?:\n\+[^\n]*)*", re.IGNORECASE | re.MULTILINE)
+
+
 def redact_deck(deck: Deck, include_models: bool = False) -> str:
     """Return the text of a deck with third-party model text omitted unless requested."""
     raw = deck.text()
+    if not include_models:
+        raw = _PASSIVE_MODEL_RE.sub(r"* omitted model in the value of a part\n\1 (left out: it can hold a model)", raw)
     if not deck.external and not getattr(deck, "external_lines", None):
         return raw
     if include_models:
@@ -887,12 +931,28 @@ def _ngspice_txt(session: Optional[Session], models: bool = False) -> str:
     return ("\n\n".join(parts) + "\n") if parts else "(no ngspice output recorded)\n"
 
 
-def _bench_txt(project: Optional[Project], error: str, models: bool = False) -> str:
+def _short_paths(obj: Any, cleaner: "Cleaner") -> Any:
+    """Reduce each absolute path of a bench to its file name, also a path that the patterns of the cleaner do not know."""
+    if isinstance(obj, list):
+        return [_short_paths(item, cleaner) for item in obj]
+    if not isinstance(obj, dict):
+        return obj
+    out: Dict[str, Any] = {}
+    for key, value in obj.items():
+        if key in ("path", "file") and isinstance(value, str) and _ABSOLUTE.match(value):
+            cleaned = cleaner.clean(value)
+            out[key] = cleaned if re.match(r"<(?:home|project)>", cleaned) else "<path>/" + re.split(r"[\\/]", value)[-1]
+        else:
+            out[key] = _short_paths(value, cleaner)
+    return out
+
+
+def _bench_txt(project: Optional[Project], error: str, models: bool, cleaner: "Cleaner") -> str:
     if project is None:
         return json.dumps({"error": error or "no project open"}, indent=2, ensure_ascii=False) + "\n"
     with project.lock:
         data = project.bench if models else _redact_bench_obj(copy.deepcopy(project.bench))
-        return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+        return json.dumps(_short_paths(data, cleaner), indent=2, ensure_ascii=False) + "\n"
 
 
 def _project_files(project: Project) -> Iterable[Tuple[str, Path]]:
@@ -959,7 +1019,7 @@ def build(project: Optional[Project] = None, *, session: Optional[Session] = Non
     raw["log.txt"] = _guard("log.txt", _build_log)
     raw["deck.cir"] = _guard("deck.cir", lambda: _deck_txt(project, models, error, built=built))
     raw["ngspice.txt"] = _guard("ngspice.txt", lambda: _ngspice_txt(session, models=models))
-    raw["bench.json"] = _guard("bench.json", lambda: _bench_txt(project, error, models=models))
+    raw["bench.json"] = _guard("bench.json", lambda: _bench_txt(project, error, models, cleaner))
     if files and project is not None:
         try:
             items = list(_project_files(project))
@@ -972,9 +1032,11 @@ def build(project: Optional[Project] = None, *, session: Optional[Session] = Non
                 if not models:
                     low = p.name.lower()
                     if low.endswith(".kicad_sch"):
-                        return _redact_kicad_sexp(text, is_sch=True)
+                        return _redact_kicad_sexp(text)
                     if low.endswith(".kicad_pcb"):
-                        return _redact_kicad_sexp(text, is_sch=False)
+                        return _redact_kicad_sexp(text)
+                    if low.endswith(".kicad_pro"):
+                        return _redact_kicad_json(text)
                 return text
 
             raw[rel] = _guard(rel, _read_project_file)

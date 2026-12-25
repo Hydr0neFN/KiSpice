@@ -23,6 +23,7 @@ from urllib.parse import quote
 from kispice import __main__ as cli
 from kispice import bench as benchmod
 from kispice import features, log, report, server
+from kispice.kicad import sexpr
 from kispice.kicad.design import Design
 from kispice.kicad.schematic import Page, find_root, page_svg
 from kispice.ltspice import library
@@ -298,6 +299,7 @@ class ReportTests(unittest.TestCase):
         url_home = quote(str(real_home), safe="")
         sch.write_text(
             "\n".join([
+                "(kicad_sch",
                 "home=%s" % real_home,
                 "link=%s" % link_home,
                 "back=%s" % back_home,
@@ -309,10 +311,11 @@ class ReportTests(unittest.TestCase):
                 '(property "Sheetfile" "ZoraUser-child.kicad_sch")',
                 "host=%s studiobox99.local" % fake_host,
                 "tok=%s" % fake_token,
+                ")",
             ]),
             encoding="utf-8",
         )
-        pcb.write_text("pcb host %s user zorauser" % fake_host, encoding="utf-8")
+        pcb.write_text("(kicad_pcb host %s user zorauser)" % fake_host, encoding="utf-8")
         pro.write_text(json.dumps({"root": str(proj_dir), "token": fake_token}), encoding="utf-8")
         log.note("failed path %s on %s with %s" % (proj_dir, fake_host, fake_token))
         log.ngspice(["error in %s for zorauser on %s" % (proj_dir, fake_host)], error="failed", ok=False)
@@ -356,6 +359,64 @@ class ReportTests(unittest.TestCase):
         self.assertIn("<token>", sch_text)
         self.assertIn('"Sheetfile" "_user_-child.kicad_sch"', sch_text)  # the name that the zip gives the child sheet
         self.assertIn("keep=myzorauser", sch_text)  # substring, not a whole word
+
+    def test_paths_of_other_people_and_shares_are_cut(self):
+        with mock.patch.dict(os.environ, {"USER": "zorauser"}), mock.patch("getpass.getuser", return_value="zorauser"):
+            cleaner = report.Cleaner()
+        for text in (
+            r'(text "Drawn by\nzorauser")', r'(text "see:\n/Volumes/Work/ACMESECRET/x.lib")', r'(text "a\tC:\\Users\\alice\\ACMESECRET\\x.lib")',
+            "\"/Volumes/Al's Disk/ACMESECRET/x.lib\"", "\"C:/Users/O'Brien/ACMESECRET/x.lib\"", "/run/media/alice/USB/ACMESECRET/x.lib",
+            r"\\nas01\My Share\ACMESECRET\x.lib", r'"\\\\nas01\\My Share\\ACMESECRET\\x.lib"', "smb://nas01/ACMESECRET/x.lib", "//nas01/share/ACMESECRET/x.lib",
+            "%2FVolumes%2FWork%2FACMESECRET%2Fx.lib", "C%3A%5CUsers%5Calice%5CACMESECRET%5Cx.lib", "/data/alice/ACMESECRET/x.lib",
+            "/System/Volumes/Data/Users/alice/ACMESECRET/x.lib",
+        ):
+            with self.subTest(text=text):
+                self.assertNotRegex(cleaner.clean(text), r"(?i)zorauser|ACMESECRET|alice|Al's|Brien|nas01")
+
+    def test_a_cut_path_keeps_the_escaped_quote_after_it(self):
+        for value in ('C:\\Spice64\\bin\\ngspice "%I"', "C:\\Users\\alice\\", '/Volumes/Work/x "%I"'):
+            with self.subTest(value=value):
+                out = json.loads(report.Cleaner().clean(json.dumps({"a": value, "b": "c"})))
+                self.assertEqual(out["b"], "c")
+                self.assertNotRegex(out["a"], "Spice64|alice|Work")
+
+    def test_nets_and_program_paths_stay(self):
+        cleaner = report.Cleaner()
+        for text in ('(net 1 "/VIN")', "/Sheet1/OUT", "/Media/OUT", "/Home/VOUT", "/data/D0", "/work/OUT", '(data "aGVsbG8+//abcD/Efgh/ijkl+" "//abcD/Efgh/ijkl")', "Device:R", "https://example.com/Users/x/y", "https://www.ti.com/lit/ds/home/x.pdf",
+                     "/Applications/KiCad/KiCad.app/Contents/x.dylib", r"C:\Program Files\KiCad\9.0\bin\x.dll", '(5 "F.SilkS" user)', "V(/data/D0)-V(/data/D1)"):
+            with self.subTest(text=text):
+                self.assertEqual(cleaner.clean(text), text)
+
+    def test_user_with_the_name_user_keeps_the_layers(self):
+        with mock.patch.dict(os.environ, {"USER": "user", "LOGNAME": "user", "USERNAME": "user"}), mock.patch("getpass.getuser", return_value="user"):
+            self.assertEqual(report.Cleaner().clean('(17 "Dwgs.User" user)'), '(17 "Dwgs.User" user)')
+
+    def test_bench_paths_keep_only_the_file_name(self):
+        bench = {"parts": {"R1": {"model": {"path": "/odd/ACMESECRET/x.lib"}}, "R2": {"model": {"path": "models/x.lib"}}}, "sources": [{"plus": "/VIN"}]}
+        out = report._short_paths(bench, report.Cleaner())
+        self.assertEqual(out["parts"]["R1"]["model"]["path"], "<path>/x.lib")
+        self.assertEqual(out["parts"]["R2"]["model"]["path"], "models/x.lib")
+        self.assertEqual(out["sources"], [{"plus": "/VIN"}])
+
+    def test_model_text_goes_from_every_string_of_the_project_files(self):
+        model = ".model CANARY D(Is=1.2345n)"
+        for item in ('(gr_text "%s" (at 0 0))' % model, '(footprint "R" (property "Spice_Model" "%s"))' % model, '(table (cells (table_cell "%s")))' % model,
+                     '(text "*%s")' % model, '(text "* model CANARY D(Is=1.2345n)")', '(text "!%s")' % model, r'(text "note\n.subckt CANARY a b\n.ends")', '(text "+ Is=1.2345n CANARY=3")',
+                     '(symbol (property "Spice_Model" "D(Is=1.2345n CANARY=3)"))', '(symbol (property "Sim.Device" "D") (property "Sim.Params" "is=1.2345n canary=1"))',
+                     '(symbol (property "Sim.Params" "is=1.2345n canary=1"))', r'(symbol (property "Sim.Device" "R") (property "Sim.Params" "model=\"CANARY\" is=1.2345n"))'):
+            with self.subTest(item=item):
+                out = report._redact_kicad_sexp("(kicad_sch %s)\n" % item)
+                self.assertNotRegex(out, "(?i)canary|1[.]2345")
+                sexpr.parse(out)
+        self.assertNotIn("CANARY", report._redact_kicad_sexp('(kicad_sch) (text "%s")' % model))
+        plain = '(kicad_sch (symbol (property "Sim.Device" "V") (property "Sim.Params" "dc=5")) (text "gain + 3 = 5"))\n'
+        self.assertEqual(report._redact_kicad_sexp(plain), plain)
+        old = r'(kicad_sch (symbol (property "Sim.Device" "SPICE") (property "Sim.Params" "type=\"%s\" model=\"%s\" lib=\"\"")))'
+        for kind, value in (("R", "1k"), ("X", "OPAMP"), ("V", "pulse(0 5 1u)")):
+            self.assertEqual(report._redact_kicad_sexp(old % (kind, value)), old % (kind, value))
+        self.assertNotIn("1.2345", report._redact_kicad_sexp(old % ("D", "D(1.2345n)")))
+        pro = json.dumps({"text_variables": {"M": "a\n" + model, "N": "rev 2"}}, indent=2)
+        self.assertEqual(json.loads(report._redact_kicad_json(pro)), {"text_variables": {"M": "omitted model text", "N": "rev 2"}})
 
     def test_short_user_name_is_not_replaced(self):
         with (
@@ -410,6 +471,22 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(external("ltspice", "E 10"))
         self.assertTrue(external("kicad", "E 10", [Path("a.lib")]))
         self.assertTrue(external("", "texts"))
+
+    def test_deck_omits_the_helpers_of_a_model_block(self):
+        builder = Builder(Design("t"), {}, benchmod.empty())
+        builder._model = Model("D1", "diode", "file", files=[Path("mk.lib")])
+        builder._use(Block("MKA", "MKA", [".model CANBASE D(Is=1.2345n CJO=7.77p)", ".subckt CANHELP a b", "R1 a b 54.321", ".ends", ".model MKA ako:CANBASE D(Rs=0.0432)"]))
+        text = report.redact_deck(builder.deck)
+        for secret in ("1.2345", "7.77", "54.321", "0.0432"):
+            self.assertNotIn(secret, text)
+        self.assertIn("mk.lib", text)
+
+    def test_deck_omits_a_model_in_the_value_of_a_resistor(self):
+        for value in (".model CANARY D (Is=1.2345n)", "D(Is=1.2345n CANARY=3)", ".model CANARY D (Is=1.2345n\n+ N=1.777)"):
+            text = report.redact_deck(Deck(title="t", lines=["R_r1 a b " + value, "R_r2 a b 1k", "R_r3 a b R={V(a)*2}"]))
+            self.assertNotRegex(text, "CANARY|1.2345|1.777")
+            self.assertIn("* omitted model", text)
+            self.assertIn("R_r2 a b 1k\nR_r3 a b R={V(a)*2}", text)
 
     def test_model_text_from_kicad_is_left_out(self):
         builder = Builder(Design("t"), {}, benchmod.empty(), library=[".SUBCKT U6.Virtual GND PIN", "RPIN 1 PIN 0.055", ".ends U6.Virtual"])
@@ -542,7 +619,7 @@ class ReportTests(unittest.TestCase):
         }
         snapshot = json.loads(json.dumps(live))
         proj = SimpleNamespace(lock=threading.RLock(), bench=live)
-        redacted = json.loads(report._bench_txt(proj, "", models=False))
+        redacted = json.loads(report._bench_txt(proj, "", False, report.Cleaner()))
         self.assertEqual(live, snapshot)  # live bench untouched
         self.assertNotIn("CANOWN", json.dumps(redacted))
         self.assertNotIn("[IBIS Ver]", json.dumps(redacted))
@@ -552,11 +629,11 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(redacted["parts"]["U1"]["model"]["text"]["omitted"], "SECRET_CHIP")
         self.assertEqual(redacted["models"][0]["model"]["text"]["omitted"], "touchstone")
         self.assertEqual(redacted["note"], "plain note")
-        included = json.loads(report._bench_txt(proj, "", models=True))
+        included = json.loads(report._bench_txt(proj, "", True, report.Cleaner()))
         self.assertIn("CANOWN", json.dumps(included))
 
         plain = {"kispice": 1, "sources": [], "note": "no models"}
-        self.assertEqual(json.loads(report._bench_txt(SimpleNamespace(lock=threading.RLock(), bench=plain), "", models=False)), plain)
+        self.assertEqual(json.loads(report._bench_txt(SimpleNamespace(lock=threading.RLock(), bench=plain), "", False, report.Cleaner())), plain)
 
     def test_ngspice_txt_filters_lines_and_masks_subcircuit_names(self):
         log.ngspice(
@@ -655,7 +732,7 @@ class ReportTests(unittest.TestCase):
             '  (embedded_files (file (name "secret.lib") (data "AAA")))\n'
             ')\n'
         )
-        out_sch = report._redact_kicad_sexp(sch, is_sch=True)
+        out_sch = report._redact_kicad_sexp(sch)
         sexpr.parse(out_sch)  # must stay valid
         self.assertNotIn("CANSCH", out_sch)
         self.assertNotIn("MKS", out_sch)
@@ -664,10 +741,10 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn("secret.lib", out_sch)
         self.assertIn("omitted model text", out_sch)
         self.assertIn("plain note", out_sch)
-        self.assertIn('property "Sim.Params" "Is=1n"', out_sch)
+        self.assertIn('property "Sim.Params" ""', out_sch)
 
         pcb = '(kicad_pcb (general) (embedded_files (file (name "secret.pdf") (data "BBB"))))\n'
-        out_pcb = report._redact_kicad_sexp(pcb, is_sch=False)
+        out_pcb = report._redact_kicad_sexp(pcb)
         sexpr.parse(out_pcb)
         self.assertNotIn("embedded_files", out_pcb)
         self.assertNotIn("secret.pdf", out_pcb)
@@ -856,7 +933,7 @@ class AcceptanceTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertNotIn("alice", report._reduce_other_paths("dir=%s" % path))
         broken = '(kicad_sch (text ".model CANSCH D(Is=1.2345n)"'
-        self.assertNotIn("CANSCH", report._redact_kicad_sexp(broken, is_sch=True))
+        self.assertNotIn("CANSCH", report._redact_kicad_sexp(broken))
 
 
 

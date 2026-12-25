@@ -212,15 +212,18 @@ class Builder:
                 digest = hashlib.sha256("\n".join(block.lines).encode("utf-8")).hexdigest()
                 file_name = model.files[0].name if model is not None and model.files else ""
                 self.deck.external[name.lower()] = (block.name, file_name, digest)
-                self._mark_external_top(renamed)
+                self._mark_external_top(renamed, file_name)
         return self.blocks[block.key]
 
-    def _mark_external_top(self, raw_lines: Iterable[str]) -> None:
-        """Record top-level lines outside .subckt/.model blocks as external model lines."""
+    def _mark_external_top(self, raw_lines: Iterable[str], file_name: str = "") -> None:
+        """Record the top level of external model text: each .subckt and .model by its name (a block can bring helpers), the other lines as they are."""
         joined = join_lines(normalize("\n".join(raw_lines)))
         depth = 0
         for line in joined:
             low = line.lower()
+            if depth == 0 and low.startswith((".subckt ", ".model ")):
+                name = line.split()[1].split("(")[0]
+                self.deck.external.setdefault(name.lower(), (name, file_name, hashlib.sha256(line.encode("utf-8")).hexdigest()))
             if low.startswith(".subckt "):
                 depth += 1
             elif low.startswith(".ends"):
