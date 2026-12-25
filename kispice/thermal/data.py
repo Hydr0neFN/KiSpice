@@ -109,7 +109,7 @@ _TABLE: Tuple[Tuple[re.Pattern[str], Typical], ...] = (
             package="DPAK",
             ja=Range(45.1, 100.0, "TI LM1117, onsemi NCP1117, onsemi MC7800, ST L78"),
             jb=Range(29.8, 29.8, "TI LM1117", "one source"),
-            jc=Range(5.0, 8.0, "onsemi NCP1117, onsemi MC7800, ST L78"),
+            jc=Range(1.3, 8.0, "TI LM1117, onsemi NCP1117, onsemi MC7800, ST L78"),
         ),
     ),
     (

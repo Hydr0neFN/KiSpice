@@ -8,6 +8,8 @@ export const app = {
   op: null, // GET /api/op
   runs: [], // GET /api/runs
   checks: [], // GET /api/checks
+  heat: { ready: false }, // GET /api/heat
+  heatMap: false, // show the heat map on the PCB
   board: undefined, // GET /api/board, null without a board, undefined before the first use
   link: { status: 'off', text: '' },
   jobs: new Map(), // the running jobs
@@ -105,8 +107,14 @@ export function single(work) {
 let parts = new Map();
 let nets = new Map();
 
+/** Ask the server if the last heat study still fits: only the server knows which changes count. */
+function checkHeat() {
+  if (app.heat?.ready) readHeat().catch(report);
+}
+
 function setState(state) {
   if (app.state && state.rev < app.state.rev) return; // an older answer that came late
+  const hadState = Boolean(app.state);
   app.state = state;
   parts = new Map(state.parts.map((p) => [p.ref, p]));
   nets = new Map();
@@ -121,6 +129,7 @@ function setState(state) {
   if (state.link && state.link.status !== app.link.status) setLink(state.link);
   if (!savingTraces) takeProbes(state.bench.probes);
   emit('state', state);
+  if (hadState) checkHeat();
 }
 
 export const readState = single(async () => setState(await api('GET', '/api/state')));
@@ -142,6 +151,18 @@ export const readChecks = single(async () => {
   emit('checks', app.checks);
 });
 
+export const readHeat = single(async () => {
+  app.heat = await api('GET', '/api/heat');
+  emit('heat', app.heat);
+});
+
+export function setHeatMap(on) {
+  const next = Boolean(on);
+  if (app.heatMap === next) return;
+  app.heatMap = next;
+  emit('heat', app.heat);
+}
+
 const loadBoard = single(async () => {
   try {
     app.board = await api('GET', '/api/board');
@@ -150,6 +171,7 @@ const loadBoard = single(async () => {
     app.board = null;
   }
   emit('board', app.board);
+  checkHeat();
 });
 
 /** Load the PCB at its first use. The event "board" tells about it, also after a change of the file. */
@@ -388,7 +410,7 @@ export function start() {
         circuit = app.state.circuit;
         app.jobs = new Map(app.state.jobs.map((job) => [job.id, job])); // after a new load of the page, or after a lost connection
         for (const watcher of [...watchers.values()]) watcher.finish();
-        await Promise.all([readOp(), readRuns(), readChecks()]);
+        await Promise.all([readOp(), readRuns(), readChecks(), readHeat()]);
         setOnline(true);
         resolve();
       } catch (error) {
@@ -401,6 +423,7 @@ export function start() {
       if (data.circuit === circuit) return;
       circuit = data.circuit;
       emit('circuit', circuit);
+      checkHeat();
       wantLive();
     });
     hear('design', () => {
@@ -410,6 +433,7 @@ export function start() {
     });
     hear('board', () => {
       if (app.board !== undefined) loadBoard().catch(report);
+      else checkHeat();
     });
     hear('op', () => readOp().catch(report));
     hear('checks', () => readChecks().catch(report));
@@ -623,7 +647,7 @@ export function setSheet(index) {
   emit('sheet', index);
 }
 
-/** Show a tab: power, tune, parts, debug or checks. detail tells the tab what to show, for example {ref} or {id}. */
+/** Show a tab: power, tune, parts, debug, heat or checks. detail tells the tab what to show, for example {ref} or {id}. */
 export function openTab(name, detail = null) {
   app.tab = name;
   emit('tab', { name, detail });

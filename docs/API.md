@@ -519,13 +519,13 @@ is `simulation`, `typed`, `unknown` or `none`. `low` and `high` differ when the 
   "window": "at the operating point",
   "parts": [
     {
-      "ref": "U1", "power": 1.0, "source": "typed", "peak": null, "top": null, "curve": null, "board": 70.4, "low": 100.2, "high": 100.2, "how": "junction",
-      "basis": "typical RthJB, DPAK: TI LM1117", "typical": true, "limit": 125.0, "limit_typical": true, "state": "ok",
-      "acts": "the model does not depend on the temperature", "notes": [], "margin": 24.8
+      "ref": "U1", "power": 1.0, "source": "typed", "peak": null, "top": null, "curve": null, "board": 70.5, "low": 71.8, "high": 78.5, "how": "junction",
+      "basis": "typical RthJC, DPAK: TI LM1117, onsemi NCP1117, onsemi MC7800, ST L78", "typical": true, "limit": 125.0, "limit_typical": true, "state": "ok",
+      "acts": "the model does not depend on the temperature", "notes": [], "margin": 46.5
     },
     "... 31 more"
   ],
-  "map": {"x": 100.0, "y": 100.0, "nx": 60, "ny": 40, "cell": 1.0, "low": 40.1, "high": 73.9, "layers": [{"name": "F.Cu", "values": [null, 43.8, "..."]}]}
+  "map": {"x": 100.0, "y": 100.0, "nx": 60, "ny": 40, "cell": 1.0, "low": 40.4, "high": 74.1, "layers": [{"name": "F.Cu", "values": [null, 43.8, "..."]}]}
 }
 ```
 

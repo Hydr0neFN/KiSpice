@@ -267,8 +267,10 @@ class HeatStudy:
             k = self._number(value, 0.0)
             return Range(k, k, "typed")
 
+        # A part with an exposed pad or a tab gives its heat to the board there. RthJB then counts a part of the board twice.
+        order = (("jc", "RthJC"), ("jb", "RthJB")) if known is not None and known.jc else (("jb", "RthJB"), ("jc", "RthJC"))
         if on_board:
-            for key, name in (("jb", "RthJB"), ("jc", "RthJC")):
+            for key, name in order:
                 found = mine(key)
                 if found:
                     return "board", found, name + " typed"
@@ -280,7 +282,8 @@ class HeatStudy:
             return "air", found, "RthJA typed"
         standing = known is not None and "free air" in (known.ja.note if known.ja else "")
         if known is not None and on_board and not standing:
-            for value, name in ((known.jb, "RthJB"), (known.jc, "RthJC")):
+            for key, name in order:
+                value: Optional[Range] = getattr(known, key)
                 if value:
                     return "board", value, "typical %s, %s: %s" % (name, known.package, value.source)
         if on_board and not standing:

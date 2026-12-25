@@ -273,5 +273,39 @@ class TestThermalGrid(unittest.TestCase):
         self.assertEqual(Grid.auto_cell(board), 0.5)
 
 
+class TestMeasuredBoards(unittest.TestCase):
+    """The method against values that Texas Instruments measured: LM1117 data sheet, SOT-223, layouts 3, 4 and 6 (board of AN-1028).
+
+    The copper is on the top side: a neck under the part and an area on each side of it. The other layouts of the board are left out.
+    """
+
+    def _theta(self, x: float, y: float, width: float, above: float, below: float, power: float) -> float:
+        n, half = 3.25, width / 2
+        shape = [(-half, -n - above), (half, -n - above), (half, -n), (3.9, -n), (3.9, n), (half, n), (half, n + below), (-half, n + below), (-half, n), (-3.9, n), (-3.9, -n), (-half, -n)]
+        pads = "".join('    (pad "%d" smd rect (at -3.1 %g) (size 1.5 0.95) (layers "F.Cu") (net 1 "OUT"))\n' % (i + 1, 2.3 * (i - 1)) for i in range(3))
+        board = _board_from_text(
+            '(kicad_pcb (version 20221018) (generator pcbnew)\n  (general (thickness 1.575))\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n  (net 0 "")\n  (net 1 "OUT")\n'
+            + _rect_edge(114.3, 127)
+            + f'  (footprint "Test:SOT-223" (layer "F.Cu") (at {x} {y})\n    (property "Reference" "U1" (at 0 0) (layer "F.SilkS"))\n'
+            + pads
+            + '    (pad "2" smd rect (at 3.1 0) (size 1.6 3.5) (layers "F.Cu") (net 1 "OUT"))\n  )\n'
+            + '  (zone (net 1) (net_name "OUT") (layer "F.Cu")\n    (filled_polygon (layer "F.Cu")\n      (pts '
+            + " ".join(f"(xy {x + a} {y + b})" for a, b in shape)
+            + ")))\n)\n"
+        )
+        grid = Grid(board, Settings(cell=1.0, copper=0.035))
+        field = solve(grid.problem({"U1": power}, "pads"), h_air(25.0), h_air(25.0))
+        return grid.under("U1", field) / power + 10.4  # RthJB of the same data sheet
+
+    def test_sot_223_on_three_copper_areas(self) -> None:
+        cases = [(84.0, 13.9, 39.5, 10.4, 7.2, 7.2), (75.0, 13.9, 67.2, 15.2, 10.2, 9.0), (66.0, 98.6, 103.0, 24.8, 12.8, 11.2)]
+        found = [self._theta(*where, 100.0 / measured) for measured, *where in cases]
+        for value, (measured, *_) in zip(found, cases):
+            self.assertLess(abs(value / measured - 1), 0.15, "%.1f K/W, measured %.1f" % (value, measured))
+        self.assertGreater(found[0], found[1])
+        self.assertGreater(found[1], found[2])
+
+
 if __name__ == "__main__":
     unittest.main()

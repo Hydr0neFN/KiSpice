@@ -12,7 +12,7 @@ no other host. [API.md](API.md) describes the server.
 | js/main.js | the frame: top bar, meter, banner, tabs, splitters, keys, help |
 | js/sheet.js, js/board.js, css/views.css | the schematic and the PCB |
 | js/plot.js, js/charts.js, css/plot.css | the plot, and small charts for the panels |
-| js/power.js, js/tune.js, js/parts.js, js/debug.js, js/checks.js, css/panels.css | the tabs |
+| js/power.js, js/tune.js, js/parts.js, js/debug.js, js/heat.js, js/checks.js, css/panels.css | the tabs |
 
 Each module exports `init(root)`. `main.js` calls it once after the first load: `app.info`, `app.state` and `app.op` are set. The module draws into `root` and then follows the events.
 Modules use only `core.js` (and `charts.js`). They do not import each other. A module owns the content of its `root` and its CSS file, and nothing else.
@@ -37,7 +37,7 @@ Modules use only `core.js` (and `charts.js`). They do not import each other. A m
 | tab | {name, detail} | `openTab()`: detail is null or {ref}, {id}, {expr} |
 | fit | | the key F: show everything |
 | kicad-select | {refs, pads, nets} | the user selected something in the PCB editor: move the view to it |
-| job, checks, link, live, online, theme, closed | | see core.js. After `theme`, canvas code draws again (`cssVar()` gives the new colours) |
+| job, checks, heat, link, live, online, theme, closed | | see core.js. After `theme`, canvas code draws again (`cssVar()` gives the new colours) |
 
 ## Rules
 
