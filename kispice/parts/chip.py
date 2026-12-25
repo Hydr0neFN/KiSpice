@@ -5,6 +5,7 @@ An IBIS file has only the electrical side of the pins. What a chip does comes fr
 
 from __future__ import annotations
 
+import itertools
 import re
 import zlib
 from dataclasses import dataclass, field
@@ -32,7 +33,7 @@ _SCHMITT = ("14", "17", "132")  # their inputs switch at two voltages
 _STAGES = 6  # of the delay from input to output
 _ENABLE = re.compile(r"(\d*)N?(?:OE|EN|G)(?:NOT|BAR|N|Z|B)?\d*")
 _POSITIVE = re.compile(r"(?:^|[/_+])[A-Z]{0,4}(?:VCC|VDD|VPP)[A-Z0-9_]*$|(?:^|[/_])V\+$", re.I)
-_BUS = re.compile(r"(.+?)(\d+)")  # a name with a number at its end, for example A12
+_COUNT = re.compile(r"(?<!\d)\d{1,6}(?!\d)")  # a number in a name, for example 12 in A12 or 0 in OUT0+
 _INVERTED = re.compile(r"^[~/!\\]|~\{|[#/\\]$")  # the signs of an inverted pin, for example ~{Q}, /Q or Q#
 _SUPPLY_TYPES = ("power_in", "power_out")  # the kinds of a pin in KiCad
 _OUTPUT_TYPES = ("output", "tri_state", "open_collector", "open_emitter")
@@ -121,11 +122,12 @@ def _comparable(raw: Mapping[str, str]) -> Dict[str, str]:
     return {n: name + "~" if name and name in twins and _INVERTED.search(raw[n]) else name for n, name in plain.items()}
 
 
-def _counts(names: Iterable[str]) -> Dict[str, Set[str]]:
-    """Return the numbers of each bus: A0 to A7 give A with 0 to 7."""
-    out: Dict[str, Set[str]] = {}
-    for m in filter(None, map(_BUS.fullmatch, names)):
-        out.setdefault(m.group(1), set()).add(m.group(2))
+def _counts(names: Iterable[str]) -> Dict[Tuple[str, int], Set[int]]:
+    """Return the numbers at each place of the names: OUT0+ to OUT3+ give ("OUT#+", 0) with 0 to 3."""
+    out: Dict[Tuple[str, int], Set[int]] = {}
+    for name in names:
+        for i, number in enumerate(_COUNT.findall(name)):
+            out.setdefault((_COUNT.sub("#", name), i), set()).add(int(number))
     return out
 
 
@@ -137,7 +139,7 @@ class _Look:
         its, mine = _comparable({n: p.signal for n, p in chip.pins.items()}), _comparable({n: _label(p) for n, p in comp.pins.items()})
         # Many files count a bus from 1, where KiCad counts it from 0. Then the number in a name does not tell which pin it is.
         a, b = _counts(its.values()), _counts(mine.values())
-        self.odd = {bus for bus in a if bus in b and a[bus] - b[bus] and b[bus] - a[bus]}
+        self.odd = {bus for bus in a if bus in b and a[bus] - b[bus] and b[bus] - a[bus] and abs(min(a[bus]) - min(b[bus])) == 1}
         self.its, self.mine = ({n: self._short(name) for n, name in names.items()} for names in (its, mine))
         self.where: Dict[str, List[str]] = {}  # the pins of the chip with each name
         for n, name in self.its.items():
@@ -145,8 +147,9 @@ class _Look:
                 self.where.setdefault(name, []).append(n)
 
     def _short(self, name: str) -> str:
-        m = _BUS.fullmatch(name)
-        return m.group(1) + "#" if m and m.group(1) in self.odd else name
+        """Write # in the place of each number that the two sides count in another way."""
+        bus, place = _COUNT.sub("#", name), itertools.count()
+        return _COUNT.sub(lambda m: "#" if (bus, next(place)) in self.odd else m.group(), name)
 
     def cost(self, n: str, q: str) -> int:
         """Tell how much the pin n of the part and the pin q of the chip disagree: 3 for a supply, 1 for the direction, and 1 for the name."""
@@ -166,7 +169,7 @@ class _Look:
 
     def by_name(self) -> Dict[str, str]:
         """Return the pin of the chip with the name of each pin of the part, or "". Only supply pins of the part can share a pin of the chip."""
-        left = {name: list(pins) for name, pins in self.where.items() if not name.endswith("#")}
+        left = {name: list(pins) for name, pins in self.where.items() if "#" not in name}
         out = {n: n for n, name in self.mine.items() if n in left.get(name, ())}
         for n in out:
             left[self.mine[n]].remove(n)
@@ -580,14 +583,20 @@ class _Circuit:
     def _all_drives(self) -> Dict[str, Drive]:
         """Return what each pin does: the state that the user gave it, or the usual one."""
         self.unknown: List[Place] = []
+        self.waiting: List[str] = []  # the outputs that are off because an input of their logic is open
         self.texts: Dict[str, str] = {}
+        self.numbers = {n.upper(): n for n in self.signals}
+        self.called: Tuple[Dict[str, List[str]], Dict[str, List[str]]] = ({}, {})  # the pins with a name of the chip, and the pins with a name of the chip or the part
+        for n, place in self.signals.items():
+            for names, found in zip(self.called, ({_plain(place.pin.signal)}, {_plain(place.pin.signal), _plain(self.comp.pins[n].name)})):
+                for name in found - {""}:
+                    names.setdefault(name, []).append(n)
         strange = [n for n in self.states if n not in self.comp.pins]
         if strange:
             raise Wrong("The part has no pin %s." % strange[0], "states", strange[0])
         logic = self._gates()
         first = {b: a for b, a in self.chip.opposite.items() if b != a}
         place_of = {p.pin.number: p for p in self.signals.values()}
-        signal_names = {_plain(p.pin.signal) for p in self.signals.values()}
         for n, place in self.signals.items():
             buffer = self.buffers[n]
             can = buffer.drives and not re.match(r"input|terminator|series", buffer.kind)
@@ -601,10 +610,11 @@ class _Circuit:
                 text = "opposite" if other and self.buffers[other.number].drives else logic.get(n, "")
                 if text and n in logic and text == logic[n]:
                     used = [w for w in re.findall(r"[^\s!&|^()]+", text) if w.lower() != "if"]
-                    open_in = list(dict.fromkeys(w for w in used if w not in signal_names))
+                    open_in = list(dict.fromkeys(w for w in used if w not in self.called[0]))
                     if open_in:
-                        self.note("The output %s is off, because these inputs are open: %s. Connect them, or set the state of the output." % (place.text, _some(open_in)))
-                        text = "off"
+                        self.waiting.append("%s needs %s" % (place.text, " and ".join(open_in[:4])))
+                    # In a BGA, the signal B2 can be on the ball C2. The number of a pin counts before a name, so the text gets the number.
+                    text = "off" if open_in else re.sub(r"[^\s!&|^()]+", lambda m: self.called[0][m.group()][0] if m.group() in self.numbers else m.group(), text)
                 elif not text:
                     text = "low" if re.match(r"output", buffer.kind) else "off"
                     self.unknown.append(place)
@@ -645,13 +655,16 @@ class _Circuit:
             raise Wrong(str(exc), "states", n) from None
 
     def _find(self, word: str, user: str) -> str:
-        """Return the pin of the part for a number or a name in the logic of an output.
+        """Return the pin of the part for a number or a name in the logic of an output. A number counts before a name.
 
         The logic of KiSpice has the names of the chip. The part can have the same names on other pins, so only the logic of the user can also have the names of the part.
         """
-        if word in self.signals:
-            return word
-        same = [n for n, p in self.signals.items() if _plain(word) in [_plain(p.pin.signal)] + [_plain(self.comp.pins[n].name)] * (user in self.states)]
+        same = self.called[user in self.states].get(_plain(word), [])
+        number = word if word in self.signals else self.numbers.get(word.upper(), "")
+        if number:
+            if same and number not in same and user in self.states:
+                self.note("In the logic of the pin %s, %s is the pin with this number. The pin with the name %s has the number %s." % (self.signals[user].text, word, word, " or ".join(same[:4])))
+            return number
         if len(same) != 1:
             raise LookupError(("More than one pin has the name %s: write its number." if same else "The chip has no connected signal pin %s.") % word)
         return same[0]
@@ -766,6 +779,8 @@ class _Circuit:
             must = [p for p in self.unknown if self.texts[p.number] == "low"]
             if must:
                 made.problem = "An IBIS file does not tell what a chip does. Set the state of these outputs: %s." % _names(must)
+        if self.waiting:
+            self.note("These outputs are off, because an input of their logic is open: %s. Connect the input, or set the state of the output." % _some(self.waiting))
         idle = [p for p in self.unknown if self.texts[p.number] == "off"]
         if idle:
             self.note("These pins can drive, but they are off: %s. Set their state in the table." % _names(idle))

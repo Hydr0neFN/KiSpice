@@ -11,6 +11,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests import ngrun
 from tests.test_own_text import part
@@ -191,6 +192,15 @@ class Reader(Files):
                 touchstone.parse(head + "\n" + row + (rows if ports == 1 else ""), ports)
             self.assertEqual(str(raised.exception), reason)
 
+    def test_no_signal_can_be_minus_infinite_decibels(self):
+        """Some programs write 20*log10(0) as -inf, for example for a capacitor at 0 Hz."""
+        text = "# Hz S DB R 50\n0 0 0 %s 0 %s 0 0 0" + "".join("\n%de6 -1 5 -9 80 -9 80 -1 5" % f for f in (1, 2, 3))
+        self.assertEqual(touchstone.parse(text % ("-inf", "-inf"), 2).s[0], [[1, 0], [0, 1]])
+        for form, row, reason in (("DB", "0 0 0 inf 0 0 0 0 0", "cannot read this line"), ("DB", "0 0 0 0 -inf 0 0 0 0", "the numbers in line 2"), ("DB", "-inf 0 0 0 0 0 0 0 0", "must go up"),
+                                  ("MA", "0 0 0 -inf 0 0 0 0 0", "cannot read this line")):
+            with self.subTest(form=form, row=row), self.assertRaisesRegex(LookupError, reason):
+                touchstone.parse("# Hz S %s R 50\n%s" % (form, row), 2)
+
 
 class Circuits(Files):
     """The model of a file against the circuit that the file was made from."""
@@ -316,6 +326,16 @@ class Circuits(Files):
         self.assertLess(max(off), 0.15)
         self.assertLess(sorted(off)[30], 0.01)
         self.assertRegex(" ".join(made.notes), r"The impedance in the file scatters by \d+ % near .* MHz\. The model follows its trend\.")
+
+    def test_another_version_of_kispice_makes_the_circuit_again(self):
+        """KiSpice keeps the circuits on the disk, but another version of the code can make a better one."""
+        path, store = self.put("bead.s2p", file_text(series(bead), steps(1e6, 1e9, 61))), self.folder / "fits"
+        two = lambda: [touchstone.build(path, store=store).fit is not None for _ in "12"]  # a circuit from the disk has no fit
+        self.assertEqual(two(), [True, False])
+        for name in ("__version__", "VERSION"):
+            with self.subTest(name=name), mock.patch.object(touchstone, name, "0"):
+                self.assertEqual(two(), [True, False])
+        self.assertEqual(two(), [False, False])
 
     def test_a_file_without_a_model_is_refused(self):
         numbers = random.Random(1)

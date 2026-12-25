@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from .. import __version__
 from ..ltspice.library import read_text
 from ..safety import check_file
 from . import rational
@@ -29,7 +30,7 @@ _OPEN = 1e6  # ohm. A part with more than this at 0 Hz does not conduct DC
 _FLOOR = (0.1, 1e-3)  # the lowest pole, as a share of the lowest frequency. The second one: the file has a value at 0 Hz, so a part can change below this frequency
 _LOW = 2 * math.pi * 2e3  # a file that starts below this frequency also says what the part does at DC
 _UNITS = {"HZ": 1.0, "KHZ": 1e3, "MHZ": 1e6, "GHZ": 1e9}
-VERSION = 2  # of the circuits. After a change that gives other circuits, count it up: then KiSpice does not use the old ones on the disk
+VERSION = 2  # of the circuits. A release makes all circuits again. After another change that gives other circuits, count it up: then KiSpice does not use the old ones on the disk
 _MISFIT = "Line %d of the file does not fit: with %d ports, each frequency has %d numbers. Is the file complete?"
 WAYS = {"series": "a part between the two ports", "shunt": "a part from the line to ground", "ports": "all ports, and their common ground"}
 
@@ -106,7 +107,7 @@ def parse(text: str, ports: int = 0) -> Network:
                 refs = given or refs
                 option = True
             continue
-        values = _numbers(line)
+        values = _numbers(line, form == "DB")
         if where == "reference" and len(refs) < ports:
             refs += values
         else:
@@ -133,7 +134,7 @@ def parse(text: str, ports: int = 0) -> Network:
         try:
             matrix = _to_s(_matrix([_complex(form, a, b) for a, b in zip(values[1::2], values[2::2])], ports, shape, order), kind, refs, not second)
             usable = max(abs(v) for row in matrix for v in row) < 1e6
-        except ArithmeticError:
+        except (ArithmeticError, ValueError):  # ValueError: the angle is -inf
             usable = False
         if not usable:
             raise LookupError("KiSpice cannot make S-parameters from the numbers in line %d of the file." % place)
@@ -146,12 +147,13 @@ def parse(text: str, ports: int = 0) -> Network:
     return out
 
 
-def _numbers(line: str) -> List[float]:
+def _numbers(line: str, silent: bool = False) -> List[float]:
+    """Read the numbers of a line. silent: a size of -inf dB is no signal at all."""
     try:
         values = [float(v) for v in line.split()]
     except ValueError:
         values = [math.nan]
-    if not all(map(math.isfinite, values)):
+    if not all(math.isfinite(v) or silent and v == -math.inf for v in values):
         raise LookupError("KiSpice cannot read this line of the file: %s" % line[:60])
     return values
 
@@ -604,7 +606,7 @@ def build(path: Path, how: str = "", pins: int = 0, store: Optional[Path] = None
     text = read_text(path)[0]
     name = "sp_" + (re.sub(r"\W+", "_", Path(path).stem, flags=re.A).strip("_") or "file")
     how = how if how in WAYS else "two" if pins in (0, 2) else "ports"
-    key = "\n".join([str(VERSION), name, how, str(conducts), str(_ports_of_name(path)), text])
+    key = "\n".join([__version__, str(VERSION), name, how, str(conducts), str(_ports_of_name(path)), text])
     kept = store / (hashlib.sha256(key.encode("utf-8", "replace")).hexdigest() + ".json") if store else None
     old = _load(kept) if kept else None
     if old:

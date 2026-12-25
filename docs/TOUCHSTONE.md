@@ -18,8 +18,8 @@ AC and DC sweep.
 
 A file with one port (`.s1p`) is a part on this port, or a port with its ground.
 
-Most files take less than a second. A filter with many resonances can take 10 seconds, and a file with 8 ports about a minute. KiSpice keeps the result in its cache folder, so it
-computes each file once.
+Most files take less than a second. A filter with many resonances can take 10 seconds, and a file with 8 ports about a minute. KiSpice keeps the result in its cache folder, so each
+version of KiSpice computes a file only once.
 
 The pin table shows which pin of the part each port has. KiSpice finds the pins by their names (`IN`, `OUT`, `GND`, `RF1`). When the names do not help, it guesses and tells it:
 compare the table with the data sheet. `GND` can also be **ground**, the ground of the project, for a part without a ground pin.
@@ -57,11 +57,11 @@ blocks DC.
 
 ## Files that KiSpice refuses
 
-A model from a damaged file can look right and be wrong. So KiSpice refuses a file, and names the line, when:
+A model from a damaged file can look right and be wrong. So KiSpice refuses a file in these cases. The message has the reason, and the number of a wrong line.
 
 - a frequency has too few or too many numbers, for example because the end of the file is missing;
 - the frequencies do not go up, or their number is not the one that the file gives;
-- a value is not a number, is infinite, or gives no S-parameters;
+- a value is not a number, is infinite, or gives no S-parameters (a size of `-inf` dB is fine: it is no signal);
 - the reference resistance is zero or negative.
 
 When a frequency is in the file more than one time, its first values count, and a note tells it.

@@ -211,9 +211,9 @@ def parse(text: str) -> File:
     out = File()
     chip: Optional[Chip] = None
     group: Optional[List[Section]] = None
-    known = False
+    known = ended = False
     for part in _sections(text):
-        known = known or part.key in ("ibis ver", "component", "model")
+        known, ended = known or part.key in ("ibis ver", "component", "model"), ended or part.key == "end"
         if part.key in _NEW_PART:
             chip, group = None, None
         if part.key == "component":
@@ -231,6 +231,9 @@ def parse(text: str) -> File:
         raise LookupError("This is not an IBIS file: it has no [IBIS Ver].")
     if not out.chips:
         raise LookupError("The IBIS file has no [Component], so it does not tell which pin has which buffer.")
+    if not ended:
+        for chip in out.chips.values():
+            chip.notes.append("The file has no [End], so its last part can be missing. Get the file again from the maker of the chip.")
     return out
 
 

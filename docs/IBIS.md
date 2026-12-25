@@ -22,11 +22,13 @@ A file does not tell what the chip does. KiSpice knows the logic of the usual ga
 | Logic | follows other pins, for example `!A` or `A&B` |
 
 Logic uses the numbers or the names of the pins, with `!` not, `&` and, `|` or, `^` one of both, and brackets. `A if !OE` drives only while OE is low, and is off else.
+In a BGA, a word can be the number of one pin and the name of another pin. Then it is the number, and a note tells it.
 When an input of a usual gate has no net, the output is off, and a note names the input.
 
 KiSpice finds the pins of the chip by their numbers. When the names fit better, for example because the file is for another package, it uses the names, and a note tells it.
 When some pins still do not agree with the file, a note names them. In both cases the table has a list for each pin: compare the table with the data sheet.
-Some files count a bus from 1, where KiCad counts it from 0. Then KiSpice does not compare the numbers in these names.
+Some files count a bus from 1, where KiCad counts it from 0. Then KiSpice does not compare these numbers.
+When the file has no `[End]`, a note tells that its last part can be missing.
 Many files have only the signal pins, or no ground pin. Then KiSpice uses the supply pins of the part.
 
 Some pins have more than one buffer, for example for 1.8 V, 2.5 V and 3.3 V. KiSpice takes the one that fits the supply on the bench. You can choose another one.

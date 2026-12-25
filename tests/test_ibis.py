@@ -1318,6 +1318,50 @@ class Binding(Files):
                 self.assertIn("2 (%s), 3 (%s)" % (ours[1], ours[2]), m.issue)
                 self.assertEqual({r["pin"]: r["chip"] for r in m.mapping["chip"]["rows"] if r["pin"] in ("2", "3", "10", "20")}, {"2": "", "3": "", "10": "11", "20": "1"})
 
+    def test_a_bus_can_have_its_number_inside_the_names(self):
+        """KiCad has IN0+ and IN0- where the file has IN1+ and IN1-. The names must not move each channel to the next one."""
+        models = {"IN33": _simple_model("Input"), "OUT33": _simple_model("Output")}
+        kinds = {"VCC": "POWER", "GND": "GND"}
+        for first, second in (("+", "-"), ("_P", "_N"), ("_D0", "_D1")):
+            def names(start, signs=(first, second)):
+                return ["VCC", "GND"] + ["%s%d%s" % (word, i + start, sign) for word in ("IN", "OUT") for i in range(4) for sign in signs]
+            for ours, theirs, agree in ((names(0), names(1), True), (names(1), names(0), True), (names(0), names(1, (second, first)), False)):
+                with self.subTest(ours=ours[2], theirs=theirs[2]):
+                    comp = part(ours, ["power_in"] * 2 + ["input"] * 8 + ["output"] * 8)
+                    pins = [(str(i), name, kinds.get(name) or ("IN33" if "IN" in name else "OUT33")) for i, name in enumerate(theirs, 1)]
+                    m = self.bind_ibis(comp, self.put("lvds.ibs", ibs_text(component="LVDS", pins=pins, models=models)), volts={"n0": 3.3})
+                    self.assertEqual({r["pin"]: r["chip"] for r in m.mapping["chip"]["rows"] if int(r["pin"]) > 2}, {n: n for n in comp.pins if int(n) > 2})
+                    self.assertEqual((m.mapping["chip"]["fits"], any("do not agree" in n for n in m.notes)), (agree, not agree), m.notes)
+
+    def test_two_buses_with_the_same_first_number_are_compared(self):
+        """Each side has a pin that the other one does not have. This does not make A1 and A2 the same pin."""
+        path = self.put("bus.ibs", ibs_text(component="BUS", pins=[(str(i), name, "IN33") for i, name in enumerate("A0 A2 A1 A3 A4".split(), 1)] + [("6", "GND", "GND"), ("7", "VCC", "POWER")],
+                                            models={"IN33": _simple_model("Input")}))
+        m = self.bind_ibis(part("A0 A1 A2 A3 A5 GND VCC".split(), ["input"] * 5 + ["power_in"] * 2), path, volts={"n6": 3.3})
+        self.assertTrue(any(": 2 (A1 in the part, A2 in the file), 3 (A2 in the part, A1 in the file)." in n for n in m.notes), m.notes)
+
+    def test_a_ball_can_have_the_name_of_another_signal(self):
+        """In the BGA of a 74LVC2T45 the signal B2 is on the ball C2, and the ball B2 has the signal B1."""
+        balls = {"A1": "VCCA", "A2": "VCCB", "B1": "A1", "B2": "B1", "C1": "A2", "C2": "B2", "D1": "GND", "D2": "DIR"}
+        kinds = {"VCCA": "POWER", "VCCB": "POWER", "GND": "GND", "DIR": "IN33"}
+        path = self.put("t45.ibs", ibs_text(component="SN74LVC2T45", pins=[(ball, name, kinds.get(name, "IO33")) for ball, name in balls.items()],
+                                            models={"IN33": _simple_model("Input"), "IO33": _simple_model("I/O")}))
+        comp = part(list(balls.values()), [{"POWER": "power_in", "GND": "power_in", "IN33": "input"}.get(kinds.get(name, ""), "bidirectional") for name in balls.values()])
+        comp.pins = {ball: pin for ball, pin in zip(balls, comp.pins.values())}
+        for ball, pin in comp.pins.items():
+            pin.number, pin.net = ball, {"GND": "0"}.get(balls[ball], "s" + balls[ball].lower())
+        sources = ["Vva svcca 0 3.3", "Vvb svccb 0 3.3", "Vdir sdir 0 0", "Vb1 sb1 0 3.3", "Vb2 sb2 0 0", "Ra1 sa1 0 10k", "Ra2 sa2 0 10k"]  # from B to A
+        for states, texts, high, told in (({}, ("B2 if !DIR", "C2 if !DIR"), (True, False), 0), ({"C1": "C2 if !DIR"}, ("B2 if !DIR", "C2 if !DIR"), (True, False), 0),
+                                          ({"C1": "B2 if !DIR"}, ("B2 if !DIR", "B2 if !DIR"), (True, True), 1), ({"C1": "b2 if !DIR"}, ("B2 if !DIR", "b2 if !DIR"), (True, True), 1)):
+            with self.subTest(states=states):
+                m = self.bind_ibis(comp, path, volts={"svcca": 3.3, "svccb": 3.3}, states=states)
+                rows = {r["pin"]: r["state"] for r in m.mapping["chip"]["rows"]}
+                self.assertEqual((m.issue, rows["B1"], rows["C1"]), ("",) + texts)
+                self.assertEqual(sum("is the pin with this number" in n and "has the number C2" in n for n in m.notes), told, m.notes)
+                values, log, ok = ngrun.run("\n".join(["* t"] + self.render(comp, m) + sources + [".op", ".end"]))
+                self.assertTrue(ok, log)
+                self.assertEqual((values["sa1"][0] > 3, values["sa2"][0] > 3), high)
+
     def test_an_inverted_pin_is_not_its_twin(self):
         """KiCad has Q and ~{Q}, and the file Q and QN. Without the sign both pins of the part have the name Q."""
         models = {"IN33": _simple_model("Input"), "OUT33": _simple_model("Output")}
@@ -1347,6 +1391,15 @@ class Binding(Files):
         m = self.bind_ibis(part(["A", "Y", "GND", "VCC"], ["output", "output", "power_in", "power_in"]), path, states={"2": "high"})
         text = "1 (A: output in the part, input in the file), 3 (GND: ground in the part, supply in the file), 4 (VCC: supply in the part, ground in the file)"
         self.assertTrue(any(text in n for n in m.notes), m.notes)
+
+    def test_a_file_without_its_end_has_a_note(self):
+        """The rest of a file that was cut can look right."""
+        models = {"IN33": _simple_model("Input"), "OUT33": _simple_model("Output")}
+        text = ibs_text(component="CUT", pins=[("1", "A", "IN33"), ("2", "Y", "OUT33"), ("3", "GND", "GND"), ("4", "VCC", "POWER")], models=models)
+        for label, content, count in (("whole", text, 0), ("cut", text[:text.rindex("[End]")], 1)):
+            with self.subTest(label):
+                m = self.bind_ibis(part(["A", "Y", "GND", "VCC"], ["input", "output", "power_in", "power_in"]), self.put(label + ".ibs", content), states={"2": "high"})
+                self.assertEqual(sum("no [End]" in n for n in m.notes), count, m.notes)
 
     def test_pins_that_only_the_part_has_do_not_change_the_match(self):
         models = {"IN33": _simple_model("Input"), "OUT33": _simple_model("Output")}
@@ -1417,16 +1470,15 @@ class Binding(Files):
         self.assertEqual(m_open.issue, "")
         self.assertNotIn("5", m_open.outputs)
         self.assertEqual([r["state"] for r in m_open.mapping["chip"]["rows"] if r["pin"] == "5"], ["off"])
-        notes = [n for n in m_open.notes if "connect them, or set the state of the output" in n.lower()]
+        notes = [n for n in m_open.notes if "input of their logic is open" in n]
         self.assertEqual(len(notes), 1, m_open.notes)
-        self.assertIn("C", notes[0])
-        self.assertIn("Y", notes[0])
+        self.assertIn(": 5 (Y) needs C. ", notes[0])
         # All connected: normal logic A&B&C.
         comp_all = part(["A", "B", "C", "GND", "Y", "VCC"], ["input", "input", "input", "power_in", "output", "power_in"])
         m_all = self.bind_ibis(comp_all, p11, volts={"n5": 3.3})
         self.assertIn("5", m_all.outputs)
         self.assertEqual([r["state"] for r in m_all.mapping["chip"]["rows"] if r["pin"] == "5"], ["A&B&C"])
-        self.assertFalse(any("connect them" in n.lower() for n in m_all.notes), m_all.notes)
+        self.assertFalse(any("logic is open" in n for n in m_all.notes), m_all.notes)
         # Quad gate with one unused gate: no note.
         qpins, qnames, qtypes = [], [], []
         for g in range(1, 5):
@@ -1442,7 +1494,7 @@ class Binding(Files):
         for pin_no in ("10", "11", "12"):
             cq.pins[pin_no].net = None
         mq = self.bind_ibis(cq, pq, volts={"n13": 3.3})
-        self.assertFalse(any("connect them" in n.lower() for n in mq.notes), mq.notes)
+        self.assertFalse(any("logic is open" in n for n in mq.notes), mq.notes)
         self.assertEqual(sorted(mq.outputs), ["3", "6", "9"])
 
     def test_place_tag_keeps_sign_pins_distinct(self):
