@@ -69,6 +69,7 @@ function resultLine(heat) {
     return 'Too hot';
   }
   if (heat.state === 'settled') {
+    if ((heat.blind || []).length) return `Not complete: ${heat.blind.slice(0, 4).join(', ')} can be too hot`;
     const p = parts.find((x) => typeof x.high === 'number');
     return p ? `Settled. Hottest: ${p.ref}, ${hottest(p)}` : 'Settled';
   }

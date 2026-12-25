@@ -218,6 +218,29 @@ class Study(unittest.TestCase):
         _, r = self.run_study({"cell": 1.0, "parts": {"Q1": {"power": 0.002}}})
         self.assertEqual((r.parts["Q1"].state, r.blind), ("ok", []))
 
+    def test_a_power_without_a_thermal_resistance_is_not_an_ok(self):
+        r = self.run_study({"parts": {"D1": {"power": 20}}}, bare=True)[1]
+        self.assertEqual((r.parts["D1"].state, r.parts["D1"].high), ("no data", None))
+        self.assertIn("D1", r.blind)
+        self.assertNotIn("D1", self.run_study({"parts": {"D1": {"power": 0.002}}}, bare=True)[1].blind)
+
+    def test_a_tab_on_the_board_heats_the_board(self):
+        p = self.project({"cell": 1.0, "ambient": 25, "parts": {"U1": {"jc": 1, "power": 1}}})
+        r = self.swap(p, "U1", "Package_TO_SOT_THT:TO-220-3_Horizontal_TabDown").run()
+        self.assertGreater(r.parts["U2"].board, 35)
+        self.assertIn("RthJC", r.parts["U1"].basis)
+
+    def test_a_network_to_the_case_does_not_replace_rthjb(self):
+        plain, typed = (self.run_study({"cell": 1.0, "parts": {"U2": dict(more, power=0.5)}})[1].parts["U2"] for more in ({}, {"pairs": [[15, 0.001]]}))
+        self.assertAlmostEqual(plain.high, typed.high, places=6)
+        self.assertTrue(any("pulses only" in n for n in typed.notes))
+
+    def test_a_typed_rthja_is_not_cooler_than_the_board(self):
+        r = self.run_study({"cell": 1.0, "ambient": 25, "parts": {"U1": {"power": 3}, "Q1": {"power": 0.002, "ja": 100, "limit": 50}}})[1]
+        q1 = r.parts["Q1"]
+        self.assertAlmostEqual(q1.high, q1.board, places=6)
+        self.assertEqual(q1.state, "too hot")
+
     def test_a_part_that_stands_in_the_air_does_not_heat_the_board(self):
         for own in ({}, {"jc": 1}, {"ja": 62}, {"pairs": [[1, 0.01]]}):
             p = self.project({"cell": 1.0, "ambient": 25, "parts": {"U1": dict(own, power=1)}})

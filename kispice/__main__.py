@@ -232,7 +232,7 @@ def _heat_table(answer: Dict[str, Any]) -> None:
         same = r["low"] is None or r["high"] is None or r["high"] - r["low"] < 0.1
         rows.append([r["ref"], "unknown" if r["power"] is None else _unit(r["power"] if r["power"] >= 1e-9 else 0.0, "W"), degrees(r["board"]), (degrees(r["high"]) if same else "%.1f to %.1f" % (r["low"], r["high"])) + (", peak %.1f" % r["top"] if r["top"] is not None else ""),
                      degrees(r["limit"]) + (" typical" if r["limit_typical"] else ""), r["state"], r["basis"]])
-    print("%s at %.1f degC ambient (%s)\n" % (answer["state"].capitalize(), answer["ambient"], answer["window"]))
+    print("%s at %.1f degC ambient (%s)\n" % ("Not complete" if answer["state"] == "settled" and answer["blind"] else answer["state"].capitalize(), answer["ambient"], answer["window"]))
     _table(["Part", "Power", "Board", "Part degC", "Limit", "State", "Based on"], rows)
 
 

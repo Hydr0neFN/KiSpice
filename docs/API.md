@@ -505,7 +505,7 @@ Compares `bench.readings` with all single faults. `next` tells where to measure 
 `copper` (um), `thickness` (mm) and `parts`: `{REF: {"power", "ja", "jb", "jc", "limit", "tc", "pairs"}}` in W, K/W, degC, 1/K and pairs of K/W and seconds. All are optional. A change of them does
 not make older runs out of date.
 
-- `POST /api/heat` starts a job of the kind `heat` for `bench.analysis`. Its result has `state`, `notes`, `unknown`, `blind` and `runs`. `unknown` lists the parts without a known power, `blind` the parts whose junction can be too hot while only the board under them is known.
+- `POST /api/heat` starts a job of the kind `heat` for `bench.analysis`. Its result has `state`, `notes`, `unknown`, `blind` and `runs`. `unknown` lists the parts without a known power, `blind` the parts that can be too hot while their thermal resistance is not known.
 - `GET /api/heat` returns the last study, or `{"ready": false}`. `stale` is true when the bench or the board changed after it.
 - `POST /api/heat/network {"text": "0.5 1m; 2 100m"}` returns `{"pairs": [[0.5, 0.001], [2.0, 0.1]]}`. The text can also be a PLECS XML file.
 

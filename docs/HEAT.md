@@ -24,8 +24,8 @@ The exit code is 0 (cool enough), 1 (too hot, or thermal runaway), 2 (error) or 
 
 - **Power.** The operating point, or the mean of a transient. A typed power replaces it.
 - **Board.** The copper of each layer, the vias and the board material on a grid of 0.5 mm (1 mm for a large board). Both faces lose heat to still air and by radiation. The heat of a part goes in through its pads.
-- **Junction.** The board under the part, plus the power times the thermal resistance. A part with an exposed pad or a tab uses `RthJC`, any other known package `RthJB`. When only the board under a part is known and its junction can be too hot, the result is incomplete. A part that stands in free air (TO-220) uses
-  `RthJA` and gives no heat to the board.
+- **Junction.** The board under the part, plus the power times the thermal resistance. A part with an exposed pad or a tab uses `RthJC`, any other known package `RthJB`. When the thermal resistance of a part is not known and the part can be too hot, the result is not complete. A part that stands in free air (TO-220) uses
+  `RthJA` and gives no heat to the board, but a TO-220 with its tab down on the board does. A typed `RthJA` never gives less than the board under the part.
 - **Loop.** A warm part takes another power. At an operating point, KiSpice repeats the circuit and the heat until both agree, or says that the part runs away. A transient runs again until the temperatures stay, at most 5 times.
 - **Pulses.** With the thermal network of a part ("5 1m; 10 100m": pairs of K/W and seconds, or a PLECS XML file), a transient shows the temperature of the junction over the time.
 
