@@ -45,6 +45,8 @@ ANALYSES: Dict[str, Dict[str, Any]] = {
     "dc": {"source": "", "start": 0.0, "stop": 5.0, "step": 0.05},
 }
 PRESETS = ("fast", "normal", "precise")
+HEAT = ("ambient", "h", "copper", "thickness")  # numbers of the heat study. Without a value KiSpice takes its own
+PART_HEAT = ("power", "ja", "jb", "jc", "limit", "tc")  # W, K/W, degC and 1/K
 _ID = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}$")
 
 
@@ -56,7 +58,7 @@ def empty() -> Dict[str, Any]:
     """Return a bench without settings."""
     return {
         "kispice": SCHEMA, "ground": None, "temperature": 27.0, "sources": [], "loads": [], "instruments": [], "parts": {}, "models": [], "vars": [],
-        "analysis": {"type": "op"}, "probes": [], "checks": [], "readings": {}, "options": {"preset": "normal", "fit_dnp": False},
+        "analysis": {"type": "op"}, "probes": [], "checks": [], "readings": {}, "options": {"preset": "normal", "fit_dnp": False}, "heat": {},
     }
 
 
@@ -66,6 +68,33 @@ def _one_of(value: Any, names: Iterable[str]) -> bool:
 
 def _pairs(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(p, list) and len(p) == 2 for p in value)
+
+
+def _check_heat(heat: Dict[str, Any]) -> List[str]:
+    problems = ["heat: unknown key %r" % k for k in heat if k not in HEAT + ("position", "cell", "parts")]
+    problems += ["heat: %s must be a number or an expression" % k for k in HEAT if not _numeric(heat.get(k))]
+    if heat.get("position") is not None and not _one_of(heat["position"], ("upright", "flat")):
+        problems.append("heat: the position must be upright or flat")
+    cell = heat.get("cell")
+    if cell not in (None, "auto") and (isinstance(cell, bool) or not isinstance(cell, (int, float)) or not 0.1 <= cell <= 5):
+        problems.append("heat: the cell must be auto or 0.1 to 5 mm")
+    parts = heat.get("parts", {})
+    if not isinstance(parts, dict):
+        return problems + ["heat: parts must be an object"]
+    for ref, entry in parts.items():
+        if not isinstance(entry, dict):
+            problems.append("heat: the entry of %s is not correct" % ref)
+            continue
+        problems += ["heat: %s: unknown key %r" % (ref, k) for k in entry if k not in PART_HEAT + ("pairs",)]
+        problems += ["heat: %s: %s must be a number or an expression" % (ref, k) for k in PART_HEAT if not _numeric(entry.get(k))]
+        pairs = entry.get("pairs") or []
+        if not _pairs(pairs) or len(pairs) > 20 or not all(isinstance(x, (int, float)) and not isinstance(x, bool) and 0 < x < 1e12 for p in pairs for x in p):
+            problems.append("heat: %s: the pairs must be at most 20 pairs of K/W and seconds above 0" % ref)
+    return problems
+
+
+def _numeric(value: Any) -> bool:
+    return value is None or isinstance(value, (int, float, str)) and not isinstance(value, bool)
 
 
 def _check(raw: Dict[str, Any]) -> List[str]:
@@ -139,7 +168,7 @@ def _check(raw: Dict[str, Any]) -> List[str]:
                 problems.append("checks: analysis: the type must be one of %s" % ", ".join(ANALYSES))
     if not _one_of(raw.get("options", {}).get("preset", "normal"), PRESETS):
         problems.append("options: the preset must be one of %s" % ", ".join(PRESETS))
-    return problems
+    return problems + _check_heat(raw.get("heat", {}))
 
 
 def normalize(raw: Any) -> Dict[str, Any]:
@@ -182,6 +211,8 @@ def load(path: Path) -> Dict[str, Any]:
 def save(path: Path, bench: Dict[str, Any]) -> None:
     """Write a bench file. A crash cannot leave half a file."""
     path = Path(path)
+    if not bench.get("heat"):  # KiSpice before 0.3 does not know this key
+        bench = {k: v for k, v in bench.items() if k != "heat"}
     text = json.dumps(bench, indent=2, ensure_ascii=False) + "\n"
     handle, name = tempfile.mkstemp(prefix=".kispice-", dir=str(path.parent))
     try:
@@ -307,6 +338,13 @@ def check_values(bench: Dict[str, Any]) -> List[str]:
     for key, value in bench["readings"].items():
         if value is not None:
             test(key, value)
+    for key in HEAT:
+        if bench["heat"].get(key) not in (None, ""):
+            test("heat: %s" % key, bench["heat"][key])
+    for ref, entry in (bench["heat"].get("parts") or {}).items():
+        for key in PART_HEAT:
+            if entry.get(key) not in (None, ""):
+                test("heat: %s.%s" % (ref, key), entry[key])
     return problems
 
 
@@ -351,7 +389,7 @@ def unused_variables(bench: Dict[str, Any], words: Container[str] = ()) -> List[
         elif isinstance(x, str):
             text.append(x)
 
-    for key in ("sources", "loads", "parts", "vars", "temperature", "analysis", "checks"):
+    for key in ("sources", "loads", "parts", "vars", "temperature", "analysis", "checks", "heat"):
         collect(bench[key])
     used: Set[str] = set()
     for t in text:

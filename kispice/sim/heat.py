@@ -1,0 +1,483 @@
+"""How hot the parts get, and what the heat does to the circuit.
+
+The circuit gives the power of each part, the board gives the temperature for the power, and the temperature changes the circuit. The loop starts cold
+and repeats this until the temperatures stay. When the change grows from step to step, no such point exists: that is a thermal runaway.
+"""
+
+from __future__ import annotations
+
+import math
+import threading
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from .. import thermal
+from ..expr import ExprError, Wave
+from ..ngspice.engine import Cancelled, EngineError
+from ..thermal.data import Foster, Range, typical
+from ..thermal.grid import Grid, GridError, Settings
+from .analysis import Simulator, operating_point
+
+if TYPE_CHECKING:
+    from ..project import Project
+
+CEILING = 250.0  # degC. The device models mean nothing above it, so the loop stops there
+STEPS = 60  # the most runs of the circuit in a loop
+SETTLED = 0.5  # K
+COLUMNS, SMALL, VISIBLE = 40, 1e-3, 1e-2  # the most parts whose power can change the board in the loop, the power in W from which a part counts, and from which a change gets a note
+AIR = {"upright": (1.42, 1.42), "flat": (1.32, 0.59)}  # the factor of the free convection for the top and the bottom face
+WAY = "pads"
+NEAR = 10.0  # K below the limit
+LIMITS = {"R": 155.0, "D": 150.0, "Q": 150.0}  # degC, typical for the letters of the reference
+IC_LIMIT = 125.0
+BOUNDS = {"ambient": (-100.0, CEILING), "h": (0.1, 1e5), "copper": (1.0, 1000.0), "thickness": (0.1, 10.0),  # degC, W/m2K, um and mm
+          "power": (0.0, 1e6), "ja": (0.0, 1e6), "jb": (0.0, 1e6), "jc": (0.0, 1e6), "limit": (-100.0, 1000.0), "tc": (-1.0, 1.0)}
+SILENT = {"connector", "dnp", "open", "excluded", "jumper", "testpoint"}  # the kinds of parts that take no power
+
+Progress = Callable[[str, float], None]
+
+
+@dataclass
+class PartHeat:
+    """The heat of one part. low and high are temperatures in degC: they differ when the thermal resistance is a typical range."""
+
+    ref: str
+    power: Optional[float] = None
+    source: str = "unknown"  # of the power: simulation, typed, unknown or none
+    peak: Optional[float] = None
+    top: Optional[float] = None  # the highest temperature of the junction in the transient, with a thermal network
+    curve: Tuple[List[float], List[float]] = ([], [])  # the time in s and the temperature of the junction
+    board: Optional[float] = None
+    low: Optional[float] = None
+    high: Optional[float] = None
+    how: str = ""  # junction, board or ""
+    basis: str = ""
+    typical: bool = False
+    limit: Optional[float] = None
+    limit_typical: bool = False
+    state: str = "no data"  # ok, near limit, too hot, runaway, none (takes no power) or no data
+    acts: str = ""
+    notes: List[str] = field(default_factory=list)
+
+    @property
+    def margin(self) -> Optional[float]:
+        return None if self.high is None or self.limit is None else self.limit - max(self.high, self.top or self.high)
+
+
+@dataclass
+class HeatResult:
+    """The answer for a design. state: settled, too hot, runaway or not settled."""
+
+    state: str
+    parts: Dict[str, PartHeat]
+    ambient: float
+    notes: List[str] = field(default_factory=list)
+    unknown: List[str] = field(default_factory=list)
+    runs: int = 0
+    gain: float = 0.0
+    grid: Optional[Grid] = None
+    field: Optional[thermal.Field] = None
+    window: str = ""
+
+
+@dataclass
+class Loop:
+    """The end of a loop."""
+
+    state: str
+    rise: List[float]
+    power: List[float]
+    gain: float
+    runs: int
+    trouble: str = ""
+
+
+def iterate(power: Callable[[List[float]], List[float]], warm: Callable[[List[float]], List[float]], count: int, ceiling: float,
+            first: Optional[List[float]] = None) -> Loop:
+    """Find the temperatures at which the circuit and the board agree. power gives W for temperatures, warm gives temperatures for W.
+
+    The gain is the change of the new temperature for a change of the old one, along the last step. A step is longer for a small gain above 0 and shorter
+    for a gain below 0. For a gain near 1 it stays: a jump could pass the lowest solution.
+    """
+    t = first or warm([0.0] * count)
+    last: Optional[Tuple[List[float], List[float]]] = None
+    gain, cap, watts = 0.0, 1.0, [0.0] * count
+    for run in range(1, STEPS + 1):
+        try:
+            watts = power(t)
+        except Cancelled:
+            raise
+        except EngineError as exc:
+            return Loop("not settled", t, watts, gain, run, str(exc))
+        new = warm(watts)
+        d = [a - b for a, b in zip(new, t)]
+        size = max(map(abs, d), default=0.0)
+        if last is not None:
+            step = [a - b for a, b in zip(t, last[0])]
+            gain = 1 + sum((a - b) * s for a, b, s in zip(d, last[1], step)) / (sum(s * s for s in step) or 1.0)
+        if size < 1e-9 or run > 1 and gain < 1 and size < SETTLED * min(1.0, 1 - gain):
+            return Loop("settled", new, watts, gain, run)
+        if max(new) > ceiling and run > 1 and gain >= 0:
+            return Loop("runaway" if gain >= 1 else "too hot", new, watts, gain, run)
+        if last is not None:  # an overshoot that does not shrink makes the steps shorter for good
+            turn = sum(a * b for a, b in zip(d, last[1])) < 0 and size > 0.3 * max(map(abs, last[1]))
+            cap = cap * 0.5 if turn else min(1.0, cap * 1.1)
+        last = t, d
+        w = 1 / (1 - gain) if run > 1 and gain < 0.5 else 1.0
+        w = min(w, cap) if cap < 1 else w
+        t = [min(a + w * b, ceiling + 50.0) for a, b in zip(t, d)]
+    return Loop("not settled", t, watts, gain, STEPS)
+
+
+def _mean(wave: Wave, start: float) -> float:
+    """Return the mean over the time from start to the end."""
+    area = span = 0.0
+    for x0, x1, y0, y1 in zip(wave.x, wave.x[1:], wave.y, wave.y[1:]):
+        if x1 <= start or x1 <= x0:
+            continue
+        if x0 < start:
+            y0, x0 = y0 + (y1 - y0) * (start - x0) / (x1 - x0), start
+        area, span = area + (x1 - x0) * (y0 + y1) / 2, span + x1 - x0
+    return area / span if span else (wave.y[-1] if wave.y else 0.0)
+
+
+class HeatStudy:
+    """Works out the heat of one project."""
+
+    def __init__(self, sim: Simulator, project: "Project", progress: Optional[Progress] = None, cancel: Optional[threading.Event] = None):
+        self.sim, self.project, self.cancel = sim, project, cancel
+        self.tell: Progress = progress or (lambda text, share: None)
+        with project.lock:
+            self.bench, self.models, self.design = project.bench, project.models, project.design
+        self.setting: Dict[str, Any] = dict(self.bench.get("heat") or {})
+        self.own: Dict[str, Dict[str, Any]] = dict(self.setting.get("parts") or {})
+        self.values = _values(self.bench)
+        self._bounds("heat", self.setting)
+        for ref, entry in self.own.items():
+            self._bounds(ref, entry)
+        self.ambient = self._number(self.setting.get("ambient"), _number(self.bench["temperature"], self.values))
+        self.notes: List[str] = []
+        self.runs = 0
+        self.peaks: Dict[str, float] = {}
+        self.networks = {ref: Foster(*map(tuple, zip(*p["pairs"]))) for ref, p in self.own.items() if p.get("pairs")}
+        self.waves: Dict[str, Tuple[List[float], List[float], float]] = {}  # time, power and the start of the mean
+        self.window = ""
+        self.acts: Dict[str, str] = {}
+        self.slopes = {ref: self._number(p["tc"], 0.0) for ref, p in self.own.items() if p.get("tc") not in (None, "")}
+        self.typed = {ref: self._number(p["power"], 0.0) for ref, p in self.own.items() if p.get("power") not in (None, "")}
+
+    def _number(self, value: Any, default: float) -> float:
+        return default if value is None or value == "" else _number(value, self.values)
+
+    def _bounds(self, name: str, entry: Mapping[str, Any]) -> None:
+        for key, (low, high) in BOUNDS.items():
+            if entry.get(key) not in (None, "") and not low <= self._number(entry[key], 0.0) <= high:
+                raise ValueError("%s: %s must be between %g and %g" % (name, key, low, high))
+
+    # ---- power ---------------------------------------------------------------------------------------------------------------
+
+    def _circuit(self, temperatures: Mapping[str, float]) -> Dict[str, Optional[float]]:
+        """Run the circuit with these temperatures. Return the power of each part. None is a power without a defined value."""
+        self.runs += 1
+        heat = (temperatures, self.slopes)
+        analysis = self.bench["analysis"]
+        out: Dict[str, Optional[float]] = {}
+        if analysis["type"] != "tran":
+            point = operating_point(self.sim, self.project, cancel=self.cancel, heat=heat)
+            self.acts = dict(point.result.deck.acts)
+            out = {ref: None if ref in point.unsure else watts for ref, watts in point.powers.items()}
+            self.window = "at the operating point"
+        else:
+            refs = [r for r, m in self.models.items() if m.write is not None]
+            result = self.sim.run(self.project, analysis, ["P(%s)" % r for r in refs], cancel=self.cancel, heat=heat)
+            try:
+                if not result.ok:
+                    raise EngineError("the transient did not reach its end, so it gives no mean power")
+                self.acts = dict(result.deck.acts)
+                x = result.axis()[1]
+                start = self._window(x[0], x[-1])
+                for ref in refs:
+                    try:
+                        wave = result.trace("P(%s)" % ref)
+                        out[ref] = _mean(wave, start)
+                        self.peaks[ref] = max(y for t, y in zip(wave.x, wave.y) if t >= start)
+                        if ref in self.networks:
+                            self.waves[ref] = list(wave.x), list(wave.y), start
+                    except ExprError:
+                        out[ref] = None
+            finally:
+                result.run.close()
+        return {ref: None if w is None else max(0.0, w) for ref, w in out.items()}
+
+    def _window(self, first: float, end: float) -> float:
+        """Return the start of the time for the mean: the last whole periods when the generators have one period, else the whole run."""
+        periods = {1 / f for f in (self._number(s.get("frequency"), 0.0) for s in self.bench["sources"] if s.get("on", True) and s["type"] == "generator") if f > 0}
+        if len(periods) == 1:
+            period = periods.pop()
+            count = math.floor((end - first) / 2 / period + 1e-6)
+            if count >= 1:
+                self.window = "mean of the last %d periods" % count
+                return end - count * period
+        self.window = "mean of the whole run"
+        return first
+
+    # ---- paths of the heat ---------------------------------------------------------------------------------------------------
+
+    def _path(self, ref: str, on_board: bool) -> Tuple[str, Optional[Range], str]:
+        """Return the way from the part to the reference (board or air), its thermal resistance and what it is based on."""
+        own, known = self.own.get(ref, {}), typical(self.design.components[ref].footprint)
+
+        def mine(key: str) -> Optional[Range]:
+            value = own.get(key)
+            if value in (None, ""):
+                return None
+            k = self._number(value, 0.0)
+            return Range(k, k, "typed")
+
+        if on_board:
+            for key, name in (("jb", "RthJB"), ("jc", "RthJC")):
+                found = mine(key)
+                if found:
+                    return "board", found, name + " typed"
+            if ref in self.networks:
+                total = self.networks[ref].total()
+                return "board", Range(total, total, "typed"), "thermal network typed"
+        found = mine("ja")
+        if found:
+            return "air", found, "RthJA typed"
+        standing = known is not None and "free air" in (known.ja.note if known.ja else "")
+        if known is not None and on_board and not standing:
+            for value, name in ((known.jb, "RthJB"), (known.jc, "RthJC")):
+                if value:
+                    return "board", value, "typical %s, %s: %s" % (name, known.package, value.source)
+        if on_board and not standing:
+            return "board", None, "board under the part"
+        if known is not None and known.ja:
+            return "air", known.ja, "typical RthJA, %s: %s" % (known.package, known.ja.source)
+        return "", None, "no thermal resistance. Enter RthJA"
+
+    # ---- the study -----------------------------------------------------------------------------------------------------------
+
+    def run(self) -> HeatResult:
+        self.tell("Circuit at the ambient temperature", 0.0)
+        cold = {ref: self.ambient for ref, m in self.models.items() if m.write is not None}
+        power = self._power(self._circuit(cold))
+        try:
+            return self._work(power)
+        except thermal.Cancelled as exc:
+            raise Cancelled("cancelled") from exc
+
+    def _power(self, found: Mapping[str, Optional[float]]) -> Dict[str, float]:
+        out = {ref: w for ref, w in found.items() if w is not None}
+        out.update(self.typed)
+        return out
+
+    def _faces(self) -> Tuple[thermal.HFunc, thermal.HFunc]:
+        h = self.setting.get("h")
+        if h not in (None, ""):
+            both = thermal.h_const(self._number(h, 10.0))
+            return both, both
+        top, bottom = AIR[self.setting.get("position") or "upright"]
+        return thermal.h_air(self.ambient, c=top), thermal.h_air(self.ambient, c=bottom)
+
+    def _grid(self) -> Optional[Grid]:
+        board = self.project.board()
+        if board is None:
+            self.notes.append("The project has no board file. The temperatures use RthJA only.")
+            return None
+        cell = self.setting.get("cell")
+        size = Grid.auto_cell(board) if cell in (None, "", "auto") else float(cell)
+        given = {k: None if self.setting.get(k) in (None, "") else self._number(self.setting[k], 0.0) for k in ("copper", "thickness")}
+        self.board, self.settings = board, Settings(cell=size, copper=given["copper"], thickness=given["thickness"])
+        return Grid(board, self.settings, lambda x: self.tell("Copper of the board", 0.05 + 0.1 * x), self.cancel)
+
+    def _work(self, power: Dict[str, float]) -> HeatResult:
+        grid = self._grid()
+        sources: Dict[str, bool] = {}  # for each part with a path: is it on the board
+        for ref in self.design.components:
+            try:
+                sources[ref] = grid is not None and bool(grid.source(ref, WAY))
+            except GridError:
+                sources[ref] = False
+        paths = {ref: self._path(ref, on) for ref, on in sources.items()}
+        self.on_board = [r for r, on in sources.items() if on and not (paths[r][0] == "air" and "free air" in _note(paths[r][1]))]
+        top, bottom = self._faces()
+        base = self._solve(grid, power, top, bottom, None)
+        loop = Loop("settled", [], [], 0.0, 0)
+        acting = sorted((r for r, why in self.acts.items() if not why and power.get(r, 0.0) >= SMALL and paths[r][0]), key=lambda r: -power[r])
+        if len(acting) > COLUMNS:
+            self.notes.append("The heat acts on %d parts. The loop uses the %d with the most power." % (len(acting), COLUMNS))
+            acting = acting[:COLUMNS]
+        hot = {ref: self._at(ref, paths[ref], grid, base, power) for ref in paths}
+        if self.bench["analysis"]["type"] == "tran":
+            if acting:
+                self.tell("Transient with the new temperatures", 0.6)
+                again = self._power(self._circuit(_known(hot, self.ambient)))
+                moved = [r for r in acting if max(again.get(r, 0.0), power[r]) >= VISIBLE and abs(again.get(r, 0.0) - power[r]) > 0.1 * power[r]]
+                if moved:
+                    self.notes.append("The power of %s moved by more than 10 %% when the parts got warm. The table shows the second run." % ", ".join(moved[:6]))
+                power = again
+                base = self._solve(grid, power, top, bottom, base)
+        elif acting:
+            for turn in range(2):
+                loop, power = self._loop(acting, power, paths, grid, base, top, bottom, hot)
+                if loop.state in ("runaway", "not settled") or max(loop.rise, default=0.0) > CEILING:
+                    break
+                before = dict(zip(acting, loop.rise))
+                base = self._solve(grid, power, top, bottom, base)
+                hot = {ref: self._at(ref, paths[ref], grid, base, power) for ref in paths}
+                if all(abs((hot[r] or 0.0) - before[r]) <= 2.0 for r in acting):
+                    break
+        return self._answer(loop, power, paths, grid, base, top, bottom, dict(zip(acting, loop.rise)))
+
+    def _solve(self, grid: Optional[Grid], power: Mapping[str, float], top: thermal.HFunc, bottom: thermal.HFunc, last: Optional[thermal.Field]) -> Optional[thermal.Field]:
+        if grid is None:
+            return None
+        watts = {r: power[r] for r in self.on_board if power.get(r)}
+        return thermal.solve(grid.problem(watts, WAY), top, bottom, start=last.rise if last else None,
+                             progress=lambda x: self.tell("Heat in the board", 0.15 + 0.3 * x), cancel=self.cancel)
+
+    def _at(self, ref: str, path: Tuple[str, Optional[Range], str], grid: Optional[Grid], base: Optional[thermal.Field], power: Mapping[str, float],
+            low: bool = False) -> Optional[float]:
+        """Return the temperature of a part. A typical range gives its hot end, or its cold end with low."""
+        way, k, _ = path
+        watts = power.get(ref)
+        own = (k.low if low else k.high) if k else 0.0
+        if way == "board" and grid is not None and base is not None:
+            return self.ambient + grid.under(ref, base) + own * (watts or 0.0)
+        return None if way != "air" or watts is None else self.ambient + own * watts
+
+    def _loop(self, acting: Sequence[str], power: Dict[str, float], paths: Mapping[str, Tuple[str, Optional[Range], str]], grid: Optional[Grid],
+              base: Optional[thermal.Field], top: thermal.HFunc, bottom: thermal.HFunc, hot: Mapping[str, Optional[float]]) -> Tuple[Loop, Dict[str, float]]:
+        """Run the loop around a solved board. The board is linear in it: the loss of each cell stays as in the field base."""
+        n = len(acting)
+        matrix = [[0.0] * n for _ in range(n)]
+        columns = [j for j, r in enumerate(acting) if r in self.on_board]
+        if grid is not None and base is not None and columns:
+            solver = thermal.Solver(grid.problem({}, WAY))
+            solver.set_loss([a * top(v) for a, v in zip(grid.area, base.rise[0])], [a * bottom(v) for a, v in zip(grid.area, base.rise[-1])])
+            for done, j in enumerate(columns):
+                self.tell("Heat from part to part", 0.45 + 0.2 * done / len(columns))
+                if self.cancel is not None and self.cancel.is_set():
+                    raise Cancelled("cancelled")
+                answer = thermal.respond(solver, [grid.heat({acting[j]: 1.0}, WAY)])[0]
+                for i, r in enumerate(acting):
+                    if paths[r][0] == "board":
+                        matrix[i][j] = grid.under(r, answer)
+        for i, r in enumerate(acting):
+            k = paths[r][1]
+            matrix[i][i] += k.high if k else 0.0
+        start = [power[r] for r in acting]
+        fixed = [(hot[r] or self.ambient) - sum(a * p for a, p in zip(row, start)) for r, row in zip(acting, matrix)]
+        if max(fixed) > CEILING:  # the other parts alone make it too hot, so the loop has nothing to add
+            return Loop("too hot", [hot[r] or self.ambient for r in acting], start, 0.0, 0), power
+        others = _known(hot, self.ambient)
+        latest = dict(power)
+
+        def circuit(t: List[float]) -> List[float]:
+            nonlocal latest
+            self.tell("Circuit and heat, run %d" % (self.runs + 1), 0.7)
+            latest = self._power(self._circuit({**others, **dict(zip(acting, t))}))
+            return [latest.get(r, 0.0) for r in acting]
+
+        def board(watts: List[float]) -> List[float]:
+            return [f + sum(a * p for a, p in zip(row, watts)) for f, row in zip(fixed, matrix)]
+
+        return iterate(circuit, board, n, CEILING), latest
+
+    def _answer(self, loop: Loop, power: Mapping[str, float], paths: Mapping[str, Tuple[str, Optional[Range], str]], grid: Optional[Grid],
+                base: Optional[thermal.Field], top: thermal.HFunc, bottom: thermal.HFunc, looped: Mapping[str, float]) -> HeatResult:
+        parts: Dict[str, PartHeat] = {}
+        failed = loop.state != "settled"
+        for ref, comp in self.design.components.items():
+            m, own = self.models.get(ref), self.own.get(ref, {})
+            p = parts[ref] = PartHeat(ref, basis=paths[ref][2], acts=self.acts.get(ref, "the part has no model"))
+            p.power, p.source = power.get(ref), "typed" if ref in self.typed else "simulation" if ref in power else "unknown"
+            if p.power is None and m is not None and m.kind in SILENT:
+                p.source = "none"
+            way, k, _ = paths[ref]
+            p.typical = k is not None and k.source != "typed"
+            p.low, p.high = (self._at(ref, paths[ref], grid, base, power, low) for low in (True, False))
+            if failed and ref in looped:
+                p.low = p.high = None if loop.state == "runaway" else looped[ref]
+            if way == "board" and grid is not None and base is not None:
+                p.board = self.ambient + grid.under(ref, base)
+            p.how = "" if p.high is None else "junction" if k is not None else "board"
+            p.limit_typical = own.get("limit") in (None, "")
+            p.limit = self._number(own.get("limit"), LIMITS.get(comp.prefix, IC_LIMIT))
+            p.peak = self.peaks.get(ref)
+            if ref in self.waves and p.high is not None and ref not in self.typed:
+                self._curve(p, ref)
+            elif p.peak is not None and p.power and p.peak > 3 * p.power and p.power >= SMALL:
+                p.notes.append("The peak power is %.0f times the mean. The junction can be hotter than shown for a short time." % (p.peak / p.power))
+            if p.how == "board" and (p.power or 0.0) >= SMALL:
+                p.notes.append("This is the board under the part. The junction is hotter. Enter RthJB.")
+            if p.source == "none":
+                p.state = "none"
+            if p.source == "unknown":
+                p.notes.append("The power is unknown. Enter it.")
+            elif loop.state == "runaway" and ref in looped:
+                p.state = "runaway"
+            elif p.margin is not None and p.source != "none":
+                p.state = "too hot" if p.margin < 0 else "near limit" if p.margin < NEAR else "ok"
+        unknown = sorted(r for r, p in parts.items() if p.source == "unknown")
+        if unknown:
+            self.notes.append("Partial result: %d parts have an unknown power." % len(unknown))
+        if loop.trouble:
+            self.notes.append("The circuit stopped in the loop: %s" % loop.trouble)
+        if grid is not None and base is not None:
+            self.notes += grid.notes
+            if not base.settled or abs(base.balance) > 1e-3:
+                self.notes.append("The heat of the board did not settle. Do not use these numbers.")
+            self._second(grid, base, power, top, bottom)
+        state = loop.state if failed else "too hot" if any(p.state == "too hot" for p in parts.values()) else "settled"
+        self.tell("Done", 1.0)
+        return HeatResult(state, parts, self.ambient, self.notes, unknown, self.runs, loop.gain, grid, base, self.window)
+
+    def _curve(self, p: PartHeat, ref: str) -> None:
+        """Work out the temperature of the junction over the time. The run counts as a part of a longer, steady operation: its mean is already in p.high."""
+        x, y, start = self.waves[ref]
+        mean, middle = p.power or 0.0, p.high or 0.0
+        rise = self.networks[ref].rise(x, [w - mean for w in y])
+        p.curve = x, [middle + r for r in rise]
+        p.top = max((t for a, t in zip(x, p.curve[1]) if a >= start), default=None)
+
+    def _second(self, grid: Grid, base: thermal.Field, power: Mapping[str, float], top: thermal.HFunc, bottom: thermal.HFunc) -> None:
+        """Compare with a grid of twice the cell. A good balance of the energy does not show a wrong field, but this does."""
+        self.tell("Check with a second grid", 0.9)
+        s = self.settings
+        other = Grid(self.board, Settings(cell=2 * s.cell, copper=s.copper, thickness=s.thickness), cancel=self.cancel)
+        watts = {r: power[r] for r in self.on_board if power.get(r)}
+        coarse = thermal.solve(other.problem(watts, WAY), top, bottom, cancel=self.cancel)
+        bad = []
+        for ref in watts:
+            a, b = grid.under(ref, base), other.under(ref, coarse)
+            if abs(a - b) > 2.0 and abs(a - b) > 0.1 * abs(a):
+                bad.append(ref)
+        if bad:
+            self.notes.append("The temperature at %s depends on the cell size. Choose a smaller cell." % ", ".join(bad[:6]))
+
+
+def _note(k: Optional[Range]) -> str:
+    return k.note if k else ""
+
+
+def _known(hot: Mapping[str, Optional[float]], ambient: float) -> Dict[str, float]:
+    return {r: ambient if t is None else min(t, CEILING) for r, t in hot.items()}
+
+
+def _values(bench: Dict[str, Any]) -> Dict[str, float]:
+    from ..bench import values
+
+    return values(bench)
+
+
+def _number(value: Any, known: Mapping[str, float]) -> float:
+    from ..expr import number
+
+    return number(value, dict(known))
+
+
+def work_out(sim: Simulator, project: "Project", progress: Optional[Progress] = None, cancel: Optional[threading.Event] = None) -> HeatResult:
+    """Work out the heat of a project with the settings of its bench."""
+    return HeatStudy(sim, project, progress, cancel).run()
