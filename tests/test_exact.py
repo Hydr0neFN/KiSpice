@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from kispice import kicad
+from tests import ngrun
 from kispice.ngspice.engine import Cancelled, EngineError
 from kispice.project import Project
 from kispice.sim.analysis import Simulator, misfit, operating_point
@@ -17,10 +17,7 @@ EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 GOOD, WRONG, WORSE = ("", 0.0), ("+5V", 0.05), ("+5V", 0.07)
 TRAN = {"type": "tran", "stop": "1m"}
 
-try:
-    KICAD = kicad.find()
-except kicad.KiCadError:
-    KICAD = None
+KICAD = ngrun.installed()
 
 
 @unittest.skipUnless(KICAD, "KiCad is not installed")

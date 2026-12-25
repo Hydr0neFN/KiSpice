@@ -2,7 +2,7 @@
 import unittest
 from pathlib import Path
 
-from kispice import kicad
+from tests import ngrun
 from kispice.ngspice.deck import Deck, fixed_switches
 from kispice.ngspice.engine import Worker
 from kispice.project import Project
@@ -10,10 +10,7 @@ from kispice.sim.analysis import Simulator, operating_point
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 
-try:
-    KICAD = kicad.find()
-except kicad.KiCadError:
-    KICAD = None
+KICAD = ngrun.installed()
 
 # The lines of the switch, the control voltages (or 1 mA per volt) and the state that belongs to each of them.
 CASES = {

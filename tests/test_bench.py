@@ -5,17 +5,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from kispice import bench, kicad
+from tests import ngrun
+from kispice import bench
 from kispice.expr import ExprError, number
 from kispice.project import Project
 from kispice.session import Session
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 
-try:
-    KICAD = kicad.find()
-except kicad.KiCadError:
-    KICAD = None
+KICAD = ngrun.installed()
 
 
 class Formulas(unittest.TestCase):

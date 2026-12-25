@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from kispice import kicad
+from tests import ngrun
 from kispice.kicad.sexpr import children, parse, value
 from kispice.ltspice.symgen import add_part
 from kispice.project import LTSPICE
@@ -20,10 +20,7 @@ R1 vcc vee 10k
 .model QX NPN(BF=200)
 """
 
-try:
-    KICAD = kicad.find()
-except kicad.KiCadError:
-    KICAD = None
+KICAD = ngrun.installed()
 
 
 class ImportTests(unittest.TestCase):

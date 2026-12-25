@@ -21,6 +21,7 @@ from typing import Callable
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
+from tests import ngrun
 from kispice import bench as benchmod
 from kispice import kicad
 from kispice.expr import ExprError, parse
@@ -45,10 +46,7 @@ LONG_DECK = [
 ]
 LONG_CMD = ["tran 1n 2"]
 
-try:
-    KICAD = kicad.find()
-except kicad.KiCadError:
-    KICAD = None
+KICAD = ngrun.installed()
 
 
 def _copy_example(dest: Path) -> Path:
@@ -62,7 +60,10 @@ def _pid_alive(pid: int) -> bool:
         os.kill(pid, 0)
     except OSError:
         return False
-    return True
+    try:  # in a container, a process that ended can stay in the list of the processes
+        return Path("/proc/%d/stat" % pid).read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return not os.path.isdir("/proc/self")
 
 
 def _wait_dead(pid: int, timeout: float = 3.0) -> bool:

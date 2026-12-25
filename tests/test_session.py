@@ -10,6 +10,7 @@ import time
 import unittest
 from pathlib import Path
 
+from tests import ngrun
 from kispice import kicad
 from kispice.expr import ExprError
 from kispice.ngspice.engine import EngineError, Worker
@@ -19,10 +20,7 @@ from kispice.session import Session
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 SOURCE = {"id": "SIG1", "type": "generator", "plus": "/SENSE_IN", "minus": "", "on": True, "shape": "sine", "offset": 0.2, "amplitude": 0.05, "frequency": 100}
 
-try:
-    KICAD = kicad.find()
-except kicad.KiCadError:
-    KICAD = None
+KICAD = ngrun.installed()
 
 
 @unittest.skipUnless(KICAD, "KiCad is not installed")

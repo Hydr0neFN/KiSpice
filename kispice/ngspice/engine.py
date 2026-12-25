@@ -19,6 +19,8 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set
 
 from .. import kicad, safety
 
+GET_CODE_MODELS = "On Ubuntu and Debian they are in the package ngspice: sudo apt install ngspice."
+
 
 class EngineError(RuntimeError):
     """ngspice is missing, stopped or refused the circuit."""
@@ -264,7 +266,12 @@ class Worker:
             self.stop()
         elif not answer.get("ok"):
             self.runs += 1000
-        return Run(where, answer, temporary)
+        run = Run(where, answer, temporary)
+        if not run.ok and not self.info.codemodels and any("MIF-ERROR" in line for line in run.log):
+            run.close()
+            raise EngineError("This circuit needs the code models of ngspice, for example for a logic gate or a POLY source. KiSpice did not find them. %s "
+                              "Then start KiSpice again." % GET_CODE_MODELS)
+        return run
 
 
 def _pump(stream: Any, out: "queue.Queue[Optional[Dict[str, Any]]]") -> None:

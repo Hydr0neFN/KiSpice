@@ -2,7 +2,7 @@
 import unittest
 from types import SimpleNamespace
 
-from kispice import kicad
+from tests import ngrun
 from kispice.expr import Wave
 from kispice.kicad.design import Component, Pin
 from kispice.ngspice.deck import OPTIONS, TRAN_OPTIONS, options_line
@@ -11,10 +11,7 @@ from kispice.parts import ics
 from kispice.parts.model import Writer, sink
 from kispice.sim.checks import _reversed_supplies
 
-try:
-    KICAD = kicad.find()
-except kicad.KiCadError:
-    KICAD = None
+KICAD = ngrun.installed()
 
 PINS = {"1": ("", "output"), "2": ("-", "input"), "3": ("+", "input"), "4": ("V-", "power_in"), "8": ("V+", "power_in")}
 

@@ -14,7 +14,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 from . import __version__, bench, kicad
 from .kicad.schematic import find_root
-from .ngspice.engine import EngineError
+from .ngspice.engine import GET_CODE_MODELS, EngineError
 from .project import LTSPICE, Project
 from .session import USER_ERRORS, Session, _text
 from .sim.analysis import Simulator, operating_point
@@ -296,7 +296,7 @@ def doctor(args: argparse.Namespace) -> int:
     good &= fine
     row(fine, "kicad-cli", "%s (%s)" % (info.version or "no version", " ".join(info.cli)) if info.cli else "not found. Install KiCad 9 or later, or set KISPICE_KICAD_CLI.")
     row(bool(info.ngspice), "ngspice library", info.ngspice or "not found. Install KiCad 9 or later, or set KISPICE_NGSPICE.")
-    row(True if info.codemodels else None, "ngspice code models", info.codemodels or "not found: some vendor models do not work")
+    row(True if info.codemodels else None, "ngspice code models", info.codemodels or "not found: logic gates and some other models do not work. %s" % GET_CODE_MODELS)
     try:
         volts = _trial(info)
         fine = abs(volts - 2.5) < 1e-6

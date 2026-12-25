@@ -4,7 +4,7 @@ import re
 import unittest
 from pathlib import Path
 
-from kispice import kicad
+from tests import ngrun
 from kispice.expr import Wave
 from kispice.kicad.spicefile import KicadPart
 from kispice.ltspice.translate import translate_lines
@@ -16,10 +16,7 @@ from kispice.sim.analysis import LADDER, TRAN_LADDER, Simulator
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 
-try:
-    KICAD = kicad.find()
-except kicad.KiCadError:
-    KICAD = None
+KICAD = ngrun.installed()
 
 
 @unittest.skipUnless(KICAD, "KiCad is not installed")

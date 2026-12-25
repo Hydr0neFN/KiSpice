@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from kispice import kicad
+from tests import ngrun
 from kispice.kicad.design import load_xml
 from kispice.kicad.schematic import Schematic, find_root, page_svg
 from kispice.parts.attach import LtspiceLibrary, bind
@@ -15,10 +15,7 @@ from kispice.session import _text_boxes
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 
-try:
-    KICAD = kicad.find()
-except kicad.KiCadError:
-    KICAD = None
+KICAD = ngrun.installed()
 
 
 class Numbers(unittest.TestCase):

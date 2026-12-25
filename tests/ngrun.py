@@ -10,15 +10,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from kispice import kicad
 
-try:
-    KICAD = kicad.find()
-except kicad.KiCadError:
-    KICAD = kicad.KiCad()
+KICAD = kicad.find()
 NGLIB, CMDIR = KICAD.ngspice, KICAD.codemodels
 
 
 def available():
     return bool(NGLIB and CMDIR)
+
+
+def installed():
+    """Return KiCad with its simulator, or None when a part of it is missing."""
+    return KICAD if KICAD.cli and available() else None
 
 
 def run(deck, timeout=60):

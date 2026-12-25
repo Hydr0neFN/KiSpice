@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 from tests import ngrun
 from kispice import bench as benchmod
-from kispice import kicad
 from kispice.kicad.design import Component, Design, Pin, load_xml
 from kispice.kicad.schematic import Label, Page, Schematic
 from kispice.ngspice.deck import Builder, DeckError
@@ -18,10 +17,7 @@ from kispice.project import Project
 from kispice.sim.analysis import Simulator
 from kispice.sim.checks import preflight
 
-try:
-    KICAD = kicad.find()
-except kicad.KiCadError:
-    KICAD = None
+KICAD = ngrun.installed()
 
 NO_LTSPICE = SimpleNamespace(symbol=lambda name: None, folder=None, index=lambda: None)
 ROOT = "11111111-0000-4000-8000-000000000001"

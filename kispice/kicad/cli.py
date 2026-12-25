@@ -85,15 +85,13 @@ def _find_ngspice(cli: Optional[Sequence[str]]) -> Optional[str]:
 
 def _find_codemodels(ngspice: Optional[str]) -> Optional[str]:
     env = os.environ.get("KISPICE_CODEMODELS")
+    places: List[Path] = []
     if env:
-        return os.path.abspath(env)
-    if not ngspice or not os.path.isabs(ngspice):
-        return None
-    folder = Path(ngspice).resolve().parent
-    for candidate in (folder / "ngspice", folder.parent / "lib" / "ngspice", folder.parent / "ngspice"):
-        if glob.glob(str(candidate / "*.cm")):
-            return str(candidate)
-    return None
+        places = [Path(os.path.abspath(env))]
+    elif ngspice and os.path.isabs(ngspice):
+        folder = Path(ngspice).resolve().parent
+        places = [folder / "ngspice", folder.parent / "lib" / "ngspice", folder.parent / "ngspice"]
+    return next((str(p) for p in places if any(p.glob("*.cm"))), None)
 
 
 @dataclass
@@ -204,9 +202,9 @@ class Exports:
         """Return the XML netlist."""
         return self._make("netlist.xml", ["sch", "export", "netlist", "--format", "kicadxml"])
 
-    def spice(self) -> Path:
-        """Return the SPICE netlist that KiCad writes for its own simulator."""
-        return self._make("netlist.cir", ["sch", "export", "netlist", "--format", "spice"])
+    def spice(self, libraries: Sequence[Path] = ()) -> Path:
+        """Return the SPICE netlist that KiCad writes for its own simulator. KiCad reads the model files of the schematic for it."""
+        return self._make("netlist-%s.cir" % fingerprint(libraries), ["sch", "export", "netlist", "--format", "spice"])
 
     def svg_dir(self) -> Path:
         """Return the folder with one SVG per sheet."""

@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from kispice import kicad
+from tests import ngrun
 from kispice.parts.model import Model, Param
 from kispice.project import Project
 from kispice.sim import analysis
@@ -17,10 +17,7 @@ EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 SHORT, LONG = "optran 0 0 0 1e-7 1e-5 0", "optran 0 0 0 2e-6 2e-2 0"
 AC = {"type": "ac", "start": 10, "stop": "100k", "source": "SIG1"}
 
-try:
-    KICAD = kicad.find()
-except kicad.KiCadError:
-    KICAD = None
+KICAD = ngrun.installed()
 
 
 class Settled(unittest.TestCase):
