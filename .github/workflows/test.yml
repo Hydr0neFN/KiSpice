@@ -29,7 +29,7 @@ jobs:
       - name: Unit tests
         run: |
           chown -R kicad .
-          su kicad -c "python3 -m kispice doctor && python3 -m unittest discover -s tests"
+          su kicad -c "python3 -m kispice doctor && python3 tests/run.py"
 
   page:
     name: Page in Chromium
@@ -70,7 +70,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install --quiet .
-      - run: python -m unittest discover -s tests
+      - run: python tests/run.py
 
   windows:
     name: KiCad on Windows
@@ -83,4 +83,4 @@ jobs:
           python-version: "3.14"
       - run: choco install kicad --no-progress -y
       - run: python -m kispice doctor
-      - run: python -m unittest discover -s tests
+      - run: python tests/run.py
