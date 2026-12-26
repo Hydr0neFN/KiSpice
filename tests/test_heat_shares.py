@@ -10,6 +10,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from tests import ngrun
 from kispice import thermal
 from kispice.features.heat import _heat_table
 from kispice.kicad.board import Board
@@ -244,6 +245,7 @@ class HeatSharesTests(unittest.TestCase):
         self.assertEqual(done, 1)
         self.assertTrue(any("time limit" in n for n in notes), notes)
 
+    @unittest.skipUnless(ngrun.installed(), "KiCad is not installed")
     def test_no_shares_when_runaway_or_not_settled(self) -> None:
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, str(folder), True)

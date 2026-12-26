@@ -154,8 +154,10 @@ class FakeGit(unittest.TestCase):
             bat.write_text(f'@echo pwned > "{marker}"\r\n@exit /b 0\r\n', encoding="utf-8")
             exe = proj / "git.exe"
             exe.write_bytes(b"not a real exe")
-            os.chmod(str(bat), 0o755)
-            os.chmod(str(exe), 0o755)
+            script = proj / "git"  # the name that Linux and macOS look for
+            script.write_bytes(('#!/bin/sh\necho pwned > "%s"\n' % marker).encode("utf-8"))
+            for fake in (bat, exe, script):
+                os.chmod(str(fake), 0o755)
 
             old_cwd = Path.cwd()
             try:
@@ -166,7 +168,7 @@ class FakeGit(unittest.TestCase):
                 with mock.patch("shutil.which", return_value=str(exe)):
                     with self.assertRaises(RevisionError):
                         find_git(proj)
-                # Real Windows PATH prepend with project folder first must also refuse.
+                # The real search, with the project folder first in PATH, must also refuse.
                 with mock.patch.dict(os.environ, {"PATH": str(proj) + os.pathsep + os.environ.get("PATH", "")}):
                     with self.assertRaises(RevisionError):
                         find_git(proj)
