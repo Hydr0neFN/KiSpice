@@ -2,7 +2,8 @@
 
 Windows sends the login of the user to the computer in a file name such as //server/share/a.lib, so a project from another person could collect it.
 kicad-cli opens these files (measured with 10.0.8): the sheets, the model file of a symbol with the files that it includes, the drawing sheet,
-and the symbol library table with the tables in it. It reads a name in more ways than a program expects, so a name that KiSpice cannot work out is refused too.
+and the symbol library table with the tables in it. It reads files and names in more ways than a program expects.
+So KiSpice permits only the forms that KiCad and usual projects write, and refuses all others.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 from .. import safety
 from ..safety import Refused
@@ -23,13 +24,17 @@ from .sexpr import child, children, properties, value
 
 _VARIABLE = re.compile(r"\$\{(\w+)\}")
 _START = re.compile(r"\$\{(\w+)\}(?:[\\/](?![\\/])|$)")
-_UNKNOWN = re.compile(r"\$[\w({:]|@\{|%[\w:]+%")  # KiCad also reads $X, $(X), %X% and the expression @{...}
+_PLAIN = re.compile(r"(?:[A-Za-z]:)?[^$%@{}<>|\"*?:\0-\x1f]*")  # KiCad also reads $X, $(X), %X, @{...}, {slash} and \$, and HOST:/x is a path too
+_EMBEDDED = re.compile(r"kicad-embed://[^$%@{}<>|\"*?:/\\\0-\x1f]*")
+_TWO = re.compile(r"[\\/]{2}")
+_DOTS = re.compile(r"(?:^|[\\/])\s*\.{1,2}\s*(?:[\\/]|$)")
 _OF_KICAD = re.compile(  # KiCad gives these a value from the schematic
     r"(?:ISSUE_|CURRENT_)?DATE|REVISION|TITLE|COMPANY|COMMENT\d+|PAPER|LAYER|SHEET\w*|FILE\w*|PROJECT\w*|VARIANT\w*|VCS\w*|\w*REFERENCE|VALUE|FOOTPRINT\w*"
     r"|DATASHEET|DESCRIPTION|KEYWORDS|UNIT|SYMBOL\w*|\w*NET_\w+|PIN_\w+|EXCLUDE_\w+|DNP|OP|CONNECTION_TYPE", re.I)
 _COMMENT = re.compile(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/', re.S)
-_INCLUDE = re.compile(r"^[^\S\n]*\.inc\w*(.*)$", re.I | re.M)
-_QUOTED = re.compile(r"\"([^\"]*)\"|'([^']*)'")
+_CONTROL = re.compile(r"[\0-\x08\x0b\x0c\x0e-\x1f]")
+_INCLUDE = re.compile(r"\.inc\w*([^\n]*(?:(?:\n[ \t]*(?:\*[^\n]*)?)*\n[ \t(),=]*\+[^\n]*)*)", re.I)  # with the lines that continue it, and also in a comment
+_FIRST = re.compile(r"[\s(),=+]*(?:\"([^\"]*)\"|'([^']*)'|([^\s(),=]*)(\S*))")
 _OLD_SHEETS = 20200310  # up to this version of the file format, KiCad takes the second field of a sheet for its file name
 
 
@@ -39,21 +44,47 @@ def read_settings(root: Path) -> Dict[str, Any]:
     if not path.exists():
         return {}
     text = safety.read_text(path).lstrip("\ufeff")
-    data = json.loads(_COMMENT.sub(lambda m: m.group(1) or " ", text)) if text.strip() else {}
+    if _CONTROL.search(text):
+        raise ValueError("%s has a control character" % path.name)
+    try:
+        data = json.loads(_COMMENT.sub(lambda m: m.group(1) or " ", text), object_pairs_hook=_once) if text.strip() else {}
+    except RecursionError as exc:
+        raise ValueError("%s has too many levels" % path.name) from exc
     if not isinstance(data, dict):
         raise ValueError("%s is not a KiCad project" % path.name)
     return data
 
 
+def _once(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("a key is there two times")
+    return out
+
+
+def read_tree(path: Path) -> List[Any]:
+    """Return the content of a sheet or a library table. A file that KiCad did not write can mean another thing to KiCad than to KiSpice."""
+    safety.check_file(path)
+    with open(str(path), encoding="utf-8", newline="") as file:  # KiCad does not take a single \\r for the end of a line
+        text = file.read()
+    if safety.guarded() and not sexpr.is_usual(text):
+        raise Refused(
+            "KiSpice cannot be sure how KiCad reads %s: the file has text in a form that KiCad does not write. A file like this can lead to another computer, and Windows would send your login to it. "
+            "Open the file in KiCad and save it, or set KISPICE_NETWORK_FILES=1 when you trust the project." % path.name
+        )
+    return sexpr.parse(text) if re.search(r"^\s*[^\s#]", text, re.M) else []
+
+
 def _paths_of_kicad() -> Dict[str, str]:
-    """Return the paths that the user gave in KiCad (Preferences > Configure Paths)."""
+    """Return the paths that the user gave in KiCad (Preferences > Configure Paths). A path that is not the same in each version of KiCad is ""."""
     given = os.environ.get("KICAD_CONFIG_HOME")
     base = Path(given or os.path.join(os.environ.get("APPDATA", ""), "kicad"))
     out: Dict[str, str] = {}
     for file in [base / "kicad_common.json"] + sorted(base.glob("*/kicad_common.json")):
         try:
             found = json.loads(file.read_text("utf-8"))["environment"]["vars"]
-            out.update((str(k).upper(), str(v)) for k, v in found.items() if v)
+            for key, path in ((str(k).upper(), str(v)) for k, v in found.items() if v):
+                out[key] = path if out.get(key, path) == path else ""
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
     return out
@@ -80,7 +111,12 @@ class Names:
             self._paths = _paths_of_kicad()
         if name.upper() == "KIPRJMOD":
             return str(self.folder)
-        return os.environ.get(name) or self._paths.get(name.upper()) or ("" if name.upper().startswith("KICAD") else None)
+        found = os.environ.get(name) or self._paths.get(name.upper())
+        if found is None:
+            return "" if name.upper().startswith("KICAD") else None
+        if re.search(r"[$%@{]", found):  # it has other variables in it, and the project can give them a value
+            return None if set(re.findall(r"\w+", found)) & set(self.variables) else ""
+        return found
 
     def _unsure(self, name: str) -> bool:
         return name.lower() in self.fields or name in sexpr.NAMES or bool(_OF_KICAD.fullmatch(name))
@@ -94,13 +130,6 @@ class Names:
 
         return _VARIABLE.sub(text_of, name)
 
-    def _forms(self, name: str) -> List[str]:
-        """Return the name, and the name without the {slash} forms. KiCad replaces them again and again in some fields, and not at all in others."""
-        first = text = self.expand(name)
-        while sexpr.unescape(text) != text:
-            text = sexpr.unescape(text)
-        return list(dict.fromkeys((first, text)))
-
     def _start(self, text: str) -> Tuple[Optional[str], str]:
         """Return the value of the variable at the start of a name, and the rest of the name."""
         found = _START.match(text)
@@ -113,15 +142,22 @@ class Names:
         """Raise Refused when the name can lead to another computer."""
         if not safety.guarded():
             return
-        for text in self._forms(name):
-            start, rest = self._start(text)
-            if _UNKNOWN.search(rest):
-                raise Refused(
-                    "KiSpice cannot work out the file name %s in the project. A name like this can lead to another computer, and Windows would send your login to it. "
-                    "Write the name in full, or set KISPICE_NETWORK_FILES=1 when you trust the project." % name
-                )
-            if start is None:
-                safety.refuse_network(rest, self.folder)
+        text = self.expand(name)
+        if _EMBEDDED.fullmatch(text):
+            return
+        start, rest = self._start(text)
+        if start is None:
+            safety.refuse_network(text)
+            if safety.network_host(text):  # a computer that the user named
+                rest = text.strip()[2:]
+        elif safety.network_host(start + "/" + rest) != safety.network_host(start):
+            start, rest = None, "?"
+        dots = _DOTS.search(rest)
+        if not _PLAIN.fullmatch(rest) or (dots and (start == "" or _TWO.search(rest))):
+            raise Refused(
+                "KiSpice cannot work out the file name %s in the project. A name like this can lead to another computer, and Windows would send your login to it. "
+                "Write the name in full, or set KISPICE_NETWORK_FILES=1 when you trust the project." % name
+            )
 
     def path(self, name: str) -> str:
         """Return the name of a sheet file with the values of its variables."""
@@ -131,50 +167,64 @@ class Names:
 
     def files(self, name: str, *folders: Path) -> List[Path]:
         """Return the files on this computer that a checked name can mean."""
-        out = []
-        for text in self._forms(name):
-            start, rest = self._start(text.strip())
-            if start != "":
-                out += [Path(folder) / rest for folder in ((start,) if start else folders)]
+        start, rest = self._start(self.expand(name))
+        if start == "":
+            return []
+        places = [Path(start)] if start else list(folders) + [Path(p) for p in (self._outside("SPICE_LIB_DIR"),) if p]
+        out = [place / text for place in places for text in (rest, rest.strip())]
         return [path for path in dict.fromkeys(out) if os.path.isfile(str(path))]
 
 
 def _symbols(tree: List[Any]) -> List[List[Any]]:
-    return children(tree, "symbol") + children(child(tree, "lib_symbols") or [], "symbol")
+    return children(tree, "symbol") + [symbol for part in children(tree, "lib_symbols") for symbol in children(part, "symbol")]
+
+
+def _fields(node: List[Any]) -> List[Tuple[str, str]]:
+    """Return the fields of a symbol or a sheet. KiCad takes "private" in quotes for the name of a field, and private for a mark before the name."""
+    both = [part for p in children(node, "property") for part in ((p[1:], p[2:]) if p[1:2] == ["private"] else (p[1:],))]
+    return [(p[0], p[1]) for p in both if len(p) > 1 and type(p[0]) is str and type(p[1]) is str]
 
 
 def sheet_files(tree: List[Any], sheet: List[Any]) -> List[str]:
     """Return each text that KiCad can take for the file name of a sheet. A good sheet has one."""
-    fields = properties(sheet)
+    fields = _fields(sheet)
     out = [text for name, text in fields if name.replace(" ", "").lower() == "sheetfile"]
-    version = str(value(tree, "version", ""))
-    if not version.isdigit() or int(version) <= _OLD_SHEETS:
+    versions = [str(v) for node in children(tree, "version") for v in node[1:]]
+    if not versions or not all(v.isdigit() and int(v) > _OLD_SHEETS for v in versions):
         out += [text for _, text in fields[1:]]
     return list(dict.fromkeys(out))
 
 
 def _values(data: Any, key: str) -> Iterator[Any]:
     """Yield each value of key at all depths of the project file."""
-    if isinstance(data, dict):
-        if key in data:
-            yield data[key]
-        data = list(data.values())
-    if isinstance(data, list):
-        for item in data:
-            yield from _values(item, key)
+    todo = [data]
+    while todo:
+        item = todo.pop()
+        if isinstance(item, dict):
+            if key in item:
+                yield item[key]
+            todo += item.values()
+        elif isinstance(item, list):
+            todo += item
 
 
 def _decode(data: bytes) -> str:
-    codec = {b"\xff\xfe": "utf-16-le", b"\xfe\xff": "utf-16-be"}.get(data[:2], "utf-8")
-    return data.decode(codec, "replace").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    """Return the text of a model file. KiCad guesses the encoding of a file with zero bytes, so the text then comes once for each encoding."""
+    codecs = ("utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be") if b"\0" in data else ("utf-8",)
+    return "\n".join(data.decode(codec, "replace").lstrip("\ufeff") for codec in codecs).replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _includes(data: bytes) -> List[str]:
     """Return the names in the .include lines of a model file."""
     out: List[str] = []
-    for line in _INCLUDE.finditer(re.sub(r"\n[^\S\n]*\+", " ", _decode(data))):
-        out += [a or b for a, b in _QUOTED.findall(line.group(1))] or line.group(1).split()[:1]
-    return out
+    text = _decode(data)
+    for found in _INCLUDE.finditer(text):
+        line = found.group(1)
+        a, b, word, end = _FIRST.match(line).groups()  # type: ignore[union-attr]  # it also matches no text
+        names = [a or b or "", word or "", (word or "") + (end or "")] + re.findall(r'"([^"]*)"', line)
+        comment = text[text.rfind("\n", 0, found.start()) + 1:found.start()].lstrip().startswith("*")
+        out += [name for name in names if name and not (comment and not _TWO.match(name.strip()))]
+    return list(dict.fromkeys(out))
 
 
 def _unpack(data: bytes, programs: Optional[Path]) -> bytes:
@@ -209,17 +259,26 @@ def _packed(tree: List[Any], programs: Optional[Path]) -> Iterator[bytes]:
                 ) from exc
 
 
-def _check_table(names: Names, path: Path, seen: Set[str]) -> None:
+def _new(paths: Iterable[Path], seen: Set[str]) -> Iterator[Path]:
+    """Yield the paths that are not in seen, without the "a/.." parts: a file that names itself in this way gives a longer name each time."""
+    for path in map(os.path.normpath, paths):
+        if os.path.normcase(path) not in seen:
+            seen.add(os.path.normcase(path))
+            yield Path(path)
+
+
+def _check_table(names: Names, table: Path) -> None:
     """Test each row of a library table, and the tables in it."""
-    seen.add(os.path.normcase(str(path)))
-    text = safety.read_text(path, "replace")
-    for row in children(sexpr.parse(text), "lib") if text.strip() else ():
-        for uri in (str(text) for node in children(row, "uri") for text in node[1:]):
-            names.check(uri)
-            if str(value(row, "type", "")).lower() == "table":
-                for file in names.files(uri, path.parent, names.folder):
-                    if os.path.normcase(str(file)) not in seen:
-                        _check_table(names, file, seen)
+    seen: Set[str] = set()
+    todo = list(_new([table], seen))
+    while todo:
+        path = todo.pop()
+        for row in children(read_tree(path), "lib"):
+            nested = any(str(t).lower() == "table" for node in children(row, "type") for t in node[1:])
+            for uri in (str(text) for node in children(row, "uri") for text in node[1:]):
+                names.check(uri)
+                if nested:
+                    todo += _new(names.files(uri, path.parent, names.folder), seen)
 
 
 def check(root: Path, trees: Sequence[List[Any]], programs: Optional[Path] = None) -> None:
@@ -241,28 +300,29 @@ def check(root: Path, trees: Sequence[List[Any]], programs: Optional[Path] = Non
     for sheets in _values(settings, "top_level_sheets"):
         for name in _values(sheets, "filename"):
             names.check(str(name))
+            if "$" in str(name) and safety.guarded():
+                raise Refused("The project file has a variable in the file name %s of a top-level sheet. KiCad does not write such a name, so KiSpice does not start it." % name)
     todo: List[Tuple[str, Path]] = []
     for tree in trees:
         for sheet in children(tree, "sheet"):
             for name in sheet_files(tree, sheet):
                 names.check(name)
-        todo += [(text, folder) for node in _symbols(tree) for name, text in properties(node) if name.lower() in ("sim.library", "spice_lib_file") and text]
-    if any("kicad-embed:" in text.lower() for name, _ in todo for text in names._forms(name)):
-        todo += [(name, folder) for tree in trees for data in _packed(tree, programs) for name in _includes(data)]
+        todo += [(text, folder) for node in _symbols(tree) for name, text in _fields(node) if name.lower() in ("sim.library", "spice_lib_file") and text]
     seen: Set[str] = set()
+    unpacked = False
     while todo:
         name, beside = todo.pop()
         names.check(name)
-        for path in names.files(name, beside, folder):
-            mark = os.path.normcase(str(path))
-            if mark not in seen:
-                seen.add(mark)
-                safety.check_file(path, folder)
-                todo += [(found, path.parent) for found in _includes(path.read_bytes())]
+        if not unpacked and _EMBEDDED.match(names.expand(name)):
+            unpacked = True
+            todo += [(found, folder) for tree in trees for data in _packed(tree, programs) for found in _includes(data)]
+        for path in _new(names.files(name, beside, folder), seen):
+            safety.check_file(path)
+            todo += [(found, path.parent) for found in _includes(path.read_bytes())]
     table = folder / "sym-lib-table"
     if table.exists():
         try:
-            _check_table(names, table, set())
+            _check_table(names, table)
         except Refused:
             raise
         except (OSError, ValueError) as exc:

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-from ..safety import Refused, guarded, read_text, refuse_network
+from ..safety import Refused, guarded, refuse_network, trust
 from . import network, sexpr
 from .cli import file_stat
 from .design import Component, Design
@@ -234,7 +234,7 @@ class Schematic:
         if path not in self._trees:
             # Take the mark before reading so a save during reload is noticed.
             self.marks[path] = file_stat(path)
-            tree = sexpr.parse(read_text(path))
+            tree = network.read_tree(path)
             if not tree or tree[0] != "kicad_sch":
                 raise ValueError("%s is not a KiCad schematic" % path.name)
             self._names.add(tree)
@@ -523,7 +523,7 @@ def top_sheets(folder: Path, settings: Dict[str, Any]) -> List[Tuple[Path, str, 
         raw_sheets = settings["schematic"]["top_level_sheets"]
         sheets = []
         for s in raw_sheets:
-            refuse_network(s["filename"], folder)
+            refuse_network(s["filename"])
             sheets.append(((folder / s["filename"]).resolve(), unescape(s.get("name", "")), s.get("uuid", "").replace(_NO_UUID, "")))
     except Refused:
         raise
@@ -539,7 +539,8 @@ def _files(folder: Path, pattern: str) -> List[Path]:
 
 def find_root(path: Path) -> Path:
     """Return the root schematic for a project folder, a .kicad_pro, a .kicad_pcb or a .kicad_sch file."""
-    p = Path(path).expanduser().resolve()
+    p = Path(path).expanduser().resolve()  # the full name of a mapped drive such as Z: is a network path
+    trust(p)
     if p.is_dir():
         projects = _files(p, "*.kicad_pro")
         if len(projects) == 1:

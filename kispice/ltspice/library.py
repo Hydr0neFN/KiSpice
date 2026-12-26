@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
 
-from ..safety import Refused, check_file, network_host, normalize, refuse_network
+from ..safety import Refused, check_file, foreign_host, normalize, refuse_network, trust
 
 _OPEN = {"(": ")", "{": "}", "[": "]"}
 _HSPICE = {"macro": ".subckt", "eom": ".ends"}
@@ -357,12 +357,12 @@ def _status(data: bytes) -> str:
     return "text"
 
 
-def load(path, folder=None) -> LibFile:
+def load(path) -> LibFile:
     """Read one file. The result is cached by path, time and size."""
     path = str(path)
     target = Path(path)
     try:
-        info = check_file(path, folder)
+        info = check_file(path)
     except OSError:
         return LibFile(path, "missing")
     key = (path, info.st_mtime_ns, info.st_size)
@@ -425,6 +425,7 @@ def find_ltspice_path() -> Optional[Path]:
         for raw in override.split(os.pathsep):
             if not raw:
                 continue
+            trust(raw)
             p = Path(raw)
             if p.is_file():
                 return p
@@ -459,6 +460,7 @@ def find_ltspice() -> List[Path]:
         for raw in override.split(os.pathsep):
             if not raw:
                 continue
+            trust(raw)
             p = Path(raw)
             if p.is_file():
                 info = database.unpack_info(p, cache_dir())
@@ -721,12 +723,10 @@ def _is_full(target: str) -> bool:
 
 
 def find_file(target: str, base: str, search_dirs: Sequence) -> Optional[str]:
-    base_folder = os.path.dirname(base) if base else None
-    if network_host(target):
-        refuse_network(target, base_folder)
+    refuse_network(target)
     if _is_full(target) and os.path.isfile(target):
         return target
-    return next(filter(None, (_walk_nocase(folder, tail, base_folder) for folder, tail in _places(target, base, search_dirs))), None)
+    return next(filter(None, (_walk_nocase(folder, tail) for folder, tail in _places(target, base, search_dirs))), None)
 
 
 def expected(target: str, base: str, search_dirs: Sequence) -> List[str]:
@@ -734,12 +734,9 @@ def expected(target: str, base: str, search_dirs: Sequence) -> List[str]:
     return ([target] if _is_full(target) else []) + list(dict.fromkeys(os.path.join(folder, *tail) for folder, tail in _places(target, base, search_dirs)))
 
 
-def _walk_nocase(folder: str, parts: Sequence[str], base_folder: Optional[str] = None) -> Optional[str]:
-    if network_host(folder):
-        try:
-            refuse_network(folder, base_folder)
-        except Refused:
-            return None
+def _walk_nocase(folder: str, parts: Sequence[str]) -> Optional[str]:
+    if foreign_host(folder):
+        return None
     for part in parts:
         direct = os.path.join(folder, part)
         if not os.path.exists(direct):
@@ -782,7 +779,7 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
     """Collect a definition and everything it needs."""
     result = Extract()
     pool: List[LibFile] = list(files)
-    known = {os.path.realpath(f.path) for f in pool if f.path and not network_host(f.path)}  # two files that include each other through ".." get a longer name each time
+    known = {os.path.realpath(f.path) for f in pool if f.path and not foreign_host(f.path)}  # two files that include each other through ".." get a longer name each time
     lost: List[str] = []
     done: Dict[str, bool] = {}
 
@@ -800,7 +797,7 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
         elif os.path.realpath(path) not in known:
             known.add(os.path.realpath(path))
             try:
-                lib = load(path, os.path.dirname(base) if base else None)
+                lib = load(path)
             except Refused as exc:
                 if str(exc) not in result.missing:
                     result.missing.append(str(exc))

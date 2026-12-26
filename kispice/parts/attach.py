@@ -15,7 +15,7 @@ from ..kicad.design import Component, letters_of
 from ..kicad.spicefile import KicadNetlist, KicadPart
 from ..ltspice import library
 from ..ltspice.translate import ANALYSES, LOGIC_SUPPLY, NOTES, needs_device, number, param_name, safe_name, translate
-from ..safety import Refused, first_fault, full_paths, network_host, normalize, refuse_network, safe_lines
+from ..safety import Refused, first_fault, full_paths, normalize, refuse_network, safe_lines
 from . import chip, ibis, ics, touchstone
 from .model import Block, Model, Param, Writer, norm, num, open_model
 
@@ -572,7 +572,7 @@ def bind(comp: Component, spec: Dict[str, Any], folder: Path, ltspice: LtspiceLi
             found = ltspice.find(str(spec.get("name") or comp.value))
         else:
             raw = str(spec.get("path") or "")
-            refuse_network(raw, folder)
+            refuse_network(raw)
             path = folder / raw
             files = [path] if path != folder else []
             if ibis.is_ibis(path):
@@ -652,16 +652,15 @@ def schematic_models(netlist: KicadNetlist, folder: Path) -> Tuple[List[str], Di
     own = library.parse_text("\n".join(netlist.models))
     files = [own]
     for p in netlist.includes:
-        if network_host(p):
-            try:
-                refuse_network(p, folder)
-            except Refused as exc:
-                netlist.dropped.append(".include %s (%s)" % (p, str(exc).rstrip(".")))
-                continue
+        try:
+            refuse_network(p)
+        except Refused as exc:
+            netlist.dropped.append(".include %s (%s)" % (p, str(exc).rstrip(".")))
+            continue
         path = folder / Path(p).expanduser()
         netlist.files.append(path)
         try:
-            files.append(library.load(path, folder))
+            files.append(library.load(path))
         except ValueError as exc:
             netlist.dropped.append(".include %s (%s)" % (p, str(exc).rstrip(".")))
     lines: List[str] = []

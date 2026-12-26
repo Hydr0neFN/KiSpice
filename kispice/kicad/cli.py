@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .. import safety
-from . import network, sexpr
+from . import network
 
 
 class KiCadError(RuntimeError):
@@ -145,10 +145,10 @@ def find() -> KiCad:
     return _found["kicad"]
 
 
-def file_stat(path: Path, folder: Optional[Path] = None) -> Optional[Tuple[int, int]]:
+def file_stat(path: Path) -> Optional[Tuple[int, int]]:
     """Return (size, mtime_ns) of a file, or None when it cannot be read."""
     try:
-        safety.refuse_network(path, folder)
+        safety.refuse_network(path)
         st = os.stat(str(path))
         return (st.st_size, st.st_mtime_ns)
     except (OSError, safety.Refused):
@@ -173,7 +173,7 @@ def _take_includes(netlist: Path, folder: Path) -> None:
 
     def text_of(line: "re.Match[str]") -> str:
         try:
-            safety.refuse_network(line.group(1), inside)
+            safety.refuse_network(line.group(1))
         except safety.Refused:
             return line.group()  # schematic_models() gives the reason
         path = Path(line.group(1)).resolve()
@@ -227,7 +227,7 @@ class Exports:
     def _test_names(self) -> None:
         """Refuse a schematic that leads kicad-cli to another computer. Do this before each kind of export."""
         if not self._tested and safety.guarded():
-            trees = self.trees if self.trees is not None else [sexpr.parse(safety.read_text(path)) for path in self.files]
+            trees = self.trees if self.trees is not None else [network.read_tree(path) for path in self.files]
             network.check(self.root, trees, Path(self.kicad.cli[0]).resolve().parent if self.kicad.cli else None)
         self._tested = True
 

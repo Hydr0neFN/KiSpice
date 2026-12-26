@@ -374,9 +374,9 @@ class Builder:
             raw = item.get("file") or ""
             path = Path(raw)
             try:
-                refuse_network(raw, self.folder)
+                refuse_network(raw)
                 path = path if path.is_absolute() else (self.folder or Path(".")) / path
-                check_file(path, self.folder)
+                check_file(path)
                 with open(str(path), newline="", encoding="utf-8-sig") as f:
                     for row in csv.reader(f):
                         try:

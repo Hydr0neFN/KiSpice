@@ -14,7 +14,7 @@ from kispice import bench as benchmod
 from kispice import kicad, safety
 from kispice.kicad import cli, network
 from kispice.kicad.design import Component, Design, Pin
-from kispice.kicad.schematic import Schematic
+from kispice.kicad.schematic import Schematic, find_root
 from kispice.kicad.spicefile import KicadNetlist
 from kispice.ltspice import library
 from kispice.ngspice.deck import Builder, DeckError
@@ -103,6 +103,9 @@ class NetworkPathRules(unittest.TestCase):
         self._old_win = safety.IS_WINDOWS
         self._old_env = os.environ.pop("KISPICE_NETWORK_FILES", None)
         safety.IS_WINDOWS = True
+        trusted = mock.patch.object(safety, "_trusted", set())
+        trusted.start()
+        self.addCleanup(trusted.stop)
 
         self._real_stat = os.stat
         self._real_isfile = os.path.isfile
@@ -147,14 +150,35 @@ class NetworkPathRules(unittest.TestCase):
         self.assertEqual(safety.network_host(r"C:\project\x.lib"), "")
         self.assertEqual(safety.network_host(r"\\?\C:\project\x.lib"), "")
 
-    def test_same_host_and_env_allow(self):
-        folder = r"\\SERVER.INVALID\project"
-        safety.refuse_network(r"\\server.invalid\share\x.lib", folder)
-        safety.refuse_network("//server.invalid/share/x.lib", folder)
-        safety.refuse_network(r"\\?\UNC\Server.Invalid\share\x.lib", folder)
+        self.assertEqual(safety.network_host("\\\\?\\UNC\\\\"), "?")
+        self.assertEqual(safety.network_host("\0" + NET), HOST)
+
+    def test_a_computer_that_the_user_named_and_the_switch(self):
+        for given in (r"C:\project", "", r"\\?\GLOBALROOT\Device\x", r"\\.\pipe\x", "\\\\?\\UNC\\\\"):
+            safety.trust(given)
+        self.assertEqual(safety._trusted, set())
+        safety.trust(r"\\SERVER.INVALID\project")
+        for path in UNC_PATHS[:5] + (r"\\?\UNC\Server.Invalid\share\x.lib",):
+            safety.refuse_network(path)
+        for path in (r"\\other.invalid\share\x.lib", r"\\server.invalid@80\x.lib", r"\\.\pipe\server.invalid", r"\\?\GLOBALROOT\Device\LanmanRedirector\server.invalid\s\x.lib"):
+            with self.assertRaises(safety.Refused):
+                safety.refuse_network(path)
         os.environ["KISPICE_NETWORK_FILES"] = "1"
-        for path in UNC_PATHS:
-            safety.refuse_network(path, r"C:\local")
+        safety.refuse_network(r"\\other.invalid\share\x.lib")
+
+    def test_a_project_on_a_file_server(self):
+        p = Case(self)
+        p.save()
+        full = Path(r"\\server.invalid\s\p.kicad_sch")  # Windows gives this name for Z:\p.kicad_sch
+        with mock.patch.object(Path, "resolve", lambda *a: full), mock.patch.object(Path, "is_dir", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):  # find_root() goes on to look at the file
+                find_root(p.root)
+        self.assertEqual(safety._trusted, {HOST})
+        p.symbol(("Sim.Library", NET + "/a.lib"))
+        with mock.patch.object(network.Names, "files", lambda *a: []):
+            p.allowed()
+        p.symbol(("Sim.Library", "//other.invalid/s/a.lib"))
+        p.refused()
 
     def test_linux_has_no_effect(self):
         safety.IS_WINDOWS = False
@@ -218,15 +242,17 @@ class NetworkPathRules(unittest.TestCase):
     # Each of these names made kicad-cli 10.0.8 open a connection, or it is one step away from a name that did.
 
     def test_the_model_file_of_a_symbol(self):
-        x = {"X": NET, "S": "/", "B": "{slash}", "brace": "{", "TITLE": "a", "KICAD9_SYMBOL_DIR": NET, "USERPROFILE": "a"}
+        x = {"X": NET, "": NET, "S": "/", "B": "{slash}", "brace": "{", "TITLE": "a", "KICAD9_SYMBOL_DIR": NET, "USERPROFILE": "a"}
         for name in UNC_PATHS + (
             "\\??\\UNC\\server.invalid\\s\\a.lib", " " + NET + "/a.lib", "${X}/a.lib", "${S}${S}server.invalid/s/a.lib", "${B}${B}server.invalid/s/a.lib",
-            "{slash}{slash}server.invalid{slash}s{slash}a.lib", "{brace}slash}{brace}slash}server.invalid/s/a.lib", "$(X)/a.lib", "$X/a.lib", "%X%/a.lib",
+            "{slash}{slash}server.invalid{slash}s{slash}a.lib", "{brace}slash}{brace}slash}server.invalid/s/a.lib", "$(X)/a.lib", "$X/a.lib", "%X%/a.lib", "%/%/server.invalid/s/a.lib", "%A-B%/a.lib", "%p/a.lib", "50% a.lib", "a$.lib", "\0" + NET + "/a.lib", "%X/a.lib", "$/a.lib", "\\$-a.lib", "{space}a.lib",
+            "//./C:/../UNC/server.invalid/s/a.lib", "//?/C:/../UNC/server.invalid/s/a.lib", "\\\\?\\C:\\models\\a.lib", "server.invalid:/s/a.lib", "file:" + NET + "/a.lib",
+            "a/..//server.invalid/s/a.lib", ".//server.invalid/s/a.lib", "${KICAD9_3RD_PARTY}/../a.lib", "${SLASH_OF_USER}/server.invalid/s/a.lib", "${TWO_STEPS}/a.lib", "kicad-embed://a/../../b.lib",
             '@{"' + NET + '/a.lib"}', "${Foo}", "${R5:Foo}", "${foo}/a.lib", "${brace}X}/a.lib", "${TITLE}/a.lib", "${KICAD9_SYMBOL_DIR}/a.lib", "${USERPROFILE}/a.lib",
             "${KIPRJMOD}.server.invalid/a.lib", "${KIPRJMOD}//server.invalid/a.lib", "${unknown}/a.lib",
         ):
             for field in ("Sim.Library", "Spice_Lib_File", "sim.library"):
-                with self.subTest(name=name, field=field):
+                with self.subTest(name=name, field=field), mock.patch.dict(os.environ, {"USERPROFILE": "C:/Users/a", "SLASH_OF_USER": "\\", "TWO_STEPS": "C:/a%X%"}):
                     p = Case(self)
                     p.settings["text_variables"] = x
                     p.symbol((field, name), ("Foo", NET))
@@ -237,6 +263,7 @@ class NetworkPathRules(unittest.TestCase):
         for text in (
             '(symbol (at 0 0 0) (property "Sim.Library" "\\x2f\\x2Fserver.invalid/s/a.lib"))', '(symbol (at 0 0 0) (property "Sim.Library" "\\057\\57server.invalid/s/a.lib"))',
             '(symbol (at 0 0 0) (property private "Sim.Library" "%s/a.lib"))' % NET, '(symbol (at 0 0 0) (property "Sim.Library"\0"%s/a.lib"))' % NET,
+            '(generator \r#x) %s\n' % sheet, '(generator x") %s (generator_version "y")' % sheet, sheet.replace('"Sheetfile"', '"private" "Sheetfile"'), '(lib_symbols (symbol "a" (property "Sim.Library" "%s/a.lib")))' % NET,
             '\n# "\n%s\n# "\n' % sheet, sheet.replace("Sheetfile", "Sheet file"), sheet.replace("Sheetfile", "sheetfile"),
         ):
             with self.subTest(text=text):
@@ -252,6 +279,9 @@ class NetworkPathRules(unittest.TestCase):
     def test_an_old_sheet_takes_its_second_field(self):
         p = Case(self, version=20200310)
         p.text += '(sheet (uuid "2") (property "Sheet name" "s") (property "Foo" "%s/a.kicad_sch"))' % NET
+        p.refused()
+        p = Case(self)
+        p.text += '(version 20200310) (sheet (uuid "2") (property "Sheet name" "s") (property "private" "%s/a.kicad_sch"))' % NET
         p.refused()
 
     def test_a_sheet_behind_a_variable_is_read_too(self):
@@ -271,21 +301,52 @@ class NetworkPathRules(unittest.TestCase):
         p.write("evil.kicad_sch", '(kicad_sch (version 20250114) (uuid "3") (symbol (at 0 0 0) (property "Sim.Library" "%s/a.lib")))' % NET)
         p.settings["schematic"] = {"top_level_sheets": [{"filename": n + ".kicad_sch", "name": n, "uuid": n} for n in ("evil", "p")]}
         p.refused()
+        p.settings["schematic"]["top_level_sheets"][0]["filename"] = "${KIPRJMOD}/evil.kicad_sch"
+        p.refused("a variable in the file name")
 
     def test_the_files_that_a_model_file_includes(self):
-        for line in ('.include "%s/b.lib"', ".include '%s/b.lib'", ".inc %s/b.lib", '.INCLUDE "%s/b.lib"', '.includexyz "%s/b.lib"', '.include\n+ "%s/b.lib"', '* c\r.include "%s/b.lib"'):
+        for line in ('.include "%s/b.lib"', ".include '%s/b.lib'", ".inc %s/b.lib", '.INCLUDE "%s/b.lib"', '.includexyz "%s/b.lib"', '.include\n+ "%s/b.lib"', '* c\r.include "%s/b.lib"',
+                     '(.include "%s/b.lib"', ',.include "%s/b.lib"', '=.include "%s/b.lib"', '.include\n* c\n\n(+ "%s/b.lib"', '.include "b.lib" "%s/b.lib"', '.include "%s/b.lib', '* c\n+ .include "%s/b.lib"'):
             with self.subTest(line=line):
                 p = Case(self)
                 p.write("a.lib", line % NET + "\n.subckt m 1 2\nR1 1 2 1k\n.ends\n")
                 p.symbol(("Sim.Library", "a.lib"))
                 p.refused()
-        for data in (('\ufeff.include "%s/b.lib"\n' % NET).encode("utf-16-le"), ('\ufeff.include "%s/b.lib"\n' % NET).encode("utf-16-be"), b'.include "b.lib"\n'):
+        text = '.include "%s/b.lib"\n' % NET
+        for data in [(mark + text).encode(codec) for mark in ("", "\ufeff") for codec in ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")] + [b'.include "b.lib"\n']:
             p = Case(self)
             (p.folder / "a.lib").write_bytes(data)
             p.write("b.lib", '.include "a.lib"\n.include "${X}/c.lib"\n')
             p.settings["text_variables"] = {"X": NET}
             p.symbol(("Sim.Library", "${KIPRJMOD}/a.lib"))
             p.refused()
+
+    def test_files_that_name_themselves_in_a_longer_way_each_time(self):
+        p = Case(self)
+        for name in ("a", "b"):
+            p.write(name + "/x", "")
+        p.write("a.lib", '.include "a/../a.lib"\n.include "b/../a.lib"\n')
+        p.symbol(("Sim.Library", "a.lib"))
+        p.write("sym-lib-table", ROW % ("Table", "a/../sym-lib-table") + "\n")
+        with mock.patch.object(network, "_includes", side_effect=network._includes) as read:
+            p.allowed()
+        self.assertEqual(read.call_count, 2)  # one for each way that allowed() makes an export
+        p.write("a.lib", '.include "b/../a.lib"\n.include "%s/b.lib"\n' % NET)
+        p.refused()
+
+    def test_a_table_with_only_a_comment_and_a_very_deep_project_file(self):
+        p = Case(self)
+        p.write("sym-lib-table", "# nothing\n\n  # here\n")
+        p.allowed()
+        p.write("sym-lib-table", "# a table\n" + ROW % ("KiCad", NET + "/a.kicad_sym"))
+        p.refused()
+        p = Case(self)
+        for depth in (500, 100000):
+            p.project = '{"a": ' + "[" * depth + "]" * depth + "}"
+            try:
+                p.allowed()
+            except safety.Refused as exc:
+                self.assertIn("cannot read p.kicad_pro", str(exc))
 
     def test_a_model_file_in_the_schematic(self):
         bad, good = ('.include "%s/b.lib"\n' % NET).encode(), b"* https://example.com\n.subckt m 1 2\n.ends\n"
@@ -298,6 +359,12 @@ class NetworkPathRules(unittest.TestCase):
                     p.refused()
                 else:
                     p.allowed()
+        p = Case(self)
+        p.symbol(("Sim.Library", "b.lib"))
+        p.write("b.lib", '.include "kicad-embed://a.lib"\n')
+        p.text += '(embedded_files (file (name "a.lib") (type other) (data |%s|) (checksum "0")))' % base64.b64encode(bad).decode()
+        with mock.patch.object(network, "_unpack", lambda data, programs: data):
+            p.refused()
         p = Case(self)
         p.symbol(("Sim.Library", "kicad-embed://a.lib"))
         p.text += '(embedded_files (file (name "a.lib") (type other) (data |AAAA|) (checksum "0")))'
@@ -322,9 +389,10 @@ class NetworkPathRules(unittest.TestCase):
             p = Case(self)
             p.project = text % NET
             p.refused()
-        p = Case(self)
-        p.project = '{"schematic": '
-        p.refused("cannot read p.kicad_pro")
+        for text, reason in (('{"schematic": ', "Expecting value"), ('// \0{"schematic": {}}', "control character"), ('{"schematic": {}, "schematic": {}}', "two times")):
+            p = Case(self)
+            p.project = text
+            p.refused(reason)
 
     def test_the_table_of_symbol_libraries(self):
         for uri in (NET + "/t", "${X}/t", "${KIPRJMOD}/nest"):
@@ -335,18 +403,22 @@ class NetworkPathRules(unittest.TestCase):
                 p.write("nest", ROW % (kind, NET + "/x"))
                 p.refused()
         p = Case(self)
+        p.write("sym-lib-table", (ROW % ("KiCad", "nest")).replace('(uri', '(type "Table")(uri'))
+        p.write("nest", ROW % ("KiCad", NET + "/x"))
+        p.refused()
         p.write("sym-lib-table", "(sym_lib_table (lib ")
         p.refused("cannot read the library table")
+        p.write("sym-lib-table", '(sym_lib_table (lib x"))')
+        p.refused("KiSpice cannot be sure how KiCad reads sym-lib-table")
 
     def test_usual_projects_are_allowed(self):
         with mock.patch.dict(os.environ, {"MY_MODELS": self.id()}):
-            for name in ("a.lib", "models/a.lib", "../a.lib", "${KIPRJMOD}/a.lib", "${KICAD9_SYMBOL_DIR}/a.lib", "${MY_MODELS}/a.lib", "${D}/a.lib", "C:/models/a.lib", "50% a.lib", "a$.lib",
-                         "\\\\?\\C:\\models\\a.lib", ""):
+            for name in ("a.lib", "models/a.lib", "../a.lib", "${KIPRJMOD}/a.lib", "${KICAD9_SYMBOL_DIR}/a.lib", "${MY_MODELS}/a.lib", "${D}/a.lib", "C:/models/a.lib", "C:\\\\models\\\\a.lib", "模型 (1)/a&b+c,d;e='f'~!#.lib", ""):
                 with self.subTest(name=name):
                     p = Case(self)
                     p.settings["text_variables"] = {"D": "models", "NOTE": "see //here", "COST": "$5"}
                     p.symbol(("Sim.Library", name), ("Datasheet", "//www.example.com/x.pdf"), ("Note", "${X} costs $5"))
-                    p.write("a.lib", '* .include "%s/b.lib" is a comment\n.include "b.lib"\n.lib "c.lib" tt\n' % NET)
+                    p.write("a.lib", '* .include <path>/b.lib or .INC "$X" is a comment\n.include "b.lib" ; the user\'s 5 %, isn\'t it?\n.lib "c.lib" tt\n')
                     p.write("b.lib", '.include "a.lib"\n')
                     p.write("sym-lib-table", ROW % ("KiCad", "${KIPRJMOD}/x.kicad_sym") + "\n")
                     p.allowed()
@@ -414,7 +486,7 @@ class NetworkPathRules(unittest.TestCase):
         with self.assertRaises(DeckError) as ctx:
             builder._points(bench["sources"][0])
         self.assertIn(MSG_PART, str(ctx.exception))
-        self.assertIsNone(kicad.file_stat(Path(UNC_PATHS[1]), folder))
+        self.assertIsNone(kicad.file_stat(Path(UNC_PATHS[1])))
 
 
 if __name__ == "__main__":

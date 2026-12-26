@@ -84,7 +84,7 @@ class Project:
         for item in self.bench["sources"]:
             if item.get("shape") == "csv" and item.get("file"):
                 try:
-                    refuse_network(item["file"], self.folder)
+                    refuse_network(item["file"])
                 except Refused:
                     continue
                 out.append(self.folder / item["file"])
@@ -93,7 +93,7 @@ class Project:
     def changed_files(self) -> List[Path]:
         """Return the other files of the circuit that are not the ones that KiSpice read."""
         with self.lock:
-            return [path for path in self.other_files() if kicad.file_stat(path, self.folder) != self._seen.get(path)]
+            return [path for path in self.other_files() if kicad.file_stat(path) != self._seen.get(path)]
 
     def reload(self) -> bool:
         """Read the schematic and the files of the models again when one of them changed. Return True when it did."""
@@ -251,7 +251,7 @@ class Project:
         """Return the analysis lines and the traces in the first tab of the KiCad simulator (the .wbk file of the project)."""
         try:
             name = json.loads(read_text(self.root.with_suffix(".kicad_pro")))["schematic"]["ngspice"]["workbook_filename"]
-            refuse_network(str(name), self.folder)
+            refuse_network(str(name))
             tab = json.loads(read_text(self.folder / name))["tabs"][0]
             lines, signals = [str(c) for c in tab["commands"]], [str(t["signal"]) for t in tab.get("traces", [])]
         except (OSError, ValueError, KeyError, IndexError, TypeError):
@@ -299,7 +299,7 @@ class Project:
                 self.notes.append("The ground net of the bench does not exist: %s" % exc.args[0])
                 self.design.set_ground()
             self.models = self.choose_models(self.bench)
-            self._seen = {path: self._seen[path] if path in self._seen else kicad.file_stat(path, self.folder) for path in self.other_files()}
+            self._seen = {path: self._seen[path] if path in self._seen else kicad.file_stat(path) for path in self.other_files()}
 
     def set_bench(self, raw: Dict[str, Any], save: bool = True) -> None:
         """Replace the bench."""

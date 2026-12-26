@@ -53,6 +53,15 @@ def quote(text: str) -> str:
     return '"' + text.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + '"'
 
 
+_USUAL = re.compile(r'"(?:[^"\\\n]|\\[^\n])*"(?=[\s()])|[()]|[^\s()"|]+(?=[\s()|])|\|[A-Za-z0-9+/=\s]*\||[ \t\r\n]+|(.)', re.S)
+
+
+def is_usual(text: str) -> bool:
+    """Return whether each token has the form that KiCad writes. KiCad and parse() can read other text in different ways."""
+    text = _HASH.sub("", text) if "#" in text else text
+    return not re.search(r"\r(?!\n)|[\0-\x08\x0b\x0c\x0e-\x1f]", text) and not any(_USUAL.findall(text))
+
+
 def parse(text: str) -> List[Any]:
     """Return the first expression as nested lists of strings."""
     text = _HASH.sub("", text) if "#" in text else text

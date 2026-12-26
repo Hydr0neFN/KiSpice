@@ -80,7 +80,7 @@ A module imports only from its own layer and the layers above it in this table, 
 | Layer | Modules |
 |---|---|
 | numbers and text | `kispice`, `values`, `safety`, `expr`, `log` |
-| files | `kicad`, `kicad.cli`, `kicad.sexpr`, `kicad.design`, `kicad.schematic`, `kicad.board`, `kicad.link`, `kicad.revision`, `ltspice`, `ltspice.database`, `ltspice.library`, `ltspice.schematic` |
+| files | `kicad`, `kicad.cli`, `kicad.sexpr`, `kicad.design`, `kicad.schematic`, `kicad.board`, `kicad.link`, `kicad.network`, `kicad.revision`, `ltspice`, `ltspice.database`, `ltspice.library`, `ltspice.schematic` |
 | models | `ltspice.translate`, `kicad.spicefile`, `parts`, `parts.*` |
 | engines | `bench`, `ngspice`, `ngspice.*`, `thermal`, `thermal.*` |
 | project | `project` |
@@ -138,8 +138,9 @@ KiSpice knows, and refuses all others. On macOS and Linux the worker process als
 The server listens on 127.0.0.1 only, needs a token, and refuses other host names and pages.
 
 On Windows, a file name such as `//server/share/a.lib` sends the login of the user to that server. `safety.refuse_network()` tests each name before KiSpice opens it. `kicad/network.py` tests, before the first run of kicad-cli,
-each name that kicad-cli opens: the sheets, the model files and the files that they include, the drawing sheet and the symbol library tables. KiCad has many ways to write a name (variables, fields, escapes), so a name that the module
-cannot work out is refused too. The test does not see a link in the project folder that leads to another computer. `KISPICE_NETWORK_FILES=1` switches it off.
+each name that kicad-cli opens: the sheets, the model files and the files that they include, the drawing sheet and the symbol library tables. KiCad has many ways to write a name (variables, fields, escapes) and reads
+text that it would never write, so the module permits only the usual forms of a name, and `read_tree()` only a file with the tokens that KiCad writes. All other forms are refused. The computer of a project that the user opened is permitted
+(`safety.trust()`): never call that function with a name from a project. The test does not see a link in the project folder that leads to another computer. `KISPICE_NETWORK_FILES=1` switches it off.
 
 ## Files that KiSpice writes
 
