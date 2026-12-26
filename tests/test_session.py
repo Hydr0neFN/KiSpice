@@ -121,6 +121,16 @@ class StudyBench(unittest.TestCase):
         run = self.session.runs[job.result["run"]]
         return [s.values for s in run.steps], run.circuit
 
+    def test_a_damaged_board_file_stops_no_study_of_the_circuit(self):
+        board = self.session.project.board_path
+        text = board.read_text("utf-8")
+        for damaged in ("", text[:len(text) // 2], "<<<<<<< HEAD\n" + text):
+            board.write_text(damaged, "utf-8")
+            found, _ = self._answer(lambda: start_sweep(self.session, "R4", 1e4, 1e5, 2, analysis={"type": "op"}), False)
+            self.assertEqual(len(found), 2)
+            with self.assertRaises(ValueError):
+                self.session.project.snapshot(self.session.project.bench).board()
+
     def test_a_change_during_a_study_has_no_effect_on_it(self):
         op = {"type": "op"}
         for name, start in (

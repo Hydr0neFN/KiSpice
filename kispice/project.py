@@ -161,7 +161,10 @@ class Project:
     def snapshot(self, bench: Dict[str, Any]) -> "Project":
         """Return this project with a bench of its own, so that a long study does not see what the user changes after its start."""
         with self.lock:
-            self.board()  # read it here, so that the next study does not read it again
+            try:
+                self.board()  # read it here, so that the next study does not read it again
+            except (OSError, ValueError):
+                pass  # only a study that needs the board stops, when it reads it
             out = copy.copy(self)
             out.lock = threading.RLock()
             out.bench = bench
