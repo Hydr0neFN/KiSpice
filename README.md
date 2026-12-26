@@ -26,6 +26,7 @@ To let an AI draw the schematic and lay out the board, see the sister project [K
   and filters. [IBIS files](docs/IBIS.md) give the signals at the pins of digital ICs. KiSpice can make a KiCad symbol from a SPICE model or an S-parameter file.
 - **Debug the real board.** The PCB shows the expected voltage on the copper. Type what your multimeter reads, and KiSpice names the faults that fit and the next point to measure.
 - **Heat.** Get the temperature of each part from its power and the copper of the PCB, with a map on the board. It is good for [comparing layouts](docs/HEAT.md#how-good-it-is), not for one exact temperature.
+- **Magnetic field.** Map the magnetic near field from a transient simulation to [compare two layouts](docs/EMI.md) of one circuit. It is not an EMC test.
 - **Check.** Set limits for a measurement and test them in the page or in CI. KiSpice warns when a part gets too much voltage, current or power.
 
 ![Tune: seven values of C6 in an AC sweep, and the sliders](docs/images/tune.png)
@@ -127,6 +128,7 @@ kispice heat --air 2 --sink U1=10 --box 0.06     # moving air, a heatsink of 10 
 kispice heat --shares --html report.html         # where the heat comes from, and a report as one file
 kispice heat-reach                               # how warm the air may get (--what LOAD1.ohms: how far a value may move)
 kispice heat-compare --rev HEAD~1                # temperatures before and now (--with OTHER.kicad_pro, --png FILE)
+kispice emi --tran 20u --with old.kicad_pcb      # magnetic near field and layout change (--png FILE, --csv FILE)
 kispice search ADP7102                           # search the LTspice library
 kispice import model.lib                         # make a KiCad symbol from a model
 kispice import bead.s2p --ref FB                 # make the symbol of a bead from its S-parameters
@@ -142,6 +144,7 @@ KiSpice removes your home folder, project folder, user name, host name and token
 - [LTspice and other SPICE files](docs/LTSPICE.md): what works, how to import a schematic, the comparison with LTspice
 - [S-parameter files](docs/TOUCHSTONE.md) and [IBIS files](docs/IBIS.md): how to use them, how good the models are, the limits
 - [Temperature](docs/HEAT.md): how to use it, the method, the comparison with measured boards
+- [Magnetic field](docs/EMI.md): how to use it, the method, what the map is not
 - [How KiSpice works](docs/ARCHITECTURE.md): the modules, a run from start to end, the tests
 - [HTTP API](docs/API.md), [the page](docs/PAGE.md), [sources of the part data](docs/PART-DATA.md)
 

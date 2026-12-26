@@ -1,0 +1,531 @@
+"""Unit tests for kispice.features.emi (HTTP routes and command "emi")."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import csv
+import http.client
+import io
+import json
+import math
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from kispice import kicad
+from kispice.__main__ import parser
+from kispice.api import Problem, Raw
+from kispice.expr import Wave
+from kispice.features import emi as emi_feature
+from kispice.kicad.board import Board
+from kispice.kicad.design import Component, Design, Pin
+from kispice.server import Server
+from kispice.session import RunSet, Session
+from kispice.sim.emi_compare import level
+from kispice.sim.studies import Step
+from tests.test_currents import _pad_fp, _rect_edge
+
+
+def _board_text(pad_x: float = 10.0, pad_y: float = 10.0, trace_end_x: float = 20.0) -> str:
+    body = (
+        _pad_fp("R1", "1", pad_x, pad_y, 1.0, 1.0, net='1 "N1"')
+        + _pad_fp("R1", "2", trace_end_x, pad_y, 1.0, 1.0, net='2 "GND"')
+        + _pad_fp("C1", "1", pad_x, pad_y + 10.0, 1.0, 1.0, net='1 "N1"')
+        + _pad_fp("C1", "2", trace_end_x, pad_y + 10.0, 1.0, 1.0, net='2 "GND"')
+        + f'  (segment (start {pad_x} {pad_y}) (end {pad_x} {pad_y + 10.0}) (width 0.5) (layer "F.Cu") (net 1))\n'
+        + f'  (segment (start {trace_end_x} {pad_y}) (end {trace_end_x} {pad_y + 10.0}) (width 0.5) (layer "F.Cu") (net 2))\n'
+    )
+    return (
+        '(kicad_pcb (version 20221018) (generator pcbnew)\n'
+        '  (general (thickness 1.6))\n'
+        '  (layers\n'
+        '    (0 "F.Cu" signal)\n'
+        '    (31 "B.Cu" signal)\n'
+        '    (44 "Edge.Cuts" user)\n'
+        '  )\n'
+        '  (net 0 "")\n'
+        '  (net 1 "N1")\n'
+        '  (net 2 "GND")\n'
+        + _rect_edge(30.0, 30.0)
+        + body
+        + ')\n'
+    )
+
+
+def _design() -> Design:
+    d = Design(name="test", ground="GND")
+    for ref, pins in (("R1", [("1", "N1"), ("2", "GND")]), ("C1", [("1", "N1"), ("2", "GND")])):
+        comp = Component(ref=ref, value="")
+        d.components[ref] = comp
+        for num, net in pins:
+            pin = Pin(ref=ref, number=num, name="", type="passive", net=net)
+            comp.pins[num] = pin
+            d.nets.setdefault(net, []).append(pin)
+    return d
+
+
+def _square_wave_currents(f0: float = 500e3, amp: float = 1.0, periods: int = 5):
+    period = 1.0 / f0
+    t_end = periods * period
+    n = periods * 32
+    ts = [i * t_end / n for i in range(n + 1)]
+    r_vals = [amp * math.sin(2.0 * math.pi * f0 * t) for t in ts]
+    c_vals = [-v for v in r_vals]
+    return {
+        "R1.1": Wave(ts, r_vals),
+        "R1.2": Wave(ts, c_vals),
+        "C1.1": Wave(ts, c_vals),
+        "C1.2": Wave(ts, r_vals),
+    }
+
+
+class _FakeProject:
+    def __init__(self, folder: Path, has_board: bool = True):
+        self.folder = folder
+        self.name = "testproj"
+        self.bench_path = folder / "testproj.kispice.json"
+        self.board_path = folder / "testproj.kicad_pcb"
+        self.lock = threading.RLock()
+        self.design = _design()
+        self.bench = {"vars": {}, "heat": {"pads": {}}, "sources": [], "loads": []}
+        self._board_cache = None
+        if has_board:
+            self.board_path.write_text(_board_text(), encoding="utf-8")
+
+    def board(self):
+        if not self.board_path.exists():
+            return None
+        return Board(self.board_path)
+
+
+class _FakeResult:
+    def __init__(self, design: Design, kind: str = "tran", currents=None):
+        self.design = design
+        self.kind = kind
+        self._currents = dict(currents if currents is not None else _square_wave_currents())
+        self.deck = SimpleNamespace(
+            currents={k: (k, 1.0) for k in self._currents},
+            supplies={},
+            loads=[],
+            generators=[],
+            instruments={},
+        )
+        self.models = {}
+        self.run = SimpleNamespace(delete=lambda: None)
+        self.ok = True
+
+    def trace(self, expr: str) -> Wave:
+        key = expr[2:-1]
+        return self._currents[key]
+
+
+def _add_run(session: Session, run_id: int, kind: str = "tran", ok: bool = True, circuit: int = 1) -> RunSet:
+    rs = RunSet(run_id, "run", "Transient", {"type": kind}, circuit)
+    res = _FakeResult(session.project.design, kind=kind) if ok else None
+    step = Step({})
+    step.result = res
+    rs.steps.append(step)
+    session.runs[run_id] = rs
+    return rs
+
+
+def _fake_model(scale_ref):
+    class FakeModel:
+        def answer(self, height=5.0, area=None, cancel=None, progress=None):
+            s = scale_ref["scale"]
+            x0, y0 = (area[0], area[1]) if area is not None else (-5.0, -5.0)
+            x1, y1 = (area[2], area[3]) if area is not None else (35.0, 35.0)
+            dx = (x1 - x0) / 1.0
+            dy = (y1 - y0) / 1.0
+            peak = round(1.0 * s, 4)
+            return {
+                "frequency": 500e3,
+                "periods": 5,
+                "drift": 0.0,
+                "side": "front",
+                "height": float(height),
+                "cap": 3e8,
+                "plane": {"layer": "B.Cu", "net": "GND", "share": 0.9, "gap": 1.6},
+                "grid": {"nx": 2, "ny": 2, "x0": x0, "y0": y0, "dx": dx, "dy": dy},
+                "lines": [
+                    {
+                        "harmonic": 1,
+                        "freq": 500e3,
+                        "refused": "",
+                        "h": [[peak, peak / 2.0], [peak / 2.0, 0.0]],
+                        "hz": [[peak / 2.0, 0.0], [0.0, 0.0]],
+                        "peak": peak,
+                        "at": [x0, y0],
+                        "rest": 0.001,
+                    }
+                ],
+                "loops": [
+                    {
+                        "parts": ["R1", "C1"],
+                        "pins": [["R1.1", "R1.2"], ["C1.1", "C1.2"]],
+                        "nets": ["N1", "GND"],
+                        "step": 1.0,
+                        "rise": 1e-8,
+                        "count": 5,
+                        "share": 1.0,
+                        "knee": 3e7,
+                        "area": 10.0 * s,
+                        "peak": peak,
+                        "at": [x0, y0],
+                        "path": [],
+                        "refused": "",
+                    }
+                ],
+                "gaps": [],
+                "bare": [],
+                "open": [],
+                "pads": [],
+                "notes": [],
+            }
+
+    return FakeModel()
+
+
+def _wait_job(session: Session, job_view: dict) -> dict:
+    job = session.jobs[job_view["id"]]
+    self_ok = job.finished.wait(timeout=5.0)
+    assert self_ok, "job did not finish"
+    return job.view(full=True)
+
+
+def _http(srv: Server, method: str, path: str, body=None):
+    headers = {"Host": "127.0.0.1:%d" % srv.port, "X-KiSpice-Token": srv.token}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
+    conn.request(method, path, body=data, headers=headers)
+    resp = conn.getresponse()
+    raw = resp.read()
+    conn.close()
+    return resp.status, resp.getheader("Content-Type"), raw
+
+
+class TestEmiRoutes(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name)
+        self.project = _FakeProject(self.folder)
+        self.sim = SimpleNamespace(close=lambda: None)
+        self.session = Session(self.project, sim=self.sim, watch=False)
+
+    def tearDown(self):
+        self.session.close()
+        self.tmp.cleanup()
+
+    def test_validation_and_error_statuses(self):
+        _add_run(self.session, 1, kind="tran", ok=True, circuit=1)
+        _add_run(self.session, 2, kind="ac", ok=True, circuit=1)
+        _add_run(self.session, 3, kind="tran", ok=False, circuit=1)
+        _add_run(self.session, 4, kind="tran", ok=True, circuit=0)  # out of date
+
+        bad_bodies = [
+            None,
+            {},
+            {"run": True},
+            {"run": "1"},
+            {"run": 1, "frequency": -100},
+            {"run": 1, "frequency": "500k"},
+            {"run": 1, "lines": "bad"},
+            {"run": 1, "lines": []},
+            {"run": 1, "lines": [100] * 7},
+            {"run": 1, "lines": [-1]},
+            {"run": 1, "plane": ""},
+            {"run": 1, "plane": 123},
+            {"run": 1, "side": "top"},
+            {"run": 1, "height": 0.5},
+            {"run": 1, "height": 51},
+            {"run": 1, "height": True},
+        ]
+        for body in bad_bodies:
+            with self.subTest(body=body):
+                with self.assertRaises(Problem) as ctx:
+                    emi_feature._post_emi(self.session, None, {}, body)
+                self.assertEqual(ctx.exception.status, 400)
+
+        with self.assertRaises(Problem) as ctx:
+            emi_feature._post_emi(self.session, None, {}, {"run": 99})
+        self.assertEqual(ctx.exception.status, 404)
+
+        for rid in (2, 3, 4):
+            with self.subTest(run_id=rid):
+                with self.assertRaises(Problem) as ctx:
+                    emi_feature._post_emi(self.session, None, {}, {"run": rid})
+                self.assertEqual(ctx.exception.status, 409)
+
+        # No board file -> 400 with exact text
+        self.project.board_path.unlink()
+        with self.assertRaises(Problem) as ctx:
+            emi_feature._post_emi(self.session, None, {}, {"run": 1})
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(str(ctx.exception), "This project has no board file.")
+
+    def test_defaults_cache_reference_stale_and_csv(self):
+        _add_run(self.session, 1, kind="tran", ok=True, circuit=1)
+        scale_ref = {"scale": 1.0}
+        calls = {"capture": 0, "model": 0, "capture_args": [], "model_args": []}
+
+        def fake_capture(result, board, frequency=None, lines=None, pads=None, cancel=None):
+            calls["capture"] += 1
+            calls["capture_args"].append((frequency, lines, pads))
+            return SimpleNamespace(f0=500e3)
+
+        def fake_model(captured, board, plane="auto", side="front", settings=None, cancel=None, progress=None):
+            calls["model"] += 1
+            calls["model_args"].append((plane, side))
+            return _fake_model(scale_ref)
+
+        with mock.patch.object(emi_feature, "capture", side_effect=fake_capture), mock.patch.object(
+            emi_feature, "model", side_effect=fake_model
+        ):
+            # GET before any run
+            self.assertEqual(emi_feature._get_emi(self.session, None, {}, None), {"ready": False})
+            # Reference keep without answer -> 404
+            with self.assertRaises(Problem) as ctx:
+                emi_feature._reference(self.session, None, {}, {"keep": True})
+            self.assertEqual(ctx.exception.status, 404)
+
+            # First run with defaults
+            jv1 = emi_feature._post_emi(self.session, None, {}, {"run": 1})
+            self.assertEqual(jv1["kind"], "emi")
+            self.assertEqual(jv1["title"], "Magnetic field")
+            done1 = _wait_job(self.session, jv1)
+            self.assertEqual(done1["status"], "done")
+            self.assertEqual(calls["capture"], 1)
+            self.assertEqual(calls["model"], 1)
+            self.assertEqual(calls["model_args"][0], ("auto", "front"))
+
+            ans1 = emi_feature._get_emi(self.session, None, {}, None)
+            self.assertTrue(ans1["ready"])
+            self.assertFalse(ans1["stale"])
+            self.assertEqual(ans1["height"], 5.0)
+            self.assertEqual(ans1["side"], "front")
+            self.assertEqual(ans1["run"], 1)
+            self.assertEqual(ans1["board"], "testproj.kicad_pcb")
+            self.assertIsNone(ans1["reference"])
+            self.assertIsNone(ans1["change"])
+
+            # Second request differing only in height reuses cached model
+            jv2 = emi_feature._post_emi(self.session, None, {}, {"run": 1, "height": 10})
+            done2 = _wait_job(self.session, jv2)
+            self.assertEqual(done2["status"], "done")
+            self.assertEqual(calls["capture"], 1)
+            self.assertEqual(calls["model"], 1)
+            ans2 = emi_feature._get_emi(self.session, None, {}, None)
+            self.assertEqual(ans2["height"], 10.0)
+
+            # Keep reference at height=10, side=front
+            kept = emi_feature._reference(self.session, None, {}, {"keep": True})
+            self.assertIsNotNone(kept["reference"])
+            self.assertEqual(kept["reference"]["board"], "testproj.kicad_pcb")
+            self.assertEqual(kept["change"]["lines"][0]["change"], 0.0)
+
+            # Different height or side while reference kept -> 409 exact message
+            for bad in ({"run": 1, "height": 5}, {"run": 1, "side": "back"}):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(Problem) as ctx:
+                        emi_feature._post_emi(self.session, None, {}, bad)
+                    self.assertEqual(ctx.exception.status, 409)
+                    self.assertEqual(
+                        str(ctx.exception),
+                        "The reference has another height or side. Remove the reference first.",
+                    )
+
+            # Change board file -> stale becomes True
+            self.project.board_path.write_text(_board_text(pad_x=12.0), encoding="utf-8")
+            stale_ans = emi_feature._get_emi(self.session, None, {}, None)
+            self.assertTrue(stale_ans["stale"])
+            self.project.board_path.write_text(_board_text(), encoding="utf-8")
+            self.assertFalse(emi_feature._get_emi(self.session, None, {}, None)["stale"])
+            for key, value in (("copper", 70), ("thickness", "0.8"), ("pads", {"PSU1+": "J1.1"})):
+                with self.subTest(changed=key), mock.patch.dict(self.project.bench["heat"], {key: value}):
+                    self.assertTrue(emi_feature._get_emi(self.session, None, {}, None)["stale"])
+            self.project.board_path.write_text(_board_text(pad_x=12.0), encoding="utf-8")
+
+            # Re-run omitting height/side/lines -> inherits reference height/side/lines and detects new board
+            scale_ref["scale"] = 2.0
+            jv3 = emi_feature._post_emi(self.session, None, {}, {"run": 1})
+            done3 = _wait_job(self.session, jv3)
+            self.assertEqual(done3["status"], "done")
+            self.assertEqual(calls["capture"], 2)
+            self.assertEqual(calls["model"], 2)
+            # lines inherited from reference
+            self.assertEqual(calls["capture_args"][1][1], [500e3])
+
+            ans3 = emi_feature._get_emi(self.session, None, {}, None)
+            self.assertFalse(ans3["stale"])
+            self.assertEqual(ans3["height"], 10.0)
+            self.assertEqual(ans3["side"], "front")
+            self.assertEqual(ans3["change"]["lines"][0]["change"], round(20.0 * math.log10(2.0), 2))
+
+            # CSV export
+            raw_csv = emi_feature._emi_csv(self.session, None, {"line": ["1"]}, None)
+            self.assertIsInstance(raw_csv, Raw)
+            rows = list(csv.reader(io.StringIO(raw_csv.data.decode("utf-8"))))
+            self.assertEqual(rows[0], ["x_mm", "y_mm", "h_a_per_m", "hz_a_per_m", "level_dbua_per_m"])
+            self.assertEqual(len(rows), 5)  # header + 2x2 grid
+            self.assertAlmostEqual(float(rows[1][2]), 2.0, places=6)
+            self.assertAlmostEqual(float(rows[1][4]), level(2.0), places=2)
+            self.assertEqual(rows[4][4], "")  # 0 A/m -> empty level
+
+            # CSV error cases
+            with self.assertRaises(Problem) as ctx:
+                emi_feature._emi_csv(self.session, None, {}, None)
+            self.assertEqual(ctx.exception.status, 400)
+            with self.assertRaises(Problem) as ctx:
+                emi_feature._emi_csv(self.session, None, {"line": ["9"]}, None)
+            self.assertEqual(ctx.exception.status, 404)
+
+            # Remove reference
+            cleared = emi_feature._reference(self.session, None, {}, {"keep": False})
+            self.assertIsNone(cleared["reference"])
+            self.assertIsNone(cleared["change"])
+
+    def test_http_server_roundtrip(self):
+        _add_run(self.session, 1, kind="tran", ok=True, circuit=1)
+        scale_ref = {"scale": 1.0}
+        srv = Server(self.session, port=0)
+        t = threading.Thread(target=srv.run, daemon=True)
+        t.start()
+        try:
+            status, _, raw = _http(srv, "GET", "/api/emi")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw.decode("utf-8")), {"ready": False})
+
+            with mock.patch.object(
+                emi_feature, "capture", return_value=SimpleNamespace(f0=500e3)
+            ), mock.patch.object(emi_feature, "model", return_value=_fake_model(scale_ref)):
+                status, _, raw = _http(srv, "POST", "/api/emi", {"run": 1})
+                self.assertEqual(status, 200)
+                jv = json.loads(raw.decode("utf-8"))
+                _wait_job(self.session, jv)
+
+            status, _, raw = _http(srv, "POST", "/api/emi/reference", {"keep": True})
+            self.assertEqual(status, 200)
+            self.assertIsNotNone(json.loads(raw.decode("utf-8"))["reference"])
+
+            status, ctype, raw = _http(srv, "GET", "/api/emi/csv?line=1")
+            self.assertEqual(status, 200)
+            self.assertIn("text/csv", ctype or "")
+            self.assertTrue(raw.decode("utf-8").startswith("x_mm,y_mm,h_a_per_m,hz_a_per_m,level_dbua_per_m\n"))
+        finally:
+            srv.quit()
+            t.join(timeout=2.0)
+
+
+class TestEmiCommand(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name)
+        self.project = _FakeProject(self.folder)
+        self.other_path = self.folder / "other.kicad_pcb"
+        self.other_path.write_text(_board_text(pad_x=10.0, trace_end_x=24.0), encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_cmd(self, argv):
+        args = parser().parse_args(["emi"] + argv)
+        fake_sim = SimpleNamespace(
+            run=lambda proj, analysis: _FakeResult(proj.design, kind="tran"),
+            close=lambda: None,
+        )
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with mock.patch.object(emi_feature, "open_project", return_value=self.project), mock.patch.object(
+            emi_feature, "Simulator", return_value=fake_sim
+        ), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            code = emi_feature.emi_cmd(args)
+        return code, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_command_json_text_with_png_csv(self):
+        png_path = self.folder / "emi.png"
+        csv_path = self.folder / "emi.csv"
+
+        code, out, err = self._run_cmd(
+            [
+                str(self.folder),
+                "--tran",
+                "10u",
+                "--frequency",
+                "500k",
+                "--line",
+                "500k",
+                "--with",
+                str(self.other_path),
+                "--png",
+                str(png_path),
+                "--csv",
+                str(csv_path),
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("Switching frequency 500 kHz", out)
+        self.assertIn("Before", out)
+        self.assertIn("Change dB", out)
+        self.assertTrue(
+            out.strip().endswith("The map compares two layouts of one circuit. It is not an EMC test.")
+        )
+        self.assertIn("dBuA/m", out)
+
+        png_bytes = png_path.read_bytes()
+        self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+        csv_text = csv_path.read_text(encoding="utf-8")
+        self.assertTrue(csv_text.startswith("x_mm,y_mm,h_a_per_m,hz_a_per_m,level_dbua_per_m\n"))
+        rows = list(csv.reader(io.StringIO(csv_text)))
+        self.assertGreater(len(rows), 10)
+
+        code_j, out_j, _ = self._run_cmd(
+            [
+                str(self.folder),
+                "--tran",
+                "10u",
+                "--frequency",
+                "500k",
+                "--line",
+                "500k",
+                "--with",
+                str(self.other_path),
+                "--json",
+            ]
+        )
+        self.assertEqual(code_j, 0)
+        data = json.loads(out_j)
+        self.assertEqual(data["frequency"], 500e3)
+        self.assertIn("change", data)
+        self.assertEqual(data["change"]["lines"][0]["harmonic"], 1)
+
+    def test_command_exit_3_for_refused_line(self):
+        # Line at 1 GHz is above the board-size cap (~1 GHz for 30 mm -> 1e10 Hz is well above)
+        code, out, err = self._run_cmd(
+            [
+                str(self.folder),
+                "--tran",
+                "10u",
+                "--frequency",
+                "500k",
+                "--line",
+                "500k",
+                "--line",
+                "10G",
+            ]
+        )
+        self.assertEqual(code, 3)
+        self.assertIn("refused", out)
+        self.assertTrue(
+            out.strip().endswith("The map compares two layouts of one circuit. It is not an EMC test.")
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
