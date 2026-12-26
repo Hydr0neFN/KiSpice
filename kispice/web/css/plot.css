@@ -9,11 +9,11 @@
 
 .plot-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  height: 36px;
+  gap: 5px 6px;
   min-height: 36px;
-  padding: 0 8px;
+  padding: 5px 8px;
   border-bottom: 1px solid var(--line);
   background: var(--panel);
   white-space: nowrap;
@@ -21,12 +21,10 @@
 
 .plot-chips {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
   min-width: 0;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: thin;
 }
 
 .plot-chip {
@@ -177,6 +175,7 @@
   align-items: center;
   gap: 4px;
   min-width: 0;
+  margin-left: auto;
 }
 
 .plot-head-actions .btn {

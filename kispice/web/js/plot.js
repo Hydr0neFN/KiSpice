@@ -1481,6 +1481,12 @@ function runRow(run) {
     h('button', { class: 'btn quiet small icon-only', title: 'Delete run', onclick: () => changeRun('DELETE', run.id) }, icon('trash')));
 }
 
+/** Put a box above its control (clear of the curves below), or below when there is no room. */
+function placeAbove(anchor, el) {
+  const box = anchor.getBoundingClientRect();
+  el.style.left = `${Math.max(4, Math.min(box.left, innerWidth - el.offsetWidth - 6))}px`;
+  el.style.top = `${box.top - el.offsetHeight - 4 >= 4 ? box.top - el.offsetHeight - 4 : box.bottom + 4}px`;
+}
 /** Put a box below its control, or above it when there is no room. */
 function placeAt(anchor, el, alignRight = false) {
   const box = anchor.getBoundingClientRect();
@@ -1555,15 +1561,17 @@ function showAddError(text) {
     addErrorEl?.remove();
     addErrorEl = null;
     addInputEl?.classList.remove('wrong');
+    addInputEl?.removeAttribute('aria-invalid');
     return;
   }
   addInputEl?.classList.add('wrong');
+  addInputEl?.setAttribute('aria-invalid', 'true');
   if (!addErrorEl) {
     addErrorEl = h('div', { class: 'plot-add-error bad', role: 'alert' });
     document.body.append(addErrorEl);
   }
   addErrorEl.textContent = text;
-  placeAt(addInputEl, addErrorEl);
+  placeAbove(addInputEl, addErrorEl);
 }
 
 function renderAddList(filter) {
