@@ -1,6 +1,6 @@
 # KiSpice
 
-![賽車黑影甩尾進場，排氣管噴出火焰，點亮銅箔走線拼成的 KiSpice](docs/images/kispice.gif)
+![賽車剪影甩尾進場，排氣管噴出火焰，點亮由銅箔走線拼成的 KiSpice 字樣](docs/images/kispice.gif)
 
 [English](README.md) | 繁體中文
 
@@ -24,7 +24,7 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 - **使用原廠提供的模型檔。** SPICE 檔可以直接用，PSpice 和 HSPICE 的語法也支援。磁珠、電感、電容和濾波器可以用 [S 參數檔](docs/TOUCHSTONE.md)，數位 IC 可以用 [IBIS 檔](docs/IBIS.md)模擬接腳上的波形。
   SPICE 模型和 S 參數檔還可以拿來產生 KiCad 符號。
 - **實體電路板除錯。** PCB 的銅箔上會標出應該量到的電壓。把三用電表量到的值填進去，KiSpice 就會列出可能的故障，並建議下一步該量哪裡。
-- **看溫度。** 依元件功率和 PCB 鋪銅估算每顆元件有多熱，並在板子上畫出溫度分布。拿來[比較不同的 layout](docs/HEAT.md#how-good-it-is) 很適合，算出來的溫度數字本身只能參考。
+- **看溫度。** 依元件功率和 PCB 鋪銅估算每顆元件有多熱，並在板子上畫出溫度分布。很適合拿來[比較不同的 layout](docs/HEAT.md#how-good-it-is)，但算出來的溫度數值僅供參考。
 - **檢查規格。** 量測值可以設上下限，在網頁上或 CI 裡檢查。元件的電壓、電流或功率太高時，KiSpice 會警告。
 
 ![Tune：C6 用七個值做 AC 掃描，右邊是滑桿](docs/images/tune.png)
@@ -72,7 +72,7 @@ python3 -m kispice open examples/sensor-board
 4. 打開 **Debug** 和 PCB，在 `AMP_OUT` 和 `OUT` 都填 0.2 V，再按 **Find the fault**。
 
 換成自己的專案，在 net 上按右鍵就能接電源。按 **?** 鍵會列出所有快速鍵。
-用 KiCad 的時候，KiSpice 可以一直開著。電路圖、PCB 或模型檔只要有更新，KiSpice 幾秒內就會重新讀取，並把之前的結果標成過期。
+用 KiCad 的時候，KiSpice 可以一直開著。電路圖、PCB 或模型檔只要有更新，KiSpice 幾秒內就會重新讀取，並把之前的結果標成過時。
 
 ## 模型
 
@@ -85,16 +85,16 @@ python3 -m kispice open examples/sensor-board
 | 其他 IC | 當成開路。KiSpice 會標示出來，不會自己編一個模型 |
 
 LTspice 26 的元件庫有 9,967 個模型，KiSpice 可以用其中 5,702 個。其餘的幾乎都是編譯過或加密的，例如 LT1013。這些模型只有 LTspice 自己能跑，KiSpice 也不會去解密。
-在 Windows 版 LTspice 26.2 上，KiSpice 會直接讀取 `LTspiceLib.db`，並把你電腦上的 `lib` 內容解開到本機快取（不會上傳或公開）；有需要也可以把 `KISPICE_LTSPICE` 設成 `lib` 資料夾或 `LTspiceLib.db` 的路徑。
+在 Windows 版 LTspice 26.2 上，KiSpice 會直接讀取 `LTspiceLib.db`，並把你電腦上的 `lib` 內容展開到本機快取（不會上傳或公開）；有需要也可以把 `KISPICE_LTSPICE` 設成 `lib` 資料夾或 `LTspiceLib.db` 的路徑。
 LTspice 的電路圖（`.asc`）也能跑：[先匯入 KiCad](docs/LTSPICE.md#an-ltspice-schematic)，KiSpice 會直接沿用原本的訊號源和分析設定。
 
 ## 結果準不準
 
 - 模型有多準，結果就有多準。KiSpice 會標出每個模型的來源。檢查規格時，只要用到通用模型，就會顯示「unverified」，不會顯示「pass」。
 - 同樣的電路用 LTspice 26 和 KiSpice 各跑一次：工作點 390 個裡有 387 個、暫態分析 101 個裡有 95 個，兩邊差距不到 2%。
-  另外把 LTspice 內附的 198 張範例電路圖匯入 KiCad 比對工作點，KiSpice 有 176 張和 LTspice 一致，KiCad 的模擬器則是 18 張。不一致的都列在[比較結果](docs/LTSPICE.md#compared-with-ltspice)裡。
+  另外把 LTspice 內附的 198 張範例電路圖匯入 KiCad 比對工作點，KiSpice 有 176 張和 LTspice 一致，KiCad 的模擬器則是 18 張。不一致的都列在[比對結果](docs/LTSPICE.md#compared-with-ltspice)裡。
 - 浮接的 net 沒有確定的電壓，KiSpice 就不顯示數字。ngspice 算出來的電壓如果有效位數不足，KiSpice 也會警告。這兩種狀況 ngspice 本身都不會提醒你。
-- 溫度部分用實測過的板子驗證過：判斷兩種 layout 哪個比較涼，220 組全對。但要看溫度的絕對值就沒那麼準：53 筆溫升資料中，39 筆誤差在 25% 以內，最差的一筆高估了 67%。
+- 溫度部分拿有實測數據的板子驗證過：判斷兩種 layout 哪一種溫度比較低，220 組全對。但要看溫度的絕對值就沒那麼準：53 筆溫升資料中，39 筆誤差在 25% 以內，最差的一筆高估了 67%。
   詳見[比對結果](docs/HEAT.md#how-good-it-is)。
 
 ## 限制
@@ -118,8 +118,8 @@ kispice op                                       # 印出工作點
 kispice run --ac 10 10k --measure "bw(V(/OUT))"
 kispice run --set R4=47k --measure "pp(V(/OUT))"
 kispice heat --power U1=0.8 --png heat.png       # 算出元件溫度，並畫出板子的溫度分布（--no-traces、--pad PSU1+=J1.1）
-kispice heat --air 2 --sink U1=10 --box 0.06     # 加上風、10 K/W 的散熱片、密閉機殼（--plate 25：冷板）
-kispice heat --shares --html report.html         # 列出熱從哪些元件來，並存成單一檔案的報告
+kispice heat --air 2 --sink U1=10 --box 0.06     # 加上送風、10 K/W 的散熱片、密閉機殼（--plate 25：冷板）
+kispice heat --shares --html report.html         # 列出熱量來自哪些元件，並存成單一檔案的報告
 kispice heat-reach                               # 環境溫度最高可以到幾度（--what LOAD1.ohms：某個值能改到多少）
 kispice heat-compare --rev HEAD~1                # 改板前後的溫度差多少（--with OTHER.kicad_pro、--png FILE）
 kispice search ADP7102                           # 搜尋 LTspice 元件庫
@@ -129,12 +129,12 @@ kispice import bead.s2p --ref FB                 # 用 S 參數檔產生磁珠�
 
 ## 回報問題
 
-在頁面上點 **Help > Report a problem**，或執行 `kispice report path/to/project`，就會打包出一個 zip 回報檔。
+在網頁上點 **Help > Report a problem**，或執行 `kispice report path/to/project`，就會打包出一個 zip 回報檔。
 打包時，KiSpice 會先清掉家目錄和專案資料夾的路徑、使用者名稱、電腦名稱和 token，也不會自己把資料傳出去。把回報檔附到 issue 之前，請先打開檢查一遍。
 
 ## 文件（英文）
 
-- [LTspice 和其他 SPICE 檔](docs/LTSPICE.md)：哪些能用、怎麼匯入電路圖、跟 LTspice 比較的結果
+- [LTspice 和其他 SPICE 檔](docs/LTSPICE.md)：哪些能用、怎麼匯入電路圖、跟 LTspice 比對的結果
 - [S 參數檔](docs/TOUCHSTONE.md)和 [IBIS 檔](docs/IBIS.md)：怎麼用、模型準不準、有哪些限制
 - [溫度](docs/HEAT.md)：怎麼用、怎麼算、和實測電路板的比對結果
 - [KiSpice 怎麼運作](docs/ARCHITECTURE.md)：有哪些模組、一次模擬從頭到尾的流程、測試
