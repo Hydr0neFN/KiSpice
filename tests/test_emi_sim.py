@@ -19,6 +19,7 @@ from kispice.kicad.board import Board
 from kispice.kicad.design import Component, Design, Pin
 from kispice.layout.planes import Plane, board_area, board_box, layer_plane, nearest_plane
 from kispice.ngspice.engine import Cancelled
+from kispice.parts.model import Model, Param
 from kispice.sim import emi as emi_sim
 from kispice.thermal.grid import Settings
 from tests.test_currents import _pad_fp, _wrap_board, _zone_poly
@@ -59,6 +60,7 @@ class _FakeResult:
             instruments={},
         )
         self._currents.update(bench or {})
+        self.models = {}
         self.unsure = set()
         self.lost = set()
 
@@ -376,6 +378,18 @@ class TestEmiSim(unittest.TestCase):
         expected_area = 200.0
         rel_err = abs(lp["area"] - expected_area) / expected_area
         self.assertLess(rel_err, 0.02, f"area={lp['area']}, expected={expected_area}")
+
+    def test_the_loop_search_gets_the_inductors(self) -> None:
+        """Not the 5 nH of a lead, a coupled inductor or a part with another kind."""
+        res = self._loop_result()
+        for ref, count, kind, params in (("L1", 2, "L", {"L": Param(10e-6)}), ("L2", 2, "L", {"L": Param(5e-9)}), ("L3", 4, "spice", {}), ("L4", 2, "spice", {}), ("FB1", 2, "bead", {}), ("X9", 2, "L", {"L": Param(1e-3)})):
+            comp = res.design.components[ref] = Component(ref=ref, value="")
+            comp.pins = {str(n): Pin(ref=ref, number=str(n), name="", type="passive", net="N%d" % n) for n in range(count)}
+            res.models[ref] = Model(ref, kind, "", params=params)
+        self.assertEqual(emi_sim._inductors(res), {"L1", "L4", "FB1", "X9"})
+        with mock.patch.object(emi_sim, "find_loops", wraps=emi_sim.find_loops) as search:
+            emi_sim.capture(res, _rect_loop_board(), lines=[1e6])
+        self.assertEqual(search.call_args.kwargs["chokes"], {"L1", "L4", "FB1", "X9"})
 
     def test_s4_back_side_same_peak_and_board_coords(self) -> None:
         # S4: same current on B.Cu seen from back gives same peak (within 1 %) and board-coord position (within 1 pitch).

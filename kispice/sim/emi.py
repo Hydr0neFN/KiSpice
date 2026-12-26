@@ -48,6 +48,7 @@ HEIGHT = 5.0             # mm default height above the viewer copper
 LOOPS = 3                # most hot loops kept in the result
 TARGETS = (5e6, 30e6)    # Hz target frequencies above 3 * f0 when lines is None
 MOST_LINES = 6           # most spectrum lines allowed
+WIRING = 50e-9           # H, a smaller inductor in the circuit is the wiring of a loop
 BENCH_SHARE = 0.1        # share of max pin current above which a bench item gets a note
 
 _C = 299792458.0         # m/s speed of light in vacuum
@@ -163,6 +164,17 @@ def _ac_rms_wave(times: Sequence[float], values: Sequence[float]) -> float:
 def _from_m(pt: Tuple[float, float, float], side: str) -> Tuple[float, float]:
     sx = -1.0 if side == "back" else 1.0
     return sx * pt[0] * 1e3, -pt[1] * 1e3
+
+
+def _inductors(result: Any) -> Set[str]:
+    """Return the inductors and beads with two pins. Their current has no step. A small inductor stands for the wiring of a hot loop, and its current can have one."""
+    out: Set[str] = set()
+    for ref, comp in result.design.components.items():
+        model = result.models.get(ref)
+        if len(comp.pins) == 2 and (comp.prefix in ("L", "FB") or model and model.kind in ("L", "bead")):
+            if not (model and "L" in model.params and model.p("L") < WIRING):
+                out.add(ref)
+    return out
 
 
 def capture(
@@ -530,7 +542,7 @@ def capture(
                 loop_currents[end] = _interp_to(tw, vw, win_t)
                 loop_nets[end] = net
                 loop_parts[end] = item
-        report = find_loops(win_t, loop_currents, loop_nets, loop_parts)
+        report = find_loops(win_t, loop_currents, loop_nets, loop_parts, chokes=_inductors(result))
         loops = report.loops[:LOOPS]
         notes.extend(report.notes)
         for lp in loops:
