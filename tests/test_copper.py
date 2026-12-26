@@ -677,6 +677,48 @@ class TestCopperTopology(unittest.TestCase):
                     want = RHO_20 * long / (w * 0.035) * 1e3
                     self.assertAlmostEqual(self._loss_of_1a(body, h=20), want, delta=0.06 * want)
 
+    def test_a_pad_that_ends_just_before_a_zone(self) -> None:
+        zone = _zone_poly("F.Cu", [(20, 5), (35, 5), (35, 15), (20, 15)]) + _pad_fp("B", "1", 34, 10, 1, 4)
+        for w in (0.2, 0.5):
+            for k in range(50):
+                x = 19.103 + 0.02 * k
+                with self.subTest(w=w, x=x):
+                    self.assertLess(self._loss_of_1a(_pad_fp("A", "1", x, 10, 0.6, 0.6) + zone + self._track(x, 10, 21, 10, w), h=20), 3e-3)
+
+    def test_a_track_leaves_the_zone_of_a_very_large_board(self) -> None:
+        zone = _zone_poly("F.Cu", [(5.013, 5.013), (35.013, 5.013), (35.013, 35.013), (5.013, 35.013)])
+        body = zone + _pad_fp("A", "1", 10, 20, 1, 1) + _pad_fp("B", "1", 30, 12, 1, 1, layer="B.Cu", layers='"B.Cu"')
+        for w in (0.2, 1.0):
+            for out in (1.5, 3.0, 6.0):
+                x = 35.013 + out  # the via lies outside the box of the zone and the pads
+                board = _wrap_board(body + self._track(34, 20, x, 20, w) + self._track(x, 20, 30, 12, 0.5).replace("F.Cu", "B.Cu")
+                                    + f'  (via (at {x} 20) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))\n', w=60, h=60)
+                fine = 0.0
+                for most in (3000000, 1300, 400):
+                    with self.subTest(w=w, out=out, most=most), mock.patch.object(copper, "MOST_CELLS", most):
+                        loss = solve_net(board, "N1", [{"A.1": 1.0, "B.1": -1.0}], Settings(cell=0.5, copper=0.035)).loss
+                        fine = fine or loss
+                        self.assertAlmostEqual(loss, fine, delta=0.05 * fine)
+
+    def test_tracks_that_overlap_side_by_side_count_once(self) -> None:
+        for off, w in ((0.5, 1.0), (0.05, 1.0), (0.02, 0.5)):
+            body = _pad_fp("A", "1", 5, 10, 0.2, 2) + _pad_fp("B", "1", 15, 10, 0.2, 2)
+            body += self._track(5, 10, 15, 10, w) + self._track(5, 10 + off, 15, 10 + off, w)
+            res = solve_net(_wrap_board(body, h=20), "N1", [{"A.1": 1.0, "B.1": -1.0}], Settings(cell=0.5, copper=0.035))
+            want = RHO_20 * 9.8 / ((w + off) * 0.035) * 1e3
+            with self.subTest(off=off, w=w):
+                self.assertAlmostEqual(res.loss, want, delta=0.02 * want)
+                self.assertIn(copper.BESIDE, res.notes)
+
+    def test_a_thin_track_between_two_zones(self) -> None:
+        def box(x0: float, x1: float) -> str:
+            return _zone_poly("F.Cu", [(x0, 5), (x1, 5), (x1, 15), (x0, 15)])
+
+        body = _pad_fp("A", "1", 4, 10, 1, 1) + _pad_fp("B", "1", 20, 10, 1, 1) + box(3, 12.013) + box(13.013, 21)
+        for w, mohm in ((0.15, 6.676), (0.2, 5.330), (0.5, 2.895)):  # from finite differences with cells of 0.025 mm
+            with self.subTest(w=w):
+                self.assertAlmostEqual(self._loss_of_1a(body + self._track(8, 8, 16, 14.01, w)) * 1e3, mohm, delta=0.05 * mohm)
+
     def test_the_density_beside_a_slit(self) -> None:
         for y0 in (5.0, 5.04, 5.11):
             m = y0 + 0.5

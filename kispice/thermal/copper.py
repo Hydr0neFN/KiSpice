@@ -24,6 +24,8 @@ SUB = 0.05  # mm, the samples in a cell
 NEAR = 2.5  # two tracks that touch with their width need no join when their centre lines meet within this many half widths
 MOST_CELLS = 3000000  # of a net. A larger one gets a cell of twice the size, and a note
 
+BESIDE = "Tracks lie partly on each other, side by side. Their copper counts once, but the resistance there is less exact."
+
 Point = Tuple[float, float]
 TempFunc = Callable[[int, float, float], float]
 
@@ -566,17 +568,36 @@ class _Lines:
         return False
 
 
+def _beside(thin: Sequence[float], wide: Sequence[float]) -> Optional[Tuple[float, float, float]]:
+    """The part (t0, t1) of a track that runs beside another one on the same copper, and the width that both have there."""
+    ax, ay, bx, by, w1 = thin[:5]
+    cx, cy, dx, dy, w2 = wide[:5]
+    long, other = math.hypot(bx - ax, by - ay), math.hypot(dx - cx, dy - cy)
+    ex, ey = (bx - ax) / long, (by - ay) / long
+    if abs(ex * (dy - cy) - ey * (dx - cx)) > 0.1 * other:
+        return None
+    s0, s1 = sorted((ex * (cx - ax) + ey * (cy - ay), ex * (dx - ax) + ey * (dy - ay)))
+    s0, s1 = max(0.0, s0), min(long, s1)
+    if s1 - s0 < 0.5 * w1:
+        return None
+    m = 0.5 * (s0 + s1)
+    off = abs((ax + ex * m - cx) * (dy - cy) - (ay + ey * m - cy) * (dx - cx)) / other
+    common = min(w1, 0.5 * (w1 + w2) - off)
+    return (s0 / long, s1 / long, common) if common > 1e-3 else None
+
+
 def _over(ras: Raster, seg: Sequence[float]) -> List[Tuple[float, float]]:
     """The parts (t0, t1) of a track that touch the copper of a raster, each a little longer than the contact.
 
-    There the current spreads over the width, so the track is a part of the plane.
+    Below a wide track the current spreads over the width, so the track is a part of the plane.
     """
     ax, ay, bx, by, w = seg[:5]
     long = math.hypot(bx - ax, by - ay)
     ex, ey, r = (bx - ax) / long, (by - ay) / long, 0.5 * w
     if max(ax, bx) + r < ras.x0 or min(ax, bx) - r > ras.x0 + ras.w * ras.d or max(ay, by) + r < ras.y0 or min(ay, by) - r > ras.y0 + ras.h * ras.d:
         return []
-    more = r + ras.cell
+    # The cells are too coarse for a thin track, so its free copper stays a line up to the edge of the zone.
+    more, least = (r + ras.cell, ras.cell) if w > 2.0 * ras.cell else (ras.d, 2.0 * ras.d)
     n = max(1, math.ceil((long + w) / ras.d))
     m = max(2, math.ceil(w / ras.d))
     parts: List[List[float]] = []
@@ -589,9 +610,10 @@ def _over(ras: Raster, seg: Sequence[float]) -> List[Tuple[float, float]]:
             sc = int((ax + ex * s - ey * o - ras.x0) // ras.d)
             sr = int((ay + ey * s + ex * o - ras.y0) // ras.d)
             if 0 <= sc < ras.w and 0 <= sr < ras.h and ras.rows[sr][sc]:
+                s = min(max(s, 0.0), long)  # the round end lies outside the centre line
                 a, b = max(0.0, s - more), min(long, s + more)
-                a, b = 0.0 if a < ras.cell else a, long if b > long - ras.cell else b
-                if parts and a <= parts[-1][1] + ras.cell:
+                a, b = 0.0 if a < least else a, long if b > long - least else b
+                if parts and a <= parts[-1][1] + least:
                     parts[-1][1] = max(b, parts[-1][1])
                 else:
                     parts.append([a, b])
@@ -787,10 +809,13 @@ def solve_net(
             xs.extend((px0, px1))
             ys.extend((py0, py1))
         # A track that leaves the zone is a part of the plane for a short way.
-        more = max((s[4] for polys, segs in zip(zone_polys, raw_segs) if polys for s in segs), default=0.0) + 2.0 * cell
-        xs += [min(xs) - more, max(xs) + more]
-        ys += [min(ys) - more, max(ys) + more]
-        while (max(xs) - min(xs)) * (max(ys) - min(ys)) / cell**2 * sum(map(bool, zone_polys)) > MOST_CELLS:
+        widest = max((s[4] for polys, segs in zip(zone_polys, raw_segs) if polys for s in segs), default=0.0)
+        box = min(xs), min(ys), max(xs), max(ys)
+        while True:
+            more = widest + 2.0 * cell
+            xs, ys = [box[0] - more, box[2] + more], [box[1] - more, box[3] + more]
+            if (xs[1] - xs[0]) * (ys[1] - ys[0]) / cell**2 * sum(map(bool, zone_polys)) <= MOST_CELLS:
+                break
             cell *= 2.0
         if cell > min(FINE, float(cfg.cell)):
             notes.append("Net %s is very large: cells of %.2g mm. The resistance of its zones is less exact." % (net, cell))
@@ -949,6 +974,7 @@ def solve_net(
             group.add()
         # Copper that touches only with its width: (distance, always, segment, t, other segment, its t, pad or via, its node)
         close: List[Tuple[float, bool, int, float, int, float, int, int]] = []
+        shared: List[List[Tuple[float, float, float]]] = [[] for _ in range(ns)]  # (t0, t1, width that a track beside it has too)
 
         # Track-track intersections and endpoint-on-segment touches (x-sorted sweep).
         order = sorted(range(ns), key=lambda idx: bboxes[idx][0] - segs[idx][4] * 0.5)
@@ -966,6 +992,19 @@ def solve_net(
                     break
                 if cy0 - pad2 > by1 + pad1 or cy1 + pad2 < by0 - pad1:
                     continue
+                thin, wide_ = (i, j) if w1 < w2 else (j, i)
+                lap = _beside(segs[thin], segs[wide_])
+                if lap is not None:
+                    t0, t1, common = lap
+                    shared[thin].append(lap)
+                    for t in (t0, t1):
+                        lines.add(thin, t)
+                        x, y = lines.point(thin, t)
+                        u, dist = _closest_point_t(*segs[wide_][:4], x, y)
+                        if common > 0.1 * segs[thin][4] and dist > 1e-3:
+                            close.append((dist, True, thin, t, wide_, u, -1, -1))
+                            if BESIDE not in notes:
+                                notes.append(BESIDE)
                 hit = _segment_cross_t(ax, ay, bx, by, cx, cy, dx, dy)
                 if hit is not None:
                     ti, tj = hit
@@ -1009,6 +1048,7 @@ def solve_net(
 
         # Pads touching tracks on this layer. The metal of a pad has one potential, so the track starts at its edge.
         spans: List[List[Tuple[float, float, int]]] = [[] for _ in range(ns)]
+        pad_ends: List[Tuple[int, float, float, int]] = []  # (segment, t, direction away from the pad, pad)
         for p_idx, ((p, valid), pr) in enumerate(zip(net_pads, pad_raw)):
             if li not in valid:
                 continue
@@ -1033,6 +1073,7 @@ def solve_net(
                 if te is not None:
                     t0, t1 = _pad_span(p, to_local, segs[i], te)
                     spans[i].append((t0, t1, pr))
+                    pad_ends += [(i, t0, -1.0, p_idx), (i, t1, 1.0, p_idx)]
                     group.union(i, ns + p_idx)
                     for t in (t0, te, t1):
                         lines.join(lines.add(i, t), pr)
@@ -1075,18 +1116,34 @@ def solve_net(
             """Join the end of a free part of a track to the plane below it, over its whole width."""
             assert plane is not None
             ax, ay, bx, by, w, _f = segs[i]
-            x, y = lines.point(i, t)
             ex, ey = (bx - ax) / lines.long[i], (by - ay) / lines.long[i]
-            x, y = x + ex * inward, y + ey * inward
-            if plane.node(x, y) not in zn:
+            x0, y0 = lines.point(i, t)
+            node = get_track_node(li, x0, y0)
+            for step in (inward, 2.0 * inward, 4.0 * inward) if inward else (0.0,):
+                x, y = x0 + ex * step, y0 + ey * step
+                if plane.node(x, y) not in zn:
+                    continue
+                m = max(1, round(w / cell))  # one place for each cell: more would make the contact of a thin track too wide
+                for q in range(m):
+                    o = w * ((q + 0.5) / m - 0.5)
+                    k = plane.node(x - ey * o, y + ex * o)
+                    if k in zn:
+                        dsu.union(node, zn[k])
                 return
-            node = get_track_node(li, *lines.point(i, t))
-            m = max(2, math.ceil(w / SUB))
-            for q in range(m):
-                o = w * ((q + 0.5) / m - 0.5)
-                k = plane.node(x - ey * o, y + ex * o)
-                if k in zn:
-                    dsu.union(node, zn[k])
+            if inward:
+                raise CopperError("KiSpice cannot join a track of net %s to its zone at (%.3f, %.3f)." % (net, x0, y0), kind="solver")
+
+        # A pad can end so close to the plane part of a track that no sample lies in both. Then the end of the pad joins the track there.
+        if plane is not None:
+            for i, t, way, p_idx in pad_ends:
+                ahead = t + way * SUB / lines.long[i]
+                if not (0.0 < ahead < 1.0 and in_part(i, t) and in_part(i, ahead)):
+                    continue
+                x, y = lines.point(i, t)
+                reach = 0.5 * segs[i][4] + 1.5 * cell
+                spots_ = [plane.middle(k) for k in pad_cells.get((li, p_idx), ())]
+                if not any(math.hypot(x - mx, y - my) <= reach for mx, my in spots_):
+                    under(i, t, way * SUB)
 
         for i, (ax, ay, bx, by, w, fac) in enumerate(segs):
             for t0, t1 in parts[i]:
@@ -1120,12 +1177,12 @@ def solve_net(
                 if in_part(i, tm):  # the plane has this copper
                     continue
                 if plane is not None:
-                    step = min(SUB, 0.5 * piece_len / fac)
-                    under(i, ta, -step if ta > 0.0 and in_part(i, ta) else 0.0)
-                    under(i, tb, step if tb < 1.0 and in_part(i, tb) else 0.0)
+                    under(i, ta, -SUB if ta > 0.0 and in_part(i, ta) else 0.0)
+                    under(i, tb, SUB if tb < 1.0 and in_part(i, tb) else 0.0)
                 rho = _rho(temp_at(li, (pa_x + pb_x) * 0.5, (pa_y + pb_y) * 0.5))
-                g = (w * 1e-3 * t_cu[li]) / (rho * piece_len * 1e-3)
-                track_pieces.append((li, pa_x, pa_y, pb_x, pb_y, w, g, na, nb))
+                own = max(0.02 * w, w - sum(both for t0, t1, both in shared[i] if t0 <= tm <= t1))
+                g = (own * 1e-3 * t_cu[li]) / (rho * piece_len * 1e-3)
+                track_pieces.append((li, pa_x, pa_y, pb_x, pb_y, own, g, na, nb))
 
     # Two segments of one track can lie on each other. The copper counts once, with the larger width.
     single: Dict[Tuple[int, int, int], List[int]] = {}
