@@ -46,6 +46,14 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
   assert(firstRow.ref === 'U1', `Expected U1 first, got ${firstRow.ref}`);
   assert(firstTemp > 65, `Expected U1 temperature > 65 °C, got ${firstRow.temp}`);
 
+  // Check "Where the heat comes from" breakdown in U1 details.
+  if (!await page.$('#tab-heat .heat-shares')) {
+    await page.evaluate(() => [...document.querySelectorAll('#tab-heat .heat-table tbody tr.link')].find((tr) => tr.dataset.ref === 'U1')?.click());
+    await until(() => document.querySelector('#tab-heat .heat-shares'));
+  }
+  const shareText = await page.$eval('#tab-heat .heat-shares', (el) => el.textContent || '');
+  assert(/Where the heat comes from/.test(shareText) && /Self/.test(shareText) && /%/.test(shareText) && /K/.test(shareText), `Unexpected shares section: ${shareText}`);
+
   // Toggle heat map on PCB and check that canvas pixels change and legend shows two temperatures.
   const canvasPixels = () => page.$eval('#board canvas.board-canvas', (c) => c.toDataURL());
   const beforeMap = await canvasPixels();

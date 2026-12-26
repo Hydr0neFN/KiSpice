@@ -2,6 +2,7 @@
 
 import { api, app, editBench, editText, fmt, fmtFlow, h, numberBox, on, panel, readHeat, report, runStudy, select } from './core.js';
 import { line } from './charts.js';
+import { renderShares } from './shares.js';
 
 const running = { row: null, error: '' };
 const PAGE_ROWS = 12;
@@ -283,6 +284,7 @@ function renderPartDetails(part) {
             h('button', { class: 'btn small', type: 'button', onclick: () => fileInput.click() }, 'XML'),
             fileInput)),
         err && h('p', { class: 'error-inline' }, err),
+        renderShares(part),
         pts.length > 0 && h('div', { class: 'heat-curve' },
           h('p', { class: 'hint' }, typeof part.top === 'number' ? `Peak: ${tempText(part.top)}` : 'Temperature over time'),
           line(pts, { xUnit: 's', yUnit: 'degC', width: 320, height: 130 })))));

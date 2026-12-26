@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -17,6 +18,7 @@ from ..ngspice.engine import Cancelled, EngineError
 from ..thermal.data import Foster, Range, typical
 from ..thermal.grid import Grid, GridError, Settings
 from . import copper as copper_heat
+from . import heat_shares
 from .analysis import Simulator, operating_point
 
 if TYPE_CHECKING:
@@ -67,6 +69,7 @@ class PartHeat:
     acts: str = ""
     notes: List[str] = field(default_factory=list)
     blind: bool = False  # only the board under the part is known, and the junction can be above the limit
+    shares: List[Dict[str, Any]] = field(default_factory=list)  # who heats this part: [{"ref", "kelvin"}] or {"ref": "", "what", "kelvin"}
 
     @property
     def margin(self) -> Optional[float]:
@@ -219,6 +222,7 @@ class HeatStudy:
         self.copper_result: Optional[copper_heat.CopperResult] = None
         self.solved_loss: Optional[Dict[Tuple[int, float, float], float]] = None  # the copper loss in the last field of the board
         self.cold: Dict[str, float] = {}  # the power at the first run of the circuit
+        self._started = time.monotonic()
 
     def _number(self, value: Any, default: float) -> float:
         return default if value is None or value == "" else _number(value, self.values)
@@ -648,6 +652,11 @@ class HeatStudy:
             state = "not settled"
         else:
             state = "too hot" if any(p.state == "too hot" for p in parts.values()) else "settled"
+        if grid is not None and base is not None and state not in ("runaway", "not settled"):
+            self.tell("Heat shares", 0.95)
+            budget = max(heat_shares.MIN_BUDGET, heat_shares.SHARE_BUDGET * (time.monotonic() - self._started))
+            heat_shares.fill(parts, paths, self.on_board, self.others, power, grid, self._linear(grid, base, top, bottom),
+                             extra=self.solved_loss, way=WAY, notes=self.notes, cancel=self.cancel, budget=budget)
         self.tell("Done", 1.0)
         return HeatResult(state, parts, self.ambient, self.notes, unknown, blind, self.runs, loop.gain, grid, base, self.window, self.copper_result)
 
