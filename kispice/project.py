@@ -158,6 +158,19 @@ class Project:
         known = benchmod.values(bench)
         return self.imported.at(known, _resolve(bench["temperature"], known))
 
+    def snapshot(self, bench: Dict[str, Any]) -> "Project":
+        """Return this project with a bench of its own, so that a long study does not see what the user changes after its start."""
+        with self.lock:
+            try:
+                self.board()  # read it here, so that the next study does not read it again
+            except (OSError, ValueError):
+                pass  # only a study that needs the board stops, when it reads it
+            out = copy.copy(self)
+            out.lock = threading.RLock()
+            out.bench = bench
+            out.design = copy.copy(self.design)  # a new ground net changes the design in place
+            return out
+
     def board(self) -> Optional[Board]:
         """Return the PCB, or None when the project has no board file."""
         with self.lock:
@@ -165,7 +178,11 @@ class Project:
                 return None
             mark = kicad.fingerprint([self.board_path])
             if self._board is None or mark != self._board_mark:
-                self._board, self._board_mark = Board(self.board_path), mark
+                try:
+                    self._board = Board(self.board_path)
+                except (AttributeError, IndexError, KeyError, TypeError) as exc:  # the text is a tree, but a value in it is missing or wrong
+                    raise ValueError("KiSpice cannot read %s: the file is damaged" % self.board_path.name) from exc
+                self._board_mark = mark
             return self._board
 
     # ---- bench ---------------------------------------------------------------------------------------------------------------

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -17,7 +18,9 @@ from ..ngspice.engine import Cancelled, EngineError
 from ..thermal.data import Foster, Range, typical
 from ..thermal.grid import Grid, GridError, Settings
 from . import copper as copper_heat
+from . import heat_shares
 from .analysis import Simulator, operating_point
+from .cooling import Cooling
 
 if TYPE_CHECKING:
     from ..project import Project
@@ -39,7 +42,9 @@ NEAR = 10.0  # K below the limit
 LIMITS = {"R": 155.0, "D": 150.0, "Q": 150.0}  # degC, typical for the letters of the reference
 IC_LIMIT = 125.0
 BOUNDS = {"ambient": (-100.0, CEILING), "h": (0.1, 1e5), "copper": (1.0, 1000.0), "thickness": (0.1, 10.0),  # degC, W/m2K, um and mm
-          "power": (0.0, 1e6), "ja": (0.0, 1e6), "jb": (0.0, 1e6), "jc": (0.0, 1e6), "limit": (-100.0, 1000.0), "tc": (-1.0, 1.0)}
+          "power": (0.0, 1e6), "ja": (0.0, 1e6), "jb": (0.0, 1e6), "jc": (0.0, 1e6), "limit": (-100.0, 1000.0), "tc": (-1.0, 1.0),
+          "air": (0.1, 20.0), "plate": (-100.0, CEILING), "plate_h": (1.0, 1e5), "box": (1e-4, 100.0), "box_u": (0.1, 100.0),  # m/s, degC, W/m2K and m2
+          "sink": (0.01, 1e6), "rcs": (0.0, 1e6), "jct": (0.0, 1e6)}  # K/W
 SILENT = {"connector", "dnp", "open", "jumper", "testpoint"}  # the kinds of parts that take no power
 
 Progress = Callable[[str, float], None]
@@ -67,6 +72,8 @@ class PartHeat:
     acts: str = ""
     notes: List[str] = field(default_factory=list)
     blind: bool = False  # only the board under the part is known, and the junction can be above the limit
+    shares: List[Dict[str, Any]] = field(default_factory=list)  # who heats this part: [{"ref", "kelvin"}] or {"ref": "", "what", "kelvin"}
+    sink_power: Optional[float] = None  # the W that its heatsink takes
 
     @property
     def margin(self) -> Optional[float]:
@@ -85,16 +92,20 @@ class HeatResult:
     blind: List[str] = field(default_factory=list)  # the parts whose junction can be too hot, but nobody knows
     runs: int = 0
     gain: float = 0.0
+    assumed: Dict[str, List[str]] = field(default_factory=dict)  # cooling numbers that nobody typed, for each part, and under "" for all
+    doubts: List[str] = field(default_factory=list)  # why the numbers can be wrong although the state is settled or too hot
     grid: Optional[Grid] = None
     field: Optional[thermal.Field] = None
     window: str = ""
     copper: Optional[copper_heat.CopperResult] = None
+    inside: Optional[float] = None  # degC of the air in a sealed box. ambient is the air outside of it
 
     def faces(self) -> List[List[Optional[float]]]:
         """Return the temperature of each cell in degC for each copper layer. None is a cell outside the board."""
         if self.grid is None or self.field is None:
             return []
-        return [[round(self.ambient + r, 1) if inside else None for r, inside in zip(layer, self.grid.inside)] for layer in self.field.rise]
+        air = self.ambient if self.inside is None else self.inside
+        return [[round(air + r, 1) if inside else None for r, inside in zip(layer, self.grid.inside)] for layer in self.field.rise]
 
     def answer(self, points: int = 600) -> Dict[str, Any]:
         """Return the result as plain data. A curve gets about this number of points and keeps its peaks."""
@@ -102,9 +113,13 @@ class HeatResult:
         for p in self.parts.values():
             row = asdict(p)
             row.update(margin=p.margin, curve=_short(p.curve, points) if p.curve[0] else None)
+            if p.sink_power is None:
+                del row["sink_power"]
             parts.append(row)
         parts.sort(key=lambda r: (r["source"] == "none", r["state"] != "runaway", -(r["top"] or r["high"] or -1e9), r["ref"]))
         out = {k: getattr(self, k) for k in ("state", "ambient", "notes", "unknown", "blind", "runs", "gain", "window")}
+        if self.inside is not None:
+            out["inside"] = self.inside
         g, faces = self.grid, self.faces()
         values = [v for face in faces for v in face if v is not None]
         out["parts"] = parts
@@ -189,11 +204,13 @@ def _mean(wave: Wave, start: float) -> float:
 class HeatStudy:
     """Works out the heat of one project."""
 
-    def __init__(self, sim: Simulator, project: "Project", progress: Optional[Progress] = None, cancel: Optional[threading.Event] = None):
+    def __init__(self, sim: Simulator, project: "Project", progress: Optional[Progress] = None, cancel: Optional[threading.Event] = None,
+                 analysis: Optional[Dict[str, Any]] = None):
         self.sim, self.project, self.cancel = sim, project, cancel
         self.tell: Progress = progress or (lambda text, share: None)
         with project.lock:
             self.bench, self.models, self.design = project.bench, project.models, project.design
+            self.analysis: Dict[str, Any] = dict(analysis) if analysis is not None else dict(self.bench["analysis"])
         self.setting: Dict[str, Any] = dict(self.bench.get("heat") or {})
         self.own: Dict[str, Dict[str, Any]] = dict(self.setting.get("parts") or {})
         self.values = _values(self.bench)
@@ -219,6 +236,10 @@ class HeatStudy:
         self.copper_result: Optional[copper_heat.CopperResult] = None
         self.solved_loss: Optional[Dict[Tuple[int, float, float], float]] = None  # the copper loss in the last field of the board
         self.cold: Dict[str, float] = {}  # the power at the first run of the circuit
+        self._started = time.monotonic()
+        self.paths: Dict[str, Tuple[str, Optional[Range], str]] = {}
+        self.cooling = Cooling(self)
+        self.last: Tuple[Dict[str, float], thermal.HFunc, thermal.HFunc] = {}, thermal.h_const(0.0), thermal.h_const(0.0)  # power and faces of the answer
 
     def _number(self, value: Any, default: float) -> float:
         return default if value is None or value == "" else _number(value, self.values)
@@ -234,7 +255,7 @@ class HeatStudy:
         """Run the circuit with these temperatures. Return the power of each part. None is a power without a defined value."""
         self.runs += 1
         heat = (temperatures, self.slopes)
-        analysis = self.bench["analysis"]
+        analysis = self.analysis
         out: Dict[str, Optional[float]] = {}
         if analysis["type"] != "tran":
             point = operating_point(self.sim, self.project, cancel=self.cancel, heat=heat)
@@ -334,6 +355,15 @@ class HeatStudy:
     # ---- the study -----------------------------------------------------------------------------------------------------------
 
     def run(self) -> HeatResult:
+        result = self._once() if self.cooling.box is None else self.cooling.enclose(self._once, CEILING)
+        try:
+            self._who_heats(result)
+        except thermal.Cancelled as exc:
+            raise Cancelled("cancelled") from exc
+        self.tell("Done", 1.0)
+        return result
+
+    def _once(self) -> HeatResult:
         self.tell("Circuit at the ambient temperature", 0.0)
         cold = {ref: self.ambient for ref, m in self.models.items() if m.write is not None}
         power = self._power(self._circuit(cold))
@@ -347,13 +377,14 @@ class HeatStudy:
         out.update(self.typed)
         return out
 
-    def _faces(self) -> Tuple[thermal.HFunc, thermal.HFunc]:
-        h = self.setting.get("h")
+    def _faces(self, grid: Optional[Grid]) -> Tuple[thermal.HFunc, thermal.HFunc]:
+        board = None if grid is None else self.board
+        h, forced = self.setting.get("h"), self.cooling.forced(board)
         if h not in (None, ""):
             both = thermal.h_const(self._number(h, 10.0))
-            return both, both
+            return self.cooling.faces(both, both, board)
         top, bottom = AIR[self.setting.get("position") or "upright"]
-        return thermal.h_air(self.ambient, c=top), thermal.h_air(self.ambient, c=bottom)
+        return self.cooling.faces(thermal.h_air(self.ambient, c=top, forced=forced), thermal.h_air(self.ambient, c=bottom, forced=forced), board)
 
     def _grid(self) -> Optional[Grid]:
         board = self.project.board()
@@ -376,10 +407,11 @@ class HeatStudy:
                 sources[ref] = grid is not None and bool(grid.source(ref, WAY))
             except GridError:
                 sources[ref] = False
-        paths = {ref: self._path(ref, on) for ref, on in sources.items()}
+        paths = self.paths = {ref: self._path(ref, on) for ref, on in sources.items()}
+        self.cooling.paths(paths)
         self.on_board = [r for r, on in sources.items() if on and self._in_air(r) != "standing"]
         self.by_air = [r for r in self.on_board if paths[r][0] == "air"]
-        top, bottom = self._faces()
+        top, bottom = self._faces(grid)
         use_copper = self.traces and grid is not None and self.copper_snap is not None
         if use_copper:
             self.tell("Copper loss at ambient", 0.14)
@@ -441,7 +473,7 @@ class HeatStudy:
         able = [r for r, why in self.acts.items() if not why and r in power and paths[r][0]]
         acting = [r for r in able if power[r] >= SMALL]
         leaky = [r for r in able if power[r] < SMALL and (hot[r] or self.ambient) - self.ambient > WARM]
-        if leaky and self.bench["analysis"]["type"] != "tran":  # does the heat of the other parts wake them up?
+        if leaky and self.analysis["type"] != "tran":  # does the heat of the other parts wake them up?
             self.tell("Circuit at the new temperatures", 0.45)
             snap = self.copper_snap
             warm = self._power(self._circuit(_known(hot, self.ambient)))
@@ -451,7 +483,7 @@ class HeatStudy:
         if len(acting) > COLUMNS:
             self.notes.append("The heat acts on %d parts. The loop uses the %d with the most power." % (len(acting), COLUMNS))
             acting = acting[:COLUMNS]
-        if self.bench["analysis"]["type"] == "tran":
+        if self.analysis["type"] == "tran":
             if acting:
                 loop, power, base = self._again(acting, power, paths, grid, base, top, bottom, hot)
         elif acting:
@@ -492,14 +524,24 @@ class HeatStudy:
         return Loop(state, [hot[r] or self.ambient for r in acting], [power.get(r, 0.0) for r in acting], 0.0, self.runs), power, base
 
     def _solve(self, grid: Optional[Grid], power: Mapping[str, float], top: thermal.HFunc, bottom: thermal.HFunc, last: Optional[thermal.Field]) -> Optional[thermal.Field]:
+        if self.cooling.sinks:
+            return self.cooling.share(grid, power, top, bottom, last)
+        return self._solve_board(grid, power, top, bottom, last)
+
+    def _board_power(self, power: Mapping[str, float]) -> Dict[str, float]:
+        """Return the W of each part that go into the board or its RthJA: its power less what its heatsink takes."""
+        sunk = self.cooling.sunk
+        return {r: power.get(r, 0.0) - sunk.get(r, 0.0) for r in self.on_board if power.get(r) or r in sunk}
+
+    def _solve_board(self, grid: Optional[Grid], power: Mapping[str, float], top: thermal.HFunc, bottom: thermal.HFunc, last: Optional[thermal.Field]) -> Optional[thermal.Field]:
         if grid is None:
             return None
-        watts = {r: power[r] for r in self.on_board if power.get(r)}
+        watts = self._board_power(power)
         extra = self.solved_loss = self.copper_loss if self.traces else None
-        base = thermal.solve(grid.problem(watts, WAY, extra=extra), top, bottom, start=last.rise if last else None,
+        base = thermal.solve(self.cooling.source(grid.problem(watts, WAY, extra=extra)), top, bottom, start=last.rise if last else None,
                              progress=lambda x: self.tell("Heat in the board", 0.15 + 0.3 * x), cancel=self.cancel)
         self.others = {}
-        warm = [r for r in self.by_air if watts.get(r, 0.0) >= SMALL]
+        warm = [r for r in self.by_air if abs(watts.get(r, 0.0)) >= SMALL]
         if warm:
             solver = self._linear(grid, base, top, bottom)
             for r in warm:
@@ -524,6 +566,8 @@ class HeatStudy:
         """Return the temperature of a part. A typical range gives its hot end, or its cold end with low."""
         way, k, _ = path
         watts = power.get(ref)
+        if watts is not None:
+            watts -= self.cooling.sunk.get(ref, 0.0)
         own = (k.low if low else k.high) if k else 0.0
         if way == "board" and grid is not None and base is not None:
             return self.ambient + grid.under(ref, base) + own * (watts or 0.0)
@@ -538,36 +582,35 @@ class HeatStudy:
     def _loop(self, acting: Sequence[str], power: Dict[str, float], paths: Mapping[str, Tuple[str, Optional[Range], str]], grid: Optional[Grid],
               base: Optional[thermal.Field], top: thermal.HFunc, bottom: thermal.HFunc, hot: Mapping[str, Optional[float]]) -> Tuple[Loop, Dict[str, float]]:
         """Run the loop around a solved board. The board is linear in it: the loss of each cell stays as in the field base."""
-        n = len(acting)
+        index = list(acting) + [r for r in self.cooling.sunk if r not in acting]  # a heatsink makes its part change with every temperature
+        n = len(index)
         matrix = [[0.0] * n for _ in range(n)]
-        columns = [j for j, r in enumerate(acting) if r in self.on_board]
+        columns = [j for j, r in enumerate(index) if r in self.on_board]
         if grid is not None and base is not None and columns:
             solver = self._linear(grid, base, top, bottom)
             for done, j in enumerate(columns):
                 self.tell("Heat from part to part", 0.45 + 0.2 * done / len(columns))
                 self._stop()
-                answer = thermal.respond(solver, [grid.heat({acting[j]: 1.0}, WAY)])[0]
-                for i, r in enumerate(acting):
+                answer = thermal.respond(solver, [grid.heat({index[j]: 1.0}, WAY)])[0]
+                for i, r in enumerate(index):
                     if paths[r][0] == "board" or i != j and r in self.by_air:
                         matrix[i][j] = grid.under(r, answer)
-        for i, r in enumerate(acting):
+        for i, r in enumerate(index):
             k = paths[r][1]
             matrix[i][i] += k.high if k else 0.0
-        start = [power[r] for r in acting]
-        fixed = [(hot[r] or self.ambient) - sum(a * p for a, p in zip(row, start)) for r, row in zip(acting, matrix)]
-        if max(fixed) > CEILING:  # the other parts alone make it too hot, so the loop has nothing to add
-            return Loop("too hot", [hot[r] or self.ambient for r in acting], start, 0.0, 0), power
+        into = [power[r] - self.cooling.sunk.get(r, 0.0) for r in index]
+        fixed = [(hot[r] or self.ambient) - sum(a * p for a, p in zip(row, into)) for r, row in zip(index, matrix)]
+        board = self.cooling.closed(index, matrix, fixed)
+        if max(board([0.0] * n)) > CEILING:  # the other parts alone make it too hot, so the loop has nothing to add
+            return Loop("too hot", [hot[r] or self.ambient for r in acting], [power[r] for r in acting], 0.0, 0), power
         others = _known(hot, self.ambient)
         latest = dict(power)
 
         def circuit(t: List[float]) -> List[float]:
             nonlocal latest
             self.tell("Circuit and heat, run %d" % (self.runs + 1), 0.7)
-            latest = self._power(self._circuit({**others, **dict(zip(acting, t))}))
-            return [latest.get(r, 0.0) for r in acting]
-
-        def board(watts: List[float]) -> List[float]:
-            return [f + sum(a * p for a, p in zip(row, watts)) for f, row in zip(fixed, matrix)]
+            latest = self._power(self._circuit({**others, **dict(zip(index, t))}))
+            return [latest.get(r, 0.0) for r in index]
 
         return iterate(circuit, board, n, CEILING), latest
 
@@ -585,8 +628,12 @@ class HeatStudy:
             way, k, _ = paths[ref]
             p.typical = k is not None and k.source != "typed"
             p.low, p.high = (self._at(ref, paths[ref], grid, base, power, low) for low in (True, False))
+            if ref in self.cooling.sunk and p.low is not None:
+                p.low = self.cooling.low(ref, p.low)
             if failed and ref in looped:
                 p.low = p.high = None if loop.state == "runaway" else looped[ref]
+            if ref in self.cooling.sinks and p.power is not None and p.high is not None:
+                p.sink_power = (p.high - self.ambient) / self.cooling.sinks[ref].high
             if (way == "board" or ref in self.on_board) and grid is not None and base is not None:
                 p.board = self.ambient + grid.under(ref, base)
             p.how = "" if p.high is None else "junction" if k is not None else "board"
@@ -610,9 +657,10 @@ class HeatStudy:
                 p.notes.append("The thermal network ends at the case, so it counts for the pulses only.")
             if place == "lying" and way == "air" and p.typical and (p.power or 0.0) >= SMALL:
                 p.notes.append("The tab lies on the board, but the footprint has no copper for it. With the tab on copper, the part is cooler. Enter RthJB then.")
-            if place == "standing" and (ref in self.networks or any(own.get(key) not in (None, "") for key in ("jb", "jc"))):
+            board_jc = own.get("jc") not in (None, "") and ref not in self.cooling.jc  # a RthJC that no heatsink uses
+            if place == "standing" and (ref in self.networks or own.get("jb") not in (None, "") or board_jc):
                 p.notes.append("This part stands in the air, so its temperature comes from RthJA. RthJB and RthJC do not count here.")
-            elif (way == "board" or place == "lying") and own.get("jc") not in (None, "") and "RthJC" not in p.basis:
+            elif (way == "board" or place == "lying") and board_jc and "RthJC" not in p.basis:
                 p.notes.append("RthJC does not count here: this package gives its heat to the board through its pins. Enter RthJB.")
             if p.source == "none":
                 p.state = "none"
@@ -634,22 +682,39 @@ class HeatStudy:
             for text in self.copper_result.notes:
                 if text not in self.notes:
                     self.notes.append(text)
+        doubts = []
         if grid is not None and base is not None:
             self.notes += [n for n in grid.notes if n not in self.notes]
             if not base.settled or abs(base.balance) > 1e-3:
                 self.notes.append("The heat of the board did not settle. Do not use these numbers.")
+                doubts.append("the heat of the board did not settle")
             self._second(grid, base, power, top, bottom)
         cop_state = self.copper_result.state if self.copper_result is not None else "settled"
+        if cop_state == "too hot":
+            doubts.append("the copper got too hot, so its loss is higher than here")
         if cop_state == "too hot" and loop.state != "runaway":
             state = "too hot"
         elif failed:
             state = loop.state
-        elif cop_state == "not settled":
+        elif cop_state == "not settled" or self.cooling.unsettled:
             state = "not settled"
         else:
             state = "too hot" if any(p.state == "too hot" for p in parts.values()) else "settled"
-        self.tell("Done", 1.0)
-        return HeatResult(state, parts, self.ambient, self.notes, unknown, blind, self.runs, loop.gain, grid, base, self.window, self.copper_result)
+        self.last = power, top, bottom
+        return HeatResult(state, parts, self.ambient, self.notes, unknown, blind, self.runs, loop.gain, self.cooling.assumed(grid is not None), doubts,
+                          grid, base, self.window, self.copper_result)
+
+    def _who_heats(self, result: HeatResult) -> None:
+        """Give each of the hottest parts its shares."""
+        grid, base = result.grid, result.field
+        if grid is None or base is None or result.state in ("runaway", "not settled") or self.cooling.beyond:
+            return
+        self.tell("Heat shares", 0.95)
+        power, top, bottom = self.last
+        budget = max(heat_shares.MIN_BUDGET, heat_shares.SHARE_BUDGET * (time.monotonic() - self._started))
+        heat_shares.fill(result.parts, self.paths, self.on_board, self.others, {**power, **self._board_power(power)}, grid, self._linear(grid, base, top, bottom),
+                         extra=self.solved_loss, way=WAY, notes=result.notes, cancel=self.cancel, budget=budget,
+                         plate=self.cooling.plate_heat(grid.area), box=0.0 if result.inside is None else result.inside - result.ambient)
 
     def _curve(self, p: PartHeat, ref: str) -> None:
         """Work out the temperature of the junction over the time. The run counts as a part of a longer, steady operation: its mean is already in p.high."""
@@ -664,8 +729,8 @@ class HeatStudy:
         self.tell("Check with a second grid", 0.9)
         s = self.settings
         other = Grid(self.board, Settings(cell=2 * s.cell, copper=s.copper, thickness=s.thickness), cancel=self.cancel)
-        watts = {r: power[r] for r in self.on_board if power.get(r)}
-        coarse = thermal.solve(other.problem(watts, WAY, extra=self.solved_loss), top, bottom, cancel=self.cancel)
+        watts = self._board_power(power)
+        coarse = thermal.solve(self.cooling.source(other.problem(watts, WAY, extra=self.solved_loss)), top, bottom, cancel=self.cancel)
         bad = []
         for ref in watts:
             a, b = grid.under(ref, base), other.under(ref, coarse)
@@ -691,6 +756,7 @@ def _number(value: Any, known: Mapping[str, float]) -> float:
     return number(value, dict(known))
 
 
-def work_out(sim: Simulator, project: "Project", progress: Optional[Progress] = None, cancel: Optional[threading.Event] = None) -> HeatResult:
-    """Work out the heat of a project with the settings of its bench."""
-    return HeatStudy(sim, project, progress, cancel).run()
+def work_out(sim: Simulator, project: "Project", progress: Optional[Progress] = None, cancel: Optional[threading.Event] = None,
+             analysis: Optional[Dict[str, Any]] = None) -> HeatResult:
+    """Work out the heat of a project with the settings of its bench, or another analysis."""
+    return HeatStudy(sim, project, progress, cancel, analysis).run()

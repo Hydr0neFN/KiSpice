@@ -174,6 +174,27 @@ class EngineAndWorkerTests(unittest.TestCase):
         code = p2.wait(timeout=3.0)
         self.assertEqual(code, 0)
 
+    def test_a_second_stop_waits_for_the_end_of_the_process(self) -> None:
+        """A cancelled run and the end of the program stop the same worker. The one that deletes the files must not be too early."""
+        killed, ended = threading.Event(), threading.Event()
+        proc = mock.Mock(stdin=None, stdout=None, stderr=None)
+        proc.kill.side_effect = killed.set
+        proc.wait.side_effect = lambda limit: ended.wait(limit)
+        worker = Worker(kicad.KiCad([], "10.0.9", "ngspice.dll", ""))
+        worker._proc = proc
+        first = threading.Thread(target=worker.stop, daemon=True)
+        first.start()
+        self.assertTrue(killed.wait(5.0))
+        second = threading.Thread(target=worker.close, daemon=True)
+        second.start()
+        second.join(0.2)
+        self.assertTrue(second.is_alive(), "close() did not wait for the process")
+        ended.set()
+        for t in (first, second):
+            t.join(5.0)
+            self.assertFalse(t.is_alive())
+        proc.kill.assert_called_once()
+
     @unittest.skipUnless(KICAD and KICAD.ngspice, "ngspice is not installed")
     def test_a_small_first_number_of_tran_is_not_the_step_of_the_run(self) -> None:
         # ngspice on Windows estimates 2 s / 1 ns = 48 GB for this run of about 500 points
@@ -563,6 +584,8 @@ class ServerAndSessionTests(unittest.TestCase):
             (400, "POST", "/api/writeback", {"refs": 5}, b""),
             (400, "POST", "/api/sweep", {"path": "R4", "values": 5}, b""),
             (400, "POST", "/api/run", None, b'{"analysis": NaN}'),
+            (400, "PUT", "/api/bench", None, b'{"bench": {"kispice": 1, "analysis": {"type": "tran", "stop": 1e309}}}'),
+            (400, "POST", "/api/heat/compare", None, b'{"rev": "HEAD", "own_bench": "false"}'),
             (400, "POST", "/api/run", None, b"[" * 100000),
         ]
         psu = {"id": "PSU1", "type": "psu", "plus": "+12V"}
@@ -570,11 +593,27 @@ class ServerAndSessionTests(unittest.TestCase):
                       {"sources": [dict(psu, id=None)]}, {"sources": [dict(psu, type=[])]}, {"sources": [dict(psu, plus=[5])]}, {"sources": [dict(psu, type="generator", points=[5])]},
                       {"sources": [dict(psu, type="generator", file=5)]}, {"sources": [dict(psu, volts=10 ** 400)]}):
             cases.append((422, "PUT", "/api/bench", {"bench": bench, "rev": session.rev}, b""))
-        cases.append((422, "PUT", "/api/bench", None, b'{"bench": {"temperature": 1e999}, "rev": %d}' % session.rev))
+        cases.append((400, "PUT", "/api/bench", None, b'{"bench": {"temperature": 1e999}, "rev": %d}' % session.rev))
         for wanted, method, path, body, raw in cases:
             with self.subTest(path=path, body=str(body)[:80], raw=raw[:80]):
                 status, data = _request(server, method, path, body=body, raw_body=raw)
                 self.assertEqual((status, bool(data.get("error"))), (wanted, True))
+
+    def test_download_of_a_project_with_a_chinese_name(self) -> None:
+        folder = Path(tempfile.mkdtemp(prefix="kispice-name-"))
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        for f in EXAMPLE.glob("*.kicad_*"):
+            shutil.copy(str(f), str(folder / f.name.replace("sensor-board", "測試板")))
+        session = Session(Project(folder), watch=False)
+        self.addCleanup(session.close)
+        server = self._start_server(session)
+        conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/api/deck", headers={"Host": "127.0.0.1:%d" % server.port, "X-KiSpice-Token": server.token})
+        answer = conn.getresponse()
+        self.assertEqual(answer.status, 200)
+        self.assertEqual(answer.getheader("Content-Disposition"), "attachment; filename=\"_.cir\"; filename*=UTF-8''%E6%B8%AC%E8%A9%A6%E6%9D%BF.cir")
+        self.assertIn(b".end", answer.read().lower())
 
 
 if __name__ == "__main__":

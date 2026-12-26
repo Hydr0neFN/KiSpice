@@ -21,7 +21,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import __version__, log
 from . import features as _features
@@ -38,6 +38,12 @@ POLICY = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline
 
 def _reject_constant(text: str) -> Any:
     raise ValueError("%s is not allowed in JSON" % text)
+
+
+def _finite(text: str) -> float:
+    """Read a number of JSON. 1e309 is correct JSON, but it becomes infinity."""
+    value = float(text)
+    return value if math.isfinite(value) else _reject_constant(text)
 
 
 # ---- answers ---------------------------------------------------------------------------------------------------------------------
@@ -400,7 +406,7 @@ class Handler(BaseHTTPRequestHandler):
         if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
             raise Problem(415, "the request must be JSON")
         try:
-            return json.loads(data.decode("utf-8"), parse_constant=_reject_constant)
+            return json.loads(data.decode("utf-8"), parse_constant=_reject_constant, parse_float=_finite)
         except (ValueError, RecursionError):
             raise Problem(400, "the request is not correct JSON") from None
 
@@ -420,7 +426,9 @@ class Handler(BaseHTTPRequestHandler):
     def _send(self, status: int, data: bytes, kind: str, name: str = "") -> None:
         self._head(status, kind, len(data))
         if name:
-            self.send_header("Content-Disposition", 'attachment; filename="%s"' % re.sub(r"[^\w.+-]+", "_", name))
+            clean = re.sub(r"[^\w.+-]+", "_", name)
+            text = 'attachment; filename="%s"' % re.sub(r"[^\w.+-]+", "_", name, flags=re.ASCII)
+            self.send_header("Content-Disposition", text if clean.isascii() else text + "; filename*=UTF-8''" + quote(clean))  # a header holds only latin-1
         self.end_headers()
         self.wfile.write(data)
 

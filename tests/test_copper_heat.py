@@ -431,6 +431,7 @@ class CopperPure(unittest.TestCase):
         study = HeatStudy.__new__(HeatStudy)
         study.ambient, study.notes, study.copper_snap = 25.0, [], "first"  # type: ignore[assignment]
         study.acts, study.bench = {"Q1": ""}, {"analysis": {"type": "op"}}
+        study.analysis = {"type": "op"}
         study.tell = lambda *_a: None  # type: ignore[assignment]
         runs = []
 
@@ -455,6 +456,16 @@ class CopperPure(unittest.TestCase):
         res = _FakeResult(design, {"R1.1": 1.0}, unsure={"R1.1"})
         cop = copper_sim.solve_copper(_strip_board(), design, _models({"R1"}), copper_sim.snapshot(res), settings=Settings(cell=0.5))
         self.assertTrue(any("VCC" in n and "no defined value" in n for n in cop.notes), cop.notes)
+
+    def test_many_nets_without_a_defined_current_share_one_note(self) -> None:
+        board = _strip_board()
+        for count, end in ((3, "(N00, N01, N02)."), (15, "N11, and 3 more).")):
+            names = ["N%02d" % i for i in range(count)]
+            board.nets = names  # type: ignore[assignment]
+            snap = copper_sim.NetSnapshot(modes={n: [] for n in names}, voltages={}, unsure=set(names))
+            notes = copper_sim.solve_copper(board, _design({}), {}, snap).notes
+            self.assertEqual(len(notes), 1, notes)
+            self.assertTrue(notes[0].startswith("%d nets were left out" % count) and notes[0].endswith(end), notes)
 
     def test_a_pad_for_an_unknown_name_gets_a_note(self) -> None:
         design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
@@ -759,6 +770,32 @@ class CopperPure(unittest.TestCase):
         self.assertIn("Q9.9 for L+", why)
         self.assertEqual([r["end"] for r in rows], ["L+"])
         self.assertEqual(told, [])
+
+    def test_no_place_notes_when_solve_net_leaves_the_net_out(self) -> None:
+        extra = (
+            '  (footprint "Test:Unrouted" (layer "F.Cu") (at 30 5)\n'
+            '    (property "Reference" "J2" (at 0 0) (layer "F.SilkS"))\n'
+            '    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "VCC"))\n'
+            '  )\n'
+        )
+        board = _strip_board(extra_body=extra)
+        design = _design({"J1": ("J", [("1", "VCC")]), "J2": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
+        snap = copper_sim.NetSnapshot(
+            modes={"VCC": [{"PSU1+": 1.0, "E2-": 0.001, "R1.1": -1.001}]},
+            voltages={"VCC": 5.0},
+            ends={"VCC": ["PSU1+", "E2-"]},
+        )
+        res = copper_sim.solve_copper(board, design, _models(["R1"]), snap, pads={"PSU1+": "J2.1", "E2-": "Z9.9"})
+        self.assertEqual(res.nets, [])
+        self.assertTrue(any("was left out of the copper heat" in n for n in res.notes), res.notes)
+        self.assertFalse(any("KiSpice uses J2.1" in n for n in res.notes), res.notes)
+
+    def test_blank_terminal_pad_falls_back_to_net_pad(self) -> None:
+        from kispice.sim.copper import _bench_pad
+
+        design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
+        pad, why, _choices, is_named = _bench_pad("VCC", "PSU1+", design, _strip_board(), {"PSU1+": "  ", "VCC": "R1.1"})
+        self.assertEqual((pad, why, is_named), ("R1.1", "", True))
 
     def test_top_list_keeps_the_densest_track(self) -> None:
         from kispice.sim.copper import TOP_MOST, _most
