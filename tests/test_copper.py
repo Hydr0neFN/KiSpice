@@ -710,6 +710,63 @@ class TestCopperTopology(unittest.TestCase):
                 self.assertAlmostEqual(res.loss, want, delta=0.02 * want)
                 self.assertIn(copper.BESIDE, res.notes)
 
+    def _mohm(self, body: str, a: str = "A.1", b: str = "B.1") -> float:
+        res = solve_net(_wrap_board(body, w=20, h=20), "N1", [{a: 1.0, b: -1.0}], Settings(cell=0.5, copper=0.035))
+        return res.resistance(a, b) * 1e3
+
+    # The numbers in the next tests come from finite differences on the union of the copper, with cells of 0.025 mm.
+    def test_a_thin_track_on_a_wide_track_that_leaves_a_zone(self) -> None:
+        body = _pad_fp("A", "1", 3.6, 4, 0.8, 0.8) + _pad_fp("B", "1", 10.287, 10, 0.8, 0.8)
+        for x0, y0, x1, y1 in ((3, 3, 6, 10.566), (6.887, 6.071, 10.887, 11)):
+            body += _zone_poly("F.Cu", [(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+        body += self._track(4.084, 7.871, 7.359, 6.937, 0.3) + self._track(7.359, 6.937, 7.051, 7.943, 2)
+        self.assertAlmostEqual(self._mohm(body), 2.313, delta=0.08 * 2.313)
+
+    def test_a_third_track_joins_where_two_run_side_by_side(self) -> None:
+        body = _pad_fp("A", "1", 5.573, 4.007, 0.6, 0.6) + _pad_fp("B", "1", 11.2, 7.826, 0.6, 0.6)
+        body += self._track(5.573, 4.007, 10.34, 5.311, 0.5) + self._track(10.34, 5.311, 7.716, 4.544, 0.8) + self._track(7.716, 4.544, 11.2, 7.826, 0.5)
+        self.assertAlmostEqual(self._mohm(body), 5.848, delta=0.08 * 5.848)
+
+    def test_two_tracks_that_go_apart_at_a_small_angle(self) -> None:
+        body = _pad_fp("A", "1", 5, 10, 0.6, 0.6) + _pad_fp("B", "1", 15, 10, 0.2, 0.2) + _pad_fp("C", "1", 15, 10.3, 0.2, 0.2)
+        body += self._track(5, 10, 15, 10, 0.2) + self._track(5, 10, 15, 10.3, 0.2)
+        self.assertAlmostEqual(self._mohm(body), 18.352, delta=0.05 * 18.352)
+        self.assertAlmostEqual(self._mohm(body, "B.1", "C.1"), 14.628, delta=0.12 * 14.628)
+
+    def test_an_acute_corner(self) -> None:
+        for deg, mohm in ((20, 5.399), (45, 7.090)):
+            x, y = 5 + 8 * math.cos(math.radians(deg)), 10 + 8 * math.sin(math.radians(deg))
+            body = _pad_fp("A", "1", 13, 10, 0.2, 0.2) + _pad_fp("B", "1", x, y, 0.2, 0.2) + self._track(13, 10, 5, 10, 1) + self._track(5, 10, x, y, 1)
+            with self.subTest(deg=deg):
+                self.assertAlmostEqual(self._mohm(body), mohm, delta=0.08 * mohm)
+
+    def test_short_segments_side_by_side_count_once(self) -> None:
+        for off, mohm in ((0.05, 4.328), (0.5, 3.029)):
+            for shift in (0.0, 0.2):
+                body = _pad_fp("A", "1", 5.2, 10, 0.4, 2.4) + _pad_fp("B", "1", 14.8, 10, 0.4, 2.4)
+                for k in range(25):
+                    x = 5 + 0.4 * k
+                    body += self._track(x, 10, x + 0.4, 10, 1) + self._track(x + shift, 10 + off, x + shift + 0.4, 10 + off, 1)
+                with self.subTest(off=off, shift=shift):
+                    self.assertAlmostEqual(self._mohm(body), mohm, delta=0.02 * mohm)
+
+    def test_three_tracks_side_by_side_count_once(self) -> None:
+        for offs, mohm in (((0, 0.3, 0.6), 2.840), ((0, 0.6, 0.3), 2.840), ((0, 0.1, 0.2), 3.787)):
+            body = _pad_fp("A", "1", 5.2, 10.3, 0.4, 2) + _pad_fp("B", "1", 14.8, 10.3, 0.4, 2)
+            body += "".join(self._track(5, 10 + o, 15, 10 + o, 1) for o in offs)
+            with self.subTest(offs=offs):
+                self.assertAlmostEqual(self._mohm(body), mohm, delta=0.03 * mohm)
+
+    def test_a_track_over_the_tip_of_a_zone(self) -> None:
+        body = _zone_poly("F.Cu", [(11.63, 4.896), (12.105, 4.68), (7.312, 9.183)])
+        body += _pad_fp("A", "1", 5.503, 9.142, 0.6, 0.6) + _pad_fp("B", "1", 13.701, 9.374, 0.8, 0.8) + self._track(13.701, 9.374, 5.503, 9.142, 0.15)
+        self.assertAlmostEqual(self._mohm(body), 24.625, delta=0.03 * 24.625)
+
+    def test_a_thin_track_crosses_the_round_end_of_a_wide_track(self) -> None:
+        body = _pad_fp("A", "1", 5, 10, 0.4, 0.4) + _pad_fp("B", "1", 10, 15, 0.4, 0.4)
+        body += self._track(5, 10, 14, 10, 0.2) + self._track(10, 10.3, 10, 15, 1)
+        self.assertAlmostEqual(self._mohm(body), 13.493, delta=0.06 * 13.493)
+
     def test_a_thin_track_between_two_zones(self) -> None:
         def box(x0: float, x1: float) -> str:
             return _zone_poly("F.Cu", [(x0, 5), (x1, 5), (x1, 15), (x0, 15)])

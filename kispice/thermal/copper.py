@@ -568,28 +568,53 @@ class _Lines:
         return False
 
 
-def _beside(thin: Sequence[float], wide: Sequence[float]) -> Optional[Tuple[float, float, float]]:
-    """The part (t0, t1) of a track that runs beside another one on the same copper, and the width that both have there."""
+def _beside(thin: Sequence[float], wide: Sequence[float]) -> Optional[Tuple[float, float, float, float]]:
+    """The part (t0, t1) of a track that runs beside another one on the same copper, and the offset of the other one at its two ends.
+
+    The offset is measured across the thin track. The tracks can come together or go apart at a small angle.
+    """
     ax, ay, bx, by, w1 = thin[:5]
     cx, cy, dx, dy, w2 = wide[:5]
     long, other = math.hypot(bx - ax, by - ay), math.hypot(dx - cx, dy - cy)
     ex, ey = (bx - ax) / long, (by - ay) / long
-    if abs(ex * (dy - cy) - ey * (dx - cx)) > 0.1 * other:
+    if abs(ex * (dy - cy) - ey * (dx - cx)) > 0.75 * other:
         return None
-    s0, s1 = sorted((ex * (cx - ax) + ey * (cy - ay), ex * (dx - ax) + ey * (dy - ay)))
-    s0, s1 = max(0.0, s0), min(long, s1)
-    if s1 - s0 < 0.5 * w1:
+    sc, sd = ex * (cx - ax) + ey * (cy - ay), ex * (dx - ax) + ey * (dy - ay)
+    oc, od = ex * (cy - ay) - ey * (cx - ax), ex * (dy - ay) - ey * (dx - ax)
+    slope = (od - oc) / (sd - sc)
+    s0, s1 = max(0.0, min(sc, sd)), min(long, max(sc, sd))
+    reach = 0.5 * (w1 + w2) - 1e-3
+    if abs(slope) > 1e-9:  # only the part where the copper of the two touches
+        sa, sb = sorted((sc + (-reach - oc) / slope, sc + (reach - oc) / slope))
+        s0, s1 = max(s0, sa), min(s1, sb)
+    elif abs(oc) >= reach:
         return None
-    m = 0.5 * (s0 + s1)
-    off = abs((ax + ex * m - cx) * (dy - cy) - (ay + ey * m - cy) * (dx - cx)) / other
-    common = min(w1, 0.5 * (w1 + w2) - off)
-    return (s0 / long, s1 / long, common) if common > 1e-3 else None
+    if s1 - s0 < 0.1 * min(w1, long, other):
+        return None
+    return s0 / long, s1 / long, oc + slope * (s0 - sc), oc + slope * (s1 - sc)
 
 
-def _over(ras: Raster, seg: Sequence[float]) -> List[Tuple[float, float]]:
+def _common(w1: float, w2: float, off: float) -> Tuple[float, float]:
+    """The part of the width of a track, measured from its centre line, that a track beside it covers."""
+    return max(-0.5 * w1, off - 0.5 * w2), min(0.5 * w1, off + 0.5 * w2)
+
+
+def _own_width(w: float, laps: Sequence[Tuple[float, float, float, float, float]], t: float) -> float:
+    """The width of a track at t that no track beside it covers. A little always stays, so that no node is lost."""
+    own, last = w, -0.5 * w
+    for lo, hi in sorted(_common(w, w2, o0 + (o1 - o0) * (t - t0) / (t1 - t0)) for t0, t1, o0, o1, w2 in laps if t0 <= t <= t1):
+        lo = max(lo, last)
+        if hi > lo:
+            own -= hi - lo
+            last = hi
+    return max(0.02 * w, own)
+
+
+def _over(ras: Raster, seg: Sequence[float], zones: Optional[Sequence[bytes]] = None) -> List[Tuple[float, float]]:
     """The parts (t0, t1) of a track that touch the copper of a raster, each a little longer than the contact.
 
     Below a wide track the current spreads over the width, so the track is a part of the plane.
+    zones holds the samples without the tracks. A thin track that runs on the copper of a wide track belongs to the plane there.
     """
     ax, ay, bx, by, w = seg[:5]
     long = math.hypot(bx - ax, by - ay)
@@ -597,7 +622,8 @@ def _over(ras: Raster, seg: Sequence[float]) -> List[Tuple[float, float]]:
     if max(ax, bx) + r < ras.x0 or min(ax, bx) - r > ras.x0 + ras.w * ras.d or max(ay, by) + r < ras.y0 or min(ay, by) - r > ras.y0 + ras.h * ras.d:
         return []
     # The cells are too coarse for a thin track, so its free copper stays a line up to the edge of the zone.
-    more, least = (r + ras.cell, ras.cell) if w > 2.0 * ras.cell else (ras.d, 2.0 * ras.d)
+    far = r + ras.cell, ras.cell
+    near = far if w > 2.0 * ras.cell else (ras.d, 2.0 * ras.d)
     n = max(1, math.ceil((long + w) / ras.d))
     m = max(2, math.ceil(w / ras.d))
     parts: List[List[float]] = []
@@ -605,19 +631,25 @@ def _over(ras: Raster, seg: Sequence[float]) -> List[Tuple[float, float]]:
         s = -r + (long + w) * q / n
         out = max(0.0, -s, s - long)
         half = math.sqrt(max(0.0, r * r - out * out)) * 0.999
+        rule: Optional[Tuple[float, float]] = None
         for k in range(m + 1):
             o = half * (2.0 * k / m - 1.0)
             sc = int((ax + ex * s - ey * o - ras.x0) // ras.d)
             sr = int((ay + ey * s + ex * o - ras.y0) // ras.d)
             if 0 <= sc < ras.w and 0 <= sr < ras.h and ras.rows[sr][sc]:
-                s = min(max(s, 0.0), long)  # the round end lies outside the centre line
-                a, b = max(0.0, s - more), min(long, s + more)
-                a, b = 0.0 if a < least else a, long if b > long - least else b
-                if parts and a <= parts[-1][1] + least:
-                    parts[-1][1] = max(b, parts[-1][1])
-                else:
-                    parts.append([a, b])
-                break
+                rule = near if zones is None or zones[sr][sc] else far
+                if zones is None or rule is far:
+                    break
+        if rule is None:
+            continue
+        more, least = rule
+        s = min(max(s, 0.0), long)  # the round end lies outside the centre line
+        a, b = max(0.0, s - more), min(long, s + more)
+        a, b = 0.0 if a < least else a, long if b > long - least else b
+        while len(parts) > 0 and a <= parts[-1][1] + least:
+            old = parts.pop()
+            a, b = min(a, old[0]), max(b, old[1])
+        parts.append([a, b])
     return [(a / long, b / long) for a, b in parts]
 
 
@@ -642,6 +674,13 @@ def _fill_track(ras: Raster, seg: Sequence[float], t0: float, t1: float) -> None
                 if last is not None:
                     ras.rows[last[0]][sc] = 1
                 last = sr, sc
+
+
+def _reaches(plane: Plane, seg: Sequence[float], t0: float, t1: float) -> bool:
+    """Tell whether a part of a track lies on a cell of the plane that has a link."""
+    ax, ay, bx, by = seg[:4]
+    n = max(1, math.ceil((t1 - t0) * math.hypot(bx - ax, by - ay) / SUB))
+    return any(plane.node(ax + t * (bx - ax), ay + t * (by - ay)) in plane.near for t in (t0 + (t1 - t0) * k / n for k in range(n + 1)))
 
 
 def _pads_touch(p: Mapping[str, Any], q: Mapping[str, Any]) -> bool:
@@ -834,12 +873,20 @@ def solve_net(
             ras = Raster(zx0, zy0, zone_nx, zone_ny, cell, sub_n)
             for poly in zone_polys[li]:  # one by one: in one call, two areas that overlap make a hole
                 ras.edges([poly])
-            in_plane[li] = [_over(ras, seg) for seg in raw_segs[li]]
-            for seg, parts in zip(raw_segs[li], in_plane[li]):
+            thin = [seg[4] <= 2.0 * cell for seg in raw_segs[li]]
+            over = [[] if slim else _over(ras, seg) for seg, slim in zip(raw_segs[li], thin)]
+            zones = [bytes(row) for row in ras.rows] if any(over) and any(thin) else None
+            for seg, parts in zip(raw_segs[li], over):
                 for t0, t1 in parts:
+                    _fill_track(ras, seg, t0, t1)
+            over = [_over(ras, seg, zones) if slim else parts for seg, slim, parts in zip(raw_segs[li], thin, over)]
+            for seg, slim, parts in zip(raw_segs[li], thin, over):
+                for t0, t1 in parts if slim else ():
                     _fill_track(ras, seg, t0, t1)
             _fill_pads(ras, li, net_pads, net_vias)
             plane = Plane(ras)
+            # The tip of a zone can be one cell without a link. A part of a track that touches only such copper stays a line.
+            in_plane[li] = [[part for part in parts if _reaches(plane, seg, *part)] for seg, parts in zip(raw_segs[li], over)]
             if temperature is None:
                 scu = t_cu[li] / RHO_20
                 zone_g[li] = [w * scu for _a, _b, w in plane.links]
@@ -974,7 +1021,8 @@ def solve_net(
             group.add()
         # Copper that touches only with its width: (distance, always, segment, t, other segment, its t, pad or via, its node)
         close: List[Tuple[float, bool, int, float, int, float, int, int]] = []
-        shared: List[List[Tuple[float, float, float]]] = [[] for _ in range(ns)]  # (t0, t1, width that a track beside it has too)
+        shared: List[List[Tuple[float, float, float, float, float]]] = [[] for _ in range(ns)]  # (t0, t1, offset at each, width) of the tracks beside it
+        laps: Set[Tuple[int, float, int, float]] = set()  # the joins between tracks side by side: always needed
 
         # Track-track intersections and endpoint-on-segment touches (x-sorted sweep).
         order = sorted(range(ns), key=lambda idx: bboxes[idx][0] - segs[idx][4] * 0.5)
@@ -995,14 +1043,19 @@ def solve_net(
                 thin, wide_ = (i, j) if w1 < w2 else (j, i)
                 lap = _beside(segs[thin], segs[wide_])
                 if lap is not None:
-                    t0, t1, common = lap
-                    shared[thin].append(lap)
-                    for t in (t0, t1):
+                    t0, t1, o0, o1 = lap
+                    slim, broad = segs[thin][4], segs[wide_][4]
+                    shared[thin].append((*lap, broad))
+                    steps = min(8, max(1, math.ceil(abs(o1 - o0) / (0.25 * slim))))  # the common width changes along the way
+                    most = max(hi - lo for lo, hi in (_common(slim, broad, o0 + (o1 - o0) * k / steps) for k in range(steps + 1)))
+                    for k in range(steps + 1):
+                        t = t0 + (t1 - t0) * k / steps
                         lines.add(thin, t)
                         x, y = lines.point(thin, t)
                         u, dist = _closest_point_t(*segs[wide_][:4], x, y)
-                        if common > 0.1 * segs[thin][4] and dist > 1e-3:
+                        if most > 0.1 * slim and dist > 1e-3:
                             close.append((dist, True, thin, t, wide_, u, -1, -1))
+                            laps.add((thin, t, wide_, u))
                             if BESIDE not in notes:
                                 notes.append(BESIDE)
                 hit = _segment_cross_t(ax, ay, bx, by, cx, cy, dx, dy)
@@ -1025,8 +1078,9 @@ def solve_net(
                     elif dist <= reach:
                         close.append((dist, True, i, ti, j, tj, -1, -1))
                 dist, ti, tj, _reach = min(ways)
-                if pad1 < dist and pad2 < dist < pad1 + pad2 - 1e-3:
-                    close.append((dist, False, i, ti, j, tj, -1, -1))
+                if all(d > reach for d, _ti, _tj, reach in ways) and dist < pad1 + pad2 - 1e-3:
+                    # A thin track can cross the round end of a wide one: then its centre line is in the copper of the other.
+                    close.append((dist, dist <= max(pad1, pad2), i, ti, j, tj, -1, -1))
 
         # Vias touching tracks on this layer.
         for v_idx, (vx, vy, size, _drill, va, vz) in enumerate(net_vias):
@@ -1102,7 +1156,7 @@ def solve_net(
             wide = segs[i][4] if j < 0 else max(segs[i][4], segs[j][4])
             if j >= 0:
                 node = lines.add(j, tj)
-            if group.find(i) == group.find(mate) and lines.near(node, i, ti, NEAR * 0.5 * wide):
+            if (i, ti, j, tj) not in laps and group.find(i) == group.find(mate) and lines.near(node, i, ti, NEAR * 0.5 * wide):
                 continue
             if plane is not None and in_part(i, ti) and (j < 0 or in_part(j, tj)):
                 there = below(j, tj) if j >= 0 else pad_cells.get((li, other), set())
@@ -1112,14 +1166,14 @@ def solve_net(
             group.union(i, mate)
             lines.join(lines.add(i, ti), node)
 
-        def under(i: int, t: float, inward: float) -> None:
+        def under(i: int, t: float, inward: float, most: float = 0.0) -> None:
             """Join the end of a free part of a track to the plane below it, over its whole width."""
             assert plane is not None
             ax, ay, bx, by, w, _f = segs[i]
             ex, ey = (bx - ax) / lines.long[i], (by - ay) / lines.long[i]
             x0, y0 = lines.point(i, t)
             node = get_track_node(li, x0, y0)
-            for step in (inward, 2.0 * inward, 4.0 * inward) if inward else (0.0,):
+            for step in [inward * k for k in range(1, max(4, math.ceil(most / SUB)) + 1)] if inward else (0.0,):
                 x, y = x0 + ex * step, y0 + ey * step
                 if plane.node(x, y) not in zn:
                     continue
@@ -1177,10 +1231,12 @@ def solve_net(
                 if in_part(i, tm):  # the plane has this copper
                     continue
                 if plane is not None:
-                    under(i, ta, -SUB if ta > 0.0 and in_part(i, ta) else 0.0)
-                    under(i, tb, SUB if tb < 1.0 and in_part(i, tb) else 0.0)
+                    before = next((ta - t0 for t0, t1 in parts[i] if t0 < ta <= t1 + 1e-9), 0.0)
+                    after = next((t1 - tb for t0, t1 in parts[i] if t0 - 1e-9 <= tb < t1), 0.0)
+                    under(i, ta, -SUB if before else 0.0, before * lines.long[i])
+                    under(i, tb, SUB if after else 0.0, after * lines.long[i])
                 rho = _rho(temp_at(li, (pa_x + pb_x) * 0.5, (pa_y + pb_y) * 0.5))
-                own = max(0.02 * w, w - sum(both for t0, t1, both in shared[i] if t0 <= tm <= t1))
+                own = _own_width(w, shared[i], tm)
                 g = (own * 1e-3 * t_cu[li]) / (rho * piece_len * 1e-3)
                 track_pieces.append((li, pa_x, pa_y, pb_x, pb_y, own, g, na, nb))
 
