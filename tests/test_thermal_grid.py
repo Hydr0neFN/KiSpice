@@ -272,6 +272,23 @@ class TestThermalGrid(unittest.TestCase):
         self.assertGreater(Grid.cells(board, 0.5), 0)
         self.assertEqual(Grid.auto_cell(board), 0.5)
 
+    def test_extra_loss_map_conserves_watts(self) -> None:
+        board = _board_from_text(_basic_board_text())
+        grid = Grid(board, Settings(cell=1.0))
+        extra = {
+            (0, 5.2, 5.2): 0.4,       # inside board
+            (1, -5.0, 10.0): 0.3,     # outside left edge
+            (0, 25.0, 25.0): 0.2,     # outside bottom-right corner
+            ("B.Cu", 10.0, 5.0): 0.1, # named layer
+        }
+        q = grid.heat({}, extra=extra)
+        self.assertAlmostEqual(sum(v for layer in q for v in layer), 1.0, places=12)
+        prob = grid.problem({"R1": 0.5}, extra=extra)
+        self.assertAlmostEqual(sum(v for layer in prob.q for v in layer), 1.5, places=12)
+        field = solve(prob, h_const(10.0), h_const(10.0))
+        self.assertGreater(grid.at(0, 5.2, 5.2, field), 0.0)
+        self.assertGreater(grid.at(1, -5.0, 10.0, field), 0.0)
+
 
 class TestMeasuredBoards(unittest.TestCase):
     """The method against values that Texas Instruments measured: LM1117 data sheet, SOT-223, layouts 3, 4 and 6 (board of AN-1028).

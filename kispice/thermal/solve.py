@@ -6,7 +6,6 @@ Units: SI inside (W, K, m); mm only in the geometry input.
 
 from __future__ import annotations
 
-import math
 import threading
 from dataclasses import dataclass
 from operator import add, mul

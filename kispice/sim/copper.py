@@ -1,0 +1,371 @@
+"""Joule loss, voltage drop and current density in the copper of a design."""
+
+from __future__ import annotations
+
+import math
+import threading
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+from ..expr import ExprError, Wave
+from ..kicad.board import Board
+from ..kicad.design import Design
+from ..ngspice.engine import Cancelled
+from ..parts.model import Model
+from ..thermal.copper import CopperError, TrackCurrent, ViaCurrent, pin_modes, solve_net
+from ..thermal.grid import Settings
+from ..thermal.solve import Cancelled as ThermalCancelled
+
+MIN_CURRENT = 0.05  # A RMS. Leave out nets below this on every pin
+BAL_TOL = 1e-6  # relative sum tolerance for a net without a bench source
+DROP_NOTE = 0.01  # warn when a voltage drop exceeds this share of the net voltage
+MIN_VOLTAGE = 0.1  # V. Below this (e.g. ground), skip the relative drop note
+SMALL_PART = 0.01  # of the largest current of the net: a bench terminal below it needs no pad of its own
+TOP_MOST = 20  # tracks and vias kept per net in the answer
+CONNECTORS = ("J", "P", "CN", "X")
+
+TempFunc = Callable[[int, float, float], float]
+
+
+@dataclass
+class NetSnapshot:
+    """Pin current modes, mean currents, voltages and bench nets from one circuit run."""
+
+    modes: Dict[str, List[Dict[str, float]]]
+    mean: Dict[str, Dict[str, float]]
+    voltages: Dict[str, Optional[float]]
+    ends: Dict[str, List[str]] = field(default_factory=dict)  # the bench terminals on each net, for example "PSU1+". They have a current but no pad
+
+
+@dataclass
+class NetHeat:
+    """Copper heat summary for one net."""
+
+    net: str
+    loss: float
+    drop: float  # largest drop between two pins in V
+    density: float  # hottest current density in A/mm2
+    via_current: float  # highest via RMS current in A
+    tracks: List[Dict[str, Any]] = field(default_factory=list)
+    vias: List[Dict[str, Any]] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+
+    def answer(self) -> Dict[str, Any]:
+        return {
+            "net": self.net,
+            "loss": self.loss,
+            "drop": self.drop,
+            "density": self.density,
+            "via_current": self.via_current,
+            "tracks": self.tracks,
+            "vias": self.vias,
+            "notes": list(self.notes),
+        }
+
+
+@dataclass
+class CopperResult:
+    """Copper Joule loss and summaries for all solved nets."""
+
+    loss: float
+    loss_map: Dict[Tuple[int, float, float], float]
+    nets: List[NetHeat] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+    skipped_small: int = 0
+    state: str = "settled"  # settled, too hot or not settled
+    turns: int = 0
+
+    def answer(self) -> Dict[str, Any]:
+        return {
+            "loss": self.loss,
+            "state": self.state,
+            "turns": self.turns,
+            "skipped_small": self.skipped_small,
+            "nets": [n.answer() for n in self.nets],
+            "notes": list(self.notes),
+        }
+
+
+def _mean_wave(wave: Wave, start: Optional[float]) -> float:
+    """Return the piecewise-linear mean of wave from start to its end."""
+    if not wave.x or not wave.y:
+        return 0.0
+    t0 = float(wave.x[0]) if start is None else max(float(start), float(wave.x[0]))
+    area = span = 0.0
+    for x0, x1, y0, y1 in zip(wave.x, wave.x[1:], wave.y, wave.y[1:]):
+        if x1 <= t0 or x1 <= x0:
+            continue
+        if x0 < t0:
+            y0, x0 = y0 + (y1 - y0) * (t0 - x0) / (x1 - x0), t0
+        area += (x1 - x0) * (y0 + y1) / 2.0
+        span += x1 - x0
+    return area / span if span > 0.0 else float(wave.y[-1])
+
+
+def _bench_ends(result: Any) -> Dict[str, List[Tuple[str, str, float]]]:
+    """Return for each net its bench terminals: (terminal, bench item, sign of the current into the copper)."""
+    out: Dict[str, List[Tuple[str, str, float]]] = {}
+    for name, (_vector, plus, minus) in result.deck.supplies.items():
+        way = -1.0 if name in result.deck.loads else 1.0  # the current of a supply leaves its plus terminal, that of a load enters it
+        out.setdefault(plus, []).append((name + "+", name, way))
+        out.setdefault(minus, []).append((name + "-", name, -way))
+    return out
+
+
+def _extract(result: Any, start: Optional[float] = None) -> Tuple[Dict[str, List[Dict[str, float]]], Dict[str, Dict[str, float]]]:
+    """Return (modes, mean) for each net: the current of each pin and bench terminal, positive into the copper.
+
+    deck.currents is positive into the part, so a pin has the other sign here.
+    """
+    modes_by_net: Dict[str, List[Dict[str, float]]] = {}
+    mean_by_net: Dict[str, Dict[str, float]] = {}
+    ends = _bench_ends(result)
+    for net, pins in result.design.nets.items():
+        sources = [(pin.id, pin.id, -1.0) for pin in pins if pin.id in result.deck.currents] + ends.get(net, [])
+        if result.kind != "tran":
+            now: Dict[str, float] = {}
+            for key, name, way in sources:
+                if name in result.unsure:
+                    continue
+                try:
+                    now[key] = way * float(result._current(name))
+                except ExprError:
+                    continue
+            modes_by_net[net] = [now] if now else []
+            mean_by_net[net] = dict(now)
+            continue
+        waves: Dict[str, Wave] = {}
+        for key, name, way in sources:
+            try:
+                w = result.trace("I(%s)" % name)
+            except ExprError:
+                continue
+            waves[key] = Wave(w.x, [way * float(y) for y in w.y], w.axis)
+        modes_by_net[net] = pin_modes(waves, start=start) if waves else []
+        mean_by_net[net] = {key: _mean_wave(w, start) for key, w in waves.items()}
+    return modes_by_net, mean_by_net
+
+
+def net_modes(result: Any, start: Optional[float] = None) -> Dict[str, List[Dict[str, float]]]:
+    """Return signed pin current modes per net (positive = from the part into the copper).
+
+    Operating point: one mode. Transient: orthogonal pin_modes from start to end.
+    """
+    return _extract(result, start)[0]
+
+
+def snapshot(result: Any, start: Optional[float] = None) -> NetSnapshot:
+    """Capture net current modes, means, voltages and bench nets before result closes."""
+    modes, means = _extract(result, start)
+    voltages: Dict[str, Optional[float]] = {}
+    for net in result.design.nets:
+        if result.kind != "tran":
+            if net in result.lost:
+                voltages[net] = None
+            else:
+                try:
+                    voltages[net] = float(result.node_voltage(net))
+                except ExprError:
+                    voltages[net] = None
+        else:
+            try:
+                v = result.node_voltage(net)
+                voltages[net] = _mean_wave(v, start) if isinstance(v, Wave) else float(v)
+            except ExprError:
+                voltages[net] = None
+    ends = {net: [key for key, _name, _way in found] for net, found in _bench_ends(result).items()}
+    return NetSnapshot(modes=modes, mean=means, voltages=voltages, ends=ends)
+
+
+def _rms(modes: Sequence[Mapping[str, float]], pin: str) -> float:
+    return math.sqrt(math.fsum(m.get(pin, 0.0) ** 2 for m in modes))
+
+
+def _closed(modes: Sequence[Dict[str, float]]) -> bool:
+    """Tell whether the currents of each mode add up to zero. A small rest from the rounding goes to the largest current of the mode."""
+    most = max((abs(v) for m in modes for v in m.values()), default=0.0)
+    for m in modes:
+        rest = math.fsum(m.values())
+        if abs(rest) > BAL_TOL * most:
+            return False
+        if m and rest:
+            m[max(m, key=lambda k: abs(m[k]))] -= rest
+    return True
+
+
+def _bench_pad(net: str, end: str, design: Design, board: Board, named: Mapping[str, str]) -> Tuple[Optional[str], str]:
+    """Return the pad where the current of a bench terminal enters the net, or None and the reason.
+
+    The user names it for the terminal ("PSU1+") or for the net. Without a name it is the connector pad of the net when there is only one.
+    """
+    on_board = {"%s.%s" % (p["ref"], p["num"]) for p in board.pads if 0 <= p["net"] < len(board.nets) and board.nets[p["net"]] == net}
+    pins = [p.id for p in design.nets.get(net, ()) if p.id in on_board]
+    choices = sorted(p for p in pins if design.components[p.rsplit(".", 1)[0]].prefix in CONNECTORS)
+    pick = str(named.get(end) or named.get(net) or "").strip()
+    if pick:
+        return (pick, "") if pick in pins else (None, "the pad %s for %s is not on this net" % (pick, end))
+    if len(choices) == 1:
+        return choices[0], ""
+    if choices:
+        return None, "%s can be at %s. Name the pad" % (end, ", ".join(choices[:12]))
+    return None, "it has no connector for %s. Name the pad: %s" % (end, ", ".join(sorted(pins)[:12]))
+
+
+def _place(net: str, modes: Sequence[Dict[str, float]], mean: Dict[str, float], ends: Sequence[str], design: Design, board: Board, named: Mapping[str, str]) -> str:
+    """Move the current of each bench terminal to its pad. Return the reason when that is not possible."""
+    peak = max((_rms(modes, k) for m in modes for k in m), default=0.0)
+    last = ""
+    for end in sorted(ends, key=lambda k: -_rms(modes, k)):
+        amps = _rms(modes, end)
+        if amps:
+            pad, why = _bench_pad(net, end, design, board, named)
+            if pad is None and last and amps <= SMALL_PART * peak:  # a signal source on a supply net: its place changes nothing
+                pad = last
+            if pad is None:
+                return why
+            last = last or pad
+            for m in [*modes, mean]:
+                m[pad] = m.get(pad, 0.0) + m.get(end, 0.0)
+        for m in [*modes, mean]:
+            m.pop(end, None)
+    return ""
+
+
+def _track_dict(t: TrackCurrent, layers: Sequence[str]) -> Dict[str, Any]:
+    return {
+        "layer": layers[t.layer] if 0 <= t.layer < len(layers) else str(t.layer),
+        "ax": round(t.ax, 4),
+        "ay": round(t.ay, 4),
+        "bx": round(t.bx, 4),
+        "by": round(t.by, 4),
+        "width": round(t.width, 4),
+        "current": t.current,
+        "density": t.density,
+        "loss": t.loss,
+    }
+
+
+def _via_dict(v: ViaCurrent, layers: Sequence[str]) -> Dict[str, Any]:
+    a, b = v.layers
+    return {
+        "x": round(v.x, 4),
+        "y": round(v.y, 4),
+        "drill": round(v.drill, 4),
+        "layers": [layers[a] if 0 <= a < len(layers) else str(a), layers[b] if 0 <= b < len(layers) else str(b)],
+        "current": v.current,
+        "density": v.density,
+        "loss": v.loss,
+    }
+
+
+def _stop(cancel: Optional[threading.Event]) -> None:
+    if cancel is not None and cancel.is_set():
+        raise Cancelled("cancelled")
+
+
+def solve_copper(
+    board: Board,
+    design: Design,
+    models: Mapping[str, Model],
+    snap: NetSnapshot,
+    settings: Optional[Settings] = None,
+    pads: Optional[Mapping[str, str]] = None,
+    temperature: Optional[TempFunc] = None,
+    cancel: Optional[threading.Event] = None,
+) -> CopperResult:
+    """Solve copper Joule loss for all nets that pass current and balance rules."""
+    named = dict(pads or {})
+    loss_map: Dict[Tuple[int, float, float], float] = {}
+    nets_out: List[NetHeat] = []
+    notes: List[str] = []
+    seen_notes: Set[str] = set()
+    skipped_small = 0
+    total_loss = 0.0
+
+    def add_note(text: str) -> None:
+        if text not in seen_notes:
+            seen_notes.add(text)
+            notes.append(text)
+
+    for net in sorted(snap.modes):
+        _stop(cancel)
+        raw_modes = snap.modes[net]
+        if not raw_modes:
+            continue
+        if max(_rms(raw_modes, k) for m in raw_modes for k in m) < MIN_CURRENT:
+            skipped_small += 1
+            continue
+        if net not in board.nets:
+            continue
+        modes, mean = [dict(m) for m in raw_modes], dict(snap.mean.get(net) or {})
+        if not _closed([*modes, mean]):
+            unknown = sorted({p.ref for p in design.nets.get(net, ())
+                              if (models.get(p.ref) is None or models[p.ref].write is None) and design.components[p.ref].prefix not in CONNECTORS})
+            why = " (no model for %s)" % ", ".join(unknown[:6]) if unknown else ""
+            add_note("Net %s was left out of the copper heat: its currents do not add up to zero%s." % (net, why))
+            continue
+        why = _place(net, modes, mean, snap.ends.get(net, ()), design, board, named)
+        if why:
+            add_note("Net %s was left out of the copper heat: %s." % (net, why))
+            continue
+        try:
+            res = solve_net(
+                board,
+                net,
+                modes,
+                settings=settings,
+                temperature=temperature,
+                cancel=cancel,
+                mean=mean if len(modes) > 1 else None,
+            )
+        except ThermalCancelled as exc:
+            raise Cancelled("cancelled") from exc
+        except Cancelled:
+            raise
+        except CopperError as exc:
+            add_note("Net %s was left out of the copper heat: %s" % (net, exc))
+            continue
+
+        total_loss += res.loss
+        for key, watts in res.loss_map.items():
+            loss_map[key] = loss_map.get(key, 0.0) + watts
+
+        max_drop = (max(res.drop.values()) - min(res.drop.values())) if len(res.drop) >= 2 else 0.0
+        hot_density = max(
+            [t.density for t in res.tracks] + [v.density for v in res.vias] + list(res.zone.values()),
+            default=0.0,
+        )
+        max_via = max((v.current for v in res.vias), default=0.0)
+
+        net_notes = list(res.notes)
+        for text in res.notes:
+            add_note(text)
+
+        volts = snap.voltages.get(net)
+        if volts is not None and abs(volts) >= MIN_VOLTAGE and max_drop > DROP_NOTE * abs(volts):
+            msg = (
+                "Net %s drops %.3g V (%.1f %% of %.3g V). The circuit does not see the resistance of the copper."
+                % (net, max_drop, 100.0 * max_drop / abs(volts), volts)
+            )
+            net_notes.append(msg)
+            add_note(msg)
+
+        top_tracks = sorted(res.tracks, key=lambda t: (-t.loss, -t.density, -t.current))[:TOP_MOST]
+        top_vias = sorted(res.vias, key=lambda v: (-v.loss, -v.current, -v.density))[:TOP_MOST]
+        nets_out.append(NetHeat(
+            net=net,
+            loss=res.loss,
+            drop=max_drop,
+            density=hot_density,
+            via_current=max_via,
+            tracks=[_track_dict(t, res.layers) for t in top_tracks],
+            vias=[_via_dict(v, res.layers) for v in top_vias],
+            notes=net_notes,
+        ))
+
+    if skipped_small:
+        word = "net was" if skipped_small == 1 else "nets were"
+        notes.append("%d %s left out of the copper heat (below %.0f mA RMS on every pin)." % (skipped_small, word, MIN_CURRENT * 1000.0))
+
+    nets_out.sort(key=lambda n: (-n.loss, -n.density, n.net))
+    return CopperResult(loss=total_loss, loss_map=loss_map, nets=nets_out, notes=notes, skipped_small=skipped_small)

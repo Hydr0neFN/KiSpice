@@ -404,8 +404,65 @@ class Grid:
             raise GridError("Part %s is not over the board" % ref)
         return {key: val / total for key, val in weights.items()}
 
-    def heat(self, powers: Mapping[str, float], way: str = "pads") -> List[List[float]]:
-        """Return power arrays q[layer][cell] in W for the given part powers."""
+    def _layer_index(self, layer: Any) -> int:
+        if isinstance(layer, int) and not isinstance(layer, bool):
+            if 0 <= layer < len(self.layers):
+                return layer
+            raise GridError("Layer index %d is not in the board" % layer)
+        try:
+            return self.layers.index(layer)
+        except ValueError as exc:
+            raise GridError("Layer %r is not in the board" % (layer,)) from exc
+
+    def _nearest_inside(self, x_mm: float, y_mm: float) -> int:
+        """Return the index of the board cell nearest to (x_mm, y_mm)."""
+        nx, ny, x0, y0, cell = self.nx, self.ny, self.x0, self.y0, self.cell
+        inside = self.inside
+        i = int(math.floor((x_mm - x0) / cell))
+        j = int(math.floor((y_mm - y0) / cell))
+        if 0 <= i < nx and 0 <= j < ny and inside[j * nx + i] > 0.0:
+            return j * nx + i
+        ci = min(nx - 1, max(0, i))
+        cj = min(ny - 1, max(0, j))
+        best_k = -1
+        best_d2 = math.inf
+        limit = max(ci, nx - 1 - ci, cj, ny - 1 - cj)
+        for r in range(limit + 1):
+            if best_k >= 0 and (max(0.0, r - 0.5) * cell) ** 2 > best_d2:
+                break
+            a0, a1 = max(0, ci - r), min(nx - 1, ci + r)
+            b0, b1 = max(0, cj - r), min(ny - 1, cj + r)
+            for b in range(b0, b1 + 1):
+                if b == b0 or b == b1 or r == 0:
+                    xs: Sequence[int] = range(a0, a1 + 1)
+                else:
+                    xs = (a0, a1) if a0 != a1 else (a0,)
+                cy = y0 + (b + 0.5) * cell
+                dy2 = (cy - y_mm) ** 2
+                row = b * nx
+                for a in xs:
+                    k = row + a
+                    if inside[k] > 0.0:
+                        cx = x0 + (a + 0.5) * cell
+                        d2 = (cx - x_mm) ** 2 + dy2
+                        if d2 < best_d2:
+                            best_d2 = d2
+                            best_k = k
+        if best_k < 0:
+            raise GridError("Board has no inside cells")
+        return best_k
+
+    def at(self, layer: Any, x_mm: float, y_mm: float, field: Field) -> float:
+        """Return the temperature rise of the board cell nearest to (x_mm, y_mm) on layer."""
+        return field.rise[self._layer_index(layer)][self._nearest_inside(float(x_mm), float(y_mm))]
+
+    def heat(
+        self,
+        powers: Mapping[str, float],
+        way: str = "pads",
+        extra: Optional[Mapping[Tuple[Any, float, float], float]] = None,
+    ) -> List[List[float]]:
+        """Return power arrays q[layer][cell] in W for part powers and optional extra loss map."""
         q = [[0.0] * (self.nx * self.ny) for _ in range(len(self.layers))]
         for ref, watts in powers.items():
             if not watts:
@@ -419,11 +476,23 @@ class Grid:
                     self.notes.append(note)
             for (layer, k), weight in weights.items():
                 q[layer][k] += watts * weight
+        if extra:
+            for (layer, x_mm, y_mm), watts in extra.items():
+                if not watts:
+                    continue
+                li = self._layer_index(layer)
+                k = self._nearest_inside(float(x_mm), float(y_mm))
+                q[li][k] += float(watts)
         return q
 
-    def problem(self, powers: Mapping[str, float], way: str = "pads") -> Problem:
-        """Return a Problem for the given part powers."""
-        return Problem(self.nx, self.ny, self.cell, self.gx, self.gy, self.gz, self.heat(powers, way), self.area, self.cap)
+    def problem(
+        self,
+        powers: Mapping[str, float],
+        way: str = "pads",
+        extra: Optional[Mapping[Tuple[Any, float, float], float]] = None,
+    ) -> Problem:
+        """Return a Problem for the given part powers and optional extra loss map."""
+        return Problem(self.nx, self.ny, self.cell, self.gx, self.gy, self.gz, self.heat(powers, way, extra), self.area, self.cap)
 
     def under(self, ref: str, field: Field) -> float:
         """Return the mean temperature rise at the pads of a part."""
