@@ -33,6 +33,7 @@ flowchart TD
 | `kispice.features` | `studies.py`, `faults.py`, `heat.py`, `heat_reach.py`, `heat_compare.py`, `heat_report.py`, `report.py` | one module for each feature: its part of the HTTP API, its commands and what it keeps for a session |
 | | `spectrum.py`, `noise.py`, `loop.py`, `balance.py` | spectrum, noise, loop gain and power balance routes and commands |
 | `kispice.kicad` | `cli.py` | find KiCad, run kicad-cli, keep its exports |
+| | `network.py` | refuse a project that leads kicad-cli to a file on another computer (Windows) |
 | | `sexpr.py`, `design.py`, `schematic.py`, `board.py` | the KiCad files: parts and nets, click targets, copper |
 | | `spicefile.py` | the parts with `Sim.*` fields, from the SPICE netlist of KiCad |
 | | `writeback.py`, `link.py`, `revision.py` | write values into the schematic; talk to the PCB editor; export a project folder from a git revision |
@@ -135,6 +136,10 @@ ngspice can give a number for a value that it does not know. KiSpice looks for t
 A project of a stranger must not start a program. ngspice can do that from a circuit (`.control`, some models), so `safety.py` holds a list of the forms that
 KiSpice knows, and refuses all others. On macOS and Linux the worker process also cannot start another process (except as root on Linux).
 The server listens on 127.0.0.1 only, needs a token, and refuses other host names and pages.
+
+On Windows, a file name such as `//server/share/a.lib` sends the login of the user to that server. `safety.refuse_network()` tests each name before KiSpice opens it. `kicad/network.py` tests, before the first run of kicad-cli,
+each name that kicad-cli opens: the sheets, the model files and the files that they include, the drawing sheet and the symbol library tables. KiCad has many ways to write a name (variables, fields, escapes), so a name that the module
+cannot work out is refused too. The test does not see a link in the project folder that leads to another computer. `KISPICE_NETWORK_FILES=1` switches it off.
 
 ## Files that KiSpice writes
 

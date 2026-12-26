@@ -15,7 +15,7 @@ from ..kicad.design import Component, letters_of
 from ..kicad.spicefile import KicadNetlist, KicadPart
 from ..ltspice import library
 from ..ltspice.translate import ANALYSES, LOGIC_SUPPLY, NOTES, needs_device, number, param_name, safe_name, translate
-from ..safety import first_fault, full_paths, normalize, safe_lines
+from ..safety import Refused, first_fault, full_paths, network_host, normalize, refuse_network, safe_lines
 from . import chip, ibis, ics, touchstone
 from .model import Block, Model, Param, Writer, norm, num, open_model
 
@@ -571,7 +571,9 @@ def bind(comp: Component, spec: Dict[str, Any], folder: Path, ltspice: LtspiceLi
         elif kind == "ltspice":
             found = ltspice.find(str(spec.get("name") or comp.value))
         else:
-            path = folder / str(spec.get("path") or "")
+            raw = str(spec.get("path") or "")
+            refuse_network(raw, folder)
+            path = folder / raw
             files = [path] if path != folder else []
             if ibis.is_ibis(path):
                 return _chip(comp, spec, path, volts or {})
@@ -650,10 +652,16 @@ def schematic_models(netlist: KicadNetlist, folder: Path) -> Tuple[List[str], Di
     own = library.parse_text("\n".join(netlist.models))
     files = [own]
     for p in netlist.includes:
+        if network_host(p):
+            try:
+                refuse_network(p, folder)
+            except Refused as exc:
+                netlist.dropped.append(".include %s (%s)" % (p, str(exc).rstrip(".")))
+                continue
         path = folder / Path(p).expanduser()
         netlist.files.append(path)
         try:
-            files.append(library.load(path))
+            files.append(library.load(path, folder))
         except ValueError as exc:
             netlist.dropped.append(".include %s (%s)" % (p, str(exc).rstrip(".")))
     lines: List[str] = []

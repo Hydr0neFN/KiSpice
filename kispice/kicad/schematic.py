@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import re
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-from ..safety import read_text
-from . import sexpr
+from ..safety import Refused, guarded, read_text, refuse_network
+from . import network, sexpr
 from .cli import file_stat
 from .design import Component, Design
 from .sexpr import child, children, flag, numbers, unescape, value
@@ -207,17 +206,24 @@ class Schematic:
         self._libs: Dict[Path, Dict[str, LibSymbol]] = {}
         self._symbols: Dict[str, LibSymbol] = {}  # by the uuid of the placed symbol
         self._added: List[Component] = []
+        settings = project_settings(self.root) if settings is None else settings
+        self._names = network.Names(self.root.parent, settings)
         tree = self._tree(self.root)
         self._old_instances = {
             p[1]: (value(p, "reference", "?"), int(value(p, "unit", "1")))
             for p in children(child(tree, "symbol_instances") or [], "path")
         }
-        for i, (file, name, uuid) in enumerate(self._tops(project_settings(self.root) if settings is None else settings)):
+        for i, (file, name, uuid) in enumerate(self._tops(settings)):
             tree = self._tree(file)
             numbers_ = {p[1]: value(p, "page", "") for p in children(child(tree, "sheet_instances") or [], "path")}
             self._load(file, "/" + (uuid or value(tree, "uuid", "")), "/%s/" % name if name else "/", numbers_.get("/", str(i + 1)), 0, file.stem)
         for page in self.pages:
             _group_wires(page)
+
+    @property
+    def trees(self) -> List[List[Any]]:
+        """Return what is in each of the files."""
+        return list(self._trees.values())
 
     def _tops(self, settings: Dict[str, Any]) -> List[Tuple[Path, str, str]]:
         """Return the file, the name and the uuid of each top-level sheet. Only a schematic with more than one uses the names, as KiCad does."""
@@ -231,6 +237,7 @@ class Schematic:
             tree = sexpr.parse(read_text(path))
             if not tree or tree[0] != "kicad_sch":
                 raise ValueError("%s is not a KiCad schematic" % path.name)
+            self._names.add(tree)
             self._trees[path] = tree
             self.files.append(path)
             self._libs[path] = {s[1]: _read_lib(s) for s in children(child(tree, "lib_symbols") or [], "symbol")}
@@ -284,10 +291,16 @@ class Schematic:
             page.texts += [unescape(t[1]) for t in children(tree, key) if not flag(t, "exclude_from_sim")]
         for sh in children(tree, "sheet"):
             props = {p[1]: p[2] for p in children(sh, "property") if len(p) > 2}
-            sub = props.get("Sheetfile") or props.get("Sheet file")
+            names = network.sheet_files(tree, sh)
+            sub = props.get("Sheetfile") or props.get("Sheet file") or next(iter(names), None)
             title = unescape(props.get("Sheetname") or props.get("Sheet name") or "sheet")
             sub_path = path + "/" + value(sh, "uuid", "")
             pins = [(unescape(p[1]), numbers(child(p, "at"))) for p in children(sh, "pin")]
+            if len(names) > 1 and guarded():
+                raise Refused("The sheet %s%s has more than one file name: %s. KiCad can open another one than KiSpice, so KiSpice does not start it." % (name, title, ", ".join(names)))
+            if sub:
+                self._names.check(sub)
+                sub = self._names.path(sub)
             target = (file.parent / sub.replace("\\", "/")).resolve() if sub else None
             instance = props.get("LT_InstName", "")  # KiCad gives it to a sheet that comes from LTspice
             if instance and target is not None and target.exists() and self._is_empty(target):
@@ -498,7 +511,7 @@ def page_svg(svg_dir: Path, page: Page) -> Optional[Path]:
 def project_settings(root: Path) -> Dict[str, Any]:
     """Return the settings in the project file that change what kicad-cli writes for a schematic."""
     try:
-        data = json.loads(read_text(root.with_suffix(".kicad_pro")))
+        data = network.read_settings(root)
         return {key: data[key] for key in ("schematic", "text_variables") if key in data}
     except (OSError, ValueError, TypeError):
         return {}
@@ -507,7 +520,13 @@ def project_settings(root: Path) -> Dict[str, Any]:
 def top_sheets(folder: Path, settings: Dict[str, Any]) -> List[Tuple[Path, str, str]]:
     """Return the file, the name and the uuid of each top-level sheet in the project settings. KiCad 10 can have more than one."""
     try:
-        sheets = [((folder / s["filename"]).resolve(), unescape(s.get("name", "")), s.get("uuid", "").replace(_NO_UUID, "")) for s in settings["schematic"]["top_level_sheets"]]
+        raw_sheets = settings["schematic"]["top_level_sheets"]
+        sheets = []
+        for s in raw_sheets:
+            refuse_network(s["filename"], folder)
+            sheets.append(((folder / s["filename"]).resolve(), unescape(s.get("name", "")), s.get("uuid", "").replace(_NO_UUID, "")))
+    except Refused:
+        raise
     except (KeyError, TypeError, AttributeError):
         return []
     return [s for s in sheets if s[0].exists()]

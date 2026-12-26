@@ -110,6 +110,7 @@ LTspice 的電路圖（`.asc`）也能跑：[先匯入 KiCad](docs/LTSPICE.md#an
 
 SPICE 檔裡可能夾帶指令，讓 ngspice 執行你電腦上的程式。KiSpice 會先檢查每一行，認不得的就擋下來，不會交給 ngspice，所以別人的專案也可以放心打開。
 網頁只開放本機使用：伺服器只監聽 127.0.0.1，而且要有 token 才連得上。KiSpice 不會把任何東西傳到網路上。
+專案裡也可能寫著別台電腦上的檔案，例如 `//server/share/model.lib`。程式一打開這種路徑，Windows 就可能把你的帳號和密碼雜湊送到那台電腦。所以在 Windows 上，KiSpice 不會開這種檔案；專案裡只要有這種路徑，或是有 KiSpice 解不出來的檔名，KiSpice 就不會啟動 kicad-cli，並告訴你是哪個檔名。如果專案可以信任，而且真的要用伺服器上的檔案，把環境變數 `KISPICE_NETWORK_FILES` 設成 `1` 就能放行。設定之後，每個專案都不會再檢查。
 
 ## 命令列
 

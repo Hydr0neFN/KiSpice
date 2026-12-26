@@ -16,6 +16,7 @@ from ..kicad.revision import RevisionError, export_revision, list_revisions, mis
 from ..kicad.schematic import find_root
 from ..ngspice.engine import Cancelled
 from ..project import Project
+from ..safety import Refused, network_host, refuse_network
 from ..session import Job, Session
 from ..sim.analysis import Simulator
 from ..sim.heat_compare import compare, compare_png
@@ -47,6 +48,9 @@ def _outside_files(project: Project) -> List[Path]:
     expected = list(project.schematic.files) + [project.board_path] + [path for path in project.other_files() if ".." in path.parts]
     out: List[Path] = []
     for path in expected:
+        if network_host(path):
+            out.append(path)
+            continue
         real = os.path.normcase(os.path.realpath(str(path)))
         try:
             if os.path.commonpath([real, base]) == base:
@@ -67,6 +71,12 @@ def _missing_library_notes(before: Project, rev: str) -> List[str]:
         expanded = raw.replace("${KIPRJMOD}", str(before.folder))
         if re.search(r"\$|://", expanded):
             continue
+        if network_host(expanded):
+            try:
+                refuse_network(expanded, before.folder)
+            except Refused as exc:
+                missing.setdefault(str(exc), []).append(ref)
+                continue
         if not (before.folder / expanded).is_file():
             missing.setdefault(raw, []).append(ref)
     notes: List[str] = []

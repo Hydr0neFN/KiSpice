@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import re
-from typing import Any, List, NamedTuple, Optional
+from typing import Any, List, NamedTuple, Optional, Tuple
 
 _TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[()]|[^\s()"]+', re.S)
-_ESCAPE = re.compile(r"\\(.)", re.S)
-_ESCAPES = {"n": "\n", "r": "\r", "t": "\t"}
+_ESCAPE = re.compile(r"\\(x[0-9a-fA-F]{1,2}|[0-7]{1,3}|.)", re.S)
+_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "a": "\a", "b": "\b", "f": "\f", "v": "\v"}
+_HASH = re.compile(r"^[ \t\r\0\v\f]*#.*$", re.M)  # KiCad skips a line that starts with #
 
 
 class Atom(NamedTuple):
@@ -21,20 +22,29 @@ class Atom(NamedTuple):
 def _unquote(token: str) -> str:
     body = token[1:-1]
     if "\\" in body:
-        body = _ESCAPE.sub(lambda m: _ESCAPES.get(m.group(1), m.group(1)), body)
+        body = _ESCAPE.sub(_character, body)
     return body
 
 
-_NAMES = {
+def _character(m: "re.Match[str]") -> str:
+    code = m.group(1)
+    if code[0] == "x" and len(code) > 1:
+        return chr(int(code[1:], 16))
+    if code[0] in "01234567":
+        return chr(int(code, 8) & 255)
+    return _ESCAPES.get(code, code)
+
+
+NAMES = {
     "dblquote": '"', "quote": "'", "lt": "<", "gt": ">", "backslash": "\\", "slash": "/", "bar": "|", "colon": ":", "space": " ",
     "tab": "\t", "return": "\n", "brace": "{",
 }
-_NAMED = re.compile(r"\{(" + "|".join(_NAMES) + r")\}")
+_NAMED = re.compile(r"\{(" + "|".join(NAMES) + r")\}")
 
 
 def unescape(name: str) -> str:
     """Replace the {slash} style names that KiCad puts into labels and net names."""
-    return _NAMED.sub(lambda m: _NAMES[m.group(1)], name) if "{" in name else name
+    return _NAMED.sub(lambda m: NAMES[m.group(1)], name) if "{" in name else name
 
 
 def quote(text: str) -> str:
@@ -45,6 +55,8 @@ def quote(text: str) -> str:
 
 def parse(text: str) -> List[Any]:
     """Return the first expression as nested lists of strings."""
+    text = _HASH.sub("", text) if "#" in text else text
+    text = text.replace("\0", " ")  # KiCad reads it as a space
     root: List[Any] = []
     stack: List[List[Any]] = []
     current = root
@@ -102,6 +114,12 @@ def child(node: Optional[List[Any]], key: str) -> Optional[List[Any]]:
         if type(c) is list and c and c[0] == key:
             return c
     return None
+
+
+def properties(node: List[Any]) -> List[Tuple[str, str]]:
+    """Return the name and the text of each field: (property "NAME" "TEXT") or (property private "NAME" "TEXT")."""
+    found = [p[2:] if p[1:2] == ["private"] else p[1:] for p in children(node, "property")]
+    return [(p[0], p[1]) for p in found if len(p) > 1 and type(p[0]) is str and type(p[1]) is str]
 
 
 def value(node: Optional[List[Any]], key: str, default: Any = None) -> Any:

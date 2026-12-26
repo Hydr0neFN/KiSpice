@@ -14,7 +14,10 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from .. import safety
+from . import network, sexpr
 
 
 class KiCadError(RuntimeError):
@@ -142,12 +145,13 @@ def find() -> KiCad:
     return _found["kicad"]
 
 
-def file_stat(path: Path) -> Optional[Tuple[int, int]]:
+def file_stat(path: Path, folder: Optional[Path] = None) -> Optional[Tuple[int, int]]:
     """Return (size, mtime_ns) of a file, or None when it cannot be read."""
     try:
+        safety.refuse_network(path, folder)
         st = os.stat(str(path))
         return (st.st_size, st.st_mtime_ns)
-    except OSError:
+    except (OSError, safety.Refused):
         return None
 
 
@@ -168,6 +172,10 @@ def _take_includes(netlist: Path, folder: Path) -> None:
     inside = folder.resolve()
 
     def text_of(line: "re.Match[str]") -> str:
+        try:
+            safety.refuse_network(line.group(1), inside)
+        except safety.Refused:
+            return line.group()  # schematic_models() gives the reason
         path = Path(line.group(1)).resolve()
         return path.read_text(encoding="utf-8", errors="replace").strip() if inside in path.parents and path.is_file() else line.group()
 
@@ -180,14 +188,19 @@ def _take_includes(netlist: Path, folder: Path) -> None:
 class Exports:
     """Netlists and pictures of one schematic, made by kicad-cli and cached on disk."""
 
-    def __init__(self, root: Path, files: Sequence[Path], kicad: Optional[KiCad] = None, marks: Optional[Dict[Path, Optional[Tuple[int, int]]]] = None, settings: str = ""):
+    def __init__(self, root: Path, files: Sequence[Path], kicad: Optional[KiCad] = None, marks: Optional[Dict[Path, Optional[Tuple[int, int]]]] = None, settings: str = "",
+                 trees: Optional[Sequence[List[Any]]] = None):
         self.kicad = kicad or find()
         self.root = Path(root).resolve()
+        self.files = list(files)
+        self.trees = trees  # what is in the files, when the caller read them already
+        self._tested = False
         project = hashlib.sha256(str(self.root).encode()).hexdigest()[:12]
         self.base = cache_dir() / "exports" / ("%s-%s" % (re.sub(r"\W+", "_", self.root.stem)[:40], project))
         self.dir = self.base / fingerprint(files, self.kicad.version + settings, marks)
 
     def _make(self, name: str, args: Sequence[str], is_dir: bool = False, own_cache: bool = False) -> Path:
+        self._test_names()
         target = self.dir / name
         if target.exists():
             return target
@@ -210,6 +223,13 @@ class Exports:
         finally:
             shutil.rmtree(str(work), ignore_errors=True)
         return target
+
+    def _test_names(self) -> None:
+        """Refuse a schematic that leads kicad-cli to another computer. Do this before each kind of export."""
+        if not self._tested and safety.guarded():
+            trees = self.trees if self.trees is not None else [sexpr.parse(safety.read_text(path)) for path in self.files]
+            network.check(self.root, trees, Path(self.kicad.cli[0]).resolve().parent if self.kicad.cli else None)
+        self._tested = True
 
     def _drop_old(self) -> None:
         if self.base.is_dir():
