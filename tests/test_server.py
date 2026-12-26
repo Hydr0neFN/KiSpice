@@ -174,6 +174,27 @@ class EngineAndWorkerTests(unittest.TestCase):
         code = p2.wait(timeout=3.0)
         self.assertEqual(code, 0)
 
+    def test_a_second_stop_waits_for_the_end_of_the_process(self) -> None:
+        """A cancelled run and the end of the program stop the same worker. The one that deletes the files must not be too early."""
+        killed, ended = threading.Event(), threading.Event()
+        proc = mock.Mock(stdin=None, stdout=None, stderr=None)
+        proc.kill.side_effect = killed.set
+        proc.wait.side_effect = lambda limit: ended.wait(limit)
+        worker = Worker(kicad.KiCad([], "10.0.9", "ngspice.dll", ""))
+        worker._proc = proc
+        first = threading.Thread(target=worker.stop, daemon=True)
+        first.start()
+        self.assertTrue(killed.wait(5.0))
+        second = threading.Thread(target=worker.close, daemon=True)
+        second.start()
+        second.join(0.2)
+        self.assertTrue(second.is_alive(), "close() did not wait for the process")
+        ended.set()
+        for t in (first, second):
+            t.join(5.0)
+            self.assertFalse(t.is_alive())
+        proc.kill.assert_called_once()
+
     @unittest.skipUnless(KICAD and KICAD.ngspice, "ngspice is not installed")
     def test_a_small_first_number_of_tran_is_not_the_step_of_the_run(self) -> None:
         # ngspice on Windows estimates 2 s / 1 ns = 48 GB for this run of about 500 points

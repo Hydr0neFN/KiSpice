@@ -141,6 +141,7 @@ class Worker:
         self._queue: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
         self._errors: List[str] = []
         self._lock = threading.Lock()
+        self._stopping = threading.Lock()
         self._closed = False
 
     def _start(self) -> None:
@@ -193,10 +194,12 @@ class Worker:
         self.stop()
 
     def stop(self) -> None:
-        """Kill the process."""
-        with self._lock:
-            proc, self._proc = self._proc, None
-        if proc is not None:
+        """Kill the process. It has ended on return, also when another thread stops it: Windows cannot delete the files of a live process."""
+        with self._stopping:
+            with self._lock:
+                proc, self._proc = self._proc, None
+            if proc is None:
+                return
             try:
                 proc.kill()
                 proc.wait(5)
