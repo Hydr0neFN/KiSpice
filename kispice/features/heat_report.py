@@ -9,11 +9,14 @@ from datetime import datetime
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .. import __version__
+from ..sim.cooling import BOX_U, PLATE_H
 from ..thermal.picture import COLOURS, png
 from ..values import with_unit
 
-KNOWN_HEAT_KEYS = ("ambient", "h", "position", "copper", "thickness", "cell", "traces", "pads", "parts")
+KNOWN_HEAT_KEYS = ("ambient", "h", "position", "copper", "thickness", "cell", "traces", "pads", "parts", "air", "plate", "plate_side", "plate_h", "box", "box_u")
 KNOWN_PART_KEYS = ("power", "ja", "jb", "jc", "limit")
+_PART_NAMES = {"tc": ("temperature coefficient", "1/K"), "sink": ("heatsink to air", "K/W"), "rcs": ("case to heatsink", "K/W"), "jct": ("junction to top", "K/W")}
+_SHARE_NAMES = {"self": "Self", "copper": "Copper", "rest": "Rest"}
 
 _STATE_TEXT = {
     "ok": ("ok", "state-ok", ""),
@@ -124,6 +127,10 @@ td.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 .origin-typical { background: #fff4e0; border-color: #8a4b00; color: #5c3200; border-style: dashed; }
 .origin-default { background: #f0f2f2; border-color: #556669; color: #2f3f42; }
 .origin-simulated { background: #e8f3ef; border-color: #0f6246; color: #0a4230; }
+.shares { display: flex; height: 8px; min-width: 120px; margin-bottom: 3px; border: 1px solid #556669; background: #ffffff; }
+.shares span { display: block; border-right: 1px solid #ffffff; background: #7d9094; }
+.shares .share-self { background: #b3441e; }
+.shares .share-copper { background: #c98a2b; }
 .silent { font-size: 12px; color: #3f5559; margin-top: 6px; }
 .notes { margin: 6px 0 0; padding-left: 18px; }
 .notes li { margin: 2px 0; }
@@ -267,6 +274,7 @@ def _origin_badge(origin: str) -> str:
         "typical": "origin-typical",
         "default": "origin-default",
         "board file": "origin-default",
+        "assumed": "origin-typical",
         "simulated": "origin-simulated",
     }.get(origin, "origin-default")
     return '<span class="origin %s">%s</span>' % (cls, _esc(origin))
@@ -429,6 +437,7 @@ def _summary_section(answer: Mapping[str, Any], bench: Mapping[str, Any]) -> str
         ("Analysis and window", analysis_desc),
         ("Hottest part", hot_text),
         ("Above / near limit", "%d above, %d near" % (above, near)),
+        *([("Air in the box (estimate)", _fmt_temp(answer["inside"], "°C"))] if _is_num(answer.get("inside")) else []),
         ("Unknown power", unknown_text),
         ("Blind (no thermal resistance)", blind_text),
     ]
@@ -550,6 +559,60 @@ def _copper_section(answer: Mapping[str, Any]) -> str:
     return '<h2>Copper</h2>%s%s%s' % (head, tbl, open_html)
 
 
+def _fmt_kelvin(value: float) -> str:
+    return "<0.01 K" if 0 < value < 0.005 else ("%.1f K" if abs(value) >= 0.1 else "%.2f K") % value
+
+
+def _shares_section(answer: Mapping[str, Any]) -> str:
+    """Show who heats the hottest parts. The bar repeats the text, so that nobody needs the colours."""
+    head = "<h2>Where the heat comes from</h2>"
+    rows = []
+    for p in answer.get("parts") or []:
+        shares = [s for s in (p.get("shares") or []) if isinstance(s, Mapping) and _is_num(s.get("kelvin"))]
+        total = sum(float(s["kelvin"]) for s in shares)
+        if total <= 0:
+            continue
+        bar, texts = [], []
+        for s in shares:
+            what = str(s.get("what") or "")
+            part = 100.0 * float(s["kelvin"]) / total
+            name = str(s.get("ref") or "") or _SHARE_NAMES.get(what) or what.capitalize() or "Other"
+            bar.append('<span class="share-%s" style="width:%.1f%%"></span>' % (what if what in _SHARE_NAMES else "part", min(100.0, max(0.0, part))))
+            texts.append("%s %s (%s)" % (name, _fmt_kelvin(float(s["kelvin"])), "<1%" if 0 < part < 0.5 else "%.0f%%" % part))
+        rows.append('<tr><td class="mono">%s</td><td class="num">%s</td><td class="wrap"><div class="shares" aria-hidden="true">%s</div>%s</td></tr>'
+                    % (_esc(p.get("ref") or ""), _esc(_fmt_kelvin(total)), "".join(bar), _esc(", ".join(texts))))
+    if not rows:
+        state = str(answer.get("state") or "")
+        return head + '<p class="empty">No shares%s.</p>' % (": the result is %s" % _esc(state) if state in ("runaway", "not settled") else " in this result")
+    return head + (
+        '<table><thead><tr><th>Ref</th><th class="num">Rise</th><th>Shares of the rise</th></tr></thead><tbody>%s</tbody></table>'
+        '<p class="silent">The hottest parts on the board, with the cooling of this result. A part that is switched off changes the rest, so its share is not what the temperature would drop.</p>'
+    ) % "".join(rows)
+
+
+def _cooling_rows(hcfg: Mapping[str, Any]) -> List[str]:
+    """Return a row for each cooling setting in use. The assumed values are those of sim/cooling.py."""
+    given = lambda key: hcfg.get(key) not in (None, "")  # noqa: E731
+    rows = []
+    if given("air"):
+        rows.append(_basis_row("air speed", "%s m/s%s" % (_fmt_other(hcfg["air"]), " (not used, the typed h wins)" if given("h") else ""), "typed"))
+    if given("plate"):
+        rows.append(_basis_row("cold plate", "%s °C on the %s face" % (_fmt_other(hcfg["plate"]), hcfg.get("plate_side") or "bottom"), "typed"))
+        rows.append(_basis_row("gap to the cold plate", "%s W/m²K" % (_fmt_other(hcfg["plate_h"]) if given("plate_h") else "%g" % PLATE_H), "typed" if given("plate_h") else "assumed"))
+    if given("box"):
+        rows.append(_basis_row("sealed box", "%s m² outside" % _fmt_other(hcfg["box"]), "typed"))
+        rows.append(_basis_row("wall of the box", "%s W/m²K" % (_fmt_other(hcfg["box_u"]) if given("box_u") else "%g" % BOX_U), "typed" if given("box_u") else "assumed"))
+    for key, needs in (("plate_side", "plate"), ("plate_h", "plate"), ("box_u", "box")):
+        if given(key) and not given(needs):
+            rows.append(_basis_row(key, "%s (not used, no %s)" % (_fmt_other(hcfg[key]), "cold plate" if needs == "plate" else "box"), "typed"))
+    return rows
+
+
+def _part_other(key: str, value: Any) -> str:
+    name, unit = _PART_NAMES.get(key, (key, ""))
+    return ("%s: %s %s" % (name, _fmt_other(value), unit)).strip()
+
+
 def _basis_row(setting: str, value: str, origin: str) -> str:
     return '<tr><td class="wrap">%s</td><td class="wrap">%s</td><td>%s</td></tr>' % (_esc(setting), _esc(value), _origin_badge(origin))
 
@@ -558,10 +621,13 @@ def _basis_cell(value: str, origin: str) -> str:
     return '<td class="wrap">%s %s</td>' % (_esc(value), _origin_badge(origin))
 
 
-def _part_basis(ref: str, power: str, way: str, limit: str, typed: Any) -> str:
+def _part_basis(ref: str, power: str, way: str, limit: str, typed: Any, sink_power: Any = None) -> str:
     """Return one row. "Other" holds each typed key that has no column, so that nothing is hidden."""
     typed = typed if isinstance(typed, Mapping) else {}
-    other = "; ".join("%s: %s" % (key, _fmt_other(typed[key])) for key in sorted(typed) if key not in KNOWN_PART_KEYS and typed[key] not in (None, "", []))
+    items = [_part_other(key, typed[key]) for key in sorted(typed) if key not in KNOWN_PART_KEYS and typed[key] not in (None, "", [])]
+    if _is_num(sink_power):
+        items.append("the heatsink takes %s" % _fmt_power(sink_power))
+    other = "; ".join(items)
     return '<tr><td class="mono wrap">%s</td>%s%s%s<td class="wrap">%s</td></tr>' % (_esc(ref), power, way, limit, _esc(other))
 
 
@@ -594,7 +660,8 @@ def _basis_section(answer: Mapping[str, Any], bench: Mapping[str, Any], board: A
     if hcfg.get("h") not in (None, ""):
         rows.append(_basis_row("h", "%s W/m²K" % _fmt_other(hcfg["h"]), "typed"))
     else:
-        rows.append(_basis_row("h", "still air (free convection and radiation)", "default"))
+        rows.append(_basis_row("h", "still air (free convection and radiation)" if hcfg.get("air") in (None, "") else "moving air, free convection and radiation", "default"))
+    rows += _cooling_rows(hcfg)
 
     if hcfg.get("position") not in (None, ""):
         rows.append(_basis_row("position", str(hcfg["position"]), "typed"))
@@ -652,7 +719,7 @@ def _basis_section(answer: Mapping[str, Any], bench: Mapping[str, Any], board: A
         way = _basis_cell(basis, "typical" if p.get("typical") else "typed" if "typed" in basis.lower() else "default")
         limit = p.get("limit")
         most = _basis_cell(_fmt_temp(limit, "°C"), "typical" if p.get("limit_typical") else "typed") if _is_num(limit) else _basis_cell("-", "default")
-        part_rows.append(_part_basis(ref, power, way, most, parts_cfg.get(ref)))
+        part_rows.append(_part_basis(ref, power, way, most, parts_cfg.get(ref), p.get("sink_power")))
     for ref in sorted(parts_cfg):
         if ref not in shown and isinstance(parts_cfg[ref], Mapping) and parts_cfg[ref]:
             part_rows.append(_part_basis(ref, "<td>-</td>", "<td>-</td>", "<td>-</td>", parts_cfg[ref]))
@@ -715,6 +782,7 @@ def page(answer: Mapping[str, Any], project: Any, bench: Mapping[str, Any], when
         _summary_section(answer, bench),
         _map_section(answer, board),
         _parts_section(answer, project),
+        _shares_section(answer),
         _copper_section(answer),
         _basis_section(answer, bench, board),
     ])

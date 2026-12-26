@@ -279,10 +279,57 @@ class HeatReportPage(unittest.TestCase):
             doc.index("<h2>Summary</h2>"),
             doc.index("<h2>Temperature map</h2>"),
             doc.index("<h2>Parts</h2>"),
+            doc.index("<h2>Where the heat comes from</h2>"),
             doc.index("<h2>Copper</h2>"),
             doc.index("<h2>What this is based on</h2>"),
         ]
         self.assertEqual(order, sorted(order))
+
+    def test_shares_of_the_hottest_parts(self):
+        answer = _sample_answer()
+        answer["parts"][0]["shares"] = [{"ref": "", "what": "self", "kelvin": 30.0}, {"ref": "R<1>", "kelvin": 9.9}, {"ref": "", "what": "copper", "kelvin": 0.1},
+                                        {"ref": "", "what": "newkind", "kelvin": 0.004}, {"ref": "", "what": "rest", "kelvin": 0.0}]
+        doc = page(answer, _make_project(), _sample_bench(), "2026-12-26 12:00")
+        self._assert_valid_offline_html(doc)
+        part = doc.split("<h2>Where the heat comes from</h2>", 1)[1].split("<h2>", 1)[0]
+        self.assertIn('<td class="num">40.0 K</td>', part)
+        for text in ("Self 30.0 K (75%)", "R&lt;1&gt; 9.9 K (25%)", "Copper 0.1 K (&lt;1%)", "Newkind &lt;0.01 K (&lt;1%)", "Rest 0.00 K (0%)", 'class="share-self" style="width:75.0%"'):
+            self.assertIn(text, part)
+        self.assertEqual(part.count("<tr>"), 2)  # the parts without shares have no row
+
+    def test_without_shares_it_says_why(self):
+        for state, text in (("settled", "No shares in this result."), ("runaway", "No shares: the result is runaway."), ("not settled", "No shares: the result is not settled.")):
+            self.assertIn(text, page(_sample_answer(state=state), _make_project(), _sample_bench(), "2026-12-26 12:00"))
+
+    def test_cooling_settings_with_units_and_origin(self):
+        row = '<tr><td class="wrap">%s</td><td class="wrap">%s</td><td><span class="origin origin-%s">%s</span></td></tr>'
+        rows = lambda **heat: page(_sample_answer(), _make_project(), _sample_bench(**heat), "2026-12-26 12:00").split("<h2>What this is based on</h2>", 1)[1]  # noqa: E731
+        doc = rows(air=2, plate=40, box=0.06)
+        for name, value, style, origin in (("air speed", "2 m/s", "typed", "typed"), ("cold plate", "40 °C on the bottom face", "typed", "typed"), ("gap to the cold plate", "1000 W/m²K", "typical", "assumed"),
+                                           ("sealed box", "0.06 m² outside", "typed", "typed"), ("wall of the box", "5.5 W/m²K", "typical", "assumed")):
+            self.assertIn(row % (name, value, style, origin), doc)
+        self.assertIn("moving air", doc)
+        doc = rows(h=12, air=2, plate=40, plate_side="top", plate_h=500, box=0.06, box_u=3.5)
+        for name, value in (("air speed", "2 m/s (not used, the typed h wins)"), ("cold plate", "40 °C on the top face"), ("gap to the cold plate", "500 W/m²K"), ("wall of the box", "3.5 W/m²K")):
+            self.assertIn(row % (name, value, "typed", "typed"), doc)
+        self.assertNotIn("assumed", doc)
+        doc = rows(plate_side="top", box_u=3.5)
+        self.assertIn("top (not used, no cold plate)", doc)
+        self.assertIn("3.5 (not used, no box)", doc)
+        doc = rows()
+        for name in ("air speed", "cold plate", "sealed box", "wall of the box"):
+            self.assertNotIn(name, doc)
+
+    def test_heatsink_and_air_in_the_box(self):
+        bench = _sample_bench()
+        bench["heat"]["parts"]["U1"].update(sink=10, rcs=0.5, jct=4)
+        answer = _sample_answer(inside=41.23)
+        answer["parts"][0]["sink_power"] = 0.55
+        doc = page(answer, _make_project(), bench, "2026-12-26 12:00")
+        self._assert_valid_offline_html(doc)
+        self.assertIn('<div class="metric-label">Air in the box (estimate)</div><div class="metric-value">41.2 °C</div>', doc)
+        self.assertIn("junction to top: 4 K/W; case to heatsink: 0.5 K/W; heatsink to air: 10 K/W; the heatsink takes 550 mW", doc)
+        self.assertNotIn("Air in the box", page(_sample_answer(), _make_project(), bench, "2026-12-26 12:00"))
 
     def test_escaping_and_utf8(self):
         evil_ref = "<b>x</b>"
