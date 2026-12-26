@@ -261,6 +261,9 @@ def parse(text: str) -> File:
     if not ended:
         for chip in out.chips.values():
             chip.notes.append("The file has no [End], so its last part can be missing. Get the file again from the maker of the chip.")
+    for chip in out.chips.values():
+        if not chip.package and not any(p.ohms is not None or p.henry is not None or p.farad is not None for p in chip.pins.values()):
+            chip.notes.append("The file has no [Package] values, so KiSpice uses 0 for R, L and C of the pins.")
     return out
 
 

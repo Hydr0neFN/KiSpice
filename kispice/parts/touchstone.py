@@ -166,6 +166,11 @@ def _rows(lines: Sequence[Tuple[int, List[float]]], ports: int, size: int, noise
     end = len(lines)
     while noise and end and len(lines[end - 1][1]) == 5:
         end -= 1
+    counts = {len(values) for _, values in lines[:end]}
+    if end >= 2 and len(counts) == 1:
+        found = next(iter(counts))
+        if found != size:
+            raise LookupError("The file has %d numbers for each frequency, but %d port%s need%s %d. The file extension gives the number of ports." % (found, ports, "s" * (ports != 1), "s" * (ports == 1), size))
     rows: List[Tuple[int, List[float]]] = []
     for place, values in lines[:end]:
         if rows and len(rows[-1][1]) < size:
@@ -474,7 +479,7 @@ def _branch(omega: List[float], z: List[complex], scatter: Sequence[float], name
         row[0] = float("%.6g" % max(0.0, at_dc[0].real if at_dc and alone else row[0]))
         params["RDC"] = num(row[0])
         if first > _LOW and not at_dc:
-            notes.append("The data of the file starts at %s, so the DC resistance (RDC) is a guess. Set it to the value of the data sheet." % _frequency(first))
+            notes.append("The data of the file starts at %s, so the DC resistance (RDC) is a guess. Set it to the value of the data sheet in the tab Parts, or in Sim.Params of the symbol (for example RDC=0.5)." % _frequency(first))
     lines = _admittance(name, fitted) if blocks else _impedance(name, fitted, max(map(abs, h)))
     return Circuit(["1", "2"], lines, params, notes, "", 0.0, omega[-1], fit=fitted)
 

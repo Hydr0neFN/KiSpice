@@ -54,15 +54,15 @@ You need Python 3.9 or later. KiSpice uses no other package.
 ```
 pip install git+https://github.com/Hydr0neFN/KiSpice
 kispice doctor                 # test the installation
-kispice open path/to/project
+kispice open PROJECT           # PROJECT is a project folder or a .kicad_pro file
 ```
 
 ## First steps
 
+The example board is in the source: run `git clone https://github.com/Hydr0neFN/KiSpice` to get it.
+
 ```
-git clone https://github.com/Hydr0neFN/KiSpice
-cd KiSpice
-python3 -m kispice open examples/sensor-board
+kispice open KiSpice/examples/sensor-board
 ```
 
 The example is a small sensor board. Its bench has 12 V at the input and a 100 Hz signal at the sensor connector.
@@ -114,22 +114,24 @@ A project can also name a file on another computer, such as `//server/share/mode
 
 ## Command line
 
+`PROJECT` is a project folder or a `.kicad_pro` file.
+
 ```
-kispice check                                    # test the limits of the bench: exit code for CI, --junit FILE for a report
-kispice op                                       # print the operating point
-kispice run --ac 10 10k --measure "bw(V(/OUT))"
-kispice run --set R4=47k --measure "pp(V(/OUT))"
-kispice noise OUT --source SIG1 --band 10 100k   # noise at a net, and the parts that make most of it
-kispice loop U2.1 --band 10 10M                  # loop gain with phase and gain margin
-kispice power                                    # power of each part, and the efficiency
-kispice heat --power U1=0.8 --png heat.png       # temperature of the parts, and a map of the board (--no-traces, --pad PSU1+=J1.1)
-kispice heat --air 2 --sink U1=10 --box 0.06     # moving air, a heatsink of 10 K/W, a closed box (--plate 25: a cold plate)
-kispice heat --shares --html report.html         # where the heat comes from, and a report as one file
-kispice heat-reach                               # how warm the air may get (--what LOAD1.ohms: how far a value may move)
-kispice heat-compare --rev HEAD~1                # temperatures before and now (--with OTHER.kicad_pro, --png FILE)
-kispice search ADP7102                           # search the LTspice library
-kispice import model.lib                         # make a KiCad symbol from a model
-kispice import bead.s2p --ref FB                 # make the symbol of a bead from its S-parameters
+kispice check PROJECT                                    # test the limits of the bench: exit code for CI, --junit FILE for a report
+kispice op PROJECT                                       # print the operating point
+kispice run PROJECT --ac 10 10k --measure "bw(V(/OUT))"
+kispice run PROJECT --set R4=47k --measure "pp(V(/OUT))"
+kispice noise PROJECT OUT --source SIG1 --band 10 100k   # noise at a net, and the parts that make most of it
+kispice loop PROJECT U2.1 --band 10 10M                  # loop gain with phase and gain margin
+kispice power PROJECT                                    # power of each part, and the efficiency
+kispice heat PROJECT --power U1=0.8 --png heat.png       # temperature of the parts, and a map of the board (--no-traces, --pad PSU1+=J1.1)
+kispice heat PROJECT --air 2 --sink U1=10 --box 0.06     # moving air, a heatsink of 10 K/W, a closed box (--plate 25: a cold plate)
+kispice heat PROJECT --shares --html report.html         # where the heat comes from, and a report as one file
+kispice heat-reach PROJECT                               # how warm the air may get (--what LOAD1.ohms: how far a value may move)
+kispice heat-compare PROJECT --rev HEAD~1                # temperatures before and now (--with OTHER.kicad_pro, --png FILE)
+kispice search ADP7102                                   # search the LTspice library
+kispice import model.lib PROJECT                         # make a KiCad symbol from a model
+kispice import bead.s2p PROJECT --ref FB                 # make the symbol of a bead from its S-parameters
 ```
 
 ## Report a problem

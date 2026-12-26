@@ -5,9 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Sequence
+from typing import Any, Callable, Collection, Dict, Optional, Sequence
 
 from . import bench
+from .expr import number
 from .project import Project
 from .values import parse_number, with_unit
 
@@ -15,24 +16,36 @@ PASS, FAIL, ERROR, UNVERIFIED = 0, 1, 2, 3  # exit codes of a command
 Command = Callable[..., argparse.ArgumentParser]  # command(name, work, text) adds a command, see parser() in __main__.py
 
 
-def changes_in(rows: Sequence[str], option: str = "--set", example: str = "NAME=VALUE, for example --set R1=4.7k") -> Dict[str, Any]:
-    """Read NAME=VALUE arguments."""
+def changes_in(rows: Sequence[str], option: str = "--set", example: str = "NAME=VALUE, for example --set R1=4.7k",
+               read: Callable[[str], Any] = parse_number, words: Collection[str] = ()) -> Dict[str, Any]:
+    """Read NAME=VALUE arguments. A name in words takes a text, such as SIG1.shape=square."""
     out: Dict[str, Any] = {}
     for row in rows:
         name, sign, text = row.partition("=")
         if not sign or not name.strip():
             raise ValueError("%s needs %s, not %r" % (option, example, row))
+        name, text = name.strip(), text.strip()
+        if text.startswith("{") or name in words:
+            out[name] = text
+            continue
         try:
-            out[name.strip()] = parse_number(text.strip())
+            out[name] = read(text)
         except ValueError:
-            out[name.strip()] = text.strip()
+            raise ValueError("%s=%r is not a number. Examples: 4.7k, 100n, 1M." % (name, text)) from None
     return out
 
 
 def open_project(args: argparse.Namespace) -> Project:
     project = Project(Path(args.project))
-    changes = changes_in(getattr(args, "set", None) or [])
-    if changes:
+    rows = getattr(args, "set", None)
+    if rows:
+        known = bench.values(project.bench)
+
+        def as_written(text: str) -> str:  # with its unit letter, which set_value checks
+            number(text, known)
+            return text
+
+        changes = changes_in(rows, read=as_written, words=bench.word_values(project.bench))
         project.set_bench(bench.with_values(project.bench, changes, project.models), save=False)
     return project
 
