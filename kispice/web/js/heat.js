@@ -3,6 +3,7 @@
 import { api, app, editBench, editText, fmt, fmtFlow, h, numberBox, on, panel, readHeat, report, runStudy, select } from './core.js';
 import { line } from './charts.js';
 import { renderShares } from './shares.js';
+import { renderReachGroup } from './heat_reach.js';
 
 const running = { row: null, error: '' };
 const PAGE_ROWS = 12;
@@ -494,7 +495,7 @@ function renderCopperGroup() {
 }
 
 export async function init(root) {
-  const p = panel(root, () => [renderRunGroup(), renderBoardGroup(), renderPartsGroup(), renderCopperGroup()]);
+  const p = panel(root, () => [renderRunGroup(), renderBoardGroup(), renderPartsGroup(), renderCopperGroup(), renderReachGroup(() => draw())]);
   draw = p.draw;
   draw();
   on('heat', p.later);
