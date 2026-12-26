@@ -261,6 +261,10 @@ const cooling = async ({ page, shot, until, click, fill }) => {
   await savedPart('power', 1);
   await set('U1 Heatsink (K/W)', '10');
   await savedPart('sink', 10);
+
+  // The typical RthJC of U1 is to its tab on the board, so this heatsink does nothing yet. The details of the part say so.
+  await run();
+  await until(() => /The heatsink has no effect\. Its RthJC is to the side on the board\./.test(document.querySelector('#tab-heat .heat-detail')?.textContent || ''));
   await set('U1 RthJC to the top (K/W)', '3');
   await savedPart('jct', 3);
 

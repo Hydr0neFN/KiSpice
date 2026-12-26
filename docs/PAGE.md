@@ -63,7 +63,7 @@ Modules use only `core.js` (and `charts.js`). They do not import each other. A m
 ## Controls of core.js
 
 `h(tag, props, ...children)`, `icon(name)`, `panel(root, render)`, `runStudy(state, draw, path, body)`, `numberBox({value, unit, title, onChange, empty, min, max})`, `slider(item, {onReset})`, `picker({value, options, onChange, title, placeholder, free})`,
-`netOptions({ground})`, `menu(x, y, items)`, `netMenu(net, x, y)`, `dialog({title, body, buttons, wide})`, `toast(level, text, action)`, `act(button, work)`, `report(error)`.
+`netOptions({ground})`, `menu(x, y, items)`, `netMenu(net, x, y)`, `dialog({title, body, buttons, wide})`, `toast(level, text, action)`, `act(button, work)`, `report(error)`, `degrees(text)` for a text of the server (`degC` becomes `°C`).
 Numbers: `fmt(value, unit, digits, fixed)`, `fmtVolts(volts)`, `editText(value)`, `parseNumber(text)`. The comments in these files give the details.
 
 CSS classes that exist: `btn` (`primary`, `danger`, `quiet`, `small`, `icon-only`, attribute `aria-pressed`), `seg`, `group` with `header` and `h3`, `row`, `grow`, `fields`, `table` with `num` and `tr.link`, `tr.marked`,

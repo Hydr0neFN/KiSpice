@@ -1,6 +1,6 @@
 // "How far can it go" group in the Heat tab: highest ambient or furthest tunable value.
 
-import { api, app, fmt, h, numberBox, on, picker, runStudy, single } from './core.js';
+import { api, app, degrees, fmt, h, numberBox, on, picker, runStudy, single } from './core.js';
 
 const state = {
   what: 'ambient',
@@ -96,7 +96,7 @@ function renderResult(r) {
   const trials = Array.isArray(r.trials) ? r.trials : [];
   return [
     h('div', { class: 'heat-summary' },
-      h('strong', null, r.summary || ''),
+      h('strong', null, degrees(r.summary || '')),
       r.stale && h('span', { class: 'badge warn' }, 'out of date')),
     trials.length > 0 && h('table', { class: 'heat-table' },
       h('thead', null, h('tr', null,
@@ -115,7 +115,7 @@ function renderResult(r) {
           h('td', { class: 'heat-state' }, h('span', { class: ['badge', badgeClass] }, badgeText)));
       }))),
     r.notes?.length > 0 && h('div', { class: 'heat-notes' },
-      r.notes.map((n) => h('p', { class: 'note' }, n))),
+      r.notes.map((n) => h('p', { class: 'note' }, degrees(n)))),
   ];
 }
 

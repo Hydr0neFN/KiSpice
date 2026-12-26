@@ -1,11 +1,11 @@
 // Heat tab: board and part temperature study.
 
-import { api, app, editBench, editText, fmt, fmtFlow, h, NO_ANSWER, numberBox, on, panel, readHeat, report, runStudy, select } from './core.js';
+import { api, app, degrees, editBench, editText, fmt, fmtFlow, h, NO_ANSWER, numberBox, on, panel, readHeat, report, runStudy, select } from './core.js';
 import { line } from './charts.js';
 import { renderShares } from './shares.js';
 import { renderReachGroup } from './heat_reach.js';
 import { initCompare, renderCompareGroup } from './heat_compare.js';
-import { coolingGroup, insideLine, sinkFields, sinkLine } from './cooling.js';
+import { coolingGroup, insideLine, partNotes, sinkFields, sinkLine } from './cooling.js';
 
 const running = { row: null, error: '' };
 const PAGE_ROWS = 12;
@@ -164,7 +164,7 @@ function renderRunGroup() {
       insideLine(heat),
       heat.window && h('p', { class: 'hint heat-window' }, heat.window),
       heat.notes?.length > 0 && h('div', { class: 'heat-notes' },
-        heat.notes.map((n) => h('p', { class: 'note' }, n))),
+        heat.notes.map((n) => h('p', { class: 'note' }, degrees(n)))),
     ]
     : [h('p', { class: 'hint', style: { 'margin-top': '6px' } }, 'Run to work out board and part temperatures.')];
 
@@ -292,7 +292,8 @@ function renderPartDetails(part) {
         part.basis && h('p', { class: 'hint' }, part.basis),
         sinkLine(part),
         part.source !== undefined && h('p', { class: 'hint' }, actsText),
-        part.notes?.length > 0 && part.notes.map((n) => h('p', { class: 'note' }, n)),
+        partNotes(app.heat || {}, ref),
+        part.notes?.length > 0 && part.notes.map((n) => h('p', { class: 'note' }, degrees(n))),
         h('div', { class: 'panel-form' },
           h('label', null, 'Power (W)'),
           numberBox({ value: saved.power ?? null, unit: 'W', title: `${ref} power (W)`, empty: 'from the simulation', min: 0, onChange: (v) => setPartKey(ref, 'power', v) }),

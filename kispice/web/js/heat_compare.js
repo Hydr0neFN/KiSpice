@@ -1,6 +1,6 @@
 // Heat tab: compare temperatures of two boards side by side.
 
-import { api, cssVar, fmt, fmtFlow, h, on, report, runStudy } from './core.js';
+import { api, cssVar, degrees, fmt, fmtFlow, h, on, report, runStudy } from './core.js';
 
 const running = { row: null, error: '' };
 const PAGE_ROWS = 12;
@@ -166,7 +166,7 @@ function renderSummary(data) {
     (data.hottest_a !== null || data.hottest_b !== null) && h('p', { class: 'hint' }, `Hottest cell: ${hotA} before, ${hotB} now.`),
     hasCu && h('p', { class: 'hint' }, `Copper loss: ${cuText(data.copper_loss_a, data.copper_state_a)} before, ${cuText(data.copper_loss_b, data.copper_state_b)} now.`),
     data.notes?.length > 0 && h('div', { class: 'heat-notes' },
-      data.notes.map((n) => h('p', { class: 'note' }, n))),
+      data.notes.map((n) => h('p', { class: 'note' }, degrees(n)))),
   ];
 }
 

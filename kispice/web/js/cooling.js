@@ -1,6 +1,6 @@
 // Cooling in the Heat tab: moving air, a cold plate, a sealed box and a heatsink on a part.
 
-import { fmt, fmtFlow, h, numberBox } from './core.js';
+import { degrees, fmt, fmtFlow, h, numberBox } from './core.js';
 
 /** The group Cooling. heat is bench.heat, set(key, value) writes one key of it; null removes the key. */
 export function coolingGroup(heat, set) {
@@ -38,5 +38,9 @@ export function sinkFields(ref, saved, set) {
 }
 
 export const sinkLine = (part) => typeof part.sink_power === 'number' && h('p', { class: 'hint' }, `The heatsink takes ${fmtFlow(part.sink_power, 'W', 3)}`);
+
+/** The notes of the last calculation that are about one part, for its details. The server starts each of them with the name of the part. */
+export const partNotes = (heat, ref) => (heat.notes || []).filter((n) => n.startsWith(`${ref}: `))
+  .map((n) => n.slice(ref.length + 2)).map((n) => h('p', { class: 'note' }, degrees(n[0].toUpperCase() + n.slice(1))));
 
 export const insideLine = (heat) => typeof heat.inside === 'number' && h('p', { class: 'heat-inside' }, `Air in the box: ${fmt(heat.inside, 'degC', 3)} (estimate)`);
