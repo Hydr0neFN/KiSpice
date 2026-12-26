@@ -6,11 +6,12 @@ import argparse
 import copy
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .. import kicad
-from ..api import Query, Route, need
+from ..api import Problem, Query, Raw, Route, need
 from ..ngspice.engine import Cancelled
 from ..session import Job, Session
 from ..sim.analysis import Simulator
@@ -19,6 +20,7 @@ from ..sim.heat import work_out
 from ..terminal import FAIL, PASS, UNVERIFIED, Command, add_analysis, analysis_in, changes_in, open_project, show, table, unit_text
 from ..thermal.data import foster_text, plecs
 from ..thermal.picture import png
+from .heat_report import page
 
 
 class Heat:
@@ -78,6 +80,14 @@ def _get_heat(s: Session, m: Any, q: Query, b: Any) -> Any:
     return s.part(Heat).answer()
 
 
+def _heat_report(s: Session, m: Any, q: Query, b: Any) -> Any:
+    answer = s.part(Heat).answer()
+    if not answer["ready"]:
+        raise Problem(404, "No heat result yet. Work out the temperatures first.")
+    doc = page(answer, s.project, s.project.bench, datetime.now().astimezone())
+    return Raw(doc.encode("utf-8"), "text/html; charset=utf-8", "%s-heat.html" % s.project.name)
+
+
 def _network(s: Session, m: Any, q: Query, b: Any) -> Any:
     return {"pairs": network(str(need(b, "text")[0]))}
 
@@ -85,6 +95,7 @@ def _network(s: Session, m: Any, q: Query, b: Any) -> Any:
 ROUTES: List[Route] = [
     ("GET", r"/api/heat", _get_heat),
     ("POST", r"/api/heat", _heat),
+    ("GET", r"/api/heat/report", _heat_report),
     ("POST", r"/api/heat/network", _network),
 ]
 
@@ -169,12 +180,16 @@ def heat(args: argparse.Namespace) -> int:
             raise ValueError("a picture needs a board file (.kicad_pcb)")
         m, faces = answer["map"], [face["values"] for face in answer["map"]["layers"]]
         Path(args.png).write_bytes(png([faces[0], faces[-1]] if len(faces) > 1 else faces, m["nx"], m["ny"], m["low"], m["high"], max(1, round(600 / max(m["nx"], m["ny"])))))
+    if args.html:
+        Path(args.html).write_text(page(answer, project, project.bench, datetime.now().astimezone()), encoding="utf-8")
     if args.json:
         show(answer)
     else:
         _heat_table(answer, shares=args.shares)
         if args.png:
             print("\n%s: %s, from %.1f degC (dark) to %.1f degC (light)" % (args.png, " and ".join(dict.fromkeys((m["layers"][0]["name"], m["layers"][-1]["name"]))), m["low"], m["high"]))
+        if args.html:
+            print("\n%s: heat report" % args.html)
         for text in answer["notes"]:
             print("note: %s" % text, file=sys.stderr)
     if answer["state"] in ("too hot", "runaway"):
@@ -250,4 +265,5 @@ def add_commands(command: Command) -> None:
     p.add_argument("--shares", action="store_true", help="show which parts and copper loss heat the hottest parts")
     p.add_argument("--pad", action="append", metavar="END=PAD", help="pad where a bench terminal or net enters the copper, for example PSU1+=J1.1")
     p.add_argument("--png", metavar="FILE", help="write a picture of the top and the bottom of the board")
+    p.add_argument("--html", metavar="FILE", help="write a heat report as one HTML file")
     p.add_argument("--json", action="store_true")

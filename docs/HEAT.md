@@ -144,6 +144,12 @@ The table lists each part with its temperature before and now, and the signed ch
 - A revision that lacks project-local files or models is simulated without them, and KiSpice adds a note naming the missing files. Models and libraries outside the project folder stay where they are.
 - Symbolic links and submodules in a git revision are skipped.
 
+## Report
+
+Click **Save report** in the **Heat** tab, run `kispice heat --html report.html`, or call `GET /api/heat/report`. KiSpice writes one HTML5 file with inline CSS and data-URI PNG maps. It has no scripts, no external links, no computer paths and no user name, so it opens and prints offline without KiSpice.
+
+The report contains the title and state, a summary, the top and bottom copper maps with the 10 hottest part references, the table of parts (with parts without power in one line at the end), the copper current table, and **What this is based on** (assumptions, per-part power, thermal resistance, limit, any extra `bench.heat` keys, and the notes).
+
 ## Limits
 
 - Still air only. No fan, no housing, no heatsink on the board. For another cooling, type `h` in W/m²K.

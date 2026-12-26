@@ -1,0 +1,498 @@
+"""Standalone HTML heat report: structure, escaping, assumptions, states, route and CLI."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import re
+import shutil
+import tempfile
+import threading
+import unittest
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from tests import ngrun
+from kispice import bench as benchmod
+from kispice.__main__ import main
+from kispice.api import Problem, Raw
+from kispice.features import heat as heat_feature
+from kispice.features.heat import Heat
+from kispice.features.heat_report import page
+
+EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
+KICAD = ngrun.installed()
+VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+SELF_CLOSE_SVG = {"stop", "rect", "circle", "image", "line", "path"}
+
+
+class _StrictParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.stack: list = []
+        self.errors: list = []
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        if tag in VOID_TAGS:
+            return
+        self.stack.append(tag)
+
+    def handle_startendtag(self, tag: str, attrs: list) -> None:
+        if tag in VOID_TAGS or tag in SELF_CLOSE_SVG:
+            return
+        # Allow self-closed non-void tags only if parser saw explicit '/>'
+        return
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in VOID_TAGS:
+            return
+        if not self.stack or self.stack[-1] != tag:
+            self.errors.append("unexpected </%s>, open: %r" % (tag, self.stack))
+            return
+        self.stack.pop()
+
+
+def _make_board(footprints=None, stackup=None, layers=("F.Cu", "B.Cu")):
+    return SimpleNamespace(
+        footprints=footprints or [],
+        stackup=stackup or {},
+        stack=list(layers),
+        layers=list(layers),
+    )
+
+
+def _make_project(name="test-board", values=None, board=None):
+    comps = {ref: SimpleNamespace(value=val) for ref, val in (values or {}).items()}
+    return SimpleNamespace(name=name, design=SimpleNamespace(components=comps), board=lambda: board)
+
+
+def _sample_answer(**overrides):
+    data = {
+        "ready": True,
+        "stale": False,
+        "state": "settled",
+        "ambient": 25.0,
+        "window": "at the operating point",
+        "notes": ["Check datasheet limits."],
+        "unknown": ["U9"],
+        "blind": ["Q1"],
+        "runs": 2,
+        "gain": 0.1,
+        "parts": [
+            {
+                "ref": "U1",
+                "power": 0.8,
+                "source": "typed",
+                "peak": None,
+                "top": None,
+                "curve": None,
+                "board": 55.0,
+                "low": 63.0,
+                "high": 70.0,
+                "how": "junction",
+                "basis": "typical RthJC, DPAK: TI LM1117",
+                "typical": True,
+                "limit": 125.0,
+                "limit_typical": True,
+                "state": "ok",
+                "acts": "model ignores temperature",
+                "notes": [],
+                "blind": False,
+                "margin": 55.0,
+            },
+            {
+                "ref": "R1",
+                "power": 0.25,
+                "source": "simulation",
+                "peak": 0.9,
+                "top": 98.4,
+                "curve": None,
+                "board": 40.0,
+                "low": 45.0,
+                "high": 45.0,
+                "how": "junction",
+                "basis": "RthJB typed",
+                "typical": False,
+                "limit": 110.0,
+                "limit_typical": False,
+                "state": "near limit",
+                "acts": "",
+                "notes": ["Peak pulse note."],
+                "blind": False,
+                "margin": 11.6,
+            },
+            {
+                "ref": "Q1",
+                "power": 0.4,
+                "source": "simulation",
+                "peak": None,
+                "top": None,
+                "curve": None,
+                "board": 48.0,
+                "low": 48.0,
+                "high": 48.0,
+                "how": "board",
+                "basis": "board under the part",
+                "typical": False,
+                "limit": 150.0,
+                "limit_typical": True,
+                "state": "ok",
+                "acts": "",
+                "notes": [],
+                "blind": True,
+                "margin": None,
+            },
+            {
+                "ref": "U9",
+                "power": None,
+                "source": "unknown",
+                "peak": None,
+                "top": None,
+                "curve": None,
+                "board": 30.0,
+                "low": None,
+                "high": None,
+                "how": "",
+                "basis": "no thermal resistance. Enter RthJA",
+                "typical": False,
+                "limit": 125.0,
+                "limit_typical": True,
+                "state": "no data",
+                "acts": "the part has no model",
+                "notes": ["The power is unknown. Enter it."],
+                "blind": False,
+                "margin": None,
+            },
+            {
+                "ref": "J1",
+                "power": None,
+                "source": "none",
+                "peak": None,
+                "top": None,
+                "curve": None,
+                "board": None,
+                "low": None,
+                "high": None,
+                "how": "",
+                "basis": "",
+                "typical": False,
+                "limit": 125.0,
+                "limit_typical": True,
+                "state": "none",
+                "acts": "",
+                "notes": [],
+                "blind": False,
+                "margin": None,
+            },
+        ],
+        "map": {
+            "x": 0.0,
+            "y": 0.0,
+            "nx": 4,
+            "ny": 3,
+            "cell": 5.0,
+            "low": 25.0,
+            "high": 70.0,
+            "layers": [
+                {"name": "F.Cu", "values": [25.0, 35.0, 45.0, 55.0, 30.0, 60.0, 70.0, 40.0, 26.0, 28.0, 32.0, None]},
+                {"name": "B.Cu", "values": [25.0, 30.0, 36.0, 42.0, 28.0, 48.0, 52.0, 35.0, 25.5, 27.0, 30.0, None]},
+            ],
+        },
+        "copper": {
+            "loss": 0.042,
+            "state": "settled",
+            "turns": 2,
+            "skipped_small": 3,
+            "nets": [
+                {
+                    "net": "+5V",
+                    "loss": 0.042,
+                    "drop": 0.015,
+                    "density": 12.34,
+                    "via_current": 0.5,
+                    "tracks": [],
+                    "vias": [{"x": 1.0, "y": 2.0, "drill": 0.3, "layers": ["F.Cu", "B.Cu"], "current": 0.5, "density": 12.0, "loss": 0.005}],
+                    "notes": [],
+                }
+            ],
+            "notes": [],
+            "open": [{"net": "GND", "end": "PSU1-", "choices": ["J1.2", "J2.1"]}],
+            "pads": [],
+        },
+    }
+    data.update(overrides)
+    return data
+
+
+def _sample_bench(**heat_overrides):
+    b = benchmod.empty()
+    b["heat"] = {"parts": {"U1": {"power": 0.8}, "R1": {"jb": 20.0, "limit": 110.0}}}
+    b["heat"].update(heat_overrides)
+    return b
+
+
+class HeatReportPage(unittest.TestCase):
+    def _assert_valid_offline_html(self, doc: str) -> None:
+        parser = _StrictParser()
+        parser.feed(doc)
+        parser.close()
+        self.assertEqual(parser.errors, [], "HTML parse errors: %r" % parser.errors)
+        self.assertEqual(parser.stack, [], "Unclosed tags: %r" % parser.stack)
+        self.assertNotIn("<script", doc.lower())
+        self.assertIsNone(re.search(r"""\b(?:src|href)\s*=\s*["']?https?://""", doc, re.I))
+        self.assertNotIn("<link", doc.lower())
+        home = str(Path.home())
+        if len(home) > 3:
+            self.assertNotIn(home, doc)
+
+    def test_full_document_structure_sections_and_offline(self):
+        board = _make_board(footprints=[
+            {"ref": "U1", "x": 10.0, "y": 5.0, "side": "F"},
+            {"ref": "R1", "x": 15.0, "y": 8.0, "side": "B"},
+        ])
+        project = _make_project(name="amp-board", values={"U1": "LM1117", "R1": "10k"}, board=board)
+        when = datetime(2026, 12, 26, 15, 30, tzinfo=timezone.utc)
+        doc = page(_sample_answer(), project, _sample_bench(), when)
+
+        self._assert_valid_offline_html(doc)
+        self.assertIn("<!doctype html>", doc.lower())
+        self.assertIn("Temperature of amp-board", doc)
+        self.assertIn("2026-12-26 15:30 (UTC+00:00)", doc)
+        self.assertIn("An estimate, not a measurement.", doc)
+        self.assertIn("docs/HEAT.md", doc)
+        self.assertIn("data:image/png;base64,", doc)
+        self.assertIn("@media print", doc)
+        self.assertIn("max-width: 1100px", doc)
+        self.assertIn("63.0 to 70.0", doc)
+        self.assertIn("peak 98.4", doc)
+        self.assertIn("Parts without power (1): J1", doc)
+        self.assertIn("12.3", doc)
+        self.assertIn("+5V", doc)
+        self.assertIn("PSU1-", doc)
+        # Order of sections
+        order = [
+            doc.index("<h1>Temperature of amp-board"),
+            doc.index("<h2>Summary</h2>"),
+            doc.index("<h2>Temperature map</h2>"),
+            doc.index("<h2>Parts</h2>"),
+            doc.index("<h2>Copper</h2>"),
+            doc.index("<h2>What this is based on</h2>"),
+        ]
+        self.assertEqual(order, sorted(order))
+
+    def test_escaping_and_utf8(self):
+        evil_ref = "<b>x</b>"
+        evil_val = '10k "quoted" & <tag>'
+        answer = _sample_answer(
+            notes=["Note with <script>alert(1)</script> & 溫升測試"],
+            parts=[
+                {
+                    "ref": evil_ref,
+                    "power": 0.5,
+                    "source": "typed",
+                    "peak": None,
+                    "top": None,
+                    "curve": None,
+                    "board": 40.0,
+                    "low": 50.0,
+                    "high": 50.0,
+                    "how": "junction",
+                    "basis": "RthJB <typed> 溫升",
+                    "typical": False,
+                    "limit": 125.0,
+                    "limit_typical": False,
+                    "state": "ok",
+                    "acts": "",
+                    "notes": ["<img src=x onerror=alert(1)>"],
+                    "blind": False,
+                    "margin": 75.0,
+                }
+            ],
+            unknown=[],
+            blind=[],
+        )
+        board = _make_board(footprints=[{"ref": evil_ref, "x": 5.0, "y": 5.0, "side": "F"}])
+        project = _make_project(name='Test "溫升" <proj>', values={evil_ref: evil_val}, board=board)
+        doc = page(answer, project, _sample_bench(), "2026-12-26 12:00")
+
+        self._assert_valid_offline_html(doc)
+        self.assertNotIn("<b>x</b>", doc)
+        self.assertIn("&lt;b&gt;x&lt;/b&gt;", doc)
+        self.assertIn("10k &quot;quoted&quot; &amp; &lt;tag&gt;", doc)
+        self.assertIn("溫升測試", doc)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", doc)
+        # Ensure UTF-8 round-trip works
+        self.assertEqual(doc.encode("utf-8").decode("utf-8"), doc)
+
+    def test_assumptions_origins_and_unknown_keys(self):
+        bench = _sample_bench(mystery_opt="abc", nested_opt={"a": 1})
+        bench["heat"]["parts"]["U1"]["extra_part_key"] = 42
+        project = _make_project(values={"U1": "LM1117", "R1": "10k"}, board=_make_board())
+        doc = page(_sample_answer(), project, bench, "2026-12-26 12:00")
+
+        self._assert_valid_offline_html(doc)
+        basis = doc.split("<h2>What this is based on</h2>", 1)[1]
+        for ref in ("U1", "R1", "Q1", "U9"):
+            self.assertIn(ref, basis)
+        self.assertIn("typical RthJC, DPAK: TI LM1117", basis)
+        self.assertIn(">typed<", basis)
+        self.assertIn(">typical<", basis)
+        self.assertIn(">default<", basis)
+        self.assertIn(">simulated<", basis)
+        self.assertIn(">mystery_opt</td><td class=\"wrap\">abc</td>", basis)
+        self.assertIn(">nested_opt</td><td class=\"wrap\">{&quot;a&quot;: 1}</td>", basis)
+        self.assertIn("extra_part_key: 42", basis)
+
+    def test_no_board_shows_sentence_instead_of_map(self):
+        project = _make_project(values={"U1": "LM1117"}, board=None)
+        doc = page(_sample_answer(map=None), project, _sample_bench(), "2026-12-26 12:00")
+        self._assert_valid_offline_html(doc)
+        self.assertIn("No board file: no temperature map.", doc)
+        self.assertNotIn("data:image/png;base64,", doc)
+
+    def test_runaway_with_none_temperatures(self):
+        answer = _sample_answer(
+            state="runaway",
+            parts=[
+                {
+                    "ref": "Q2",
+                    "power": 2.0,
+                    "source": "simulation",
+                    "peak": None,
+                    "top": None,
+                    "curve": None,
+                    "board": None,
+                    "low": None,
+                    "high": None,
+                    "how": "",
+                    "basis": "RthJA typed",
+                    "typical": False,
+                    "limit": 150.0,
+                    "limit_typical": False,
+                    "state": "runaway",
+                    "acts": "",
+                    "notes": [],
+                    "blind": False,
+                    "margin": None,
+                }
+            ],
+            unknown=[],
+            blind=[],
+        )
+        project = _make_project(values={"Q2": "IRLZ44N"}, board=None)
+        doc = page(answer, project, _sample_bench(), "2026-12-26 12:00")
+        self._assert_valid_offline_html(doc)
+        self.assertIn("Thermal runaway", doc)
+        self.assertIn("Q2 (runaway)", doc)
+        self.assertIn("no data", doc)
+
+    def test_stale_banner_at_top(self):
+        doc = page(_sample_answer(stale=True), _make_project(board=_make_board()), _sample_bench(), "2026-12-26 12:00")
+        self._assert_valid_offline_html(doc)
+        self.assertIn("Out of date", doc)
+        self.assertLess(doc.index("Out of date"), doc.index("<h2>Summary</h2>"))
+
+    def test_empty_result(self):
+        answer = {
+            "ready": True,
+            "stale": False,
+            "state": "settled",
+            "ambient": 27.0,
+            "window": "",
+            "notes": [],
+            "unknown": [],
+            "blind": [],
+            "parts": [],
+            "map": None,
+            "copper": None,
+        }
+        doc = page(answer, _make_project(name="empty"), benchmod.empty(), "2026-12-26 12:00")
+        self._assert_valid_offline_html(doc)
+        self.assertIn("No parts with power in this result.", doc)
+        self.assertIn("No board file: no temperature map.", doc)
+        self.assertIn("Copper currents were not calculated.", doc)
+
+    def test_map_labels_only_ten_hottest_parts(self):
+        parts = []
+        fps = []
+        for i in range(12):
+            ref = "R%d" % (i + 1)
+            temp = 100.0 - i * 3.0
+            parts.append({
+                "ref": ref, "power": 0.1, "source": "simulation", "peak": None, "top": None, "curve": None,
+                "board": temp - 5, "low": temp, "high": temp, "how": "junction", "basis": "RthJB typed",
+                "typical": False, "limit": 155.0, "limit_typical": True, "state": "ok", "acts": "", "notes": [],
+                "blind": False, "margin": 155.0 - temp,
+            })
+            fps.append({"ref": ref, "x": float(i + 1), "y": 5.0, "side": "F" if i % 2 == 0 else "B"})
+        doc = page(_sample_answer(parts=parts), _make_project(board=_make_board(footprints=fps)), _sample_bench(), "2026-12-26 12:00")
+        map_html = doc.split("<h2>Temperature map</h2>", 1)[1].split("<h2>Parts</h2>", 1)[0]
+        labels = re.findall(r'<text class="map-label"[^>]*>([^<]+)</text>', map_html)
+        self.assertEqual(set(labels), {"R%d" % i for i in range(1, 11)})
+        self.assertNotIn("R11", labels)
+        self.assertNotIn("R12", labels)
+
+
+class HeatReportRoute(unittest.TestCase):
+    def test_route_404_when_no_result_and_200_when_ready(self):
+        project = _make_project(name="route-board", values={"U1": "LM1117"}, board=_make_board())
+        project.bench = _sample_bench()
+        project.lock = threading.RLock()
+        kept = {}
+
+        class FakeSession:
+            def __init__(self):
+                self.project = project
+
+            def part(self, kind):
+                if kind not in kept:
+                    kept[kind] = kind(self)
+                return kept[kind]
+
+        session = FakeSession()
+        with self.assertRaises(Problem) as ctx:
+            heat_feature._heat_report(session, None, {}, None)
+        self.assertEqual(ctx.exception.status, 404)
+
+        session.part(Heat)._last = (_sample_answer(stale=False), (1, {}, {}, ""))
+        with mock.patch.object(Heat, "_mark", return_value=(1, {}, {}, "")):
+            resp = heat_feature._heat_report(session, None, {}, None)
+        self.assertIsInstance(resp, Raw)
+        self.assertEqual(resp.kind, "text/html; charset=utf-8")
+        self.assertEqual(resp.name, "route-board-heat.html")
+        text = resp.data.decode("utf-8")
+        self.assertIn("Temperature of route-board", text)
+        self.assertNotIn("Out of date", text)
+
+        with mock.patch.object(Heat, "_mark", return_value=(2, {}, {}, "")):
+            stale_resp = heat_feature._heat_report(session, None, {}, None)
+        self.assertIn("Out of date", stale_resp.data.decode("utf-8"))
+
+
+@unittest.skipUnless(KICAD, "KiCad is not installed")
+class HeatReportCommand(unittest.TestCase):
+    def test_cli_html_option(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "board"
+            shutil.copytree(EXAMPLE, target)
+            report_file = Path(folder) / "heat-report.html"
+            out = io.StringIO()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = main(["heat", str(target), "--cell", "2", "--no-traces", "--html", str(report_file)])
+            self.assertIn(code, (0, 1, 3))
+            self.assertTrue(report_file.exists())
+            text = report_file.read_text(encoding="utf-8")
+            self.assertIn("<!doctype html>", text.lower())
+            self.assertIn("Temperature of sensor-board", text)
+            self.assertIn("data:image/png;base64,", text)
+            self.assertIn("An estimate, not a measurement.", text)
+            self.assertNotIn("<script", text.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

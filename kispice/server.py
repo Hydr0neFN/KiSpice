@@ -21,7 +21,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import __version__, log
 from . import features as _features
@@ -420,7 +420,9 @@ class Handler(BaseHTTPRequestHandler):
     def _send(self, status: int, data: bytes, kind: str, name: str = "") -> None:
         self._head(status, kind, len(data))
         if name:
-            self.send_header("Content-Disposition", 'attachment; filename="%s"' % re.sub(r"[^\w.+-]+", "_", name))
+            clean = re.sub(r"[^\w.+-]+", "_", name)
+            text = 'attachment; filename="%s"' % re.sub(r"[^\w.+-]+", "_", name, flags=re.ASCII)
+            self.send_header("Content-Disposition", text if clean.isascii() else text + "; filename*=UTF-8''" + quote(clean))  # a header holds only latin-1
         self.end_headers()
         self.wfile.write(data)
 
