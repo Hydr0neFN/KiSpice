@@ -268,7 +268,7 @@ class DatabaseTest(unittest.TestCase):
         third = database.unpack_info(db, self.cache)
         self.assertIsNotNone(third.folder)
         self.assertNotEqual(first.folder, third.folder)
-        self.assertFalse(first.folder.exists())
+        self.assertTrue(first.folder.exists())
         self.assertTrue(third.folder.exists())
         self.assertEqual(third.files, 6)
 
@@ -354,7 +354,7 @@ class DatabaseTest(unittest.TestCase):
             self.assertIn(str(bad_db), text)
 
         with mock.patch.object(library, "_last_database", None):
-            ok, text = cli_main._ltspice_doctor_row(None, "not found (optional). Set KISPICE_LTSPICE to its lib folder.")
+            ok, text = cli_main._ltspice_doctor_row(None, "not found (optional). Set KISPICE_LTSPICE to its lib folder or LTspiceLib.db.")
             self.assertIsNone(ok)
             self.assertIn("LTspiceLib.db", text)
 
@@ -386,6 +386,217 @@ class DatabaseTest(unittest.TestCase):
             os.environ, {"LOCALAPPDATA": str(local), "ProgramFiles": str(prog)}, clear=False
         ):
             self.assertEqual(database.find_databases(), [user_db, inst_db, pf_db])
+
+    def test_f1_locked_db_does_not_use_immutable(self):
+        db = make_db(self.root / database.DB_NAME)
+        writer = sqlite3.connect(str(db), isolation_level=None)
+        try:
+            writer.execute("PRAGMA cache_size = 1")
+            writer.execute("BEGIN EXCLUSIVE")
+            writer.execute("UPDATE nodes SET name = 'dirty.lib' WHERE id = 21")
+            info = database.unpack_info(db, self.cache)
+            self.assertIsNone(info.folder)
+            self.assertIn("writing its library", info.reason)
+            writer.execute("ROLLBACK")
+        finally:
+            writer.close()
+
+        # Non-empty -journal file blocks immutable=1 even if mode=ro fails with readonly error.
+        journal = Path(str(db) + "-journal")
+        journal.write_bytes(b"journal-data")
+        try:
+            with mock.patch("sqlite3.connect", side_effect=sqlite3.OperationalError("attempt to write a readonly database")) as conn_mock:
+                info = database.unpack_info(db, self.cache)
+            self.assertIsNone(info.folder)
+            self.assertIn("writing its library", info.reason)
+            self.assertEqual(conn_mock.call_count, 1)
+        finally:
+            journal.unlink()
+
+    def test_f2_cleanup_keeps_other_and_recent_deletes_14d_and_reunpacks(self):
+        import shutil
+
+        db_a = make_db(self.root / "a.db", build_stamp="stamp-a")
+        db_b = make_db(self.root / "b.db", build_stamp="stamp-b")
+        with mock.patch.dict(os.environ, {"KISPICE_LTSPICE": os.pathsep.join([str(db_a), str(db_b)]), "KISPICE_CACHE": str(self.cache)}):
+            folders = library.find_ltspice()
+            self.assertEqual(len(folders), 2)
+            self.assertTrue(folders[0].is_dir())
+            self.assertTrue(folders[1].is_dir())
+
+        # Create a stale folder not in _active_folders whose marker is 15 days old.
+        stale = self.cache / "ltspice-lib-stale-000000000000"
+        stale.mkdir(parents=True)
+        marker = stale / database.MARKER_NAME
+        marker.write_text("{}", encoding="utf-8")
+        old_time = time.time() - (15 * 86400)
+        os.utime(marker, (old_time, old_time))
+
+        db_c = make_db(self.root / "c.db", build_stamp="stamp-c")
+        database.unpack_info(db_c, self.cache)
+        self.assertFalse(stale.exists())
+        self.assertTrue(folders[0].is_dir())
+        self.assertTrue(folders[1].is_dir())
+
+        # Deleting a held folder causes LtspiceLibrary.find() to unpack it again.
+        with mock.patch.dict(os.environ, {"KISPICE_LTSPICE": str(db_a), "KISPICE_CACHE": str(self.cache)}):
+            lt = LtspiceLibrary()
+            first_folder = lt.folder
+            self.assertIsNotNone(first_folder)
+            shutil.rmtree(first_folder)
+            self.assertFalse(first_folder.exists())
+            found = lt.find("TESTAMP")
+            self.assertEqual(found.name, "TESTAMP")
+            self.assertTrue(first_folder.is_dir())
+
+    def test_f3_bad_win_chars_and_marker_name_skipped(self):
+        extra = [
+            (100, 11, "a?.lib", 0, 2, 0, "", qcompress(b"ok"), 0, 0),
+            (101, 11, "a*.lib", 0, 2, 0, "", qcompress(b"ok"), 0, 0),
+            (102, 11, "a<.lib", 0, 2, 0, "", qcompress(b"ok"), 0, 0),
+            (103, 1, database.MARKER_NAME, 1, 0, 0, "", None, 0, 0),
+        ]
+        db = make_db(self.root / database.DB_NAME, extra_rows=extra)
+        info = database.unpack_info(db, self.cache)
+        self.assertIsNotNone(info.folder)
+        self.assertEqual((info.files, info.skipped), (5, 4))
+
+        real_write_bytes = Path.write_bytes
+
+        def flaky_write(self_path, data):
+            if self_path.name == "contrib.lib":
+                raise OSError(22, "Invalid argument")
+            return real_write_bytes(self_path, data)
+
+        db2 = make_db(self.root / "flaky.db", build_stamp="flaky")
+        with mock.patch.object(Path, "write_bytes", flaky_write):
+            info2 = database.unpack_info(db2, self.cache)
+        self.assertIsNotNone(info2.folder)
+        self.assertEqual((info2.files, info2.skipped), (4, 1))
+
+    def test_f3_name_that_is_not_utf8_does_not_stop_the_others(self):
+        db = make_db(self.root / database.DB_NAME, extra_rows=[(100, 11, "bad.lib", 0, 2, 0, "", qcompress(b"ok"), 0, 0)])
+        conn = sqlite3.connect(str(db))
+        conn.execute("UPDATE nodes SET name = CAST(x'ff80' AS TEXT) WHERE id = 100")
+        conn.commit()
+        conn.close()
+        info = database.unpack_info(db, self.cache)
+        self.assertIsNotNone(info.folder)
+        self.assertEqual((info.files, info.skipped), (6, 0))
+
+    def test_f4_damaged_values_do_not_raise(self):
+        extra = [
+            (200, 11, "inf_ver.lib", 0, 2, 0, "", qcompress(b"ok"), 0, 9e999),
+            (201, 11, "inf_size.lib", 0, 9e999, 0, "", qcompress(b"ok"), 0, 0),
+        ]
+        db = make_db(self.root / database.DB_NAME, extra_rows=extra)
+        info = database.unpack_info(db, self.cache)
+        self.assertIsNotNone(info.folder)
+        self.assertEqual(info.files, 6)  # inf_ver.lib unpacked, inf_size.lib skipped
+        self.assertEqual(info.skipped, 1)
+
+        with mock.patch.object(database, "_read_meta", side_effect=sqlite3.OperationalError("Could not decode to UTF-8")):
+            info_err = database.unpack_info(db, self.cache)
+        self.assertIsNone(info_err.folder)
+        self.assertIn("Cannot read database", info_err.reason)
+
+    def test_f5_cleanup_deletes_stale_tmp_folders(self):
+        old_tmp = self.cache / (database.TEMP_PREFIX + "old")
+        new_tmp = self.cache / (database.TEMP_PREFIX + "new")
+        old_tmp.mkdir(parents=True)
+        new_tmp.mkdir(parents=True)
+        old_time = time.time() - (2 * 86400)
+        os.utime(old_tmp, (old_time, old_time))
+
+        db = make_db(self.root / database.DB_NAME)
+        info = database.unpack_info(db, self.cache)
+        self.assertIsNotNone(info.folder)
+        self.assertFalse(old_tmp.exists())
+        self.assertTrue(new_tmp.exists())
+
+    def test_f6_meta_length_and_row_limits(self):
+        db = make_db(self.root / database.DB_NAME)
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.execute("UPDATE meta SET value = ? WHERE key = 'release'", ("x" * 2000,))
+            conn.commit()
+        finally:
+            conn.close()
+        info = database.unpack_info(db, self.cache)
+        self.assertIsNotNone(info.folder)
+        self.assertEqual(info.release, "")
+
+        # Oversized blob with size=0 is rejected before reading bin.
+        db_big = make_db(self.root / "big.db", build_stamp="big", extra_rows=[(300, 11, "huge.lib", 0, 0, 0, "", b"\x00" * 4096, 0, 0)])
+        info_big = database.unpack_info(db_big, self.cache)
+        self.assertIsNotNone(info_big.folder)
+        self.assertEqual((info_big.files, info_big.skipped), (5, 1))
+
+        # Row limits cap files and folders.
+        with mock.patch.object(database, "MAX_FILE_ROWS", 2):
+            db_lim = make_db(self.root / "lim.db", build_stamp="lim")
+            info_lim = database.unpack_info(db_lim, self.cache)
+        self.assertIsNotNone(info_lim.folder)
+        self.assertGreater(info_lim.skipped, 0)
+
+    def test_a1_path_does_not_unpack_and_folder_lock(self):
+        db = make_db(self.root / database.DB_NAME)
+        with mock.patch.dict(os.environ, {"KISPICE_LTSPICE": str(db), "KISPICE_CACHE": str(self.cache)}):
+            lt = LtspiceLibrary()
+            with mock.patch.object(database, "unpack_info") as unpack_mock:
+                self.assertEqual(lt.path, db)
+                unpack_mock.assert_not_called()
+
+            calls = []
+            real_find = library.find_ltspice
+
+            def slow_find():
+                calls.append(1)
+                time.sleep(0.05)
+                return real_find()
+
+            with mock.patch.object(library, "find_ltspice", side_effect=slow_find):
+                barrier = threading.Barrier(2)
+                out = []
+
+                def work():
+                    barrier.wait(timeout=5)
+                    out.append(lt.folder)
+
+                t1 = threading.Thread(target=work)
+                t2 = threading.Thread(target=work)
+                t1.start()
+                t2.start()
+                t1.join(timeout=5)
+                t2.join(timeout=5)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(out), 2)
+            self.assertEqual(out[0], out[1])
+
+    def test_a2_zero_files_tries_next_database(self):
+        bad_db = make_db(self.root / "zstd.db", build_stamp="zstd", compression="zstd")
+        good_db = make_db(self.root / "good.db", build_stamp="good")
+        with mock.patch.dict(os.environ, {"KISPICE_LTSPICE": str(bad_db), "KISPICE_CACHE": str(self.cache)}):
+            self.assertEqual(library.find_ltspice(), [])
+            info = library.database_info()
+            self.assertIsNotNone(info)
+            self.assertIsNone(info.folder)
+            self.assertIn("zstd", info.reason)
+
+        with mock.patch.dict(os.environ, {"KISPICE_LTSPICE": os.pathsep.join([str(bad_db), str(good_db)]), "KISPICE_CACHE": str(self.cache)}):
+            folders = library.find_ltspice()
+            self.assertEqual(len(folders), 1)
+            self.assertEqual(library.database_info().files, 5)
+
+    def test_a3_single_not_found_constant(self):
+        from kispice.parts.attach import LTSPICE_NOT_FOUND
+
+        self.assertIn("LTspiceLib.db", LTSPICE_NOT_FOUND)
+        lt = LtspiceLibrary()
+        with mock.patch.object(library, "find_ltspice", return_value=[]):
+            with self.assertRaises(LookupError) as ctx:
+                lt.find("ANY")
+        self.assertEqual(str(ctx.exception), LTSPICE_NOT_FOUND)
 
 
 if __name__ == "__main__":
