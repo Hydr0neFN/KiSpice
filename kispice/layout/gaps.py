@@ -744,6 +744,7 @@ def find_gaps(
 ) -> GapReport:
     """List places where tracks cross a gap in or leave their nearest reference plane.
 
+    A nearer layer with less than 10 % copper under the track is no reference, and no note names it.
     A split of 0.1 mm or less inside one net can still be missed.
     """
     _check_cancel(cancel)
