@@ -1,6 +1,6 @@
 // "How far can it go" group in the Heat tab: highest ambient or furthest tunable value.
 
-import { api, app, fmt, h, numberBox, picker, runStudy, single } from './core.js';
+import { api, app, fmt, h, numberBox, on, picker, runStudy, single } from './core.js';
 
 const state = {
   what: 'ambient',
@@ -31,6 +31,7 @@ const TRIAL_BADGE = {
   'too hot': ['too hot', 'bad'],
   runaway: ['runaway', 'bad'],
   'not settled': ['not settled', 'warn'],
+  error: ['error', 'bad'],
 };
 
 function tunableLabel(item) {
@@ -67,35 +68,14 @@ function options() {
 const valText = (value, unit) => (typeof value === 'number' && Number.isFinite(value) ? fmt(value, unit || '', 3) : '—');
 const tempText = (value) => (typeof value === 'number' && Number.isFinite(value) ? fmt(value, 'degC', 3) : '—');
 
-function summaryText(r) {
-  const target = r.what === 'ambient' ? 'ambient' : `for ${r.what}`;
-  const prefix = r.good ? '' : 'The bench as it is now is not good. ';
-  let head;
-  if (r.value === null && r.first_bad === null) {
-    head = `All parts stay below their limits across the whole range ${target}.`;
-  } else if (r.value === null) {
-    head = `No good value was found ${target}.`;
-  } else if (typeof r.start === 'number' && r.value < r.start) {
-    head = `All parts stay below their limits down to ${valText(r.value, r.unit)} ${target}.`;
-  } else {
-    head = `All parts stay below their limits up to ${valText(r.value, r.unit)} ${target}.`;
-  }
-  let tail = '';
-  if (r.limits_by?.ref) {
-    const limText = typeof r.limits_by.limit === 'number' ? tempText(r.limits_by.limit) : 'unknown limit';
-    const typ = r.limits_by.typical ? ' typical' : '';
-    const verb = r.value === null ? 'is above' : 'is the first at';
-    tail = ` ${r.limits_by.ref} ${verb} its limit (${limText}${typ}).`;
-  }
-  return prefix + head + tail;
-}
+let lastRedraw = null;
 
-const loadLast = single(async (redraw) => {
+const loadLast = single(async () => {
   try {
     const found = await api('GET', '/api/heat/reach');
     if (found?.ready) state.result = found;
   } catch { /* ignore initial read error */ }
-  redraw();
+  lastRedraw?.();
 });
 
 async function runReach(redraw) {
@@ -116,7 +96,7 @@ function renderResult(r) {
   const trials = Array.isArray(r.trials) ? r.trials : [];
   return [
     h('div', { class: 'heat-summary' },
-      h('strong', null, summaryText(r)),
+      h('strong', null, r.summary || ''),
       r.stale && h('span', { class: 'badge warn' }, 'out of date')),
     trials.length > 0 && h('table', { class: 'heat-table' },
       h('thead', null, h('tr', null,
@@ -140,9 +120,13 @@ function renderResult(r) {
 }
 
 export function renderReachGroup(redraw) {
+  lastRedraw = redraw;
   if (!state.loaded) {
     state.loaded = true;
-    loadLast(redraw);
+    on('tab', ({ name }) => {
+      if (name === 'heat') loadLast();
+    });
+    if (app.tab === 'heat') loadLast();
   }
   const btn = h('button', {
     class: 'btn primary',

@@ -42,6 +42,7 @@ class HeatReach:
                 job.progress(share, 1.0)
 
             found = reach(self.session.sim, self.session.project, what, margin=margin, low=low, high=high, progress=tell, cancel=job.cancel)
+            found["summary"] = summary_line(found)
             with self.session.project.lock:
                 if job.cancel.is_set() or mark[0] != self.session.circuit:
                     raise Cancelled("a newer bench is in use")
@@ -78,11 +79,24 @@ def summary_line(answer: Dict[str, Any]) -> str:
     lim = answer.get("limits_by")
     good = answer.get("good", True)
 
+    incomplete = "" if answer.get("complete", True) else "Not complete: "
     prefix = "" if good else "The bench as it is now is not good. "
+    stopped = bool(answer.get("stopped"))
+    n_trials = len(answer.get("trials") or ())
     if val is None and first_bad is None:
-        head = "All parts stay below their limits across the whole range %s." % target
+        if stopped:
+            head = "Stopped after %d trials. No limit was found %s." % (n_trials, target)
+        else:
+            head = "All parts stay below their limits across the whole range %s." % target
     elif val is None:
-        head = "No good value was found %s." % target
+        head = ("Stopped after %d trials. " % n_trials if stopped else "") + ("No good value was found %s." % target)
+    elif first_bad is not None:
+        direction = "up to" if first_bad > val else "down to"
+        stop_text = "Stopped after %d trials. " % n_trials if stopped else ""
+        head = "%sAll parts stay below their limits %s %s %s." % (stop_text, direction, _val_text(val, unit), target)
+    elif stopped:
+        direction = "down to" if (answer.get("start") is not None and val < answer["start"]) else "up to"
+        head = "Stopped after %d trials. All parts stay below their limits %s %s %s." % (n_trials, direction, _val_text(val, unit), target)
     elif answer["start"] is not None and val < answer["start"]:
         head = "All parts stay below their limits down to %s %s." % (_val_text(val, unit), target)
     else:
@@ -94,7 +108,7 @@ def summary_line(answer: Dict[str, Any]) -> str:
         typ = " typical" if lim.get("typical") else ""
         verb = "is above" if val is None else "is the first at"
         tail = " %s %s its limit (%s%s)." % (lim["ref"], verb, lim_text, typ)
-    return prefix + head + tail
+    return incomplete + prefix + head + tail
 
 
 # ---- requests --------------------------------------------------------------------------------------------------------------------
@@ -141,10 +155,11 @@ def heat_reach(args: argparse.Namespace) -> int:
     finally:
         sim.close()
 
+    answer["summary"] = summary_line(answer)
     if args.json:
         show(answer)
     else:
-        print(summary_line(answer))
+        print(answer["summary"])
         unit = answer.get("unit") or ""
         rows = [
             [
@@ -164,7 +179,7 @@ def heat_reach(args: argparse.Namespace) -> int:
 
     if not answer["good"]:
         return FAIL
-    typical = bool((answer.get("limits_by") or {}).get("typical"))
+    typical = bool((answer.get("limits_by") or {}).get("typical")) or any(t.get("typical") for t in answer.get("trials") or ())
     if not answer["complete"] or typical:
         return UNVERIFIED
     return PASS
