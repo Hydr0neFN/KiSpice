@@ -8,7 +8,7 @@ import threading
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
-from kispice.kicad.board import Board
+from kispice.kicad.board import Board, natural_key
 from kispice.thermal.plane import Plane
 from kispice.thermal.raster import Raster
 from kispice.thermal.solve import Cancelled
@@ -26,6 +26,7 @@ JOIN_TOL = 0.01    # mm, distance for joining ends and T joints
 MAX_PATH = 400.0   # mm, longest detour path search
 MIN_END = 1.0      # mm, shortest "end" crossing to report
 VIA_MARGIN = 0.6   # mm, extra clearance around size/2 of own via
+NEAR_LAYER_SHARE = 0.1  # fraction of track length to note a skipped nearer layer
 
 _OPEN = 0
 _COVERED = 1
@@ -187,11 +188,18 @@ def _raster_has(ras: Raster, x: float, y: float) -> bool:
     return 0 <= sc < ras.w and 0 <= sr < ras.h and bool(ras.rows[sr][sc])
 
 
-def _plane_net_at(rasters: Sequence[Tuple[int, str, Raster]], x: float, y: float) -> Optional[int]:
+def _plane_net_at(
+    rasters: Sequence[Tuple[int, str, Raster]],
+    x: float,
+    y: float,
+    prefer: int = -1,
+) -> Optional[int]:
+    if 0 <= prefer < len(rasters) and _raster_has(rasters[prefer][2], x, y):
+        return prefer
     for idx, (_nid, _name, ras) in enumerate(rasters):
-        sc = int((x - ras.x0) // ras.d)
-        sr = int((y - ras.y0) // ras.d)
-        if 0 <= sc < ras.w and 0 <= sr < ras.h and ras.rows[sr][sc]:
+        if idx == prefer:
+            continue
+        if _raster_has(ras, x, y):
             return idx
     return None
 
@@ -351,7 +359,8 @@ def _build_graph(
             if is_neutral is not None and is_neutral(x, y):
                 state, cov = _NEUTRAL, -1
             else:
-                cov_idx = _plane_net_at(rasters, x, y)
+                pref = g.cov_net[prev] if prev >= 0 and g.state[prev] == _COVERED else -1
+                cov_idx = _plane_net_at(rasters, x, y, pref)
                 if cov_idx is not None:
                     state, cov = _COVERED, cov_idx
                 else:
@@ -370,6 +379,14 @@ def _build_graph(
         end_nodes[i][0] = first_node
         end_nodes[i][1] = last_node
 
+    def align_cov(u: int, v: int) -> None:
+        if g.state[u] == _COVERED and g.state[v] == _COVERED and g.cov_net[u] != g.cov_net[v]:
+            nu, nv = g.cov_net[u], g.cov_net[v]
+            if _raster_has(rasters[nv][2], g.xs[u], g.ys[u]):
+                g.cov_net[u] = nv
+            elif _raster_has(rasters[nu][2], g.xs[v], g.ys[v]):
+                g.cov_net[v] = nu
+
     # Join endpoints closer than JOIN_TOL.
     egrid_size = JOIN_TOL * 2.0
     egrid: Dict[Tuple[int, int], List[int]] = {}
@@ -386,6 +403,7 @@ def _build_graph(
                         dx = ux - g.xs[v]
                         dy = uy - g.ys[v]
                         if dx * dx + dy * dy < tol2:
+                            align_cov(u, v)
                             g.add_edge(u, v, math.sqrt(dx * dx + dy * dy))
             egrid.setdefault((gx, gy), []).append(u)
 
@@ -394,6 +412,7 @@ def _build_graph(
         u = end_nodes[seg_a][end_idx]
         v = split_nodes.get((seg_b, t_key))
         if v is not None:
+            align_cov(u, v)
             g.add_edge(u, v, dist)
 
     return g
@@ -469,6 +488,8 @@ def _line_in_copper(plane: Plane, p0: Point, p1: Point) -> bool:
 def _pull_string(plane: Plane, pts: List[Point]) -> List[Point]:
     if len(pts) <= 2:
         return pts
+    if _line_in_copper(plane, pts[0], pts[-1]):
+        return [pts[0], pts[-1]]
     out = [pts[0]]
     for j in range(1, len(pts) - 1):
         if not _line_in_copper(plane, out[-1], pts[j + 1]):
@@ -477,31 +498,13 @@ def _pull_string(plane: Plane, pts: List[Point]) -> List[Point]:
     return out
 
 
-def _detour_on_plane(
-    plane: Plane,
-    p1: Point,
-    p2: Point,
-    cancel: Optional[threading.Event],
-) -> Tuple[Optional[float], Tuple[Point, ...], bool]:
-    """Return (detour_mm, path, hit_limit)."""
-    start = plane.node(p1[0], p1[1])
-    goal = plane.node(p2[0], p2[1])
-    if start is None or goal is None:
-        return None, (), False
-    straight = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-    if start == goal:
-        return 0.0, (p1, p2), False
-    if not plane.joined((start,), (goal,)):
-        return None, (), False
-
+def _make_plane_neighbors(plane: Plane) -> Callable[[int], List[Tuple[int, float]]]:
     cells = plane.cells
     nx = plane.ras.nx
     links = plane.links
     near = plane.near
-    middle = plane.middle
-    gx_m, gy_m = middle(goal)
-    cell_diag = plane.ras.cell * math.sqrt(2.0)
-
+    cell = plane.ras.cell
+    cell_diag = cell * math.sqrt(2.0)
     ortho_cache: Dict[int, List[int]] = {}
 
     def ortho(u: int) -> List[int]:
@@ -519,16 +522,13 @@ def _detour_on_plane(
         uk = u % cells
         uc = uk % nx
         ur = uk // nx
-        ux, uy = middle(u)
-        direct = ortho(u)
         res: List[Tuple[int, float]] = []
         left: List[int] = []
         right: List[int] = []
         down: List[int] = []
         up: List[int] = []
-        for v in direct:
-            vx, vy = middle(v)
-            res.append((v, math.hypot(vx - ux, vy - uy)))
+        for v in ortho(u):
+            res.append((v, cell))
             vk = v % cells
             vc = vk % nx
             vr = vk // nx
@@ -562,6 +562,30 @@ def _detour_on_plane(
                         if mk % nx == target_col and mk // nx == target_row and m in bo:
                             res.append((m, cell_diag))
         return res
+
+    return neighbors
+
+
+def _detour_on_plane(
+    plane: Plane,
+    p1: Point,
+    p2: Point,
+    cancel: Optional[threading.Event],
+) -> Tuple[Optional[float], Tuple[Point, ...], bool]:
+    """Return (detour_mm, path, hit_limit)."""
+    start = plane.node(p1[0], p1[1])
+    goal = plane.node(p2[0], p2[1])
+    if start is None or goal is None:
+        return None, (), False
+    straight = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+    if start == goal:
+        return 0.0, (p1, p2), False
+    if not plane.joined((start,), (goal,)):
+        return None, (), False
+
+    middle = plane.middle
+    gx_m, gy_m = middle(goal)
+    neighbors = _make_plane_neighbors(plane)
 
     sx_m, sy_m = middle(start)
     dist: Dict[int, float] = {start: 0.0}
@@ -603,6 +627,84 @@ def _detour_on_plane(
     return max(0.0, pulled_len - straight), tuple(pulled), False
 
 
+def _detour_multi_target(
+    plane: Plane,
+    start: int,
+    targets: Sequence[int],
+    points: Mapping[int, Point],
+    cancel: Optional[threading.Event],
+) -> Tuple[int, Optional[float], Tuple[Point, ...], bool]:
+    """Search from start to all targets on one connected plane piece.
+
+    Returns (best_target, detour_mm, path, hit_limit).
+    If any target is beyond MAX_PATH, returns it with detour_mm=None and hit_limit=True.
+    """
+    neighbors = _make_plane_neighbors(plane)
+    remaining: Set[int] = set(targets)
+    dist: Dict[int, float] = {start: 0.0}
+    prev: Dict[int, int] = {}
+    heap: List[Tuple[float, int]] = [(0.0, start)]
+    popped = 0
+    while heap:
+        g_u, u = heapq.heappop(heap)
+        if g_u > dist.get(u, math.inf):
+            continue
+        if u in remaining:
+            remaining.remove(u)
+            if not remaining:
+                break
+        popped += 1
+        if popped % 4096 == 0:
+            _check_cancel(cancel)
+        for v, w in neighbors(u):
+            g_v = g_u + w
+            if g_v > MAX_PATH or g_v >= dist.get(v, math.inf):
+                continue
+            dist[v] = g_v
+            prev[v] = u
+            heapq.heappush(heap, (g_v, v))
+
+    if remaining:
+        return min(remaining), None, (), True
+
+    middle = plane.middle
+    p1 = points[start]
+    msx, msy = middle(start)
+    end_s = math.hypot(p1[0] - msx, p1[1] - msy)
+    # Upper bound on pulled-string detour by triangle inequality.
+    ranked: List[Tuple[float, int, float]] = []
+    for t in targets:
+        p2 = points[t]
+        mtx, mty = middle(t)
+        straight = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+        upper = end_s + dist[t] + math.hypot(p2[0] - mtx, p2[1] - mty) - straight
+        ranked.append((upper, t, straight))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+
+    best_t = ranked[0][1]
+    best_detour = -1.0
+    best_path: Tuple[Point, ...] = ()
+    for upper, t, straight in ranked:
+        if upper + 1e-9 <= best_detour:
+            break
+        nodes: List[int] = [t]
+        cur = t
+        while cur != start:
+            cur = prev[cur]
+            nodes.append(cur)
+        nodes.reverse()
+        pts: List[Point] = [p1] + [middle(n) for n in nodes] + [points[t]]
+        pulled = _pull_string(plane, pts)
+        pulled_len = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pulled, pulled[1:]))
+        detour = max(0.0, pulled_len - straight)
+        if detour > best_detour:
+            best_detour = detour
+            best_t = t
+            best_path = tuple(pulled)
+
+    return best_t, best_detour, best_path, False
+
+
 def _sort_key(c: Crossing) -> Tuple[int, float, float, float]:
     if c.kind == "gap":
         if c.detour is None:
@@ -611,13 +713,39 @@ def _sort_key(c: Crossing) -> Tuple[int, float, float, float]:
     return (2, -c.length, c.x, c.y)
 
 
+def _farthest_pair_filtered(
+    graph: _SampleGraph,
+    comp: Set[int],
+    nodes: Sequence[int],
+    same_group: Callable[[int, int], bool],
+) -> Optional[Tuple[int, int, float, Dict[int, int]]]:
+    """Find a far-apart pair in nodes belonging to different groups in two graph searches."""
+    if not nodes:
+        return None
+    c0 = nodes[0]
+    dist0, _prev0 = _dijkstra_in_comp(graph, c0, comp)
+    other = [c for c in nodes if not same_group(c0, c) and c in dist0]
+    if not other:
+        return None
+    c2 = max(other, key=lambda c: dist0[c])
+    dist2, prev2 = _dijkstra_in_comp(graph, c2, comp)
+    back = [c for c in nodes if not same_group(c2, c) and c in dist2]
+    if not back:
+        return None
+    c1 = max(back, key=lambda c: dist2[c])
+    return c2, c1, dist2[c1], prev2
+
+
 def find_gaps(
     board: Board,
     nets: Optional[Iterable[str]] = None,
     least: float = 2.0,
     cancel: Optional[threading.Event] = None,
 ) -> GapReport:
-    """List places where tracks cross a gap in or leave their nearest reference plane."""
+    """List places where tracks cross a gap in or leave their nearest reference plane.
+
+    A split of 0.1 mm or less inside one net can still be missed.
+    """
     _check_cancel(cancel)
     notes: List[str] = []
     if not board.stackup.get("read", True):
@@ -705,6 +833,8 @@ def find_gaps(
     crossings: List[Crossing] = []
     small_count = 0
     long_detour_notes: Set[Tuple[str, str]] = set()
+    skipped_groups: Dict[Tuple[str, str, str], Set[str]] = {}
+    bare_groups: Dict[Tuple[str, str], List[Tuple[str, int]]] = {}
 
     for (net_id, layer), segs in sorted(track_segs.items(), key=lambda kv: (board.nets[kv[0][0]], kv[0][1])):
         _check_cancel(cancel)
@@ -722,23 +852,31 @@ def find_gaps(
             ),
             key=lambda t: (t[0], t[1]),
         )
+        skipped: List[Tuple[str, float]] = []
         chosen: Optional[Tuple[float, int, str, List[Tuple[int, str, Raster]]]] = None
         for height, p_idx, p_layer in cands:
             rasters = get_rasters_for(p_layer, net_id)
             if not rasters:
                 continue
-            if _covered_length(segs, rasters) >= total_len * 0.5:
+            share = _covered_length(segs, rasters) / total_len if total_len > 0.0 else 0.0
+            if share >= 0.5:
                 chosen = (height, p_idx, p_layer, rasters)
                 break
+            if share >= NEAR_LAYER_SHARE:
+                skipped.append((p_layer, share))
 
         if chosen is None:
             bare.append(label)
+            for nearer_layer, share in skipped:
+                bare_groups.setdefault((layer, nearer_layer), []).append((net_name, min(49, round(share * 100.0))))
             continue
 
         height, plane_idx, plane_layer, rasters = chosen
         planes_map[label] = plane_layer
+        for nearer_layer, _share in skipped:
+            skipped_groups.setdefault((layer, nearer_layer, plane_layer), set()).add(net_name)
 
-        # 4 & 5. Fine sample graph and connected open components.
+        # 4 & 5. Fine sample graph and connected open components (walking through neutral samples).
         is_neutral = _make_neutral(board.pads, board.pad_layers, board.vias, board.via_layers, net_id, track_idx, plane_idx)
         graph = _build_graph(segs, rasters, is_neutral, cancel)
         n_nodes = len(graph.xs)
@@ -756,7 +894,7 @@ def find_gaps(
                 u = stack.pop()
                 for v, _w in graph.adj[u]:
                     st = graph.state[v]
-                    if st == _OPEN:
+                    if st == _OPEN or st == _NEUTRAL:
                         if not visited[v]:
                             visited[v] = 1
                             comp.add(v)
@@ -769,12 +907,14 @@ def find_gaps(
 
             if len(covered_nbrs) == 1:
                 c = next(iter(covered_nbrs))
-                # Sum unique edges touching comp to get track length without copper.
+                # Sum unique edges touching at least one open sample (excluding neutral-only pieces).
                 length = 0.0
                 for u in comp:
+                    if graph.state[u] != _OPEN:
+                        continue
                     for v, w in graph.adj[u]:
                         if v in comp:
-                            if u < v:
+                            if graph.state[v] != _OPEN or u < v:
                                 length += w
                         elif v == c:
                             length += w
@@ -802,41 +942,121 @@ def find_gaps(
                 )
                 continue
 
-            # "gap": pick the two covered neighbours farthest apart along the track.
             cov_list = sorted(covered_nbrs)
+            detour: Optional[float] = None
+            path: Tuple[Point, ...] = ()
+            hit_limit = False
             best_len = -1.0
-            best_pair = (cov_list[0], cov_list[1])
             best_prev: Dict[int, int] = {}
-            for i, c1 in enumerate(cov_list[:-1]):
-                dist, prev = _dijkstra_in_comp(graph, c1, comp)
-                for c2 in cov_list[i + 1 :]:
-                    d12 = dist.get(c2, -1.0)
-                    if d12 > best_len:
-                        best_len = d12
-                        best_pair = (c1, c2)
-                        best_prev = prev
-            c1, c2 = best_pair
-            if best_len < 0.0:
-                continue
-            mx, my = _path_midpoint(graph, best_prev, c1, c2, best_len)
-            net_idx_1 = graph.cov_net[c1]
-            net_idx_2 = graph.cov_net[c2]
-            nid_1, name_1, ras_1 = rasters[net_idx_1]
-            name_2 = rasters[net_idx_2][1]
-            plane_nets = (name_1,) if net_idx_1 == net_idx_2 else (name_1, name_2)
+            c1 = cov_list[0]
+            c2 = cov_list[1]
 
-            # 6. Detour in the plane copper of one net.
-            if net_idx_1 != net_idx_2:
-                detour: Optional[float] = None
-                path: Tuple[Point, ...] = ()
+            if len(cov_list) == 2:
+                dist, best_prev = _dijkstra_in_comp(graph, c1, comp)
+                best_len = dist.get(c2, -1.0)
+                if best_len < 0.0:
+                    continue
+                net_idx_1 = graph.cov_net[c1]
+                net_idx_2 = graph.cov_net[c2]
+                nid_1, name_1, ras_1 = rasters[net_idx_1]
+                name_2 = rasters[net_idx_2][1]
+                plane_nets = (name_1,) if net_idx_1 == net_idx_2 else (name_1, name_2)
+                if net_idx_1 == net_idx_2:
+                    plane = get_plane(plane_layer, nid_1, ras_1)
+                    p1 = (graph.xs[c1], graph.ys[c1])
+                    p2 = (graph.xs[c2], graph.ys[c2])
+                    detour, path, hit_limit = _detour_on_plane(plane, p1, p2, cancel)
+                    if hit_limit and (plane_layer, name_1) not in long_detour_notes:
+                        long_detour_notes.add((plane_layer, name_1))
+                        notes.append("A detour on %s (%s) is longer than %g mm." % (plane_layer, name_1, MAX_PATH))
             else:
-                plane = get_plane(plane_layer, nid_1, ras_1)
-                p1 = (graph.xs[c1], graph.ys[c1])
-                p2 = (graph.xs[c2], graph.ys[c2])
-                detour, path, hit_limit = _detour_on_plane(plane, p1, p2, cancel)
-                if hit_limit and (plane_layer, name_1) not in long_detour_notes:
-                    long_detour_notes.add((plane_layer, name_1))
-                    notes.append("A detour on %s (%s) is longer than %g mm." % (plane_layer, name_1, MAX_PATH))
+                # More than two covered neighbours: pick the pair with the largest detour
+                # (different nets or disconnected pieces take priority with detour=None).
+                cov_nets = {graph.cov_net[c] for c in cov_list}
+                if len(cov_nets) > 1:
+                    found = _farthest_pair_filtered(
+                        graph, comp, cov_list, lambda a, b: graph.cov_net[a] == graph.cov_net[b]
+                    )
+                    if found is None:
+                        continue
+                    c1, c2, best_len, best_prev = found
+                    name_1 = rasters[graph.cov_net[c1]][1]
+                    name_2 = rasters[graph.cov_net[c2]][1]
+                    plane_nets = (name_1, name_2)
+                else:
+                    net_idx_1 = graph.cov_net[c1]
+                    nid_1, name_1, ras_1 = rasters[net_idx_1]
+                    plane_nets = (name_1,)
+                    plane = get_plane(plane_layer, nid_1, ras_1)
+                    by_pnode: Dict[Optional[int], int] = {}
+                    for c in cov_list:
+                        pn = plane.node(graph.xs[c], graph.ys[c])
+                        if pn not in by_pnode:
+                            by_pnode[pn] = c
+                    pnodes = list(by_pnode.keys())
+                    if None in by_pnode:
+                        none_c = by_pnode[None]
+                        other_c = next(by_pnode[p] for p in pnodes if p is not None) if len(pnodes) > 1 else c2
+                        c1, c2 = none_c, other_c
+                        dist, best_prev = _dijkstra_in_comp(graph, c1, comp)
+                        best_len = dist.get(c2, -1.0)
+                    elif len(pnodes) == 1:
+                        if least > 0.0:
+                            small_count += 1
+                            continue
+                        dist, best_prev = _dijkstra_in_comp(graph, c1, comp)
+                        best_len = dist.get(c2, -1.0)
+                        detour = 0.0
+                        path = ((graph.xs[c1], graph.ys[c1]), (graph.xs[c2], graph.ys[c2]))
+                    else:
+                        valid_pns = [p for p in pnodes if p is not None]
+                        first_pn = valid_pns[0]
+                        unjoined = [p for p in valid_pns[1:] if not plane.joined((first_pn,), (p,))]
+                        if unjoined:
+                            rep_nodes = [by_pnode[p] for p in valid_pns]
+                            node_to_pn = {by_pnode[p]: p for p in valid_pns}
+                            found = _farthest_pair_filtered(
+                                graph,
+                                comp,
+                                rep_nodes,
+                                lambda a, b: plane.joined((node_to_pn[a],), (node_to_pn[b],)),
+                            )
+                            if found is None:
+                                continue
+                            c1, c2, best_len, best_prev = found
+                        else:
+                            points = {p: (graph.xs[by_pnode[p]], graph.ys[by_pnode[p]]) for p in valid_pns}
+                            # Two-pass multi-target search from first node, then from its farthest target.
+                            best_p1, det1, path1, hit1 = _detour_multi_target(
+                                plane, first_pn, valid_pns[1:], points, cancel
+                            )
+                            if hit1:
+                                pa, pb, detour, path, hit_limit = first_pn, best_p1, None, (), True
+                            else:
+                                targets2 = [p for p in valid_pns if p != best_p1]
+                                best_p2, det2, path2, hit2 = _detour_multi_target(
+                                    plane, best_p1, targets2, points, cancel
+                                )
+                                if hit2:
+                                    pa, pb, detour, path, hit_limit = best_p1, best_p2, None, (), True
+                                elif det2 is not None and (det1 is None or det2 >= det1):
+                                    pa, pb, detour, path = best_p1, best_p2, det2, path2
+                                else:
+                                    pa, pb, detour, path = first_pn, best_p1, det1, path1
+                            if hit_limit and (plane_layer, name_1) not in long_detour_notes:
+                                long_detour_notes.add((plane_layer, name_1))
+                                notes.append("A detour on %s (%s) is longer than %g mm." % (plane_layer, name_1, MAX_PATH))
+                            if detour is not None and detour < least:
+                                small_count += 1
+                                continue
+                            c1 = by_pnode[pa]
+                            c2 = by_pnode[pb]
+                            dist, best_prev = _dijkstra_in_comp(graph, c1, comp)
+                            best_len = dist.get(c2, -1.0)
+                    if best_len < 0.0:
+                        continue
+
+            mx, my = _path_midpoint(graph, best_prev, c1, c2, best_len)
 
             # 7. Keep split planes and detours >= least.
             if detour is not None and detour < least:
@@ -858,6 +1078,64 @@ def find_gaps(
                     path=tuple((round(px, 3), round(py, 3)) for px, py in path),
                 )
             )
+
+        # Direct split between two covered nets with no open or neutral sample between them.
+        split_seen: Set[int] = set()
+        for u in range(n_nodes):
+            if graph.state[u] != _COVERED:
+                continue
+            nu = graph.cov_net[u]
+            for v, w in graph.adj[u]:
+                if v <= u or graph.state[v] != _COVERED:
+                    continue
+                nv = graph.cov_net[v]
+                if nu == nv or u in split_seen or v in split_seen:
+                    continue
+                split_seen.add(u)
+                split_seen.add(v)
+                mx = (graph.xs[u] + graph.xs[v]) * 0.5
+                my = (graph.ys[u] + graph.ys[v]) * 0.5
+                crossings.append(
+                    Crossing(
+                        kind="gap",
+                        net=net_name,
+                        layer=layer,
+                        plane=plane_layer,
+                        plane_nets=(rasters[nu][1], rasters[nv][1]),
+                        x=round(mx, 3),
+                        y=round(my, 3),
+                        length=round(w, 3),
+                        detour=None,
+                        height=height,
+                        path=(),
+                    )
+                )
+
+    for (track_layer, nearer_layer, used_layer) in sorted(skipped_groups):
+        names = sorted(skipped_groups[(track_layer, nearer_layer, used_layer)], key=natural_key)
+        if len(names) == 1:
+            notes.append(
+                "%s is nearer to %s but has copper below less than half of the track of %s. The list uses %s: look at the gaps of %s yourself."
+                % (nearer_layer, track_layer, names[0], used_layer, nearer_layer)
+            )
+        else:
+            shown = ", ".join(names[:5])
+            if len(names) > 5:
+                shown += " and %d more" % (len(names) - 5)
+            notes.append(
+                "%s is nearer to %s but has copper below less than half of the tracks of %s. The list uses %s: look at the gaps of %s yourself."
+                % (nearer_layer, track_layer, shown, used_layer, nearer_layer)
+            )
+
+    for (track_layer, nearer_layer), tracks in sorted(bare_groups.items()):
+        tracks.sort(key=lambda t: natural_key(t[0]))
+        shown = ", ".join("%s (%d %%)" % t for t in tracks[:5])
+        if len(tracks) > 5:
+            shown += " and %d more" % (len(tracks) - 5)
+        notes.append(
+            "%s has copper below less than half of the %s of %s on %s. %s gaps are not listed."
+            % (nearer_layer, "track" if len(tracks) == 1 else "tracks", shown, track_layer, "Its" if len(tracks) == 1 else "Their")
+        )
 
     if small_count > 0:
         notes.append("%d %s with a detour below %g mm are not listed." % (small_count, "place" if small_count == 1 else "places", least))
