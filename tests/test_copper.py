@@ -312,14 +312,14 @@ class TestCopperValidation(unittest.TestCase):
             + _pad_fp("C", "1", 12.0 + lc, 15.0, 0.02, 0.02)
             + f'  (segment (start 2 10) (end 12 10) (width {w_mm}) (layer "F.Cu") (net 1))\n'
             + f'  (segment (start 2 20) (end 12 20) (width {w_mm}) (layer "F.Cu") (net 1))\n'
-            + '  (segment (start 12 10) (end 12 15) (width 1.0) (layer "F.Cu") (net 1))\n'
-            + '  (segment (start 12 20) (end 12 15) (width 1.0) (layer "F.Cu") (net 1))\n'
+            + f'  (segment (start 12 10) (end 12 15) (width {w_mm}) (layer "F.Cu") (net 1))\n'
+            + f'  (segment (start 12 20) (end 12 15) (width {w_mm}) (layer "F.Cu") (net 1))\n'
             + f'  (segment (start 12 15) (end {12.0 + lc} 15) (width {w_mm}) (layer "F.Cu") (net 1))\n'
         )
-        # Keep branch resistances exact from the formula rho L / (w t).
+        # One width, so that rho L / (w t) is exact for each branch: where a thin track starts in a wide one, its length counts less.
         r_a = RHO_20 * (la * 1e-3) / (w_mm * 1e-3 * t_mm * 1e-3)
         r_b = RHO_20 * (la * 1e-3) / (w_mm * 1e-3 * t_mm * 1e-3)
-        r_s = RHO_20 * (5.0 * 1e-3) / (1.0 * 1e-3 * t_mm * 1e-3)
+        r_s = RHO_20 * (5.0 * 1e-3) / (w_mm * 1e-3 * t_mm * 1e-3)
         r_c = RHO_20 * (lc * 1e-3) / (w_mm * 1e-3 * t_mm * 1e-3)
         # i_a = Ia sin(wt), i_b = Ib cos(wt), i_c = -(i_a + i_b)
         # mean(i_a^2) = Ia^2/2, mean(i_b^2) = Ib^2/2, mean(i_c^2) = (Ia^2 + Ib^2)/2
@@ -721,6 +721,17 @@ class TestCopperTopology(unittest.TestCase):
             body += _zone_poly("F.Cu", [(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
         body += self._track(4.084, 7.871, 7.359, 6.937, 0.3) + self._track(7.359, 6.937, 7.051, 7.943, 2)
         self.assertAlmostEqual(self._mohm(body), 2.313, delta=0.08 * 2.313)
+
+    def test_a_thin_track_that_starts_in_a_wide_one(self) -> None:
+        cases = (  # wide, thin, end of the thin track, end of the wide track
+            (2, 0.25, (12, 10), 10, 3.310), (3, 0.5, (11.75, 10), 10, 1.113), (1, 0.7, (12, 10), 10, 3.351),
+            (2, 0.5, (10, 13), 15, 2.990), (2, 0.5, (10, 13), 10, 3.014),
+        )
+        for wide, thin, (x, y), end, mohm in cases:
+            body = _pad_fp("A", "1", 5, 10, wide, wide) + _pad_fp("B", "1", x, y, thin, thin)
+            body += self._track(5, 10, end, 10, wide) + self._track(10, 10, x, y, thin)
+            with self.subTest(wide=wide, thin=thin, x=x, end=end):
+                self.assertAlmostEqual(self._mohm(body), mohm, delta=0.06 * mohm)
 
     def test_a_third_track_joins_where_two_run_side_by_side(self) -> None:
         body = _pad_fp("A", "1", 5.573, 4.007, 0.6, 0.6) + _pad_fp("B", "1", 11.2, 7.826, 0.6, 0.6)

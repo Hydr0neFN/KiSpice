@@ -21,6 +21,7 @@ ALPHA = 0.00393    # 1/K
 RES_TOL = 1e-9
 FINE = 0.25  # mm, the cell of the filled copper
 SUB = 0.05  # mm, the samples in a cell
+NECK = 0.75  # the current uses the full width of a wide track, so this part of a thin track in its copper has no resistance (from finite differences)
 NEAR = 2.5  # two tracks that touch with their width need no join when their centre lines meet within this many half widths
 MOST_CELLS = 3000000  # of a net. A larger one gets a cell of twice the size, and a note
 
@@ -610,6 +611,26 @@ def _own_width(w: float, laps: Sequence[Tuple[float, float, float, float, float]
     return max(0.02 * w, own)
 
 
+def _inside(thin: Sequence[float], wide: Sequence[float], t: float) -> Tuple[float, float]:
+    """The part (t0, t1) of a track around t that lies in the copper of a wider track."""
+    ax, ay, bx, by = thin[:4]
+    r = 0.5 * wide[4]
+
+    def edge(end: float) -> float:
+        inner, outer = t, end
+        for _ in range(24):
+            if _closest_point_t(*wide[:4], ax + outer * (bx - ax), ay + outer * (by - ay))[1] <= r:
+                if outer == end:
+                    return end
+                inner = outer
+            else:
+                end = outer
+            outer = 0.5 * (inner + end)
+        return inner
+
+    return edge(0.0), edge(1.0)
+
+
 def _over(ras: Raster, seg: Sequence[float], zones: Optional[Sequence[bytes]] = None) -> List[Tuple[float, float]]:
     """The parts (t0, t1) of a track that touch the copper of a raster, each a little longer than the contact.
 
@@ -1022,6 +1043,7 @@ def solve_net(
         # Copper that touches only with its width: (distance, always, segment, t, other segment, its t, pad or via, its node)
         close: List[Tuple[float, bool, int, float, int, float, int, int]] = []
         shared: List[List[Tuple[float, float, float, float, float]]] = [[] for _ in range(ns)]  # (t0, t1, offset at each, width) of the tracks beside it
+        necks: List[List[Tuple[float, float, float]]] = [[] for _ in range(ns)]  # (t0, t1, part of the length that counts) in a wider track
         laps: Set[Tuple[int, float, int, float]] = set()  # the joins between tracks side by side: always needed
 
         # Track-track intersections and endpoint-on-segment touches (x-sorted sweep).
@@ -1059,6 +1081,18 @@ def solve_net(
                             if BESIDE not in notes:
                                 notes.append(BESIDE)
                 hit = _segment_cross_t(ax, ay, bx, by, cx, cy, dx, dy)
+                if segs[thin][4] < 0.95 * segs[wide_][4]:
+                    s, t = segs[thin], segs[wide_]
+                    if hit is not None:
+                        mid = hit[0] if thin == i else hit[1]
+                    else:
+                        tries = [0.0, 1.0] + [_closest_point_t(*s[:4], x, y)[0] for x, y in (t[:2], t[2:4])]
+                        mid = min(tries, key=lambda q: _closest_point_t(*t[:4], *lines.point(thin, q))[1])
+                    if _closest_point_t(*t[:4], *lines.point(thin, mid))[1] < 0.5 * t[4]:
+                        t0, t1 = _inside(s, t, mid)
+                        necks[thin].append((t0, t1, 1.0 - NECK * (1.0 - s[4] / t[4])))
+                        lines.add(thin, t0)
+                        lines.add(thin, t1)
                 if hit is not None:
                     ti, tj = hit
                     group.union(i, j)
@@ -1236,6 +1270,8 @@ def solve_net(
                     under(i, ta, -SUB if before else 0.0, before * lines.long[i])
                     under(i, tb, SUB if after else 0.0, after * lines.long[i])
                 rho = _rho(temp_at(li, (pa_x + pb_x) * 0.5, (pa_y + pb_y) * 0.5))
+                if not any(lap[0] <= tm <= lap[1] for lap in shared[i]):  # beside another track the joins do this
+                    piece_len *= min((part for t0, t1, part in necks[i] if t0 <= tm <= t1), default=1.0)
                 own = _own_width(w, shared[i], tm)
                 g = (own * 1e-3 * t_cu[li]) / (rho * piece_len * 1e-3)
                 track_pieces.append((li, pa_x, pa_y, pb_x, pb_y, own, g, na, nb))
