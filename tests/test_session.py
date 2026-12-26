@@ -9,11 +9,12 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests import ngrun
 from kispice import kicad
 from kispice.expr import ExprError
-from kispice.features.studies import start_sweep
+from kispice.features.studies import start_monte_carlo, start_sensitivity, start_solve, start_sweep
 from kispice.ngspice.engine import EngineError, Worker
 from kispice.project import Project
 from kispice.session import Session
@@ -82,6 +83,61 @@ class CursorValues(unittest.TestCase):
         self.assertAlmostEqual(last / first, 11 / 2, delta=0.05)
         self.assertTrue(first < between < last)
 
+
+
+@unittest.skipUnless(KICAD, "KiCad is not installed")
+class StudyBench(unittest.TestCase):
+    """All runs of a study use the bench of its start, also when the user changes the supply and the ground net in the middle."""
+
+    def setUp(self):
+        folder = Path(tempfile.mkdtemp(prefix="kispice-test-"))
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        for f in EXAMPLE.glob("*.kicad_*"):
+            shutil.copy(str(f), str(folder))
+        self.session = Session(Project(folder), watch=False)
+        self.addCleanup(self.session.close)
+        bench = self.session.project.bench
+        self.session.set_bench(dict(bench, sources=list(bench["sources"]) + [SOURCE], probes=["V(/VIN)", "V(/OUT)"], checks=[]), self.session.rev)
+
+    def _answer(self, start, change):
+        """Run a study. change: another supply and ground net after its first run."""
+        real, lock, volts = self.session.sim.run_on, threading.Lock(), self.session.project.bench["sources"]
+        todo = [change]
+
+        def run_on(*args, **kw):
+            with lock:
+                out = real(*args, **kw)
+                if todo.pop() if todo else False:
+                    bench = dict(self.session.project.bench, ground="/VIN", sources=[dict(v, volts=6) if v["type"] == "psu" else v for v in volts])
+                    self.session.set_bench(bench, self.session.rev)
+                return out
+
+        with mock.patch.object(self.session.sim, "run_on", side_effect=run_on):
+            job = start()
+            self.assertTrue(job.finished.wait(120))
+        self.assertEqual(job.status, "done", job.text)
+        if "run" not in job.result:
+            return job.result, None
+        run = self.session.runs[job.result["run"]]
+        return [s.values for s in run.steps], run.circuit
+
+    def test_a_change_during_a_study_has_no_effect_on_it(self):
+        op = {"type": "op"}
+        for name, start in (
+            ("sweep", lambda: start_sweep(self.session, "R4", 1e4, 1e5, 6, analysis=op)),
+            ("Monte Carlo", lambda: start_monte_carlo(self.session, ["V(/VIN)", "V(/OUT)"], 6, analysis=op)),
+            ("sensitivity", lambda: start_sensitivity(self.session, "V(/OUT)", op)),
+            ("solve", lambda: start_solve(self.session, "R4", "V(/OUT)", 1.0, analysis=op)),
+        ):
+            with self.subTest(name):
+                bench = self.session.project.bench
+                wanted, _ = self._answer(start, False)
+                found, circuit = self._answer(start, True)
+                self.assertEqual(self.session.project.bench["ground"], "/VIN")
+                self.assertEqual(repr(found), repr(wanted))
+                if circuit is not None:
+                    self.assertLess(circuit, self.session.circuit)  # the page marks the run as old
+                self.session.set_bench(bench, self.session.rev)
 
 
 @unittest.skipIf(os.name == "nt", "Windows has no signals")

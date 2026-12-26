@@ -464,6 +464,7 @@ def unpack_info(db: Union[str, Path], cache_root: Optional[Union[str, Path]] = N
         sqlite3 = _import_sqlite()
     except RuntimeError as exc:
         return _record(DatabaseInfo(db=db_path, reason=str(exc)))
+    damage = (sqlite3.Error, UnicodeDecodeError)  # sqlite3 cannot always decode the names of a damaged file
 
     conn = None
     try:
@@ -471,14 +472,14 @@ def unpack_info(db: Union[str, Path], cache_root: Optional[Union[str, Path]] = N
             conn = _connect_readonly(sqlite3, db_path)
         except RuntimeError as exc:
             return _record(DatabaseInfo(db=db_path, reason=str(exc)))
-        except sqlite3.Error as exc:
+        except damage as exc:
             return _record(DatabaseInfo(db=db_path, reason="Cannot open database: %s" % exc))
         try:
             schema_error = _check_schema(conn)
             if schema_error:
                 return _record(DatabaseInfo(db=db_path, reason=schema_error))
             meta = _read_meta(conn)
-        except sqlite3.Error as exc:
+        except damage as exc:
             return _record(DatabaseInfo(db=db_path, reason="Cannot read database: %s" % exc))
         build_stamp = meta.get("build_stamp", "")
         release = meta.get("release", "")
@@ -504,7 +505,7 @@ def unpack_info(db: Union[str, Path], cache_root: Optional[Union[str, Path]] = N
             except LookupError as exc:
                 return _record(DatabaseInfo(db=db_path, build_stamp=build_stamp, release=release,
                                             compression=compression, reason=str(exc)))
-            except sqlite3.Error as exc:
+            except damage as exc:
                 return _record(DatabaseInfo(db=db_path, build_stamp=build_stamp, release=release,
                                             compression=compression, reason="Cannot read database: %s" % exc))
             reason = "" if compression in ("", "qCompress") else "Unknown compression %r; skipped %d files." % (compression, skipped)

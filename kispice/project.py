@@ -165,6 +165,7 @@ class Project:
             out = copy.copy(self)
             out.lock = threading.RLock()
             out.bench = bench
+            out.design = copy.copy(self.design)  # a new ground net changes the design in place
             return out
 
     def board(self) -> Optional[Board]:

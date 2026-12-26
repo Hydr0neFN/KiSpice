@@ -37,6 +37,16 @@ const runAmbient = async ({ page, shot, until, click }) => {
   assert(summary.rows > 0, 'Expected at least one trial row in the reach table');
   await shot('reach-ambient');
 
+  // A change of the bench makes the result out of date, also when the tab stays open.
+  const marked = () => {
+    const group = [...document.querySelectorAll('#tab-heat > .group')]
+      .find((g) => g.querySelector('h3')?.textContent === 'How far can it go');
+    return [...group.querySelectorAll('.heat-summary .badge')].some((b) => b.textContent === 'out of date');
+  };
+  assert(!(await page.evaluate(marked)), 'A new result must not be out of date');
+  await page.evaluate(() => import('/js/core.js').then((c) => c.editBench((b) => { b.heat = { ...b.heat, ambient: 31 }; })));
+  await until(marked);
+
   // Cancel a running search: click Find the limit, then Stop once enabled.
   await page.evaluate(() => {
     const group = [...document.querySelectorAll('#tab-heat > .group')]

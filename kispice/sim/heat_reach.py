@@ -65,15 +65,15 @@ def _describe_target(bench: Dict[str, Any], models: Any, what: str, low: Optiona
         if raw in (None, ""):
             raw = bench["temperature"]
         start = number(raw, known)
-        lo = AMBIENT_LOW if low is None else float(low)
-        hi = AMBIENT_HIGH if high is None else float(high)
+        lo = min(AMBIENT_LOW, start) if low is None else float(low)
+        hi = max(AMBIENT_HIGH, start) if high is None else float(high)
         b_lo, b_hi = BOUNDS["ambient"]
         if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
             raise ValueError("ambient range needs low < high")
         if lo < b_lo or hi > b_hi:
             raise ValueError("ambient range must be between %g and %g degC" % (b_lo, b_hi))
-        if start > hi:
-            raise ValueError("the ambient of the bench (%g degC) is above the range, which ends at %g degC" % (start, hi))
+        if not lo <= start <= hi:
+            raise ValueError("the ambient of the bench (%g degC) is outside of the range %g degC to %g degC" % (start, lo, hi))
         return start, "degC", False, lo, hi
 
     start = benchmod.get_value(bench, what, models)
@@ -82,8 +82,9 @@ def _describe_target(bench: Dict[str, Any], models: Any, what: str, low: Optiona
     param_name = what[len(ref) + 1:] if ref != what else (next(iter(model.params), "") if model else "")
     param = model.params.get(param_name) if model else None
     log = bool(param.log) if param else start > 0
-    lo = (start / 100.0 if log else (param.low if param and param.low is not None else min(0.0, 2.0 * start))) if low is None else float(low)
-    hi = (start * 100.0 if log else (param.high if param and param.high is not None else max(2.0 * start, 1.0))) if high is None else float(high)
+    # The usual range of a parameter does not stop the user from a value outside of it, so the range then goes to that value.
+    lo = (start / 100.0 if log else (min(param.low, start) if param and param.low is not None else min(0.0, 2.0 * start))) if low is None else float(low)
+    hi = (start * 100.0 if log else (max(param.high, start) if param and param.high is not None else max(2.0 * start, 1.0))) if high is None else float(high)
     if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi) or (log and lo <= 0):
         raise ValueError("range needs low < high (and low > 0 for a logarithmic value)")
     unit = _unit_of(bench, what, param)
