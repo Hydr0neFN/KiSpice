@@ -17,7 +17,7 @@ from .checks import assumptions, empty_row, influences_of, reasons, run_checks
 from .heat import SMALL, WORST, HeatResult, PartHeat, Progress, work_out
 
 if TYPE_CHECKING:
-    from .analysis import Result, Simulator
+    from .analysis import Simulator
 
 ESTIMATE_NOTE = 'Estimated temperature only; see docs/HEAT.md (accuracy, "How good it is").'
 MOST_NAMED = 8
@@ -180,12 +180,11 @@ def _norm_analysis(project: Project, check: Mapping[str, Any]) -> Dict[str, Any]
     return benchmod.normalize({"analysis": raw})["analysis"]
 
 
-def run_all_checks(sim: "Simulator", project: Project, changes: Optional[Dict[str, Any]] = None, first: Optional["Result"] = None,
-                   cancel: Optional[Event] = None, progress: Optional[Progress] = None) -> List[Dict[str, Any]]:
+def run_all_checks(sim: "Simulator", project: Project, cancel: Optional[Event] = None, progress: Optional[Progress] = None) -> List[Dict[str, Any]]:
     """Run expression checks and temperature checks and return one row per check in bench order."""
     with project.lock:
         checks = list(project.bench["checks"])
-    rows = run_checks(sim, project, changes, first, cancel=cancel)
+    rows = run_checks(sim, project, cancel=cancel)
     groups: Dict[str, Tuple[Dict[str, Any], List[int]]] = {}
     for i, check in enumerate(checks):
         if not check.get("heat"):
