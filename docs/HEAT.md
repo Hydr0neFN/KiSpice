@@ -77,6 +77,22 @@ KiSpice calculates the Joule loss, the voltage drop and the current density in t
 - An overlap below 0.05 mm can be missed.
 - A net with a large plane can take minutes on a slow or busy computer.
 
+## How far can it go
+
+Use **How far can it go** on the tab **Heat** or `kispice heat-reach` to answer two questions: how warm the air may be, and how far a bench or part value (for example `LOAD1.ohms` or `RLOAD`) may move before any part reaches its limit minus an optional margin.
+
+```
+kispice heat-reach PROJECT                               # highest ambient in -55 to 200 degC
+kispice heat-reach PROJECT --what LOAD1.ohms --margin 5  # furthest load resistance with 5 K margin
+kispice heat-reach PROJECT --what RLOAD --low 10 --high 10k --json
+```
+
+Each trial runs one complete heat study on a copy of the project; the saved bench never changes. A trial is good when every part with a known temperature is at or below its limit minus the margin and the state is not `too hot`, `runaway` or `not settled`. For ambient temperature, KiSpice steps from the bench ambient by the smallest clearance, then brackets and bisects to within 1 K (at most 10 trials). For another number, it tests 10 % more and 10 % less to find the bad direction, doubles the step until the border is crossed, then bisects to within 1 % (at most 16 trials). When the present bench is already not good, it searches in the good direction and says so.
+
+The exit code is 0 when the present bench is good and the result is complete, 1 when the present bench is not good, 2 on error, and 3 when any part is `unknown` or `blind` or the limiting part uses a typical limit.
+
+What the method does not know: it assumes that moving further in one direction always gets worse, so a circuit with several operating regions can fail inside the range. It inherits all limits of the heat study below, including typical package resistances and typical limits.
+
 ## Limits
 
 - Still air only. No fan, no housing, no heatsink on the board. For another cooling, type `h` in W/m²K.
