@@ -16,6 +16,7 @@ from kispice.thermal.solve import Cancelled
 Point3 = Tuple[float, float, float]
 DEFAULT_R0 = 0.1e-3  # m, default core radius for joins and part leads
 KIRCHHOFF_LIMIT = 0.05
+NOISE_FLOOR = 1e-9  # part of the largest current of all lines; below it a line of a net is rounding noise
 
 
 @dataclass(frozen=True)
@@ -189,11 +190,14 @@ def board_segments(
                 if a > line_max[k]:
                     line_max[k] = a
 
+    # A line at or below this current holds only rounding noise (an even harmonic of a 50 % square wave).
+    noise = NOISE_FLOOR * max(line_max)
+
     # Rule 4: leave out nets that are small in every line.
     small_count = 0
     for net in net_order:
         net_max = [max((abs(vals[k]) for vals in pad_cur[net].values()), default=0.0) for k in range(n_lines)]
-        if all(line_max[k] == 0.0 or net_max[k] < least * line_max[k] for k in range(n_lines)):
+        if all(line_max[k] <= noise or net_max[k] < least * line_max[k] for k in range(n_lines)):
             left_out[net] = "small"
             small_count += 1
     if small_count:
@@ -201,6 +205,8 @@ def board_segments(
         notes.append("%d %s left out (current below %.3g of largest)." % (small_count, word, least))
 
     # Rule 3: Kirchhoff check per net and line; distribute small residuals to largest terminal.
+    # A net gets no current on a line where it has only noise.
+    silent: Set[Tuple[str, int]] = set()
     active_nets: List[str] = []
     for net in net_order:
         if net in left_out:
@@ -209,6 +215,11 @@ def board_segments(
         bad = False
         for k in range(n_lines):
             vals = [pad_cur[net][p][k] for p in pads]
+            if max(map(abs, vals), default=0.0) <= noise:
+                silent.add((net, k))
+                for p in pads:
+                    pad_cur[net][p][k] = 0j
+                continue
             err = kirchhoff_error(vals)
             if err > KIRCHHOFF_LIMIT:
                 left_out[net] = "Kirchhoff error of %.1f%% on line %d." % (err * 100.0, k)
@@ -299,6 +310,7 @@ def board_segments(
 
     # Rule 7: close current paths inside parts and bench sources.
     on_viewer_map = _pad_viewer_flags(board, viewer_idx)
+    bench_names: List[str] = []
     for src in sources:
         has_current = False
         for k in range(n_lines):
@@ -306,7 +318,7 @@ def board_segments(
             meta: Dict[Place, Tuple[bool, bool]] = {}  # (on_viewer, is_plane_net)
             order_places: List[Place] = []
             for term in src.terminals:
-                if term.net in left_out:
+                if term.net in left_out or (term.net, k) in silent:
                     continue
                 cur = complex(term.currents[k])
                 if cur == 0j:
@@ -349,10 +361,13 @@ def board_segments(
                     seg = Segment(over_pt, pad_pt, cur, r0=DEFAULT_R0, width=0.0)
                     parts[k].append(seg)
                     lines[k].append(seg)
-        if src.bench and has_current:
-            notes.append(
-                "The bench source %s is an ideal supply right at its pads. Its cables are not in the field." % src.name
-            )
+        if src.bench and has_current and src.name not in bench_names:
+            bench_names.append(src.name)
+    if bench_names:
+        notes.append(
+            "Bench equipment (%s): the current goes in and out right at the pads. The cables are not in the field."
+            % ", ".join(bench_names)
+        )
 
     # Rule 8: largest residual current not on the plane net at height 0, relative to largest current.
     rest: List[float] = []

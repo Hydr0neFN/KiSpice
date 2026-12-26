@@ -21,6 +21,7 @@ from ..emi import (
     phasors,
     sheet_resistance,
 )
+from ..emi.sheet import LOW_FREQUENCY_NOTE
 from ..expr import ExprError
 from ..kicad.board import Board
 from ..layout.currents import (
@@ -35,7 +36,7 @@ from ..layout.planes import Plane, board_box, layer_plane, nearest_plane
 from ..ngspice.engine import Cancelled
 from ..thermal.grid import Settings
 from ..thermal.solve import Cancelled as ThermalCancelled
-from .copper import SMALL_PART, _bench_ends, _bench_pad
+from .copper import CONNECTORS, SMALL_PART, _bench_ends, _bench_pad
 
 LEAST_PERIODS = 3        # fewest steady periods when the user gives no frequency
 MOST_PERIODS = 10        # most trailing periods used for phasors and hot loops
@@ -47,6 +48,7 @@ HEIGHT = 5.0             # mm default height above the viewer copper
 LOOPS = 3                # most hot loops kept in the result
 TARGETS = (5e6, 30e6)    # Hz target frequencies above 3 * f0 when lines is None
 MOST_LINES = 6           # most spectrum lines allowed
+WIRING = 50e-9           # H, a smaller inductor in the circuit is the wiring of a loop
 BENCH_SHARE = 0.1        # share of max pin current above which a bench item gets a note
 
 _C = 299792458.0         # m/s speed of light in vacuum
@@ -162,6 +164,17 @@ def _ac_rms_wave(times: Sequence[float], values: Sequence[float]) -> float:
 def _from_m(pt: Tuple[float, float, float], side: str) -> Tuple[float, float]:
     sx = -1.0 if side == "back" else 1.0
     return sx * pt[0] * 1e3, -pt[1] * 1e3
+
+
+def _inductors(result: Any) -> Set[str]:
+    """Return the inductors and beads with two pins. Their current has no step. A small inductor stands for the wiring of a hot loop, and its current can have one."""
+    out: Set[str] = set()
+    for ref, comp in result.design.components.items():
+        model = result.models.get(ref)
+        if len(comp.pins) == 2 and (comp.prefix in ("L", "FB") or model and model.kind in ("L", "bead")):
+            if not (model and "L" in model.params and model.p("L") < WIRING):
+                out.add(ref)
+    return out
 
 
 def capture(
@@ -379,21 +392,25 @@ def capture(
 
     # Resolve pads for bench terminals.
     named = dict(pads or {})
+    end_nets = {end: net for net, found in ends_by_net.items() for end, _item, _way in found}
     open_out: List[Dict[str, Any]] = []
     pads_out: List[Dict[str, Any]] = []
     pad_map: Dict[str, str] = {}
     placed_ends: Dict[str, List[Tuple[str, str]]] = {}  # net -> [(end, pad)]
-    unpadded_ends: Dict[str, List[str]] = {}
+    unpadded_ends: Dict[str, List[str]] = {}  # net -> why its bench terminals have no pad
 
     for net in active_nets:
         ends = net_ends[net]
         if not ends:
             continue
         info: Dict[str, Tuple[Optional[str], List[str], bool]] = {}
+        wrong: Dict[str, str] = {}  # terminal -> the pad that the user named, when it is not on the net
         first_pad = ""
         for end in ends:
-            pad, _why, choices, is_named = _bench_pad(net, end, result.design, board, named)
+            pad, why, choices, is_named = _bench_pad(net, end, result.design, board, named, end_nets)
             info[end] = (pad, choices, is_named)
+            if why.startswith("the pad "):
+                wrong[end] = why[0].upper() + why[1:]
             if pad is not None and not first_pad:
                 first_pad = pad
         for end in ends:
@@ -406,7 +423,7 @@ def capture(
                     is_named = False
             if pad is None:
                 open_out.append({"net": net, "end": end, "choices": choices})
-                unpadded_ends.setdefault(net, []).append(end)
+                unpadded_ends.setdefault(net, []).append(wrong.get(end, "%s has no pad on net %s. Name the pad" % (end, net)))
             else:
                 pad_map[end] = pad
                 pads_out.append({"net": net, "end": end, "pad": pad, "choices": choices, "named": is_named})
@@ -444,9 +461,8 @@ def capture(
             if line_max[k] > 0.0 and rest > REST * line_max[k]:
                 pct = 100.0 * rest / line_max[k]
                 why_parts: List[str] = []
-                for end in unpadded_ends.get(net, ()):
-                    why_parts.append("%s has no pad on net %s. Name the pad." % (end, net))
-                miss = missing_pins.get(net, [])
+                why_parts.extend(unpadded_ends.get(net, ()))
+                miss = [p for p in missing_pins.get(net, []) if result.design.components[p.rsplit(".", 1)[0]].prefix not in CONNECTORS]
                 if miss:
                     why_parts.append("no current for %s" % ", ".join(miss[:3]))
                 if why_parts:
@@ -485,8 +501,10 @@ def capture(
         for item, terms in bench_terms.items()
     ]
 
-    # Bench share note for lines above 1.5 * f0.
+    # Bench share note for lines above 1.5 * f0. A generator and a load are signals of the test, not a supply.
     for item, terms in bench_terms.items():
+        if item in result.deck.loads or item in result.deck.generators:
+            continue
         best_share = 0.0
         best_freq = 0.0
         for k, ln in enumerate(line_objs):
@@ -524,7 +542,7 @@ def capture(
                 loop_currents[end] = _interp_to(tw, vw, win_t)
                 loop_nets[end] = net
                 loop_parts[end] = item
-        report = find_loops(win_t, loop_currents, loop_nets, loop_parts)
+        report = find_loops(win_t, loop_currents, loop_nets, loop_parts, chokes=_inductors(result))
         loops = report.loops[:LOOPS]
         notes.extend(report.notes)
         for lp in loops:
@@ -730,6 +748,7 @@ class EmiModel:
         done_work = 0
 
         # Evaluate spectrum lines.
+        low: List[str] = []
         lines_out: List[Dict[str, Any]] = []
         for idx, ln in enumerate(self._lines):
             _check_cancel(cancel)
@@ -750,6 +769,8 @@ class EmiModel:
             if progress is not None:
                 progress("Computing field at %s." % _fmt_freq(ln.freq), done_work / total_work)
             pf = self._call_field(fmap, segs, ln.freq)
+            if LOW_FREQUENCY_NOTE in pf.note:
+                low.append(_fmt_freq(ln.freq))
             done_work += 1
             hx, hy, hz = pf.hx, pf.hy, pf.hz
             h_rows: List[List[float]] = []
@@ -920,7 +941,7 @@ class EmiModel:
             "bare": list(self._gaps.bare),
             "open": copy.deepcopy(self._captured.open),
             "pads": copy.deepcopy(self._captured.pads),
-            "notes": list(self._notes),
+            "notes": list(self._notes) + (["At %s the field over the plane is about 1 %% exact." % ", ".join(low)] if low else []),
         }
         self._last_answer = ans
         if progress is not None:

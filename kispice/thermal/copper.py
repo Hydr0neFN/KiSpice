@@ -769,7 +769,8 @@ def _fill_pads(ras: Raster, li: int, pads: Sequence[Tuple[Dict[str, Any], List[i
             rows[sr][sc] = 1
 
 
-def _empty_result(net: str, layers: List[str], notes: List[str], joined: List[str]) -> NetCurrents:
+def _empty_result(net: str, layers: List[str], notes: List[str], joined: List[str], n_flows: int = 0) -> NetCurrents:
+    """Return a result without copper. n_flows is the number of modes when the caller asked for flows."""
     return NetCurrents(
         net=net,
         layers=layers,
@@ -782,6 +783,7 @@ def _empty_result(net: str, layers: List[str], notes: List[str], joined: List[st
         balance=Balance(node=0.0, power=0.0),
         notes=notes,
         joined=joined,
+        flows=[[] for _ in range(n_flows)],
     )
 
 
@@ -881,7 +883,7 @@ def solve_net(
         if any(v for m in modes for v in m.values()):
             raise CopperError("Net %s is not in the board." % net)
         notes.append("Net %s is not in the board." % net)
-        return _empty_result(net, layers, notes, [])
+        return _empty_result(net, layers, notes, [], len(modes) if flow is not None else 0)
     net_id = board.nets.index(net)
 
     def temp_at(layer: int, x_mm: float, y_mm: float) -> float:
@@ -926,7 +928,7 @@ def solve_net(
 
     if not any(raw_segs) and not any(zone_polys) and not net_vias and not net_pads:
         notes.append("Net %s has no copper." % net)
-        return _empty_result(net, layers, notes, [])
+        return _empty_result(net, layers, notes, [], len(modes) if flow is not None else 0)
 
     if board.unfilled:
         notes.append("%d copper zones are unfilled; press B in the PCB editor to fill." % board.unfilled)

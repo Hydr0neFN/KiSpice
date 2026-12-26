@@ -12,6 +12,8 @@ from .field import MU0, Segment, segment_field
 COPPER_RHO = 1.72e-8  # ohm m at 20 degC
 MAX_GRID_SIZE = 1024
 REST_SKIP_THRESHOLD = 0.002
+LOW_FREQUENCY_NOTE = "Low frequency for this plane: the field is about 1 % exact."
+LOW_FREQUENCY = 0.25  # |1 + T| at the wavelength of the rest grid; above it the error can pass 0.3 %
 
 _BITREV_CACHE: Dict[int, List[int]] = {}
 _TWIDDLE_CACHE: Dict[Tuple[int, bool], List[List[complex]]] = {}
@@ -853,12 +855,17 @@ def _plane_rest_part(
     ix = _interpolate_bicubic(rest_x, rest_grid, points_grid)
     iy = _interpolate_bicubic(rest_y, rest_grid, points_grid)
     iz = _interpolate_bicubic(rest_z, rest_grid, points_grid)
+    note = "Rest grid %d x %d, cell %.4g m." % (rest_grid.nx, rest_grid.ny, rest_grid.dx)
+    # The rest grid repeats. This changes the field when the sheet hardly cancels waves as long as the grid.
+    a_far = (2.0 * rs / MU0) * 2.0 * math.pi / (rest_grid.nx * rest_grid.dx)
+    if a_far >= LOW_FREQUENCY * math.hypot(omega, a_far):
+        note += " " + LOW_FREQUENCY_NOTE
     return PlaneField(
         hx=ix,
         hy=iy,
         hz=iz,
         rest_skipped=False,
-        note="Rest grid %d x %d, cell %.4g m." % (rest_grid.nx, rest_grid.ny, rest_grid.dx),
+        note=note,
     )
 
 
