@@ -29,6 +29,7 @@ from .kicad.design import Component
 from .kicad.link import LinkError
 from .kicad.schematic import page_svg
 from .kicad.writeback import WriteBackError
+from .ltspice.library import MODEL_FOLDER
 from .ngspice.deck import DeckError
 from .ngspice.engine import Cancelled, EngineError
 from .parts.attach import MODEL_ENDINGS, list_models
@@ -44,7 +45,7 @@ KEEP_RUNS = 30
 KEEP_UNDO = 100
 KEEP_POINTS = 3000000  # numbers in the cache of calculated traces
 RUN_LIMIT = 600.0
-UPLOADS = "kispice-models"
+UPLOADS = MODEL_FOLDER
 MODEL_FILES = MODEL_ENDINGS + (".asy",)
 TABLE_FILES = (".csv", ".tsv")
 _CIRCUIT = ("ground", "temperature", "sources", "loads", "instruments", "parts", "models", "vars", "options")

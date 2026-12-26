@@ -419,6 +419,15 @@ class CopperPure(unittest.TestCase):
         copper_sim._tell_meeting("VCC", [placed[0], ("LOAD2+", "J1.1", [-0.1, 0.2])], {}, notes.append)
         self.assertEqual(len(notes), 1)
 
+    def test_the_rest_of_the_simulation_goes_to_the_largest_current(self) -> None:
+        design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
+        for amps, solved in ((1.0 - 5e-5, True), (1.0 + 4e-3, True), (0.98, False)):
+            with self.subTest(amps=amps):
+                res = _FakeResult(design, {"R1.1": 1.0}, voltages={"VCC": 5.0}, supplies={"V1": ("v", "VCC", "GND")}, bench={"V1": amps})
+                cop = copper_sim.solve_copper(_strip_board(), design, _models({"R1"}), copper_sim.snapshot(res), settings=Settings(cell=0.5))
+                self.assertEqual(any("do not add up to zero" in n for n in cop.notes), not solved, cop.notes)
+                self.assertEqual([n.net for n in cop.nets], ["VCC"][:solved])
+
     def test_a_larger_error_is_not_put_on_the_instruments(self) -> None:
         design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
         res = _FakeResult(design, {"R1.1": 0.5}, voltages={"VCC": 5.0}, supplies={"V1": ("v", "VCC", "GND")}, bench={"V1": 0.8},

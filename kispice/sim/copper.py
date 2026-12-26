@@ -17,7 +17,7 @@ from ..thermal.grid import Settings
 from ..thermal.solve import Cancelled as ThermalCancelled
 
 MIN_CURRENT = 0.05  # A RMS. Leave out nets below this on every pin
-BAL_TOL = 1e-6  # relative sum tolerance for a net without a bench source
+BAL_TOL = 5e-3  # of the largest current of the net: ngspice stops at a rest. Measured on a buck converter: up to 5e-5
 DROP_NOTE = 0.01  # warn when a voltage drop exceeds this share of the net voltage
 MIN_VOLTAGE = 0.1  # V. Below this (e.g. ground), skip the relative drop note
 SMALL_PART = 0.01  # of the largest current of the net: a bench terminal below it needs no pad of its own
@@ -227,7 +227,7 @@ def _rms(modes: Sequence[Mapping[str, float]], pin: str) -> float:
 
 
 def _closed(modes: Sequence[Dict[str, float]], stray: float = 0.0) -> bool:
-    """Tell whether the currents of each mode add up to zero. A small rest from the rounding goes to the largest current of the mode.
+    """Tell whether the currents of each mode add up to zero. A small rest of the simulation goes to the largest current of the mode.
 
     stray is the current of the instruments. Below SMALL_PART of the largest current it can be missing too.
     """

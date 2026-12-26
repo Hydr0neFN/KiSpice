@@ -417,9 +417,10 @@ class Study(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("U77", err)
         # H12: invalid --power value gives a clear message.
-        code, _, err = run("--power", "U1=abc")
-        self.assertEqual(code, 2)
-        self.assertIn("'abc' is not a valid power in W", err)
+        for text, reason in (("abc", "U1='abc' is not a number"), ("{abc}", "'{abc}' is not a valid power in W")):
+            code, _, err = run("--power", "U1=" + text)
+            self.assertEqual(code, 2)
+            self.assertIn(reason, err)
         # H3: --ac and --dc are not offered by heat.
         with self.assertRaises(SystemExit) as cm:
             run("--ac", "10", "1k")
@@ -431,7 +432,7 @@ class Study(unittest.TestCase):
         p_ac = self.project({}, analysis={"type": "ac", "start": 10, "stop": "1k"})
         with self.assertRaises(ValueError) as ctx:
             HeatStudy(self.sim, p_ac)
-        self.assertIn("operating point or transient", str(ctx.exception))
+        self.assertIn("operating point or a transient", str(ctx.exception))
         # H11: CLI skips shares unless --shares or --html is passed.
         code, text, _ = run("--power", "U1=1", "--json")
         self.assertEqual(code, 0)

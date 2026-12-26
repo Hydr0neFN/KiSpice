@@ -66,7 +66,7 @@ class OwnText(unittest.TestCase):
                 (RESISTOR, "", "The text has no model, and no line of a circuit such as R1 {1} 0 1k."),
                 (RESISTOR, ".tran 1m", "The text has no model, and no line of a circuit such as R1 {1} 0 1k."),
                 (RESISTOR, TWO + TWO.replace("two", "second"), "The text has the models two, second. Write a line that uses one of them, for example X1 {1} 0 two."),
-                (RESISTOR, "X1 {1} {2} nowhere", "The model needs nowhere, which KiSpice cannot find."),
+                (RESISTOR, "X1 {1} {2} nowhere", "The model needs nowhere, which KiSpice cannot find. Add its .subckt or .model lines, or a line .include with the name of its file."),
                 (RESISTOR, TWO.replace("R1", ".machine\n.endmachine\nR1"), "KiSpice cannot translate 2 lines. .endmachine: no translation for .endmachine; .machine"),
                 (RESISTOR, "R1 {1} {2} 2k\n.machine", "KiSpice cannot translate 1 line. .machine: no translation for .machine"),
                 (RESISTOR, "R1 {1} {2} 2k\nA1 [{1}] c c [q] p\n.model p d_process(process_file=x)", "KiSpice cannot translate 2 lines. .model p d_process")):
@@ -77,13 +77,22 @@ class OwnText(unittest.TestCase):
 
     def test_a_file_that_the_text_names_can_come_later_and_change(self):
         read = lambda: self.model(RESISTOR, "X1 {1} {2} two\n.include two.lib")  # noqa: E731
-        self.assertEqual(read().issue, "The model needs two.lib, two, which KiSpice cannot find.")
+        self.assertEqual(read().issue, "The model needs two.lib, which KiSpice cannot find. Put the file in kispice-models/ or click Add a file.")
+        (self.folder / "kispice-models").mkdir()
         for ohms in ("2000", "33000"):
-            (self.folder / "two.lib").write_text(TWO.replace("2k", ohms), encoding="utf-8")
+            (self.folder / "kispice-models" / "two.lib").write_text(TWO.replace("2k", ohms), encoding="utf-8")
             model, blocks = read(), []
             self.assertEqual(model.issue, "")
             model.write(Writer("X1", "x1", str, [], lambda block: blocks.extend(block.lines) or "own"), model)
             self.assertIn("R1 a b %s" % ohms, blocks)
+
+    def test_a_file_beside_the_schematic_wins(self):
+        (self.folder / "kispice-models").mkdir()
+        for place, ohms in (("kispice-models/two.lib", "2000"), ("two.lib", "4000")):
+            (self.folder / place).write_text(TWO.replace("2k", ohms), encoding="utf-8")
+        model, blocks = self.model(RESISTOR, "X1 {1} {2} two\n.include two.lib"), []
+        model.write(Writer("X1", "x1", str, [], lambda block: blocks.extend(block.lines) or "own"), model)
+        self.assertIn("R1 a b 4000", blocks)
 
     @unittest.skipUnless(ngrun.available(), "ngspice is not installed")
     def test_the_circuit_of_the_text(self):

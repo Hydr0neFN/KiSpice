@@ -16,6 +16,7 @@ from unittest import mock
 
 from kispice import __main__ as cli
 from kispice import bench, terminal, values
+from kispice.kicad.design import Component, Pin
 from kispice.ltspice.library import Entry
 from kispice.parts import attach, chip, ibis, touchstone
 from kispice.parts.choose import choose
@@ -284,6 +285,12 @@ class MissingIncludeAndImportTest(unittest.TestCase):
             found = attach.read_model(lib, "BADREG")
             self.assertIn("kispice-models/", found.problem)
             self.assertIn("Add a file", found.problem)
+            comp = Component("U1", "x", pins={n: Pin("U1", n, "", "passive", "n" + n) for n in "123"})
+            read = lambda: attach.bind(comp, {"type": "file", "path": "bad.lib", "name": "BADREG"}, folder, attach.LtspiceLibrary())  # noqa: E731
+            self.assertIn("kispice-models/", read().issue)
+            (folder / "kispice-models").mkdir()
+            (folder / "kispice-models" / "missing_helper_cells.lib").write_text(".subckt HELPER_REG 1 2 3\nR1 1 2 1k\nR2 2 3 1k\n.ends\n", encoding="utf-8")
+            self.assertNotIn("cannot find", read().issue)
 
     def test_import_prints_next_steps_and_ref_prefix_and_rdc_place(self):
         with tempfile.TemporaryDirectory() as tmp:
