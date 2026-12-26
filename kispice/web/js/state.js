@@ -1,6 +1,6 @@
 // What the page knows, its changes, and the events that tell about them.
 
-import { editText } from './numbers.js';
+import { editText, fmt } from './numbers.js';
 import { api, ApiError, single } from './api.js';
 import { report, toast } from './elements.js';
 
@@ -13,6 +13,11 @@ export const app = {
   checks: [], // GET /api/checks
   heat: { ready: false }, // GET /api/heat
   heatMap: false, // show the heat map on the PCB
+  emi: { ready: false }, // GET /api/emi
+  emiMap: false, // show the magnetic field map on the PCB
+  emiLine: null, // index of the selected line in app.emi.lines
+  emiView: 'now', // 'now' or 'change'
+  emiLoop: null, // index of the selected loop in app.emi.loops
   board: undefined, // GET /api/board, null without a board, undefined before the first use
   link: { status: 'off', text: '' },
   jobs: new Map(), // the running jobs
@@ -61,6 +66,7 @@ let nets = new Map();
 /** Ask the server if the last heat study still fits: only the server knows which changes count. */
 function checkHeat() {
   if (app.heat?.ready) readHeat().catch(report);
+  if (app.emi?.ready) readEmi().catch(report);
 }
 
 function setState(state) {
@@ -111,7 +117,106 @@ export function setHeatMap(on) {
   const next = Boolean(on);
   if (app.heatMap === next) return;
   app.heatMap = next;
+  if (next && app.emiMap) {
+    app.emiMap = false;
+    emit('emi', app.emi);
+  }
   emit('heat', app.heat);
+}
+
+/** Magnetic field level in dBµA/m (RMS) from a peak field H in A/m. */
+export function hToDbua(h) {
+  if (typeof h !== 'number' || !Number.isFinite(h) || h <= 0) return -Infinity;
+  return 20 * Math.log10(h / Math.SQRT2 / 1e-6);
+}
+
+export function fmtField(h) {
+  if (typeof h !== 'number' || !Number.isFinite(h) || h <= 0) return 'no data';
+  const db = hToDbua(h);
+  const a = h >= 1e-2 && h < 1e3 ? `${Number(h.toPrecision(2))}\u00a0A/m` : fmt(h, 'A/m', 2);
+  return `${Math.round(db).toString().replace('-', '−')}\u00a0dBµA/m (${a})`;
+}
+
+export const fmtDbChange = (d) => (typeof d !== 'number' || !Number.isFinite(d) ? '—' : `${d > 0 ? '+' : d < 0 ? '−' : ''}${Math.abs(d).toFixed(1)}\u00a0dB`);
+
+export const hasEmiChange = (emi) => Boolean(emi?.change && !emi.change.refused && Array.isArray(emi.change.lines) && emi.change.lines.some((l) => Array.isArray(l.map)));
+
+function defaultEmiLineIndex(lines) {
+  let best = -1;
+  let bestPeak = -Infinity;
+  let bestFreq = -Infinity;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line || line.refused || !Array.isArray(line.h)) continue;
+    const peak = typeof line.peak === 'number' && Number.isFinite(line.peak) ? line.peak : -Infinity;
+    const freq = typeof line.freq === 'number' && Number.isFinite(line.freq) ? line.freq : -Infinity;
+    if (best < 0 || peak > bestPeak || (peak === bestPeak && freq > bestFreq)) {
+      best = i;
+      bestPeak = peak;
+      bestFreq = freq;
+    }
+  }
+  return best >= 0 ? best : null;
+}
+
+export function applyEmiData(data) {
+  app.emi = data || { ready: false };
+  if (!app.emi.ready) {
+    app.emiLine = null;
+    app.emiLoop = null;
+    app.emiView = 'now';
+  } else {
+    const lines = app.emi.lines || [];
+    const cur = app.emiLine !== null ? lines[app.emiLine] : null;
+    if (!cur || cur.refused || !Array.isArray(cur.h)) app.emiLine = defaultEmiLineIndex(lines);
+    if (app.emiLoop !== null && !(app.emi.loops || [])[app.emiLoop]) app.emiLoop = null;
+    if (app.emiView === 'change' && !hasEmiChange(app.emi)) app.emiView = 'now';
+  }
+  emit('emi', app.emi);
+  return app.emi;
+}
+
+export const readEmi = single(async () => {
+  try {
+    return applyEmiData(await api('GET', '/api/emi'));
+  } catch (error) {
+    if (error.status === 404) return applyEmiData({ ready: false });
+    throw error;
+  }
+});
+
+export function setEmiMap(on) {
+  const next = Boolean(on);
+  if (app.emiMap === next) return;
+  app.emiMap = next;
+  if (next && app.heatMap) {
+    app.heatMap = false;
+    emit('heat', app.heat);
+  }
+  emit('emi', app.emi);
+}
+
+export function setEmiLine(index) {
+  if (app.emiLine === index) return;
+  app.emiLine = index;
+  emit('emi', app.emi);
+}
+
+export function setEmiView(view) {
+  const next = view === 'change' ? 'change' : 'now';
+  if (app.emiView === next) return;
+  app.emiView = next;
+  emit('emi', app.emi);
+}
+
+export function setEmiLoop(index) {
+  if (app.emiLoop === index) return;
+  app.emiLoop = index;
+  emit('emi', app.emi);
+}
+
+export function focusBoard(x, y) {
+  emit('board-focus', { x, y });
 }
 
 const loadBoard = single(async () => {

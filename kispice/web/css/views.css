@@ -68,6 +68,10 @@
   flex-direction: column;
   gap: 4px;
 }
+.view-map-buttons {
+  display: flex;
+  gap: 4px;
+}
 .view-controls .btn {
   box-shadow: 0 1px 4px var(--shadow);
 }
@@ -144,6 +148,9 @@
   border-radius: 2px;
   border: 1px solid var(--line-weak);
   background: linear-gradient(to right, var(--heat-0), var(--heat-1), var(--heat-2), var(--heat-3), var(--heat-4), var(--heat-5), var(--heat-6), var(--heat-7));
+}
+.emi-change-bar {
+  background: linear-gradient(to right, var(--v-low), var(--panel), var(--v-max));
 }
 .heat-scale-stale { color: var(--warn); font-weight: 600; }
 

@@ -1,6 +1,6 @@
 // PCB canvas view with spatial hit index and offscreen static copper cache.
 
-import { app, cssVar, currentOf, fmt, fmtVolts, h, hover, icon, needBoard, netColor, netMenu, on, openTab, partOf, pick, report, select, setHeatMap, showInKiCad } from './core.js';
+import { app, cssVar, currentOf, fmt, fmtDbChange, fmtField, fmtVolts, h, hasEmiChange, hover, hToDbua, icon, needBoard, netColor, netMenu, on, openTab, partOf, pick, report, select, setEmiMap, setHeatMap, showInKiCad } from './core.js';
 import {
   SCALE_ROOM, buildProblems, clamp, createTooltip, createVoltScale, displayVoltage, distToSegment, mixRgb,
   parseTraces, partMenu, partPowers, rectsOverlap, reducedMotion, selectedNetOf, worstLevel,
@@ -329,6 +329,10 @@ export async function init(root) {
   let heatCache = { map: null, layer: '', theme: '' };
   let copperCache = { copper: null, theme: '', stops: null, low: 0, high: 0, tracks: [], vias: [] };
   let heatVersion = 0;
+  const emiCanvases = new Map();
+  let emiCacheOwner = null;
+  let emiCacheTheme = '';
+  let emiVersion = 0;
 
   const heatLowEl = h('span', null, '');
   const heatHighEl = h('span', null, '');
@@ -346,7 +350,18 @@ export async function init(root) {
     h('div', { class: 'heat-scale-bar' }),
     copperHighEl,
     copperStaleEl);
-  const heatScalesEl = h('div', { class: 'heat-scales' }, heatScaleEl, copperScaleEl);
+  const emiScaleNameEl = h('span', { class: 'heat-scale-name' }, '');
+  const emiLowEl = h('span', null, '');
+  const emiScaleBarEl = h('div', { class: 'heat-scale-bar' });
+  const emiHighEl = h('span', null, '');
+  const emiStaleEl = h('span', { class: 'heat-scale-stale', hidden: true }, 'out of date');
+  const emiScaleEl = h('div', { class: 'heat-scale emi-scale', hidden: true },
+    emiScaleNameEl,
+    emiLowEl,
+    emiScaleBarEl,
+    emiHighEl,
+    emiStaleEl);
+  const heatScalesEl = h('div', { class: 'heat-scales' }, heatScaleEl, copperScaleEl, emiScaleEl);
 
   let layerMode = readStored(STORE_LAYERS, 'both');
   if (!['front', 'back', 'both'].includes(layerMode)) layerMode = 'both';
@@ -406,9 +421,19 @@ export async function init(root) {
     onclick: () => setHeatMap(!app.heatMap),
   }, 'Heat');
 
+  const emiBtn = h('button', {
+    type: 'button',
+    class: 'btn small emi-toggle',
+    title: 'Show magnetic field map on the PCB',
+    'aria-label': 'Show magnetic field map on the PCB',
+    'aria-pressed': String(Boolean(app.emiMap)),
+    hidden: !(app.emi?.ready && app.emi?.grid && (app.emi?.lines || []).some((l) => !l.refused && Array.isArray(l.h))),
+    onclick: () => setEmiMap(!app.emiMap),
+  }, 'EMI');
+
   const controls = h('div', { class: 'view-controls' },
     h('div', { class: 'seg', role: 'group', 'aria-label': 'Copper layers' }, layerButtons),
-    heatBtn,
+    h('div', { class: 'view-map-buttons' }, heatBtn, emiBtn),
     h('div', { class: 'view-buttons' },
       flipBtn,
       h('button', { type: 'button', class: 'btn small icon-only', title: 'Zoom in', 'aria-label': 'Zoom in', onclick: () => zoomBy(1.25) }, icon('plus')),
@@ -559,14 +584,127 @@ export async function init(root) {
     return `${best.net}: ${fmt(best.current, 'A', 3)}, ${fmt(best.density < 0.001 ? 0 : best.density, '', 3)} A/mm², ${fmt(best.loss, 'W', 3)}`;
   };
 
+  const activeEmiLine = () => {
+    const emi = app.emi;
+    if (!emi?.ready || !emi.grid || !Array.isArray(emi.lines)) return null;
+    const idx = app.emiLine;
+    if (idx === null || idx < 0 || idx >= emi.lines.length) return null;
+    const line = emi.lines[idx];
+    if (!line || line.refused || !Array.isArray(line.h)) return null;
+    const changeList = emi.change && !emi.change.refused ? emi.change.lines : null;
+    const changeLine = Array.isArray(changeList)
+      ? (changeList.find((c) => c.harmonic === line.harmonic && Math.abs((c.freq ?? 0) - (line.freq ?? 0)) <= 1e-6 * Math.max(1, line.freq ?? 0))
+        || changeList.find((c) => c.harmonic === line.harmonic)
+        || changeList[idx]
+        || null)
+      : null;
+    const isChange = app.emiView === 'change' && hasEmiChange(emi) && Array.isArray(changeLine?.map);
+    return { index: idx, line, changeLine, isChange, grid: emi.grid };
+  };
+
+  const parseCssRgb = (name) => cssVar(name).match(/[\d.]+/g).slice(0, 3).map(Number);
+
+  const ensureEmiCanvas = (info) => {
+    if (emiCacheOwner !== app.emi || emiCacheTheme !== app.theme) {
+      emiCanvases.clear();
+      emiCacheOwner = app.emi;
+      emiCacheTheme = app.theme;
+    }
+    const key = `${info.index}|${info.isChange ? 'c' : 'n'}|${app.theme}`;
+    if (emiCanvases.has(key)) return emiCanvases.get(key);
+    const { nx, ny } = info.grid;
+    const off = document.createElement('canvas');
+    off.width = nx;
+    off.height = ny;
+    const octx = off.getContext('2d');
+    const img = octx.createImageData(nx, ny);
+    const data = img.data;
+    let low = 0;
+    let high = 0;
+    if (info.isChange) {
+      low = -20;
+      high = 20;
+      const blue = parseCssRgb('--v-low');
+      const mid = parseCssRgb('--panel');
+      const red = parseCssRgb('--v-max');
+      const rows = info.changeLine.map || [];
+      for (let iy = 0; iy < ny; iy++) {
+        const row = rows[iy] || [];
+        for (let ix = 0; ix < nx; ix++) {
+          const d = row[ix];
+          if (typeof d !== 'number' || !Number.isFinite(d)) continue;
+          const t = clamp(Math.abs(d) / 20, 0, 1);
+          const target = d < 0 ? blue : red;
+          const o = (iy * nx + ix) * 4;
+          data[o] = Math.round(mid[0] + (target[0] - mid[0]) * t);
+          data[o + 1] = Math.round(mid[1] + (target[1] - mid[1]) * t);
+          data[o + 2] = Math.round(mid[2] + (target[2] - mid[2]) * t);
+          data[o + 3] = Math.round(90 + 165 * t);
+        }
+      }
+    } else {
+      const rows = info.line.h || [];
+      let peakH = typeof info.line.peak === 'number' && info.line.peak > 0 ? info.line.peak : 0;
+      if (peakH <= 0) {
+        for (let iy = 0; iy < ny; iy++) {
+          const row = rows[iy] || [];
+          for (let ix = 0; ix < nx; ix++) {
+            const v = row[ix];
+            if (typeof v === 'number' && v > peakH) peakH = v;
+          }
+        }
+      }
+      high = peakH > 0 ? hToDbua(peakH) : 0;
+      low = high - 40;
+      const stops = heatStops();
+      for (let iy = 0; iy < ny; iy++) {
+        const row = rows[iy] || [];
+        for (let ix = 0; ix < nx; ix++) {
+          const v = row[ix];
+          if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) continue;
+          const db = hToDbua(v);
+          if (db < low) continue;
+          const [r, g, b] = heatRgbAt(stops, (db - low) / 40);
+          const o = (iy * nx + ix) * 4;
+          data[o] = r;
+          data[o + 1] = g;
+          data[o + 2] = b;
+          data[o + 3] = 255;
+        }
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    const entry = { canvas: off, grid: info.grid, low, high, isChange: info.isChange };
+    emiCanvases.set(key, entry);
+    return entry;
+  };
+
+  const emiTextAt = (lx, ly) => {
+    if (!app.emiMap) return '';
+    const info = activeEmiLine();
+    if (!info) return '';
+    const [mx, my] = localToMm(lx, ly);
+    const { nx, ny, x0, y0, dx, dy } = info.grid;
+    const ix = Math.round((mx - x0) / dx);
+    const iy = Math.round((my - y0) / dy);
+    if (ix < 0 || iy < 0 || ix >= nx || iy >= ny) return '';
+    if (info.isChange) {
+      const d = info.changeLine.map[iy]?.[ix];
+      return typeof d === 'number' && Number.isFinite(d) ? fmtDbChange(d) : '';
+    }
+    const v = info.line.h[iy]?.[ix];
+    return typeof v === 'number' && Number.isFinite(v) && v > 0 ? fmtField(v) : '';
+  };
+
   const hideHeatTip = () => {
     heatTipEl.hidden = true;
     document.querySelector('.tip.view-tip:not(.heat-tip) .tip-heat')?.remove();
     document.querySelector('.tip.view-tip:not(.heat-tip) .tip-copper')?.remove();
+    document.querySelector('.tip.view-tip:not(.heat-tip) .tip-emi')?.remove();
   };
 
-  const showHeatTip = (hit, heatText, copperText, x, y) => {
-    if (!heatText && !copperText) {
+  const showHeatTip = (hit, heatText, copperText, emiText, x, y) => {
+    if (!heatText && !copperText && !emiText) {
       hideHeatTip();
       return;
     }
@@ -574,7 +712,7 @@ export async function init(root) {
       heatTipEl.hidden = true;
       const tipEl = document.querySelector('.tip.view-tip:not(.heat-tip)');
       if (tipEl && !tipEl.hidden) {
-        for (const [cls, text] of [['tip-heat', heatText], ['tip-copper', copperText]]) {
+        for (const [cls, text] of [['tip-heat', heatText], ['tip-copper', copperText], ['tip-emi', emiText]]) {
           let sub = tipEl.querySelector(`.${cls}`);
           if (!text) {
             sub?.remove();
@@ -590,7 +728,7 @@ export async function init(root) {
       return;
     }
     if (!heatTipEl.isConnected) document.body.append(heatTipEl);
-    heatTipEl.replaceChildren(...[heatText, copperText].filter(Boolean).map((text) => h('div', null, text)));
+    heatTipEl.replaceChildren(...[heatText, copperText, emiText].filter(Boolean).map((text) => h('div', null, text)));
     heatTipEl.hidden = false;
     const w = heatTipEl.offsetWidth;
     const ht = heatTipEl.offsetHeight;
@@ -624,6 +762,28 @@ export async function init(root) {
       copperLowEl.textContent = `${fmt(copperInfo.low, '', 3)} A/mm²`;
       copperHighEl.textContent = `${fmt(copperInfo.high, '', 3)} A/mm²`;
       copperStaleEl.hidden = !app.heat.stale;
+    }
+    const emiInfo = activeEmiLine();
+    emiBtn.hidden = !(app.emi?.ready && app.emi?.grid && (app.emi?.lines || []).some((l) => !l.refused && Array.isArray(l.h)));
+    emiBtn.setAttribute('aria-pressed', String(Boolean(app.emiMap)));
+    const showEmiScale = Boolean(app.emiMap && emiInfo && activeBoard);
+    emiScaleEl.hidden = !showEmiScale;
+    if (showEmiScale) {
+      const cached = ensureEmiCanvas(emiInfo);
+      const freqLabel = fmt(emiInfo.line.freq, 'Hz', 3);
+      if (cached.isChange) {
+        emiScaleNameEl.textContent = `${freqLabel}, change`;
+        emiLowEl.textContent = '−20\u00a0dB';
+        emiHighEl.textContent = '+20\u00a0dB';
+        emiScaleBarEl.className = 'heat-scale-bar emi-change-bar';
+      } else {
+        const heightLabel = typeof app.emi.height === 'number' ? `, ${Number(app.emi.height.toPrecision(3))}\u00a0mm` : '';
+        emiScaleNameEl.textContent = `${freqLabel}${heightLabel}`;
+        emiLowEl.textContent = `${Math.round(cached.low).toString().replace('-', '−')}\u00a0dBµA/m`;
+        emiHighEl.textContent = `${Math.round(cached.high).toString().replace('-', '−')}\u00a0dBµA/m`;
+        emiScaleBarEl.className = 'heat-scale-bar';
+      }
+      emiStaleEl.hidden = !app.emi.stale;
     }
     voltScale.update();
   };
@@ -720,13 +880,11 @@ export async function init(root) {
     settleTimer = setTimeout(() => render(true), SETTLE_MS);
   };
 
-  const revealIfOutside = (item) => {
-    if (!activeBoard || !item || !root.clientWidth || !root.clientHeight) return;
-    const pt = itemMmPoint(activeBoard, item);
-    if (!pt) return;
+  const revealPoint = (pt, force = false) => {
+    if (!activeBoard || !pt || !root.clientWidth || !root.clientHeight) return;
     const [sx, sy] = mmToLocal(pt[0], pt[1]);
     const margin = 24;
-    if (sx >= margin && sx <= root.clientWidth - margin && sy >= margin && sy <= root.clientHeight - margin) return;
+    if (!force && sx >= margin && sx <= root.clientWidth - margin && sy >= margin && sy <= root.clientHeight - margin) return;
     const ox = bbox[0];
     const oy = bbox[1];
     const bw = bbox[2] - bbox[0];
@@ -754,6 +912,11 @@ export async function init(root) {
       else render(true);
     };
     animFrame = requestAnimationFrame(step);
+  };
+
+  const revealIfOutside = (item) => {
+    if (!activeBoard || !item) return;
+    revealPoint(itemMmPoint(activeBoard, item));
   };
 
   // ---- drawing --------------------------------------------------------------------------------------------------------------------
@@ -870,6 +1033,19 @@ export async function init(root) {
         sctx.save();
         sctx.globalAlpha = 0.75;
         sctx.drawImage(heatCanvas, app.heat.map.x, app.heat.map.y, app.heat.map.nx * app.heat.map.cell, app.heat.map.ny * app.heat.map.cell);
+        sctx.restore();
+      }
+    }
+
+    // 3b2. EMI magnetic field map (off-screen canvas cached per line)
+    if (app.emiMap) {
+      const emiInfo = activeEmiLine();
+      if (emiInfo) {
+        const cached = ensureEmiCanvas(emiInfo);
+        const { nx, ny, x0, y0, dx, dy } = cached.grid;
+        sctx.save();
+        sctx.globalAlpha = 0.75;
+        sctx.drawImage(cached.canvas, x0 - dx / 2, y0 - dy / 2, nx * dx, ny * dy);
         sctx.restore();
       }
     }
@@ -1038,6 +1214,7 @@ export async function init(root) {
     activeBoard?.file || '', w, ht, dpr, layerMode, flip, app.mode, app.minus,
     app.op?.rev ?? -1, app.theme, selectedNetOf(app.sel),
     app.heatMap ? heatVersion : 0, app.heat?.stale ? 's' : '',
+    app.emiMap ? emiVersion : 0, app.emi?.stale ? 'es' : '', app.emiLine ?? '', app.emiView,
   ].join('|');
 
   // ---- values on the picture ------------------------------------------------------------------------------------------------------
@@ -1194,8 +1371,58 @@ export async function init(root) {
       }
     }
 
-    // Pixels of the view for the dots and the chips
+    // Pixels of the view for the EMI loop, gap marks, dots and chips
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // EMI selected loop path: 2 to 5 px line scaled by share, with marker halo
+    const loop = app.emi?.ready && app.emiLoop !== null ? app.emi.loops?.[app.emiLoop] : null;
+    if (loop?.path?.length) {
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (const seg of loop.path) {
+        if (!seg || seg.length < 4) continue;
+        const [sx1, sy1] = mmToLocal(seg[0], seg[1]);
+        const [sx2, sy2] = mmToLocal(seg[2], seg[3]);
+        const share = typeof seg[4] === 'number' && Number.isFinite(seg[4]) ? clamp(seg[4], 0, 1) : 0.5;
+        const lw = 2 + 3 * share;
+        ctx.strokeStyle = marker;
+        ctx.globalAlpha = 0.85;
+        ctx.lineWidth = lw + 4;
+        ctx.beginPath();
+        ctx.moveTo(sx1, sy1);
+        ctx.lineTo(sx2, sy2);
+        ctx.stroke();
+        ctx.strokeStyle = cssVar('--marker-ink');
+        ctx.globalAlpha = 1;
+        ctx.lineWidth = lw;
+        ctx.beginPath();
+        ctx.moveTo(sx1, sy1);
+        ctx.lineTo(sx2, sy2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // EMI gap crossing marks while the EMI tab is open
+    if (app.tab === 'emi' && app.emi?.ready && Array.isArray(app.emi.gaps) && app.emi.gaps.length) {
+      ctx.save();
+      for (const gap of app.emi.gaps) {
+        if (typeof gap?.x !== 'number' || typeof gap?.y !== 'number') continue;
+        const [gx, gy] = mmToLocal(gap.x, gap.y);
+        ctx.strokeStyle = paper;
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(gx, gy, 6, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.strokeStyle = cssVar('--bad');
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(gx, gy, 6, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
 
     // Trace dots
     const { nets: tNets, pins: tPins, parts: tParts } = parseTraces();
@@ -1388,6 +1615,7 @@ export async function init(root) {
       voltScale.el.hidden = true;
       heatScaleEl.hidden = true;
       copperScaleEl.hidden = true;
+      emiScaleEl.hidden = true;
       return;
     }
     emptyEl.hidden = true;
@@ -1487,7 +1715,7 @@ export async function init(root) {
     const hit = hitAt(lx, ly);
     hover(hit);
     tip.show(hit, e.clientX, e.clientY);
-    showHeatTip(hit, heatTextAt(lx, ly), copperTextAt(lx, ly), e.clientX, e.clientY);
+    showHeatTip(hit, heatTextAt(lx, ly), copperTextAt(lx, ly), emiTextAt(lx, ly), e.clientX, e.clientY);
   });
 
   const endPointer = (e) => {
@@ -1576,6 +1804,17 @@ export async function init(root) {
     heatVersion++;
     updateControls();
     if (activeBoard && !root.hidden) render(true);
+  });
+  on('emi', () => {
+    emiVersion++;
+    updateControls();
+    if (activeBoard && !root.hidden) render(true);
+  });
+  on('tab', () => {
+    if (activeBoard && !root.hidden) render(false);
+  });
+  on('board-focus', ({ x, y }) => {
+    if (activeBoard && typeof x === 'number' && typeof y === 'number') revealPoint([x, y], true);
   });
   on('op', () => {
     voltScale.update();

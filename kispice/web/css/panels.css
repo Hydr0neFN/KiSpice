@@ -234,3 +234,44 @@
 .analyze-metric strong { font-size: 14px; font-weight: 600; }
 .analyze-table { margin-top: 6px; }
 .analyze-table td.analyze-check { width: 34px; }
+
+/* ---- EMI -------------------------------------------------------------------------------------------------------------------------- */
+
+#tab-emi .panel-form .seg { justify-self: start; }
+.emi-need-tran { margin-bottom: 6px; }
+.emi-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; }
+.emi-summary strong { font-weight: 600; }
+.emi-pads { margin-top: 6px; }
+.emi-pads select { width: 100%; min-width: 0; }
+.emi-pads-more { margin-top: 6px; }
+.emi-pads-more summary { color: var(--ink-2); font-size: 13px; cursor: pointer; padding: 3px 0; }
+.emi-pads-more .panel-form { margin-top: 6px; }
+.emi-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 12px; }
+.emi-table th, .emi-table td { padding: 4px 3px; border-top: 1px solid var(--line-weak); vertical-align: top; overflow-wrap: anywhere; }
+.emi-table thead th { border-top: 0; color: var(--ink-2); font-weight: 500; text-align: left; }
+.emi-table thead th.num { text-align: right; }
+.emi-table td.num { white-space: nowrap; }
+.emi-table tr.emi-refused td.hint { overflow-wrap: anywhere; }
+.emi-lines-table th:nth-child(1) { width: 30%; }
+.emi-lines-table th:nth-child(2) { width: 40%; }
+.emi-lines-table th:nth-child(3) { width: 30%; }
+.emi-loops-table { font-size: 11px; }
+.emi-loops-table th, .emi-loops-table td { padding: 3px 2px; }
+.emi-loops-table th:nth-child(1) { width: 25%; }
+.emi-loops-table th:nth-child(2) { width: 13%; }
+.emi-loops-table th:nth-child(3) { width: 13%; }
+.emi-loops-table th:nth-child(4) { width: 15%; }
+.emi-loops-table th:nth-child(5) { width: 19%; }
+.emi-loops-table th:nth-child(6) { width: 15%; }
+.emi-loop-name { font-weight: 600; }
+.emi-gaps-intro { margin-bottom: 6px; }
+.emi-gaps-table th:nth-child(1) { width: 30%; }
+.emi-gaps-table th:nth-child(2) { width: 24%; }
+.emi-gaps-table th:nth-child(3) { width: 23%; }
+.emi-gaps-table th:nth-child(4) { width: 23%; }
+.emi-gap-net { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.emi-show-all { margin-top: 6px; }
+.emi-compare-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
+.emi-notes { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px; }
+.emi-less { color: var(--v-low); }
+.emi-more { color: var(--v-max); }
