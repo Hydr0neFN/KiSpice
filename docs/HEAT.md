@@ -87,6 +87,26 @@ For the 12 hottest parts that have a temperature on the board, KiSpice breaks ea
 - **What it means.** At the end state, with the present cooling `h`, these shares add up to the temperature rise of the part.
 - **What it does not mean.** Switching off or removing a part changes the circuit currents, the copper loss, and the cooling `h` of the air (free convection and radiation depend on temperature). The new temperature of the board will not simply drop by that share.
 
+## Temperature checks
+
+Add a temperature limit in the tab **Checks** (**Add a temperature limit**) or in `bench.checks`. Each check takes either `expr` or `heat` (`"*"` for all parts that take power, or one reference), optional `max` (degC) and optional `margin` (K, 0 or more, default 0):
+
+```json
+{"name": "Temperatures", "heat": "*", "margin": 20}
+{"name": "Q1", "heat": "Q1", "max": 110, "margin": 0, "analysis": {"type": "tran", "stop": "20m"}}
+```
+
+For each part in scope, the limit is the lower of `max` and the limit of the part (`heat.parts[REF].limit`, else the typical limit), minus `margin`. A typed `max` that is equal to or below the typical limit removes the typical-limit doubt. `kispice check` and **Run all** run one heat study per distinct analysis (operating point or transient only). AC and DC analyses give an error row.
+
+- `fail`: a part in scope is above its limit, or the study ended in thermal runaway.
+- `error`: the study raised an error, the reference is unknown, or no part in scope has a temperature.
+- `unverified`: the study did not settle, or a part in scope has unknown power, no thermal resistance, a typical thermal resistance, a typical limit, or power that depends on a typical model.
+- `pass`: all inputs in scope are typed or from a maker model. The result is still an estimate only (see accuracy in [How good it is](#how-good-it-is)).
+
+The live judge after each run does not start a heat study. Temperature rows keep their last result and become stale when the circuit, the heat settings or the board changes.
+
+In the stress list, resistor power ratings follow the IEC 60115-8 thick film chip derating curve from the bench temperature: 100 % up to 70 degC ambient, falling linearly to 0 at 155 degC.
+
 ## Limits
 
 - Still air only. No fan, no housing, no heatsink on the board. For another cooling, type `h` in W/m²K.

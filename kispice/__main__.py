@@ -19,7 +19,8 @@ from .parts.attach import MODEL_ENDINGS
 from .project import LTSPICE, Project
 from .session import USER_ERRORS, Session, _text
 from .sim.analysis import Simulator, operating_point
-from .sim.checks import limits_text, preflight, run_checks
+from .sim.checks import limits_text, preflight
+from .sim.heat_checks import run_all_checks
 from .terminal import ERROR, FAIL, PASS, UNVERIFIED, add_analysis, analysis_in, open_project, show, table, unit_text
 
 _ENDS = [name for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)]
@@ -155,7 +156,7 @@ def check(args: argparse.Namespace) -> int:
         return ERROR
     sim = Simulator()
     try:
-        rows = run_checks(sim, project)
+        rows = run_all_checks(sim, project)
     finally:
         sim.close()
     if args.junit:
@@ -180,6 +181,8 @@ def check_line(row: Dict[str, Any]) -> str:
     else:
         text = "%s (limit: %s)" % (unit_text(row["value"], row["unit"]), limits_text(row))
         if row["status"] == "unverified":
+            text += ", " + row["text"]
+        elif row.get("heat") and row["text"]:
             text += ", " + row["text"]
     return "%-10s  %s: %s" % (row["status"].upper(), row["name"], text)
 

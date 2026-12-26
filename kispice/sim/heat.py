@@ -192,11 +192,13 @@ def _mean(wave: Wave, start: float) -> float:
 class HeatStudy:
     """Works out the heat of one project."""
 
-    def __init__(self, sim: Simulator, project: "Project", progress: Optional[Progress] = None, cancel: Optional[threading.Event] = None):
+    def __init__(self, sim: Simulator, project: "Project", progress: Optional[Progress] = None, cancel: Optional[threading.Event] = None,
+                 analysis: Optional[Dict[str, Any]] = None):
         self.sim, self.project, self.cancel = sim, project, cancel
         self.tell: Progress = progress or (lambda text, share: None)
         with project.lock:
             self.bench, self.models, self.design = project.bench, project.models, project.design
+            self.analysis: Dict[str, Any] = dict(analysis) if analysis is not None else dict(self.bench["analysis"])
         self.setting: Dict[str, Any] = dict(self.bench.get("heat") or {})
         self.own: Dict[str, Dict[str, Any]] = dict(self.setting.get("parts") or {})
         self.values = _values(self.bench)
@@ -238,7 +240,7 @@ class HeatStudy:
         """Run the circuit with these temperatures. Return the power of each part. None is a power without a defined value."""
         self.runs += 1
         heat = (temperatures, self.slopes)
-        analysis = self.bench["analysis"]
+        analysis = self.analysis
         out: Dict[str, Optional[float]] = {}
         if analysis["type"] != "tran":
             point = operating_point(self.sim, self.project, cancel=self.cancel, heat=heat)
@@ -445,7 +447,7 @@ class HeatStudy:
         able = [r for r, why in self.acts.items() if not why and r in power and paths[r][0]]
         acting = [r for r in able if power[r] >= SMALL]
         leaky = [r for r in able if power[r] < SMALL and (hot[r] or self.ambient) - self.ambient > WARM]
-        if leaky and self.bench["analysis"]["type"] != "tran":  # does the heat of the other parts wake them up?
+        if leaky and self.analysis["type"] != "tran":  # does the heat of the other parts wake them up?
             self.tell("Circuit at the new temperatures", 0.45)
             snap = self.copper_snap
             warm = self._power(self._circuit(_known(hot, self.ambient)))
@@ -455,7 +457,7 @@ class HeatStudy:
         if len(acting) > COLUMNS:
             self.notes.append("The heat acts on %d parts. The loop uses the %d with the most power." % (len(acting), COLUMNS))
             acting = acting[:COLUMNS]
-        if self.bench["analysis"]["type"] == "tran":
+        if self.analysis["type"] == "tran":
             if acting:
                 loop, power, base = self._again(acting, power, paths, grid, base, top, bottom, hot)
         elif acting:
@@ -700,6 +702,7 @@ def _number(value: Any, known: Mapping[str, float]) -> float:
     return number(value, dict(known))
 
 
-def work_out(sim: Simulator, project: "Project", progress: Optional[Progress] = None, cancel: Optional[threading.Event] = None) -> HeatResult:
-    """Work out the heat of a project with the settings of its bench."""
-    return HeatStudy(sim, project, progress, cancel).run()
+def work_out(sim: Simulator, project: "Project", progress: Optional[Progress] = None, cancel: Optional[threading.Event] = None,
+             analysis: Optional[Dict[str, Any]] = None) -> HeatResult:
+    """Work out the heat of a project with the settings of its bench, or another analysis."""
+    return HeatStudy(sim, project, progress, cancel, analysis).run()

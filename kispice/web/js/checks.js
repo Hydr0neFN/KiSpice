@@ -1,6 +1,6 @@
 // Checks tab: measurement checks and circuit warnings.
 
-import { analysisText, app, currentOf, dialog, dropEntry, editBench, fmt, h, icon, netLabel, numberBox, on, openTab, panel, parseNumber, powerOf, readChecks, report, runStudy, select, voltageOf } from './core.js';
+import { analysisText, app, currentOf, dialog, dropEntry, editBench, fmt, h, icon, netLabel, numberBox, on, openTab, panel, parseNumber, picker, powerOf, readChecks, report, runStudy, select, voltageOf } from './core.js';
 
 const running = { row: null, error: '' };
 let draw = () => {};
@@ -134,18 +134,125 @@ function trustText(assumes) {
     [...byWhy].map(([why, refs]) => [`Not proved, ${why}: `, refs.map((ref, i) => [i > 0 && ', ', partLink(ref)]), '. ']));
 }
 
+const heatName = (target) => (target === '*' ? 'Temperatures' : target);
+
+function analysisChoice(existing, draft) {
+  const savedLabel = existing?.analysis ? analysisText(existing.analysis) : analysisText(app.state.bench.analysis);
+  return h('select', {
+    'aria-label': 'Analysis',
+    value: draft.useSaved ? 'saved' : 'bench',
+    onchange: (e) => { draft.useSaved = e.target.value === 'saved'; },
+  },
+  h('option', { value: 'bench', selected: !draft.useSaved }, 'As the bench'),
+  h('option', { value: 'saved', selected: draft.useSaved }, savedLabel));
+}
+
+async function openHeatCheckDialog({ index = -1, initialHeat = '*' } = {}) {
+  const existing = index >= 0 ? app.state.bench.checks[index] : null;
+  const draft = {
+    name: existing?.name || heatName(existing?.heat || initialHeat),
+    heat: existing?.heat || initialHeat || '*',
+    max: existing?.max ?? null,
+    margin: existing ? (existing.margin ?? 0) : 20,
+    useSaved: Boolean(existing?.analysis),
+  };
+  let nameAuto = !existing;
+
+  const nameIn = h('input', {
+    type: 'text',
+    value: draft.name,
+    placeholder: 'Temperatures',
+    'aria-label': 'Check name',
+    oninput: (e) => {
+      draft.name = e.target.value;
+      nameAuto = false;
+    },
+  });
+  const partPicker = picker({
+    value: draft.heat,
+    title: 'Part',
+    placeholder: 'All parts',
+    options: () => [
+      { value: '*', label: 'All parts' },
+      ...(app.state.parts || []).map((p) => ({ value: p.ref, label: p.ref, hint: p.value || p.part })),
+    ],
+    onChange: (value) => {
+      draft.heat = value || '*';
+      if (nameAuto) {
+        draft.name = heatName(draft.heat);
+        nameIn.value = draft.name;
+      }
+    },
+  });
+  const maxBox = numberBox({
+    value: draft.max,
+    unit: 'degC',
+    empty: 'limit of each part',
+    title: 'Highest temperature (degC)',
+    onChange: (v) => { draft.max = v === null || v === '' ? null : v; },
+  });
+  const marginBox = numberBox({
+    value: draft.margin,
+    unit: 'K',
+    empty: '0',
+    min: 0,
+    title: 'Margin (K)',
+    onChange: (v) => { draft.margin = v === null || v === '' ? 0 : v; },
+  });
+  const analysisSel = analysisChoice(existing, draft);
+
+  const body = h('div', { class: 'panel-form' },
+    h('label', null, 'Name'), nameIn,
+    h('label', null, 'Part'), partPicker,
+    h('label', null, 'Highest temperature (degC)'), maxBox,
+    h('label', null, 'Margin (K)'), marginBox,
+    h('label', null, 'Analysis'), analysisSel);
+
+  const ok = await dialog({
+    title: index >= 0 ? 'Edit temperature limit' : 'Add a temperature limit',
+    body,
+    buttons: [{ label: 'Cancel', value: null }, { label: index >= 0 ? 'Save' : 'Add', value: true, kind: 'primary' }],
+  });
+  if (!ok) return;
+
+  const target = draft.heat || '*';
+  const entry = { name: nameIn.value.trim() || heatName(target), heat: target };
+  if (draft.max !== null && draft.max !== '') entry.max = draft.max;
+  entry.margin = draft.margin ?? 0;
+  if (draft.useSaved) entry.analysis = structuredClone(existing?.analysis || app.state.bench.analysis);
+
+  editBench((bench) => {
+    if (index >= 0) bench.checks[index] = entry;
+    else bench.checks.push(entry);
+  }).then(() => readChecks()).catch(report);
+}
+
 function renderChecksGroup() {
   const rows = app.checks || [];
   const addBtn = h('button', { class: 'btn small', type: 'button', onclick: () => openCheckDialog() }, icon('plus'), 'Add a check');
+  const heatBtn = h('button', { class: 'btn small', type: 'button', onclick: () => openHeatCheckDialog() }, icon('plus'), 'Add a temperature limit');
   const runBtn = h('button', { class: 'btn primary small', type: 'button', disabled: !rows.length || Boolean(running.row), onclick: runAll }, 'Run all');
 
   const items = rows.map((c, index) => {
     const [statusLabel, statusClass] = STATUS_BADGE[c.status] || [c.status || 'new', ''];
-    const unit = c.unit ?? guessUnit(c.expr);
-    const valText = typeof c.value === 'number' ? fmt(c.value, unit, 4) : 'no data';
     const def = app.state.bench.checks[index];
-    const min = c.min ?? def?.min ?? null;
+    const heatRef = c.heat || def?.heat || '';
+    const isHeat = Boolean(heatRef);
+    const unit = c.unit ?? (isHeat ? 'degC' : guessUnit(c.expr));
+    const valText = typeof c.value === 'number' ? fmt(c.value, unit, 4) : 'no data';
+    const min = isHeat ? null : (c.min ?? def?.min ?? null);
     const max = c.max ?? def?.max ?? null;
+    const exprText = c.expr || (heatRef === '*' ? 'T(all parts)' : `T(${heatRef})`);
+    const openHeat = () => {
+      openTab('heat', heatRef === '*' ? null : { ref: heatRef });
+      if (heatRef !== '*') select({ kind: 'part', ref: heatRef }, 'link');
+    };
+    const editCheck = () => (isHeat ? openHeatCheckDialog({ index }) : openCheckDialog({ index }));
+    const note = isHeat
+      ? (c.status === 'unverified' && c.assumes?.length
+        ? [c.text?.includes('did not settle') && h('p', { class: 'check-text' }, 'The heat study did not settle.'), trustText(c.assumes)]
+        : c.text && h('p', { class: 'check-text' }, c.text))
+      : (c.status === 'unverified' && c.assumes?.length ? trustText(c.assumes) : c.status !== 'pass' && c.text && h('p', { class: 'check-text' }, c.text));
 
     return h('div', { class: 'check-row' },
       h('div', { class: 'check-head' },
@@ -153,20 +260,21 @@ function renderChecksGroup() {
         c.stale && h('span', { class: 'badge warn' }, 'old'),
         h('span', { class: 'check-name', title: c.name }, c.name),
         h('span', { class: 'check-actions' },
-          h('button', { class: 'btn quiet small icon-only', type: 'button', title: `Edit ${c.name}`, onclick: () => openCheckDialog({ index }) }, icon('edit')),
+          isHeat && h('button', { class: 'btn quiet small', type: 'button', title: heatRef === '*' ? 'Open Heat' : `Open ${heatRef} in Heat`, onclick: openHeat }, 'Heat'),
+          h('button', { class: 'btn quiet small icon-only', type: 'button', title: `Edit ${c.name}`, onclick: editCheck }, icon('edit')),
           h('button', { class: 'btn quiet small icon-only', type: 'button', title: `Remove ${c.name}`, onclick: () => editBench((b) => dropEntry(b.checks, def)).then(() => readChecks()).catch(report) }, icon('trash')))),
       h('div', { class: 'check-meta' },
-        h('span', { class: 'code' }, c.expr),
+        h('span', { class: 'code' }, exprText),
         h('span', { class: 'check-val' }, valText),
         h('span', { class: 'hint' }, formatLimits(min, max, unit))),
-      c.status === 'unverified' && c.assumes?.length ? trustText(c.assumes) : c.status !== 'pass' && c.text && h('p', { class: 'check-text' }, c.text));
+      note);
   });
 
   return h('div', { class: 'group' },
-    h('header', null, h('h3', null, 'Checks'), addBtn, runBtn),
+    h('header', null, h('h3', null, 'Checks'), addBtn, heatBtn, runBtn),
     running.row,
     running.error && h('p', { class: 'error-inline' }, running.error),
-    rows.length ? items : h('p', { class: 'hint' }, 'A check is a limit for a measurement, for example V(+5V) between 4.8 and 5.2. The command kispice check runs them all, also in CI.'));
+    rows.length ? items : h('p', { class: 'hint' }, 'A check is a limit for a measurement, for example V(+5V) between 4.8 and 5.2, or a temperature limit for a part. The command kispice check runs them all, also in CI.'));
 }
 
 function refLinks(refs, nets) {

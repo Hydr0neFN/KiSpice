@@ -35,6 +35,7 @@ from .parts.attach import MODEL_ENDINGS, list_models
 from .project import LTSPICE, Project
 from .sim.analysis import Point, Result, Simulator, failure, operating_point, title
 from .sim.checks import assumptions, empty_row, influences_of, judge, preflight, run_checks, stress
+from .sim.heat_checks import run_all_checks
 from .sim.studies import Step
 from .values import format_eng
 
@@ -449,7 +450,7 @@ class Session:
 
     def expressions(self) -> List[str]:
         bench = self.project.bench
-        return [str(e) for e in bench["probes"]] + [c["expr"] for c in bench["checks"]]
+        return [str(e) for e in bench["probes"]] + [c["expr"] for c in bench["checks"] if c.get("expr")]
 
     def analysis_of(self, analysis: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         with self.project.lock:
@@ -494,10 +495,16 @@ class Session:
 
     # ---- checks --------------------------------------------------------------------------------------------------------------
 
+    def _heat_mark(self) -> Tuple[int, str, str]:
+        p = self.project
+        return self.circuit, json.dumps(p.bench["heat"], sort_keys=True), kicad.fingerprint([p.board_path]) if p.board_path.exists() else ""
+
     def _judge(self, result: Result, analysis: Dict[str, Any], circuit: int) -> None:
         """Compare a finished run with the checks that use the same analysis."""
         p, changed = self.project, False
         for check in p.bench["checks"]:
+            if check.get("heat"):
+                continue
             if self.analysis_of(check.get("analysis")) == benchmod.normalize({"analysis": dict(analysis)})["analysis"]:
                 self._rows[_key(check)] = dict(judge(p, result, check), circuit=circuit)
                 changed = True
@@ -507,12 +514,18 @@ class Session:
     def start_checks(self) -> Job:
         """Run all checks of the bench."""
         def work(job: Job) -> List[Dict[str, Any]]:
-            circuit = self.circuit
             with self.project.lock:
+                circuit = self.circuit
+                heat_mark = self._heat_mark()
                 checks = list(self.project.bench["checks"])
-            rows = run_checks(self.sim, self.project, cancel=job.cancel)
+
+            def tell(text: str, share: float) -> None:
+                job.text = text
+                job.progress(share, 1.0)
+
+            rows = run_all_checks(self.sim, self.project, cancel=job.cancel, progress=tell)
             for check, row in zip(checks, rows):
-                self._rows[_key(check)] = dict(row, circuit=circuit)
+                self._rows[_key(check)] = dict(row, circuit=circuit, heat_mark=heat_mark if check.get("heat") else None)
             self.emit("checks", {})
             return rows
 
@@ -521,9 +534,14 @@ class Session:
     def check_rows(self) -> List[Dict[str, Any]]:
         """Return the last result of each check. status is new when a check did not run yet, and stale tells that the bench changed after it."""
         out = []
+        heat_mark = self._heat_mark()
         for check in self.project.bench["checks"]:
             row = self._rows.get(_key(check))
-            out.append(dict(row, stale=row["circuit"] != self.circuit) if row else dict(empty_row(self.project, check), status="new", stale=False))
+            if row:
+                stale = row.get("heat_mark") != heat_mark if check.get("heat") else row["circuit"] != self.circuit
+                out.append(dict({k: v for k, v in row.items() if k != "heat_mark"}, stale=stale))
+            else:
+                out.append(dict(empty_row(self.project, check), status="new", stale=False))
         return out
 
     # ---- faults --------------------------------------------------------------------------------------------------------------

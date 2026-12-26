@@ -396,6 +396,41 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   await until(() => /5\.5/.test(document.querySelector('#tab-checks .check-row')?.textContent || ''));
   await page.evaluate(() => [...document.querySelectorAll('#tab-checks button')].find((b) => b.textContent === 'Run all').click());
   await until(() => document.querySelector('#tab-checks .check-row .badge')?.textContent === 'fail');
+
+  // Temperature limit check: add, run all -> fail, lower margin -> pass, reload -> still present.
+  await core((c) => c.editBench((b) => {
+    b.heat = { ambient: 25, cell: 2, traces: false, parts: { R1: { power: 1.0, ja: 50, limit: 100 } } };
+  }));
+  await until(() => import('/js/core.js').then((c) => c.app.state.bench.heat?.parts?.R1?.power === 1));
+  await page.evaluate(() => [...document.querySelectorAll('#tab-checks button')].find((b) => b.textContent.includes('Add a temperature limit')).click());
+  await until(() => document.querySelector('dialog[open] input[title="Part"]'));
+  await fill('dialog input[title="Part"]', 'R1');
+  await until(() => [...document.querySelectorAll('.picker-list [role="option"]')].some((o) => o.textContent.startsWith('R1')));
+  await page.evaluate(() => [...document.querySelectorAll('.picker-list [role="option"]')].find((o) => o.textContent.startsWith('R1')).dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })));
+  await until(() => document.querySelector('dialog input[aria-label="Check name"]').value === 'R1');
+  await set('dialog input[title="Highest temperature (degC)"]', '100', false);
+  await set('dialog input[title="Margin (K)"]', '40', false);
+  await page.evaluate(() => [...document.querySelectorAll('dialog footer button')].find((b) => b.textContent === 'Add').click());
+  await until(() => document.querySelectorAll('#tab-checks .check-row').length === 2);
+  await page.evaluate(() => [...document.querySelectorAll('#tab-checks button')].find((b) => b.textContent === 'Run all').click());
+  await until(() => document.querySelectorAll('#tab-checks .check-row')[1]?.querySelector('.badge')?.textContent === 'fail');
+
+  await page.evaluate(() => document.querySelectorAll('#tab-checks .check-row')[1].querySelector('button[title="Edit R1"]').click());
+  await until(() => document.querySelector('dialog[open] input[title="Margin (K)"]'));
+  await set('dialog input[title="Margin (K)"]', '0', false);
+  await page.evaluate(() => [...document.querySelectorAll('dialog footer button')].find((b) => b.textContent === 'Save').click());
+  await until(() => import('/js/core.js').then((c) => c.app.state.bench.checks[1]?.margin === 0));
+  await page.evaluate(() => [...document.querySelectorAll('#tab-checks button')].find((b) => b.textContent === 'Run all').click());
+  await until(() => document.querySelectorAll('#tab-checks .check-row')[1]?.querySelector('.badge')?.textContent === 'pass');
+
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await until(() => document.body.dataset.ready === 'true');
+  await page.evaluate(() => document.querySelector('#for-checks').click());
+  await until(() => document.querySelectorAll('#tab-checks .check-row').length === 2);
+  const kept = await page.$$eval('#tab-checks .check-row .check-name', (els) => els.map((e) => e.textContent));
+  assert(kept[1] === 'R1', `temperature check did not persist after reload: ${JSON.stringify(kept)}`);
+  await page.evaluate(() => document.querySelectorAll('#tab-checks .check-row')[1].querySelector('button[title="Open R1 in Heat"]').click());
+  await until(() => import('/js/core.js').then((c) => c.app.tab === 'heat'));
 };
 
 await bench('panels light', scenario('light'), { width: 1440, height: 900 });
