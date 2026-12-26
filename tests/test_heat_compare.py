@@ -16,7 +16,7 @@ from tests import ngrun
 from kispice import server
 from kispice.__main__ import parser
 from kispice.api import Problem
-from kispice.features.heat_compare import _compare, _revisions
+from kispice.features.heat_compare import _compare, _missing_library_notes, _outside_files, _revisions, _revision_notes
 from kispice.kicad.revision import export_revision
 from kispice.project import Project
 from kispice.sim.analysis import Simulator
@@ -148,6 +148,31 @@ class CompareLogic(unittest.TestCase):
                 _compare(fake_session, None, {}, {"project": str(txt)})
             self.assertEqual(_revisions(fake_session, None, {}, {}), [])
 
+    def test_missing_library_file_adds_note(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fake_before = SimpleNamespace(
+                folder=folder,
+                design=SimpleNamespace(
+                    components={
+                        "D1": SimpleNamespace(fields={"Sim.Library": "../lib/missing.lib"}),
+                        "D2": SimpleNamespace(fields={"Sim.Library": "present.lib"}),
+                        "R1": SimpleNamespace(fields={}),
+                    }
+                ),
+            )
+            (folder / "present.lib").write_text(".model DOK D()\n", encoding="utf-8")
+            notes = _missing_library_notes(fake_before, "HEAD")
+            self.assertEqual(notes, ["Revision HEAD: the library file ../lib/missing.lib of D1 was not found."])
+
+            # At most 8 files are listed.
+            many_comps = {
+                f"D{i}": SimpleNamespace(fields={"Sim.Library": f"m{i}.lib"})
+                for i in range(10)
+            }
+            fake_many = SimpleNamespace(folder=folder, design=SimpleNamespace(components=many_comps))
+            self.assertEqual(len(_missing_library_notes(fake_many, "abc1234")), 8)
+
 
 @unittest.skipUnless(KICAD, "KiCad is not installed")
 class CompareBoard(unittest.TestCase):
@@ -219,6 +244,58 @@ class CompareBoard(unittest.TestCase):
             self.assertEqual(ans["map_a"]["low"], ans["map_b"]["low"])
             self.assertEqual(ans["map_a"]["high"], ans["map_b"]["high"])
             self.assertGreater(len(compare_png(ans)), 0)
+
+    @unittest.skipUnless(GIT, "git is not installed")
+    def test_outside_model_file_is_preserved_in_git_compare(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "board"
+            lib = base / "lib"
+            lib.mkdir()
+            model_text = ".model D_EXT D(Is=1e-9 Rs=2 N=1.5)\n"
+            (lib / "m.lib").write_text(model_text, encoding="utf-8")
+
+            pro = self._copy_example(repo)
+            sch = repo / "sensor-board.kicad_sch"
+            text = sch.read_text(encoding="utf-8")
+            anchor = '(property "Reference" "D1" (at 54.61 35.306 0) (effects (font (size 1.27 1.27))))'
+            self.assertIn(anchor, text)
+            props = (
+                '\n\t\t(property "Sim.Device" "D" (at 54.61 38.1 0) (hide yes) (effects (font (size 1.27 1.27))))'
+                '\n\t\t(property "Sim.Library" "../lib/m.lib" (at 54.61 38.1 0) (hide yes) (effects (font (size 1.27 1.27))))'
+                '\n\t\t(property "Sim.Name" "D_EXT" (at 54.61 38.1 0) (hide yes) (effects (font (size 1.27 1.27))))'
+                '\n\t\t(property "Sim.Pins" "1=K 2=A" (at 54.61 38.1 0) (hide yes) (effects (font (size 1.27 1.27))))'
+            )
+            sch.write_text(text.replace(anchor, anchor + props, 1), encoding="utf-8")
+
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "core.autocrlf", "false")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "with external model")
+
+            pb = Project(pro)
+            bench = dict(pb.bench)
+            bench["analysis"] = {"type": "op"}
+            bench["heat"] = {"cell": 2, "traces": False, "parts": {"U1": {"power": 0.8}}}
+            pb.set_bench(bench, save=False)
+
+            sim = Simulator()
+            try:
+                with export_revision(pro, "HEAD", outside=_outside_files(pb)) as exp:
+                    pa = Project(exp.root, info=pb.info, use_bench=False)
+                    notes = _revision_notes(pb, exp) + _missing_library_notes(pa, exp.rev)
+                    ans = compare(sim, pa, pb, label_a="HEAD", label_b="now", notes=notes).answer()
+            finally:
+                sim.close()
+
+            self.assertEqual(pa.library, pb.library)
+            self.assertIn(
+                "Files outside the project folder are the present ones: ../lib/m.lib.",
+                ans["notes"],
+            )
+            for row in ans["rows"]:
+                if row["change"] is not None:
+                    self.assertAlmostEqual(row["change"], 0.0, places=6)
 
 
 if __name__ == "__main__":

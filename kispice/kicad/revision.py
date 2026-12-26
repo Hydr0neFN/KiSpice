@@ -20,9 +20,12 @@ from .schematic import find_root
 
 MAX_FILES = 5000
 MAX_BYTES = 500 * 1024 * 1024
+MAX_RECORD = 64 * 1024
+MAX_RECORDS = 4 * MAX_FILES
 TIMEOUT = 30.0
 BATCH_TIMEOUT = 120.0
 CHUNK = 65536
+_BAD_CHARS = frozenset('<>:"|?*\\')
 _RESERVED = frozenset(
     ["CON", "PRN", "AUX", "NUL"]
     + ["COM%d" % i for i in range(1, 10)]
@@ -64,6 +67,7 @@ def _git_env() -> Dict[str, str]:
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_ALLOW_PROTOCOL"] = "none"
     return env
 
 
@@ -130,27 +134,29 @@ def _check_rev(rev: str) -> str:
     return text
 
 
-def _check_path(rel: str) -> Path:
-    """Validate one POSIX path relative to the exported folder."""
+def _check_path(rel: str) -> Optional[Path]:
+    """Validate one POSIX path relative to the exported folder.
+
+    Raises RevisionError for traversal or empty paths. Returns None for names
+    that Windows cannot store, so the caller can skip them with a note.
+    """
     if not rel or "\x00" in rel:
-        raise RevisionError("Unsafe path in git tree: %r." % rel)
-    if any(ord(ch) < 32 for ch in rel):
         raise RevisionError("Unsafe path in git tree: %r." % rel)
     if rel.startswith("/") or rel.startswith("\\"):
         raise RevisionError("Absolute path in git tree is not allowed: %r." % rel)
-    if "\\" in rel:
-        raise RevisionError("Backslash in git tree path is not allowed: %r." % rel)
-    if ":" in rel:
-        raise RevisionError("Drive letter or colon in git tree path is not allowed: %r." % rel)
     parts = rel.split("/")
     for part in parts:
         if not part or part in (".", ".."):
             raise RevisionError("Unsafe path in git tree: %r." % rel)
+    for ch in rel:
+        if ord(ch) < 32 or ch in _BAD_CHARS:
+            return None
+    for part in parts:
         if part.endswith((" ", ".")):
-            raise RevisionError("Unsafe path name in git tree: %r." % rel)
+            return None
         stem = part.split(".", 1)[0].rstrip(" ").upper()
         if stem in _RESERVED:
-            raise RevisionError("Reserved file name in git tree: %r." % rel)
+            return None
     return Path(*parts)
 
 
@@ -159,6 +165,8 @@ def _repo_info(git: str, folder: Path) -> Tuple[Path, str]:
     if top.returncode != 0:
         raise RevisionError("This folder is not in a git repository.")
     repo_root = Path(top.stdout.decode("utf-8", "replace").rstrip("\r\n")).resolve()
+    if not _is_within(os.path.realpath(str(folder)), os.path.realpath(str(repo_root))):
+        raise RevisionError("This folder is not in its own git repository.")
     pref = _run_git(git, ["rev-parse", "--show-prefix"], cwd=folder)
     if pref.returncode != 0:
         raise RevisionError("This folder is not in a git repository.")
@@ -168,9 +176,9 @@ def _repo_info(git: str, folder: Path) -> Tuple[Path, str]:
     return repo_root, prefix
 
 
-def _verify_commit(git: str, repo_root: Path, rev: str) -> str:
+def _verify_commit(git: str, cwd: Path, rev: str) -> str:
     clean = _check_rev(rev)
-    proc = _run_git(git, ["rev-parse", "--verify", "--end-of-options", "%s^{commit}" % clean], cwd=repo_root)
+    proc = _run_git(git, ["rev-parse", "--verify", "--end-of-options", "%s^{commit}" % clean], cwd=cwd)
     if proc.returncode != 0:
         raise RevisionError("Unknown git revision: %s." % clean)
     return proc.stdout.decode("ascii", "replace").strip()
@@ -188,13 +196,46 @@ def _rmtree(path: Path) -> None:
         shutil.rmtree(str(path), onerror=_on_error)
 
 
-def _parse_tree(raw: bytes, prefix: str) -> Tuple[List[Tuple[str, str, Path]], int, int]:
+def _iter_nul_records(stream: object) -> Iterator[bytes]:
+    """Yield NUL-terminated records from a binary stream with bounded record size and count."""
+    buf = bytearray()
+    count = 0
+    max_records = 4 * MAX_FILES
+    while True:
+        chunk = stream.read(CHUNK)  # type: ignore[attr-defined]
+        if not chunk:
+            break
+        start = 0
+        while True:
+            idx = chunk.find(b"\x00", start)
+            if idx < 0:
+                if len(buf) + len(chunk) - start > MAX_RECORD:
+                    raise RevisionError("Git tree record exceeds %d bytes." % MAX_RECORD)
+                buf.extend(chunk[start:])
+                break
+            if len(buf) + idx - start > MAX_RECORD:
+                raise RevisionError("Git tree record exceeds %d bytes." % MAX_RECORD)
+            buf.extend(chunk[start:idx])
+            if buf:
+                count += 1
+                if count > max_records:
+                    raise RevisionError("Revision has too many git tree entries.")
+                yield bytes(buf)
+                buf.clear()
+            start = idx + 1
+    if buf:
+        count += 1
+        if count > max_records:
+            raise RevisionError("Revision has too many git tree entries.")
+        yield bytes(buf)
+
+
+def _parse_tree_stream(stream: object, prefix: str) -> Tuple[List[Tuple[str, str, Path]], int, int, List[str]]:
     entries: List[Tuple[str, str, Path]] = []
     skipped_links = 0
     skipped_submodules = 0
-    for rec in raw.split(b"\x00"):
-        if not rec:
-            continue
+    skipped_names: List[str] = []
+    for rec in _iter_nul_records(stream):
         meta_b, sep, path_b = rec.partition(b"\t")
         if not sep:
             continue
@@ -218,26 +259,100 @@ def _parse_tree(raw: bytes, prefix: str) -> Tuple[List[Tuple[str, str, Path]], i
         if obj_type != "blob":
             continue
         rel_path = _check_path(rel)
+        if rel_path is None:
+            skipped_names.append(rel)
+            continue
         if len(entries) >= MAX_FILES:
             raise RevisionError("Revision has more than %d files." % MAX_FILES)
         entries.append((sha, rel, rel_path))
-    return entries, skipped_links, skipped_submodules
+    return entries, skipped_links, skipped_submodules, skipped_names
+
+
+def _read_tree(
+    git: str,
+    cwd: Path,
+    commit: str,
+    prefix: str,
+    clean_rev: str,
+) -> Tuple[List[Tuple[str, str, Path]], int, int, List[str]]:
+    ls_args = ["ls-tree", "--full-tree", "-r", "-z", commit]
+    if prefix:
+        ls_args += ["--", prefix.rstrip("/")]
+    timed_out = threading.Event()
+    try:
+        proc = subprocess.Popen(
+            _git_args(git, ls_args),
+            cwd=str(cwd),
+            env=_git_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+        )
+    except OSError as exc:
+        raise RevisionError("Could not start git: %s." % exc) from None
+
+    def _kill() -> None:
+        timed_out.set()
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(TIMEOUT, _kill)
+    timer.daemon = True
+    timer.start()
+    try:
+        assert proc.stdout is not None
+        result = _parse_tree_stream(proc.stdout, prefix)
+        code = proc.wait(timeout=max(1.0, TIMEOUT))
+        if timed_out.is_set():
+            raise RevisionError("Git took too long to answer.")
+        if code != 0:
+            raise RevisionError("Could not read files of git revision %s." % clean_rev)
+        return result
+    except subprocess.TimeoutExpired:
+        _kill()
+        proc.wait()
+        raise RevisionError("Git took too long to answer.") from None
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except OSError:
+                pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None and not stream.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+
+def _drain(stream: object, remaining: int, rel: str) -> None:
+    while remaining > 0:
+        chunk = stream.read(min(CHUNK, remaining))  # type: ignore[attr-defined]
+        if not chunk:
+            raise RevisionError("Git stopped while reading %s." % rel)
+        remaining -= len(chunk)
 
 
 def _extract_blobs(
     git: str,
-    repo_root: Path,
+    cwd: Path,
     dest: Path,
+    tmp_root: Path,
     entries: Sequence[Tuple[str, str, Path]],
-) -> None:
+) -> Tuple[int, Set[str], List[str]]:
     if not entries:
-        return
-    dest_real = os.path.realpath(str(dest))
+        return 0, set(), []
+    tmp_real = os.path.realpath(str(tmp_root))
     timed_out = threading.Event()
     try:
         proc = subprocess.Popen(
             _git_args(git, ["cat-file", "--batch"]),
-            cwd=str(repo_root),
+            cwd=str(cwd),
             env=_git_env(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -258,6 +373,8 @@ def _extract_blobs(
     timer.daemon = True
     timer.start()
     total = 0
+    written: Set[str] = set()
+    skipped: List[str] = []
     try:
         assert proc.stdin is not None and proc.stdout is not None
         for sha, rel, rel_path in entries:
@@ -278,21 +395,35 @@ def _extract_blobs(
                 raise RevisionError("Revision exceeds the limit of %d MB." % (MAX_BYTES // (1024 * 1024)))
             target = dest / rel_path
             target_real = os.path.realpath(str(target))
-            if not _is_within(target_real, dest_real) or target_real == dest_real:
+            if not _is_within(target_real, tmp_real) or target_real == tmp_real:
                 raise RevisionError("Refused path outside the temporary folder: %r." % rel)
-            target.parent.mkdir(parents=True, exist_ok=True)
             remaining = size
-            with target.open("wb") as out:
-                while remaining > 0:
-                    chunk = proc.stdout.read(min(CHUNK, remaining))
-                    if not chunk:
-                        raise RevisionError("Git stopped while reading %s." % rel)
-                    out.write(chunk)
-                    remaining -= len(chunk)
+            failed = False
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("wb") as out:
+                    while remaining > 0:
+                        chunk = proc.stdout.read(min(CHUNK, remaining))
+                        if not chunk:
+                            raise RevisionError("Git stopped while reading %s." % rel)
+                        out.write(chunk)
+                        remaining -= len(chunk)
+            except OSError:
+                failed = True
+                _drain(proc.stdout, remaining, rel)
+                try:
+                    if target.exists():
+                        target.unlink()
+                except OSError:
+                    pass
             trail = proc.stdout.read(1)
             if trail != b"\n":
                 raise RevisionError("Unexpected git output after %s." % rel)
-            total += size
+            if failed:
+                skipped.append(rel)
+            else:
+                written.add(rel)
+                total += size
         proc.stdin.close()
         err = proc.stderr.read() if proc.stderr is not None else b""
         remaining_time = max(1.0, TIMEOUT)
@@ -302,6 +433,7 @@ def _extract_blobs(
         if code != 0:
             text = err.decode("utf-8", "replace").strip()
             raise RevisionError("Git failed to export files: %s" % (text or "unknown error"))
+        return total, written, skipped
     except subprocess.TimeoutExpired:
         _kill()
         proc.wait()
@@ -322,6 +454,69 @@ def _extract_blobs(
                     pass
 
 
+def _collect_outside(folder: Path, outside: Sequence[Path]) -> List[Tuple[str, str]]:
+    """Return (real_path, rel_to_folder_posix) for regular files outside folder on the same drive."""
+    folder_real = os.path.realpath(str(folder))
+    out: List[Tuple[str, str]] = []
+    seen: Set[str] = set()
+    for path in outside:
+        real = os.path.realpath(str(path))
+        key = os.path.normcase(real)
+        if key in seen:
+            continue
+        if _is_within(real, folder_real):
+            continue
+        try:
+            os.path.commonpath([os.path.normcase(folder_real), key])
+        except ValueError:
+            continue
+        try:
+            st = os.lstat(real)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        seen.add(key)
+        rel_label = os.path.relpath(real, folder_real).replace("\\", "/")
+        out.append((real, rel_label))
+    return out
+
+
+def _copy_outside(items: Sequence[Tuple[str, str]], ancestor: str, tmp_root: Path, used_bytes: int) -> List[str]:
+    """Copy outside files into tmp_root relative to ancestor within the MAX_BYTES budget."""
+    tmp_real = os.path.realpath(str(tmp_root))
+    total = used_bytes
+    copied: List[str] = []
+    for real, label in items:
+        rel_to_a = os.path.relpath(real, ancestor)
+        target = tmp_root / rel_to_a
+        target_real = os.path.realpath(str(target))
+        if not _is_within(target_real, tmp_real) or target_real == tmp_real:
+            raise RevisionError("Refused path outside the temporary folder: %r." % label)
+        size = os.path.getsize(real)
+        if total + size > MAX_BYTES:
+            raise RevisionError("Revision exceeds the limit of %d MB." % (MAX_BYTES // (1024 * 1024)))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(real, "rb") as src, target.open("wb") as dst:
+            while True:
+                chunk = src.read(CHUNK)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_BYTES:
+                    raise RevisionError("Revision exceeds the limit of %d MB." % (MAX_BYTES // (1024 * 1024)))
+                dst.write(chunk)
+        copied.append(label)
+    return copied
+
+
+def _format_list(items: Sequence[str], limit: int = 8) -> str:
+    shown = ", ".join(items[:limit])
+    if len(items) > limit:
+        return "%s and %d more" % (shown, len(items) - limit)
+    return shown
+
+
 def missing_files(folder: Path, exported_files: Iterable[str], expected_files: Iterable[Path]) -> List[str]:
     """Return project-local files from expected_files that are absent in exported_files."""
     base = os.path.realpath(str(folder))
@@ -340,40 +535,56 @@ def missing_files(folder: Path, exported_files: Iterable[str], expected_files: I
 
 
 @contextmanager
-def export_revision(project_path: Path, rev: str) -> Iterator[ExportedRevision]:
+def export_revision(project_path: Path, rev: str, outside: Sequence[Path] = ()) -> Iterator[ExportedRevision]:
     """Export the project folder at git revision rev into a temporary directory and remove it afterwards."""
     clean_rev = _check_rev(rev)
     root = find_root(Path(project_path))
     folder = root.parent
     git = find_git(folder)
-    repo_root, prefix = _repo_info(git, folder)
-    commit = _verify_commit(git, repo_root, clean_rev)
-    ls_args = ["ls-tree", "-r", "-z", commit]
-    if prefix:
-        ls_args += ["--", prefix.rstrip("/")]
-    tree = _run_git(git, ls_args, cwd=repo_root)
-    if tree.returncode != 0:
-        raise RevisionError("Could not read files of git revision %s." % clean_rev)
-    entries, skipped_links, skipped_submodules = _parse_tree(tree.stdout, prefix)
+    _repo_root, prefix = _repo_info(git, folder)
+    commit = _verify_commit(git, folder, clean_rev)
+    entries, skipped_links, skipped_submodules, skipped_names = _read_tree(git, folder, commit, prefix, clean_rev)
     notes: List[str] = []
     if skipped_links:
         notes.append("Skipped %d symbolic link%s in revision %s." % (skipped_links, "" if skipped_links == 1 else "s", clean_rev))
     if skipped_submodules:
         notes.append("Skipped %d submodule%s in revision %s." % (skipped_submodules, "" if skipped_submodules == 1 else "s", clean_rev))
 
+    outside_items = _collect_outside(folder, outside)
     tmp = Path(tempfile.mkdtemp(prefix="kispice-rev-"))
     try:
-        _extract_blobs(git, repo_root, tmp, entries)
-        target = tmp / root.name
+        if outside_items:
+            folder_real = os.path.realpath(str(folder))
+            ancestor = os.path.commonpath([folder_real] + [real for real, _ in outside_items])
+            proj_dest = tmp / os.path.relpath(folder_real, ancestor)
+            proj_dest.mkdir(parents=True, exist_ok=True)
+        else:
+            ancestor = ""
+            proj_dest = tmp
+
+        used_bytes, written, write_skipped = _extract_blobs(git, folder, proj_dest, tmp, entries)
+        all_skipped = skipped_names + write_skipped
+        if all_skipped:
+            n = len(all_skipped)
+            notes.append(
+                "Skipped %d %s whose %s this computer cannot store: %s."
+                % (n, "file" if n == 1 else "files", "name" if n == 1 else "names", _format_list(all_skipped))
+            )
+        if outside_items:
+            copied = _copy_outside(outside_items, ancestor, tmp, used_bytes)
+            if copied:
+                notes.append("Files outside the project folder are the present ones: %s." % _format_list(copied))
+
+        target = proj_dest / root.name
         if not target.exists():
             # Fall back to finding a project in the exported folder when names differ.
-            target = find_root(tmp)
+            target = find_root(proj_dest)
         yield ExportedRevision(
-            folder=tmp,
+            folder=proj_dest,
             root=target,
             commit=commit,
             rev=clean_rev,
-            files={rel for _, rel, _ in entries},
+            files=written,
             skipped_links=skipped_links,
             skipped_submodules=skipped_submodules,
             notes=notes,
@@ -394,19 +605,17 @@ def list_revisions(folder: Path, limit: int = 30) -> List[Dict[str, str]]:
     """Return the last commits that touched folder as {hash, date, subject}, or [] without git."""
     try:
         git = find_git(folder)
-        repo_root, prefix = _repo_info(git, folder)
+        _repo_info(git, folder)
     except RevisionError:
         return []
-    args = ["rev-list", "--max-count=%d" % max(1, int(limit)), "HEAD"]
-    if prefix:
-        args += ["--", prefix.rstrip("/")]
-    proc = _run_git(git, args, cwd=repo_root)
+    args = ["rev-list", "--max-count=%d" % max(1, int(limit)), "HEAD", "--", "."]
+    proc = _run_git(git, args, cwd=folder)
     if proc.returncode != 0:
         return []
     shas = [line.strip() for line in proc.stdout.decode("ascii", "replace").splitlines() if line.strip()]
     if not shas:
         return []
-    batch = _run_git(git, ["cat-file", "--batch"], cwd=repo_root, input_bytes=("\n".join(shas) + "\n").encode("ascii"))
+    batch = _run_git(git, ["cat-file", "--batch"], cwd=folder, input_bytes=("\n".join(shas) + "\n").encode("ascii"))
     if batch.returncode != 0:
         return []
     raw = batch.stdout

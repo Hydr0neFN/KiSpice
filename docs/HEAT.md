@@ -141,8 +141,12 @@ The table lists each part with its temperature before and now, and the signed ch
 ### Limits of comparing two boards
 
 - Errors that differ between the two boards do not cancel: for example, a changed package, a different grid resolution or a part moved onto very little copper.
-- A revision that lacks project-local files or models is simulated without them, and KiSpice adds a note naming the missing files. Models and libraries outside the project folder stay where they are.
+- A file that the git revision does not have is missing in the older board too. A note names each file.
+- A file outside the project folder has no older version here: both boards use the present file, and a note names it.
+- A part whose library file is missing in the older board gets a note with the file and the part.
+- A file name that this computer cannot store is skipped, with a note.
 - Symbolic links and submodules in a git revision are skipped.
+- KiSpice only reads from git. It starts no program that the settings of the repository name, and it downloads nothing.
 
 ## Report
 

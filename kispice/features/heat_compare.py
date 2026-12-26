@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -38,6 +40,40 @@ def _check_rev_arg(raw: Any) -> str:
     if text.startswith("-"):
         raise Problem(400, "git revision must not start with '-'")
     return text
+
+
+def _outside_files(project: Project) -> List[Path]:
+    """Return the files outside the project folder that the project names by a relative path. An absolute path works from any folder."""
+    base = os.path.normcase(os.path.realpath(str(project.folder)))
+    expected = list(project.schematic.files) + [project.board_path] + [path for path in project.other_files() if ".." in path.parts]
+    out: List[Path] = []
+    for path in expected:
+        real = os.path.normcase(os.path.realpath(str(path)))
+        try:
+            if os.path.commonpath([real, base]) == base:
+                continue
+        except ValueError:
+            continue
+        out.append(path)
+    return out
+
+
+def _missing_library_notes(before: Project, rev: str) -> List[str]:
+    """Report parts in the exported revision whose Sim.Library file does not exist."""
+    missing: Dict[str, List[str]] = {}
+    for ref, comp in sorted(before.design.components.items()):
+        raw = comp.fields.get("Sim.Library", "").strip()
+        if not raw:
+            continue
+        expanded = raw.replace("${KIPRJMOD}", str(before.folder))
+        if re.search(r"\$|://", expanded):
+            continue
+        if not (before.folder / expanded).is_file():
+            missing.setdefault(raw, []).append(ref)
+    notes: List[str] = []
+    for name, refs in list(missing.items())[:8]:
+        notes.append("Revision %s: the library file %s of %s was not found." % (rev, name, ", ".join(refs)))
+    return notes
 
 
 def _revision_notes(project: Project, exported: Any) -> List[str]:
@@ -79,9 +115,9 @@ class HeatCompare:
                 job.progress(share, 1.0)
 
             if rev is not None:
-                with export_revision(target.root, rev) as exported:
-                    notes = _revision_notes(target, exported)
+                with export_revision(target.root, rev, outside=_outside_files(target)) as exported:
                     before = Project(exported.root, info=target.info, use_bench=own_bench)
+                    notes = _revision_notes(target, exported) + _missing_library_notes(before, exported.rev)
                     label = exported.commit[:7] if len(exported.commit) >= 7 else exported.rev
                     found = compare(self.session.sim, before, target, own_bench=own_bench, progress=tell, cancel=job.cancel, label_a=label, label_b=target.name, notes=notes).answer()
             else:
@@ -209,9 +245,9 @@ def heat_compare(args: argparse.Namespace) -> int:
     sim = Simulator()
     try:
         if args.rev is not None:
-            with export_revision(project.root, args.rev) as exported:
-                notes = _revision_notes(project, exported)
+            with export_revision(project.root, args.rev, outside=_outside_files(project)) as exported:
                 before = Project(exported.root, info=project.info, use_bench=args.own_bench)
+                notes = _revision_notes(project, exported) + _missing_library_notes(before, exported.rev)
                 label = exported.commit[:7] if len(exported.commit) >= 7 else exported.rev
                 found = compare(sim, before, project, own_bench=args.own_bench, label_a=label, label_b=project.name, notes=notes)
         else:
