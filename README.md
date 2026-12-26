@@ -118,6 +118,9 @@ kispice op                                       # print the operating point
 kispice run --ac 10 10k --measure "bw(V(/OUT))"
 kispice run --set R4=47k --measure "pp(V(/OUT))"
 kispice heat --power U1=0.8 --png heat.png       # temperature of the parts, and a map of the board (--no-traces, --pad PSU1+=J1.1)
+kispice heat --air 2 --sink U1=10 --box 0.06     # moving air, a heatsink of 10 K/W, a closed box (--plate 25: a cold plate)
+kispice heat --shares --html report.html         # where the heat comes from, and a report as one file
+kispice heat-reach                               # how warm the air may get (--what LOAD1.ohms: how far a value may move)
 kispice heat-compare --rev HEAD~1                # temperatures before and now (--with OTHER.kicad_pro, --png FILE)
 kispice search ADP7102                           # search the LTspice library
 kispice import model.lib                         # make a KiCad symbol from a model

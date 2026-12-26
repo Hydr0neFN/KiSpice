@@ -117,7 +117,11 @@ kispice check                                    # 檢查工作台設定的上�
 kispice op                                       # 印出工作點
 kispice run --ac 10 10k --measure "bw(V(/OUT))"
 kispice run --set R4=47k --measure "pp(V(/OUT))"
-kispice heat --power U1=0.8 --png heat.png       # 算出元件溫度，並畫出板子的溫度分布
+kispice heat --power U1=0.8 --png heat.png       # 算出元件溫度，並畫出板子的溫度分布（--no-traces、--pad PSU1+=J1.1）
+kispice heat --air 2 --sink U1=10 --box 0.06     # 加上風、10 K/W 的散熱片、密閉機殼（--plate 25：冷板）
+kispice heat --shares --html report.html         # 列出熱從哪些元件來，並存成單一檔案的報告
+kispice heat-reach                               # 環境溫度最高可以到幾度（--what LOAD1.ohms：某個值能改到多少）
+kispice heat-compare --rev HEAD~1                # 改板前後的溫度差多少（--with OTHER.kicad_pro、--png FILE）
 kispice search ADP7102                           # 搜尋 LTspice 元件庫
 kispice import model.lib                         # 用模型產生 KiCad 符號
 kispice import bead.s2p --ref FB                 # 用 S 參數檔產生磁珠的符號

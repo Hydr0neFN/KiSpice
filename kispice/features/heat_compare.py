@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import json
 import os
 import re
 import sys
@@ -20,8 +19,8 @@ from ..project import Project
 from ..session import Job, Session
 from ..sim.analysis import Simulator
 from ..sim.heat_compare import compare, compare_png
-from ..terminal import FAIL, PASS, UNVERIFIED, Command, add_analysis, analysis_in, changes_in, open_project, show, table, unit_text
-from .heat import _check_pads, _pads_in
+from ..terminal import FAIL, PASS, UNVERIFIED, Command, open_project, show, table, unit_text
+from .heat import add_heat_options, use_heat_options
 
 
 def _check_project_path(raw: Any) -> Path:
@@ -177,29 +176,6 @@ ROUTES: List[Route] = [
 
 # ---- command ---------------------------------------------------------------------------------------------------------------------
 
-def _apply_heat_args(project: Project, args: argparse.Namespace) -> None:
-    new = json.loads(json.dumps(project.bench))
-    setting, own = new["heat"], new["heat"].setdefault("parts", {})
-    for key in ("ambient", "cell"):
-        if getattr(args, key) is not None:
-            setting[key] = getattr(args, key)
-    if args.flat:
-        setting["position"] = "flat"
-    if args.no_traces:
-        setting["traces"] = False
-    if args.pad:
-        cli_pads = _pads_in(args.pad)
-        terminals = _check_pads(project, cli_pads)
-        saved = setting.get("pads") or {}
-        setting["pads"] = {**{end: pad for end, pad in saved.items() if terminals.get(end) not in cli_pads}, **cli_pads}
-    for ref, watts in changes_in(args.power or []).items():
-        if ref not in project.design.components:
-            raise ValueError("no part has the name %r" % ref)
-        own.setdefault(ref, {})["power"] = watts
-    new["analysis"] = analysis_in(args) or new["analysis"]
-    project.set_bench(new, save=False)
-
-
 def _signed_deg(value: Optional[float]) -> str:
     if value is None:
         return "-"
@@ -241,7 +217,7 @@ def _compare_table(answer: Dict[str, Any]) -> None:
 
 def heat_compare(args: argparse.Namespace) -> int:
     project = open_project(args)
-    _apply_heat_args(project, args)
+    use_heat_options(project, args)
     sim = Simulator()
     try:
         if args.rev is not None:
@@ -279,13 +255,7 @@ def add_commands(command: Command) -> None:
     target = p.add_mutually_exclusive_group(required=True)
     target.add_argument("--with", dest="other", metavar="PATH", help="another KiCad project, .kicad_pro, .kicad_pcb or folder")
     target.add_argument("--rev", metavar="REV", help="an older git revision of PROJECT")
-    p.add_argument("--own-bench", action="store_true", help="the other board uses its own bench file (default: both use the bench of PROJECT)")
-    add_analysis(p)
-    p.add_argument("--ambient", metavar="DEGC", help="temperature of the air (default: the bench)")
-    p.add_argument("--flat", action="store_true", help="the board lies flat (default: the bench, else upright)")
-    p.add_argument("--cell", type=float, metavar="MM", help="size of a cell of the board (default: 0.5, or 1 for a large board)")
-    p.add_argument("--power", action="append", metavar="REF=W", help="power of a part, for example U1=0.8")
-    p.add_argument("--no-traces", action="store_true", help="do not work out currents and loss in the copper")
-    p.add_argument("--pad", action="append", metavar="END=PAD", help="pad where a bench terminal or net enters the copper, for example PSU1+=J1.1")
+    p.add_argument("--own-bench", action="store_true", help="the other board uses its own bench file, and the options here change only PROJECT (default: both use the bench of PROJECT with these options)")
+    add_heat_options(p)
     p.add_argument("--png", metavar="FILE", help="write a picture of both boards with one shared colour scale")
     p.add_argument("--json", action="store_true")

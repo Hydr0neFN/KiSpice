@@ -560,7 +560,7 @@ def _copper_section(answer: Mapping[str, Any]) -> str:
 
 
 def _fmt_kelvin(value: float) -> str:
-    return "<0.01 K" if 0 < value < 0.005 else (("%.1f K" if abs(value) >= 0.1 else "%.2f K") % value).replace("-", "−")
+    return "<0.01 K" if 0 < abs(value) < 0.005 else (("%.1f K" if abs(value) >= 0.1 else "%.2f K") % value).replace("-", "−")
 
 
 def _shares_section(answer: Mapping[str, Any]) -> str:

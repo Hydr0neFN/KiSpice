@@ -526,13 +526,14 @@ Compares `bench.readings` with all single faults. `next` tells where to measure 
 
 ## Temperature
 
-`bench.heat` holds the settings: `ambient` (degC, default: `bench.temperature`), `position` (`upright` or `flat`), `h` (W/m2K for both faces instead of still air), `cell` (`auto` or mm),
-`copper` (um), `thickness` (mm), `traces` (`false` turns copper currents off; default on), `pads` (`{"PSU1+": "J1.1"}` for a bench terminal, or `{"GND": "J1.2"}` for a net)
-and `parts`: `{REF: {"power", "ja", "jb", "jc", "limit", "tc", "pairs"}}` in W, K/W, degC, 1/K and pairs of K/W and seconds. All are optional. A change of them does
+`bench.heat` holds the settings: `ambient` (degC, default: `bench.temperature`), `position` (`upright` or `flat`), `h` (W/m2K for both faces instead of the air), `cell` (`auto` or mm),
+`copper` (um), `thickness` (mm), `traces` (`false` turns copper currents off; default on), `pads` (`{"PSU1+": "J1.1"}` for a bench terminal, or `{"GND": "J1.2"}` for a net),
+the [cooling](HEAT.md#cooling) `air` (m/s), `plate` (degC), `plate_side` (`bottom` or `top`), `plate_h` (W/m2K), `box` (m2) and `box_u` (W/m2K),
+and `parts`: `{REF: {"power", "ja", "jb", "jc", "limit", "tc", "pairs", "sink", "rcs", "jct"}}` in W, K/W, degC, 1/K and pairs of K/W and seconds (`sink`, `rcs`, `jct`: K/W). All are optional. A change of them does
 not make older runs out of date.
 
 - `POST /api/heat` starts a job of the kind `heat` for `bench.analysis`. Its result has `state`, `notes`, `unknown`, `blind` and `runs`. `unknown` lists the parts without a known power, `blind` the parts that can be too hot while their thermal resistance is not known.
-- `GET /api/heat` returns the last study, or `{"ready": false}`. `stale` is true when the bench or the board changed after it. `copper` is `null` or `{loss, state, turns, skipped_small, nets, notes, open, pads}`. Each `open` entry is `{net, end, choices}`; each `pads` entry is `{net, end, pad, choices, named}`.
+- `GET /api/heat` returns the last study, or `{"ready": false}`. `stale` is true when the bench or the board changed after it. `copper` is `null` or `{loss, state, turns, skipped_small, nets, notes, open, pads}`. Each `open` entry is `{net, end, choices}`; each `pads` entry is `{net, end, pad, choices, named}`. With a box, `inside` is the temperature of the air in the box, and `ambient` stays that of the outer air. A part with a heatsink has `sink_power` (W).
 - `GET /api/heat/report` returns the last heat study as one standalone HTML5 file (`text/html; charset=utf-8`, download `NAME-heat.html`), or 404 when there is no result yet. If the result is out of date, the report warns at the top.
 - `POST /api/heat/network {"text": "0.5 1m; 2 100m"}` returns `{"pairs": [[0.5, 0.001], [2.0, 0.1]]}`. The text can also be a PLECS XML file.
 - `POST /api/heat/reach {"what": "ambient", "margin": 0, "low": null, "high": null}` starts a job of the kind `heat_reach` that searches how far `what` (`"ambient"` or a tunable name such as `LOAD1.ohms` or `RLOAD`) can move without changing the saved bench. Its result is `{"what", "unit", "start", "value", "first_bad", "good", "limits_by": {"ref", "temperature", "limit", "typical"} | null, "trials": [{"value", "state", "worst", "temperature", "limit", "typical"}], "complete", "end", "stopped", "summary", "notes"}`. `end` is `"border"`, `"all_good"`, or `"stopped"`. `summary` is the sentence built by the server.

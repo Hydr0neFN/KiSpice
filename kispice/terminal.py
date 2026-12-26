@@ -15,13 +15,13 @@ PASS, FAIL, ERROR, UNVERIFIED = 0, 1, 2, 3  # exit codes of a command
 Command = Callable[..., argparse.ArgumentParser]  # command(name, work, text) adds a command, see parser() in __main__.py
 
 
-def changes_in(rows: Sequence[str]) -> Dict[str, Any]:
+def changes_in(rows: Sequence[str], option: str = "--set", example: str = "NAME=VALUE, for example --set R1=4.7k") -> Dict[str, Any]:
     """Read NAME=VALUE arguments."""
     out: Dict[str, Any] = {}
     for row in rows:
         name, sign, text = row.partition("=")
         if not sign or not name.strip():
-            raise ValueError("--set needs NAME=VALUE, for example --set R1=4.7k, not %r" % row)
+            raise ValueError("%s needs %s, not %r" % (option, example, row))
         try:
             out[name.strip()] = parse_number(text.strip())
         except ValueError:

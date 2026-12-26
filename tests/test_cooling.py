@@ -1,6 +1,7 @@
 """Heatsink, air speed, cold plate and sealed box, each against a number worked out by hand or from a formula."""
 import contextlib
 import io
+import json
 import shutil
 import tempfile
 import unittest
@@ -253,6 +254,26 @@ class Study(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             self.assertEqual(main(["heat", str(p.folder), "--air", "50"]), 2)
         self.assertIn("air must be between", err.getvalue())
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(main(["heat", str(p.folder), "--sink", "U1"]), 2)
+        self.assertIn("--sink needs REF=K/W", err.getvalue())
+
+    def test_the_comparison_cools_both_boards_with_the_same_options(self):
+        p = self.project({"cell": 2, "traces": False, "parts": {"U1": {"power": 1, "jb": 10, "jct": 5}}})
+        p.set_bench(p.bench)  # on disk, for the command
+        other = p.folder.parent / "other"
+        shutil.copytree(str(p.folder), str(other))
+
+        def u1(*more):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                main(["heat-compare", str(p.folder), "--with", str(other), "--json", *more])
+            return next(r for r in json.loads(out.getvalue())["rows"] if r["ref"] == "U1")
+
+        still, cooled = u1(), u1("--air", "3", "--sink", "U1=10")
+        self.assertLess(cooled["high_b"], still["high_b"] - 5)
+        self.assertAlmostEqual(cooled["change"], 0, places=6)
+        self.assertLess(u1("--air", "3", "--own-bench")["change"], -5)  # only the present board has the moving air
 
 
 if __name__ == "__main__":

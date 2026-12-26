@@ -5,7 +5,7 @@ import { h, select } from './core.js';
 const NAMES = { self: 'Self', copper: 'Copper', plate: 'Cold plate', box: 'Box air', rest: 'Rest' };
 
 const kelvinText = (v) => {
-  if (v > 0 && v < 0.005) return '<0.01\u00a0K';
+  if (v !== 0 && Math.abs(v) < 0.005) return '<0.01\u00a0K';
   return `${v.toFixed(Math.abs(v) >= 0.1 ? 1 : 2).replace('-', '−')}\u00a0K`;
 };
 
