@@ -285,7 +285,7 @@ def _tell_meeting(net: str, placed: Sequence[Tuple[str, str, List[float]]], name
     told: Set[str] = set()
     for i, (lead, pad, own) in enumerate(placed):  # the largest terminal first
         against = [(end, amps) for end, spot, amps in placed[i + 1:]
-                   if spot == pad and math.fsum(a * b for a, b in zip(own, amps)) < 0 and not (named.get(lead) and named.get(end))]
+                   if spot == pad and math.fsum(a * b for a, b in zip(own, amps)) < -1e-9 * math.hypot(*own) * math.hypot(*amps) and not (named.get(lead) and named.get(end))]
         total = math.sqrt(math.fsum(math.fsum(column) ** 2 for column in zip(*(amps for _end, amps in against))))
         if pad in told or total < MIN_CURRENT:
             continue

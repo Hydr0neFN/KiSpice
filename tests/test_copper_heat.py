@@ -411,6 +411,14 @@ class CopperPure(unittest.TestCase):
                         self.assertIn("LOAD1+", notes[0])
                         self.assertEqual("(and 2 more)" in notes[0], count == 8)
 
+    def test_loads_that_never_run_together_do_not_meet(self) -> None:
+        notes = []
+        placed = [("LOAD1+", "J1.1", [0.3, 0.1]), ("LOAD2+", "J1.1", [-0.1, 0.3 - 1e-16])]  # a right angle with the noise of the rounding
+        copper_sim._tell_meeting("VCC", placed, {}, notes.append)
+        self.assertEqual(notes, [])
+        copper_sim._tell_meeting("VCC", [placed[0], ("LOAD2+", "J1.1", [-0.1, 0.2])], {}, notes.append)
+        self.assertEqual(len(notes), 1)
+
     def test_a_larger_error_is_not_put_on_the_instruments(self) -> None:
         design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
         res = _FakeResult(design, {"R1.1": 0.5}, voltages={"VCC": 5.0}, supplies={"V1": ("v", "VCC", "GND")}, bench={"V1": 0.8},
