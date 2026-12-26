@@ -205,12 +205,16 @@ class HeatStudy:
     """Works out the heat of one project."""
 
     def __init__(self, sim: Simulator, project: "Project", progress: Optional[Progress] = None, cancel: Optional[threading.Event] = None,
-                 analysis: Optional[Dict[str, Any]] = None):
+                 analysis: Optional[Dict[str, Any]] = None, shares: bool = True):
         self.sim, self.project, self.cancel = sim, project, cancel
+        self.shares = shares
         self.tell: Progress = progress or (lambda text, share: None)
         with project.lock:
             self.bench, self.models, self.design = project.bench, project.models, project.design
             self.analysis: Dict[str, Any] = dict(analysis) if analysis is not None else dict(self.bench["analysis"])
+        kind = self.analysis.get("type")
+        if kind not in ("op", "tran"):
+            raise ValueError("The temperatures need the operating point or a transient analysis, not %s. Choose one of the two (command line: --tran STOP)." % (kind or "an unknown one"))
         self.setting: Dict[str, Any] = dict(self.bench.get("heat") or {})
         self.own: Dict[str, Dict[str, Any]] = dict(self.setting.get("parts") or {})
         self.values = _values(self.bench)
@@ -356,10 +360,11 @@ class HeatStudy:
 
     def run(self) -> HeatResult:
         result = self._once() if self.cooling.box is None else self.cooling.enclose(self._once, CEILING)
-        try:
-            self._who_heats(result)
-        except thermal.Cancelled as exc:
-            raise Cancelled("cancelled") from exc
+        if self.shares:
+            try:
+                self._who_heats(result)
+            except thermal.Cancelled as exc:
+                raise Cancelled("cancelled") from exc
         self.tell("Done", 1.0)
         return result
 
@@ -757,6 +762,6 @@ def _number(value: Any, known: Mapping[str, float]) -> float:
 
 
 def work_out(sim: Simulator, project: "Project", progress: Optional[Progress] = None, cancel: Optional[threading.Event] = None,
-             analysis: Optional[Dict[str, Any]] = None) -> HeatResult:
+             analysis: Optional[Dict[str, Any]] = None, shares: bool = True) -> HeatResult:
     """Work out the heat of a project with the settings of its bench, or another analysis."""
-    return HeatStudy(sim, project, progress, cancel, analysis).run()
+    return HeatStudy(sim, project, progress, cancel, analysis, shares=shares).run()

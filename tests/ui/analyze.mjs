@@ -71,6 +71,7 @@ const scenario = async ({ page, shot, until, click, fill, forgive }) => {
   await until(() => document.querySelector('#tab-analyze [data-group="noise"] .study-result svg.chart'));
   const noiseText = await page.$eval('#tab-analyze [data-group="noise"] .study-result', (el) => el.textContent);
   assert(/Output noise/.test(noiseText) && /Input noise/.test(noiseText), `Expected noise totals, got: ${noiseText}`);
+  assert(/divides the output noise by the gain at each frequency/i.test(noiseText), `Expected input noise explanation, got: ${noiseText}`);
   assert(await page.$('#tab-analyze [data-group="noise"] table.analyze-table tbody tr'), 'Expected parts table row in noise');
 
   await scrollGroup(page, 'noise');
@@ -109,6 +110,8 @@ const scenario = async ({ page, shot, until, click, fill, forgive }) => {
   });
 
   await scrollGroup(page, 'balance');
+  const balanceText = await page.$eval('#tab-analyze [data-group="balance"] .study-result', (el) => el.textContent);
+  assert(/Small values of a capacitor come from the energy/.test(balanceText), `Expected capacitor energy note, got: ${balanceText}`);
   await shot('analyze-balance');
 
   // ---- A run that ends while the balance is on its way is not lost ----

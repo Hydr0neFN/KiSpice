@@ -4,14 +4,14 @@ KiSpice works out how hot each part gets, from the power in the simulation and t
 
 ![The tab Heat, and the temperature on the PCB](images/heat.png)
 
-**Use it to compare layouts. Do not use it to approve one temperature:** see [How good it is](#how-good-it-is).
+**Use it to compare layouts. Do not use it to approve one temperature** (a 50 K rise can be 30–100 K in reality): see [How good it is](#how-good-it-is).
 
 ## How to use it
 
 1. Give power to the board and click **Work out temperatures**.
 2. Read the list. The hottest part is first. The button **Heat** on the PCB shows the map, and the pointer reads it.
 3. Look for "unknown". KiSpice does not know the power of a part without a model. Click the part and type its power.
-4. Type `RthJB` or `RthJC` and the limit from the data sheet of each hot part. Without them, KiSpice uses typical values of the package and shows a range.
+4. Type `RthJB` (junction to board) or `RthJC` (junction to case) and the limit from the data sheet of each hot part. Without them, KiSpice uses typical values of the package and shows a range.
 
 ```
 kispice heat --power U1=0.8 --png heat.png     # the list, and a picture of both sides

@@ -24,11 +24,21 @@ from ..terminal import FAIL, PASS, UNVERIFIED, Command, open_project, show, tabl
 from .heat import add_heat_options, use_heat_options
 
 
+def _find_other(raw: str) -> Path:
+    target = Path(raw.strip())
+    try:
+        return find_root(target)
+    except ValueError as exc:
+        if target.suffix in (".kicad_pro", ".kicad_pcb") and not target.expanduser().exists() and str(exc).endswith(" does not exist"):
+            raise ValueError("%s does not exist" % target) from None
+        raise
+
+
 def _check_project_path(raw: Any) -> Path:
     if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
         raise Problem(400, "project must be a path of a KiCad project")
     try:
-        return find_root(Path(raw.strip()))
+        return _find_other(raw)
     except (ValueError, OSError) as exc:
         raise Problem(400, str(exc)) from None
 
@@ -238,7 +248,7 @@ def heat_compare(args: argparse.Namespace) -> int:
                 label = exported.commit[:7] if len(exported.commit) >= 7 else exported.rev
                 found = compare(sim, before, project, own_bench=args.own_bench, label_a=label, label_b=project.name, notes=notes)
         else:
-            other = find_root(Path(args.other))
+            other = _find_other(args.other)
             before = Project(other, info=project.info, use_bench=args.own_bench)
             found = compare(sim, before, project, own_bench=args.own_bench, label_a=before.name, label_b=project.name)
     except RevisionError as exc:
@@ -253,7 +263,7 @@ def heat_compare(args: argparse.Namespace) -> int:
     else:
         _compare_table(answer)
         if args.png and answer.get("low") is not None and answer.get("high") is not None:
-            print("\n%s: %s and %s, from %.1f degC (dark) to %.1f degC (light)" % (args.png, answer["label_a"], answer["label_b"], answer["low"], answer["high"]))
+            print("\n%s: %s (left) and %s (right), from %.1f degC (dark) to %.1f degC (light)" % (args.png, answer["label_a"], answer["label_b"], answer["low"], answer["high"]))
         for text in answer["notes"]:
             print("note: %s" % text, file=sys.stderr)
     if answer["state_b"] in ("too hot", "runaway"):

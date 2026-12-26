@@ -205,7 +205,7 @@ class ReachMocked(unittest.TestCase):
         loads = [{"id": "LOAD1", "type": "r", "plus": "+5V", "minus": "", "ohms": 100.0, "on": True}]
         p = self._project(loads=loads)
 
-        def fake_work_out(_sim, clone, _progress=None, _cancel=None):
+        def fake_work_out(_sim, clone, _progress=None, _cancel=None, **_kw):
             ohms = float(clone.bench["loads"][0]["ohms"])
             # Peak heating is 50 degC, well below 125 degC across 10..1000 ohm.
             return _fake_result(25.0, 40.0 + 10.0 / (ohms / 100.0 + 1.0), limit=125.0)
@@ -224,7 +224,7 @@ class ReachMocked(unittest.TestCase):
     def test_not_settled_and_runaway_are_not_good(self):
         p = self._project()
 
-        def not_settled(_sim, clone, _progress=None, _cancel=None):
+        def not_settled(_sim, clone, _progress=None, _cancel=None, **_kw):
             amb = float(clone.bench["heat"]["ambient"])
             state = "settled" if amb <= 50.0 else "not settled"
             return _fake_result(amb, amb + 20.0, limit=125.0, state=state)
@@ -236,7 +236,7 @@ class ReachMocked(unittest.TestCase):
         self.assertAlmostEqual(answer["value"], 50.0, delta=1.0)
         self.assertEqual(next(t for t in answer["trials"] if t["value"] == answer["first_bad"])["state"], "not settled")
 
-        def runaway(_sim, clone, _progress=None, _cancel=None):
+        def runaway(_sim, clone, _progress=None, _cancel=None, **_kw):
             amb = float(clone.bench["heat"]["ambient"])
             state = "settled" if amb <= 60.0 else "runaway"
             return _fake_result(amb, None if state == "runaway" else amb + 20.0, limit=125.0, state=state)
@@ -251,11 +251,11 @@ class ReachMocked(unittest.TestCase):
     def test_complete_false_when_unknown_or_blind(self):
         p = self._project()
 
-        with mock.patch("kispice.sim.heat_reach.work_out", side_effect=lambda _s, c, _p=None, _c=None: _fake_result(float(c.bench["heat"]["ambient"]), float(c.bench["heat"]["ambient"]) + 30.0, unknown=["Q1"])):
+        with mock.patch("kispice.sim.heat_reach.work_out", side_effect=lambda _s, c, _p=None, _c=None, **_kw: _fake_result(float(c.bench["heat"]["ambient"]), float(c.bench["heat"]["ambient"]) + 30.0, unknown=["Q1"])):
             answer = reach(None, p, "ambient")
         self.assertFalse(answer["complete"])
 
-        with mock.patch("kispice.sim.heat_reach.work_out", side_effect=lambda _s, c, _p=None, _c=None: _fake_result(float(c.bench["heat"]["ambient"]), float(c.bench["heat"]["ambient"]) + 30.0, blind=["Q2"])):
+        with mock.patch("kispice.sim.heat_reach.work_out", side_effect=lambda _s, c, _p=None, _c=None, **_kw: _fake_result(float(c.bench["heat"]["ambient"]), float(c.bench["heat"]["ambient"]) + 30.0, blind=["Q2"])):
             answer = reach(None, p, "ambient")
         self.assertFalse(answer["complete"])
 
@@ -264,7 +264,7 @@ class ReachMocked(unittest.TestCase):
         cancel = threading.Event()
         calls = []
 
-        def slow_work_out(_sim, clone, _progress=None, _cancel=None):
+        def slow_work_out(_sim, clone, _progress=None, _cancel=None, **_kw):
             calls.append(float(clone.bench["heat"]["ambient"]))
             cancel.set()
             return _fake_result(float(clone.bench["heat"]["ambient"]), float(clone.bench["heat"]["ambient"]) + 30.0)
@@ -280,7 +280,7 @@ class ReachMocked(unittest.TestCase):
             "parts": {"U1": {"power": 0.5, "ja": 60.0, "limit": 125.0}},
         })
 
-        def clean_work_out(_sim, clone, _progress=None, _cancel=None):
+        def clean_work_out(_sim, clone, _progress=None, _cancel=None, **_kw):
             amb = float(clone.bench["heat"]["ambient"])
             return _fake_result(amb, amb + 30.0, limit=125.0, typical=False)
 
@@ -332,7 +332,7 @@ class ReachMocked(unittest.TestCase):
         loads = [{"id": "LOAD1", "type": "r", "plus": "+5V", "minus": "", "ohms": 1e-10, "on": True}]
         p = self._project(loads=loads)
 
-        def small_work_out(_sim, clone, _progress=None, _cancel=None):
+        def small_work_out(_sim, clone, _progress=None, _cancel=None, **_kw):
             val = float(clone.bench["loads"][0]["ohms"])
             temp = 130.0 if val < 1.33e-11 else 50.0
             return _fake_result(25.0, temp, limit=125.0)
@@ -351,7 +351,7 @@ class ReachMocked(unittest.TestCase):
         loads_zero = [{"id": "LOAD1", "type": "r", "plus": "+5V", "minus": "", "ohms": 0.0, "on": True}]
         p_zero = self._project(loads=loads_zero)
 
-        with mock.patch("kispice.sim.heat_reach.work_out", side_effect=lambda _s, c, _p=None, _c=None: _fake_result(25.0, 34.0, limit=125.0)):
+        with mock.patch("kispice.sim.heat_reach.work_out", side_effect=lambda _s, c, _p=None, _c=None, **_kw: _fake_result(25.0, 34.0, limit=125.0)):
             all_good = reach(None, p_zero, "LOAD1.ohms", low=0.0, high=1.0)
 
         self.assertEqual(all_good["end"], "all_good")
@@ -363,7 +363,7 @@ class ReachMocked(unittest.TestCase):
         loads_neg = [{"id": "LOAD1", "type": "r", "plus": "+5V", "minus": "", "ohms": -0.001, "on": True}]
         p_neg = self._project(loads=loads_neg)
 
-        def linear_border(_sim, clone, _progress=None, _cancel=None):
+        def linear_border(_sim, clone, _progress=None, _cancel=None, **_kw):
             val = float(clone.bench["loads"][0]["ohms"])
             temp = 40.0 + 10.0 * val  # crosses 115 degC at val = 7.5
             return _fake_result(25.0, temp, limit=115.0)
@@ -381,7 +381,7 @@ class ReachMocked(unittest.TestCase):
     def test_b4_incomplete_sentence_and_notes_name_parts(self):
         p = self._project()
 
-        def blind_work_out(_sim, clone, _progress=None, _cancel=None):
+        def blind_work_out(_sim, clone, _progress=None, _cancel=None, **_kw):
             amb = float(clone.bench["heat"]["ambient"])
             return _fake_result(amb, amb + 30.0, limit=125.0, blind=["Q1"])
 
@@ -399,7 +399,7 @@ class ReachMocked(unittest.TestCase):
             "parts": {"U1": {"power": 0.5, "ja": 60.0}},
         })
 
-        def typical_all_good(_sim, clone, _progress=None, _cancel=None):
+        def typical_all_good(_sim, clone, _progress=None, _cancel=None, **_kw):
             amb = float(clone.bench["heat"]["ambient"])
             return _fake_result(amb, 40.0, limit=125.0, typical=True)
 
@@ -416,7 +416,7 @@ class ReachMocked(unittest.TestCase):
     def test_b6_raising_trial_records_error_and_continues(self):
         p = self._project()
 
-        def fail_above_60(_sim, clone, _progress=None, _cancel=None):
+        def fail_above_60(_sim, clone, _progress=None, _cancel=None, **_kw):
             amb = float(clone.bench["heat"]["ambient"])
             if amb > 60.0:
                 raise ValueError("solver blew up")
@@ -441,6 +441,11 @@ class ReachMocked(unittest.TestCase):
         p = self._project(heat={"ambient": 25.0, "parts": {"U1": {"power": "2*nothing", "ja": 60.0, "limit": 125.0}}})
         with self.assertRaisesRegex(ValueError, "nothing"):
             reach(None, p, "ambient")
+        with self.assertRaises(ValueError) as ctx:
+            reach(None, p, "NOPE")
+        self.assertIn("Unknown name 'NOPE'", str(ctx.exception))
+        self.assertIn("ambient", str(ctx.exception))
+
         with mock.patch("kispice.sim.heat_reach.work_out", side_effect=ValueError("solver blew up")), self.assertRaisesRegex(ValueError, "blew up"):
             reach(None, p, "ambient")
 
@@ -448,7 +453,7 @@ class ReachMocked(unittest.TestCase):
         p = self._project()
         for start, high in ((25.0, 60.0), (60.0, 60.0)):
             p.bench["heat"]["ambient"] = start
-            with mock.patch("kispice.sim.heat_reach.work_out", side_effect=lambda _s, clone, _p=None, _c=None: _fake_result(float(clone.bench["heat"]["ambient"]), float(clone.bench["heat"]["ambient"]) + 5.0)):
+            with mock.patch("kispice.sim.heat_reach.work_out", side_effect=lambda _s, clone, _p=None, _c=None, **_kw: _fake_result(float(clone.bench["heat"]["ambient"]), float(clone.bench["heat"]["ambient"]) + 5.0)):
                 answer = reach(None, p, "ambient", high=high)
             self.assertEqual((answer["end"], answer["value"], answer["first_bad"]), ("all_good", 60.0, None))
             self.assertEqual(summary_line(answer), "All parts stay below their limits up to 60 degC ambient, the end of the range. No limit was found.")
@@ -490,7 +495,7 @@ class ReachMocked(unittest.TestCase):
         p = self._project()
         seen_powers = []
 
-        def mutate_after_first(_sim, clone, _progress=None, _cancel=None):
+        def mutate_after_first(_sim, clone, _progress=None, _cancel=None, **_kw):
             amb = float(clone.bench["heat"]["ambient"])
             power = float(clone.bench["heat"]["parts"]["U1"]["power"])
             seen_powers.append(power)

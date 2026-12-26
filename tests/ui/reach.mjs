@@ -35,6 +35,26 @@ const runAmbient = async ({ page, shot, until, click }) => {
   assert(summary.sentence.includes('ambient'), `Expected summary sentence to mention ambient, got: ${summary.sentence}`);
   assert(summary.notes.some((n) => /one direction/i.test(n)), `Expected assumption note, got: ${JSON.stringify(summary.notes)}`);
   assert(summary.rows > 0, 'Expected at least one trial row in the reach table');
+  // H6: typing an unknown name refuses immediately without launching a job.
+  await page.evaluate(() => {
+    const input = document.querySelector('#tab-heat input[aria-label="Value to push to its limit"]');
+    input.value = 'NOPE';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const group = [...document.querySelectorAll('#tab-heat > .group')]
+      .find((g) => g.querySelector('h3')?.textContent === 'How far can it go');
+    [...group.querySelectorAll('button')].find((b) => b.textContent === 'Find the limit')?.click();
+  });
+  await until(() => {
+    const group = [...document.querySelectorAll('#tab-heat > .group')]
+      .find((g) => g.querySelector('h3')?.textContent === 'How far can it go');
+    return /Unknown name 'NOPE'/.test(group?.querySelector('.error-inline')?.textContent || '');
+  });
+  await page.evaluate(() => {
+    const input = document.querySelector('#tab-heat input[aria-label="Value to push to its limit"]');
+    input.value = 'Ambient temperature';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.blur();
+  });
   await shot('reach-ambient');
 
   // A change of the bench makes the result out of date, also when the tab stays open.

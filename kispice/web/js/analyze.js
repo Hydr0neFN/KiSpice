@@ -352,6 +352,11 @@ function noiseResult() {
   const hasSilent = Array.isArray(result.silent) && result.silent.length > 0;
   const otherNotes = (result.notes || []).filter((n) => !(hasSilent && /does not have the noise of the real part/.test(n)));
 
+  const freqs = result.frequency || [];
+  const bandNote = freqs.length >= 2
+    ? `Input noise divides the output noise by the gain at each frequency from ${fmt(freqs[0], 'Hz', 3)} to ${fmt(freqs[freqs.length - 1], 'Hz', 3)}.`
+    : 'Input noise divides the output noise by the gain at each frequency in the band.';
+
   return h('div', { class: 'study-result' },
     oldNote(noise),
     hasSilent && h('div', { class: 'note warning analyze-silent' },
@@ -364,6 +369,7 @@ function noiseResult() {
       h('div', { class: 'analyze-metric' },
         h('span', { class: 'hint' }, 'Input noise'),
         h('strong', null, fmt(result.inoise_total, inTotalUnit, 3)))),
+    h('p', { class: 'hint analyze-sub' }, bandNote),
     h('p', { class: 'chart-name' }, `Output noise density (${outUnit})`),
     h('div', { class: 'chart-box' }, line(pts, {
       xUnit: 'Hz',
@@ -580,6 +586,7 @@ function balanceResult() {
         h('td', null, refButton(p.ref)),
         h('td', { class: 'num' }, fmt(p.watts, 'W', 3)))))),
     result.unknown?.length > 0 && h('p', { class: 'hint analyze-sub' }, `Unknown power: ${result.unknown.join(', ')}`),
+    parts.some((p) => /^C\d/i.test(p.ref) && p.watts !== 0) && h('p', { class: 'hint analyze-sub' }, 'Small values of a capacitor come from the energy that is in it at the end of the run.'),
     notesList(result.notes));
 }
 

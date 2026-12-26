@@ -243,7 +243,9 @@ class HeatReportPage(unittest.TestCase):
         self.assertEqual(parser.errors, [], "HTML parse errors: %r" % parser.errors)
         self.assertEqual(parser.stack, [], "Unclosed tags: %r" % parser.stack)
         self.assertNotIn("<script", doc.lower())
-        self.assertIsNone(re.search(r"""\b(?:src|href)\s*=\s*["']?https?://""", doc, re.I))
+        self.assertIsNone(re.search(r"""\bsrc\s*=\s*["']?https?://""", doc, re.I))
+        for match in re.finditer(r"""\bhref\s*=\s*["']?(https?://[^"'\s>]+)""", doc, re.I):
+            self.assertEqual(match.group(1), "https://github.com/Hydr0neFN/KiSpice/blob/main/docs/HEAT.md")
         self.assertNotIn("<link", doc.lower())
         home = str(Path.home())
         if len(home) > 3:
@@ -295,7 +297,21 @@ class HeatReportPage(unittest.TestCase):
         self.assertIn('<td class="num">40.0 K</td>', part)
         for text in ("Self 30.0 K (75%)", "R&lt;1&gt; 9.9 K (25%)", "Copper 0.1 K (&lt;1%)", "Newkind &lt;0.01 K (&lt;1%)", "Rest 0.00 K (0%)", 'class="share-self" style="width:75.0%"'):
             self.assertIn(text, part)
+        self.assertIn("other parts", part)
         self.assertEqual(part.count("<tr>"), 2)  # the parts without shares have no row
+
+    def test_stackup_origin_matches_read_flag(self):
+        when = datetime(2026, 12, 26, 15, 30, tzinfo=timezone.utc)
+        project = _make_project(board=_make_board(stackup={"copper": [0.035, 0.035], "gaps": [1.53], "read": False}))
+        doc = page(_sample_answer(), project, _sample_bench(), when)
+        basis = doc[doc.index("<h2>What this is based on</h2>"):]
+        self.assertIn("35 µm (no stackup in board file)", basis)
+        self.assertIn("1.60 mm (no stackup in board file)", basis)
+        self.assertNotIn(">board file<", basis)
+        project_read = _make_project(board=_make_board(stackup={"copper": [0.035, 0.035], "gaps": [1.53], "read": True}))
+        doc_read = page(_sample_answer(), project_read, _sample_bench(), when)
+        basis_read = doc_read[doc_read.index("<h2>What this is based on</h2>"):]
+        self.assertIn(">board file<", basis_read)
 
     def test_a_share_of_a_cold_plate_is_negative_and_has_no_percentage(self):
         answer = _sample_answer()

@@ -12,13 +12,15 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .. import kicad
 from ..api import Problem, Query, Raw, Route, need
+from ..bench import values as bench_values
+from ..expr import number
 from ..ngspice.engine import Cancelled
 from ..project import Project
 from ..session import Job, Session
 from ..sim.analysis import Simulator
 from ..sim.copper import _net_pads
 from ..sim.heat import work_out
-from ..terminal import FAIL, PASS, UNVERIFIED, Command, add_analysis, analysis_in, changes_in, open_project, show, table, unit_text
+from ..terminal import FAIL, PASS, UNVERIFIED, Command, changes_in, open_project, show, table, unit_text
 from ..thermal.data import foster_text, plecs
 from ..thermal.picture import png
 from .heat_report import page
@@ -152,7 +154,7 @@ def _check_pads(project: Any, named: Dict[str, str]) -> Dict[str, str]:
 
 def add_heat_options(p: argparse.ArgumentParser) -> None:
     """The options for the power and the cooling of a board. "heat" and "heat-compare" share them."""
-    add_analysis(p)
+    p.add_argument("--tran", metavar="STOP", help="transient analysis up to STOP, for example 10m")
     p.add_argument("--ambient", metavar="DEGC", help="temperature of the air (default: the bench)")
     p.add_argument("--flat", action="store_true", help="the board lies flat (default: the bench, else upright)")
     p.add_argument("--cell", type=float, metavar="MM", help="size of a cell of the board (default: 0.5, or 1 for a large board)")
@@ -187,8 +189,14 @@ def use_heat_options(project: Project, args: argparse.Namespace) -> None:
         for ref, value in changes_in(rows or [], "--" + key, example).items():
             if ref not in project.design.components:
                 raise ValueError("no part has the name %r" % ref)
+            if key == "power" and isinstance(value, str):
+                try:
+                    number(value, bench_values(new))
+                except ValueError:
+                    raise ValueError("%r is not a valid power in W" % value) from None
             own.setdefault(ref, {})[key] = value
-    new["analysis"] = analysis_in(args) or new["analysis"]
+    if getattr(args, "tran", None):
+        new["analysis"] = {"type": "tran", "stop": args.tran}
     project.set_bench(new, save=False)
 
 
@@ -197,7 +205,7 @@ def heat(args: argparse.Namespace) -> int:
     use_heat_options(project, args)
     sim = Simulator()
     try:
-        found = work_out(sim, project)
+        found = work_out(sim, project, shares=bool(args.shares or args.html))
     finally:
         sim.close()
     answer = found.answer()
