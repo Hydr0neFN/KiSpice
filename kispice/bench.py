@@ -159,13 +159,41 @@ def _check(raw: Dict[str, Any]) -> List[str]:
     if not _one_of(raw.get("analysis", {}).get("type", "op"), ANALYSES):
         problems.append("analysis: the type must be one of %s" % ", ".join(ANALYSES))
     for item in raw.get("checks", []):
-        if not isinstance(item, dict) or not item.get("expr"):
-            problems.append("checks: each check needs an expression")
+        if not isinstance(item, dict):
+            problems.append("checks: each check must be an object")
             continue
-        try:
-            parse(item["expr"])
-        except ExprError as exc:
-            problems.append("checks: %s" % exc)
+        has_expr = item.get("expr") not in (None, "")
+        has_heat = "heat" in item and item.get("heat") is not None
+        if has_expr and has_heat:
+            problems.append("checks: a check cannot have both expr and heat")
+            continue
+        if has_heat:
+            target = item["heat"]
+            if not isinstance(target, str) or not target.strip():
+                problems.append("checks: heat must be \"*\" or a part reference")
+            if item.get("min") not in (None, ""):
+                problems.append("checks: a temperature check cannot have min")
+            if not _numeric(item.get("max")):
+                problems.append("checks: max must be a number or an expression")
+            margin = item.get("margin")
+            if not _numeric(margin):
+                problems.append("checks: margin must be a number or an expression")
+            elif margin not in (None, ""):
+                try:
+                    if number(margin, {}) < 0:
+                        problems.append("checks: margin must be 0 or more")
+                except ExprError:
+                    pass
+        elif has_expr:
+            if item.get("margin") not in (None, ""):
+                problems.append("checks: margin is only for temperature checks")
+            try:
+                parse(item["expr"])
+            except ExprError as exc:
+                problems.append("checks: %s" % exc)
+        else:
+            problems.append("checks: each check needs an expression or heat")
+            continue
         if "analysis" in item and item["analysis"] is not None:
             if not isinstance(item["analysis"], dict):
                 problems.append("checks: analysis must be an object")
@@ -350,6 +378,15 @@ def check_values(bench: Dict[str, Any]) -> List[str]:
         for key in PART_HEAT:
             if entry.get(key) not in (None, ""):
                 test("heat: %s.%s" % (ref, key), entry[key])
+    for item in bench["checks"]:
+        if item.get("heat") not in (None, ""):
+            label = item.get("name") or ("T(all parts)" if item["heat"] == "*" else "T(%s)" % item["heat"])
+            if item.get("max") not in (None, ""):
+                test("check %s: max" % label, item["max"])
+            if item.get("margin") not in (None, ""):
+                found = test("check %s: margin" % label, item["margin"])
+                if found is not None and found < 0:
+                    problems.append("check %s: margin must be 0 or more" % label)
     return problems
 
 

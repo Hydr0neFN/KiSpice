@@ -159,6 +159,11 @@ def empty_row(project: Project, check: Dict[str, Any]) -> Dict[str, Any]:
         name = describe(benchmod.normalize({"analysis": analysis})["analysis"])
     except benchmod.BenchError:
         name = str(analysis.get("type"))
+    if check.get("heat"):
+        target = str(check["heat"])
+        expr = "T(all parts)" if target == "*" else "T(%s)" % target
+        return {"name": check.get("name") or expr, "expr": expr, "heat": target, "value": None, "min": None, "max": None, "unit": "degC",
+                "status": "error", "text": "", "assumes": [], "analysis": name}
     return {"name": check.get("name") or check["expr"], "expr": check["expr"], "value": None, "min": None, "max": None, "unit": unit_of(check["expr"], analysis.get("type") == "ac"),
             "status": "error", "text": "", "assumes": [], "analysis": name}
 
@@ -204,9 +209,12 @@ def run_checks(sim: "Simulator", project: Project, changes: Optional[Dict[str, A
     """Run the analyses that the checks need and return one row for each check. first is a finished run of the bench analysis."""
     checks = project.bench["checks"]
     groups: Dict[str, List[int]] = {}
-    for i, c in enumerate(checks):
-        groups.setdefault(json.dumps(c.get("analysis") or project.bench["analysis"], sort_keys=True), []).append(i)
     rows: List[Dict[str, Any]] = [{}] * len(checks)
+    for i, c in enumerate(checks):
+        if c.get("heat"):
+            rows[i] = dict(empty_row(project, c), status="new", text="")
+            continue
+        groups.setdefault(json.dumps(c.get("analysis") or project.bench["analysis"], sort_keys=True), []).append(i)
     for key, members in groups.items():
         if cancel is not None and cancel.is_set():
             raise Cancelled("the run was stopped")
@@ -252,6 +260,15 @@ def _peak(v: Value) -> float:
     return max(abs(_high(v)), abs(_low(v)))
 
 
+def resistor_limit(watts: float, ambient: float) -> float:
+    """Return the power rating of a thick film chip resistor at this ambient temperature (IEC 60115-8: 100 % up to 70 degC, 0 at 155 degC)."""
+    if ambient <= 70.0:
+        return watts
+    if ambient >= 155.0:
+        return 0.0
+    return watts * (155.0 - ambient) / 85.0
+
+
 def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> List[Dict[str, Any]]:
     """Return the parts that work outside or near their limits. Limits come from the value text, the package or typical data."""
     loose = set(floating)
@@ -259,6 +276,10 @@ def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> 
     if result.kind not in ("op", "tran", "dc"):
         return rows
     design = result.design
+    try:
+        ambient = number(project.bench["temperature"], result.values)
+    except ExprError:
+        ambient = 27.0
 
     def add(ref: str, what: str, value: float, limit: float, unit: str, level: str, text: str) -> None:
         rows.append({"ref": ref, "what": what, "value": value, "limit": limit, "unit": unit, "level": level, "text": text})
@@ -285,7 +306,14 @@ def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> 
             if m.kind == "R" and lim.get("watts") and m.two_pin and m.p("R") > 0:
                 v = result._voltage(ref)
                 watts = level(Wave(v.x, [y * y for y in v.y], v.axis) if isinstance(v, Wave) else v * v) / m.p("R")
-                compare(ref, "power", watts, lim["watts"], "W", 0.7)
+                if ambient <= 70.0:
+                    compare(ref, "power", watts, lim["watts"], "W", 0.7)
+                else:
+                    rated = resistor_limit(lim["watts"], ambient)
+                    if watts > (rated * 0.7 if rated > 0 else 1e-12):
+                        over = watts > rated
+                        add(ref, "power", watts, rated, "W", "bad" if over else "warn",
+                            "%s power: %s, limit %s at %g degC ambient" % (ref, with_unit(watts, "W", 3), with_unit(rated, "W", 3), ambient))
             elif m.kind == "C" and m.two_pin:
                 v = result._voltage(ref)
                 if lim.get("volts"):

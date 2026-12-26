@@ -454,6 +454,8 @@ Result: `{"pin", "f", "db", "phase", "crossover", "phase_margin", "gain_margin",
 
 `status` is `pass`, `fail`, `unverified` (in range, but it depends on typical models), `error` or `new`. `stale` is true when the bench changed after the check.
 
+A check in `bench.checks` has either `expr` or `heat` (`"*"` or a part reference), never both. Temperature checks accept optional `max` (degC), optional `margin` (K, 0 or more, default 0) and optional `analysis` (`op` or `tran`), and forbid `min`. Their result rows include `"heat"`, `"expr"` (`"T(all parts)"` or `"T(REF)"`), `"unit": "degC"`, `"value"` (worst part temperature) and `"max"` (its limit after `margin`). `stale` becomes true when the circuit, `bench.heat` or the board changes.
+
 ```json
 [
   {
