@@ -431,6 +431,7 @@ class CopperPure(unittest.TestCase):
         study = HeatStudy.__new__(HeatStudy)
         study.ambient, study.notes, study.copper_snap = 25.0, [], "first"  # type: ignore[assignment]
         study.acts, study.bench = {"Q1": ""}, {"analysis": {"type": "op"}}
+        study.analysis = {"type": "op"}
         study.tell = lambda *_a: None  # type: ignore[assignment]
         runs = []
 
