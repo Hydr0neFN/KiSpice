@@ -9,16 +9,18 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from tests import ngrun
 from kispice.__main__ import main
 from kispice.features.heat_reach import HeatReach, summary_line
 from kispice.ngspice.engine import Cancelled
+from kispice.parts.model import Param
 from kispice.project import Project
 from kispice.sim.analysis import Simulator
 from kispice.sim.heat import HeatResult, PartHeat
-from kispice.sim.heat_reach import _bisect, _search_param, _Trial, reach
+from kispice.sim.heat_reach import _bisect, _describe_target, _search_param, _Trial, reach
 from kispice.terminal import FAIL, PASS, UNVERIFIED
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
@@ -454,10 +456,25 @@ class ReachMocked(unittest.TestCase):
     def test_a_start_outside_of_the_range_is_an_error(self):
         p = self._project()
         p.bench["heat"]["ambient"] = 100.0
-        with self.assertRaisesRegex(ValueError, "above the range, which ends at 80 degC"):
+        with self.assertRaisesRegex(ValueError, "100 degC.* outside of the range 20 degC to 80 degC"):
+            reach(None, p, "ambient", low=20, high=80)
+        p.bench["heat"]["ambient"] = -10.0
+        with self.assertRaisesRegex(ValueError, "-10 degC.* outside of the range 20 degC to 80 degC"):
             reach(None, p, "ambient", low=20, high=80)
         with self.assertRaisesRegex(ValueError, "the value of temp now .* is outside of the range"):
             reach(None, p, "temp", low=200, high=300)
+
+    def test_the_usual_range_includes_the_present_value(self):
+        p = self._project()
+        p.bench["heat"]["ambient"] = 210.0
+        self.assertEqual(_describe_target(p.bench, p.models, "ambient", None, None)[3:], (-55.0, 210.0))
+        self.assertEqual(_describe_target(p.bench, p.models, "ambient", None, 220.0)[3:], (-55.0, 220.0))
+        model = SimpleNamespace(params={"ESR": Param(0.01, "ohm", low=0.0, high=1.0, log=False)})
+        for now, wanted in ((0.5, (0.0, 1.0)), (2.0, (0.0, 2.0)), (-3.0, (-3.0, 1.0))):
+            with self.subTest(now), mock.patch("kispice.sim.heat_reach.benchmod.get_value", return_value=now):
+                self.assertEqual(_describe_target(p.bench, {"C1": model}, "C1.ESR", None, None)[3:], wanted)
+        with mock.patch("kispice.sim.heat_reach.benchmod.get_value", return_value=2.0), self.assertRaisesRegex(ValueError, "outside of the range"):
+            _describe_target(p.bench, {"C1": model}, "C1.ESR", None, 1.0)
 
     def test_a_range_with_very_large_numbers_ends(self):
         self.assertAlmostEqual(_bisect(1e160, 1e200, True) / 1e180, 1.0)

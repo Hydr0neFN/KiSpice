@@ -126,6 +126,11 @@ export function renderReachGroup(redraw) {
     on('tab', ({ name }) => {
       if (name === 'heat') loadLast();
     });
+    for (const event of ['state', 'board']) {  // the result can be out of date now
+      on(event, () => {
+        if (state.result) loadLast();
+      });
+    }
     if (app.tab === 'heat') loadLast();
   }
   const btn = h('button', {

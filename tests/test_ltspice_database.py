@@ -500,6 +500,20 @@ class DatabaseTest(unittest.TestCase):
         self.assertIsNone(info_err.folder)
         self.assertIn("Cannot read database", info_err.reason)
 
+    def test_a_name_that_sqlite_cannot_decode_gives_a_reason(self):
+        db = make_db(self.root / database.DB_NAME)
+        raw = db.read_bytes()
+        at = raw.index(b"min_ltspice")  # the name of a column in the schema
+        db.write_bytes(raw[:at] + b"\x93" + raw[at + 1:])
+        info = database.unpack_info(db, self.cache)
+        self.assertIsNone(info.folder)
+        self.assertRegex(info.reason, "Cannot (read|open) database")
+        fault = UnicodeDecodeError("utf-8", b"\x93", 0, 1, "invalid start byte")
+        db = make_db(self.root / "good.db")
+        for name in ("_connect_readonly", "_check_schema", "_extract_tree"):
+            with self.subTest(name), mock.patch.object(database, name, side_effect=fault):
+                self.assertRegex(database.unpack_info(db, self.cache).reason, "Cannot (read|open) database")
+
     def test_a_huge_number_or_a_long_name_does_not_stop_the_start(self):
         extra = [
             ("9" * 50, 11, "huge_id.lib", 0, 2, 0, "", qcompress(b"ok"), 0, 0),

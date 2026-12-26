@@ -2,15 +2,29 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence
+import copy
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .. import bench as benchmod
 from ..api import Problem, Query, Route, analysis_in, as_list, as_object, integer, need, real
 from ..expr import number, parse, unit_of
-from ..session import Job, Session
+from ..project import Project
+from ..session import Job, RunSet, Session
 from ..sim.analysis import title
 from ..sim.studies import batch, monte_carlo, points, sensitivity, solve
 from ..values import format_eng
+
+
+def _own(s: Session) -> Project:
+    """Return the project with the bench of now: all runs of a study use it, also when the user changes the bench in the middle."""
+    with s.project.lock:
+        return s.project.snapshot(copy.deepcopy(s.project.bench))
+
+
+def _new_run(s: Session, kind: str, text: str, what: Dict[str, Any]) -> Tuple[RunSet, Project, List[str]]:
+    """Return a new run, the project for it and the expressions of its bench."""
+    with s.project.lock:  # so that the mark of the run belongs to this bench
+        return s.new_run(kind, text, what), _own(s), s.expressions()
 
 
 def start_sweep(s: Session, path: str, low: float, high: float, count: int = 10, log: bool = False, series: str = "", values: Sequence[float] = (),
@@ -23,10 +37,10 @@ def start_sweep(s: Session, path: str, low: float, high: float, count: int = 10,
     text = "%s, %s = %s to %s" % (title(what), path, format_eng(steps[0]), format_eng(steps[-1]))
 
     def work(job: Job) -> Dict[str, Any]:
-        run = s.new_run("sweep", text, what)
+        run, project, expressions = _new_run(s, "sweep", text, what)
         run.path, run.log_axis = path, log or bool(series)
         with s.kept(run):
-            run.steps = batch(s.sim, s.project, [{path: v} for v in steps], s.expressions(), what, lambda i: s.place(run, i), job.cancel, job.progress)
+            run.steps = batch(s.sim, project, [{path: v} for v in steps], expressions, what, lambda i: s.place(run, i), job.cancel, job.progress)
             return s.finish(run)
 
     return s.start("study", text, work)
@@ -40,10 +54,10 @@ def start_monte_carlo(s: Session, expressions: Sequence[str], count: int = 100, 
     text = "Monte Carlo, %d runs, %s" % (count, title(what))
 
     def work(job: Job) -> Dict[str, Any]:
-        run = s.new_run("montecarlo", text, what)
+        run, project, _ = _new_run(s, "montecarlo", text, what)
         with s.kept(run):
             # Many long transients need much disk space, so only the first 100 runs keep their traces.
-            found = monte_carlo(s.sim, s.project, expressions, count, seed, gauss, what, lambda i: s.place(run, i) if i < 100 else None, job.cancel, job.progress)
+            found = monte_carlo(s.sim, project, expressions, count, seed, gauss, what, lambda i: s.place(run, i) if i < 100 else None, job.cancel, job.progress)
             run.steps, run.stats = found["steps"], [dict(row, unit=unit_of(row["expr"], what["type"] == "ac")) for row in found["stats"]]
             for step in run.steps[100:]:
                 step.result = None
@@ -60,7 +74,7 @@ def start_sensitivity(s: Session, expression: str, analysis: Optional[Dict[str, 
     unit = unit_of(expression, what["type"] == "ac")
     parse(expression)
     return s.start("study", "Sensitivity of %s" % expression,
-                   lambda job: dict(sensitivity(s.sim, s.project, expression, what, job.cancel, job.progress), unit=unit, analysis=title(what)))
+                   lambda job: dict(sensitivity(s.sim, _own(s), expression, what, job.cancel, job.progress), unit=unit, analysis=title(what)))
 
 
 def start_solve(s: Session, path: str, expression: str, target: float, low: Optional[float] = None, high: Optional[float] = None, analysis: Optional[Dict[str, Any]] = None) -> Job:
@@ -69,7 +83,7 @@ def start_solve(s: Session, path: str, expression: str, target: float, low: Opti
     unit = unit_of(expression, what["type"] == "ac")
     parse(expression)
     return s.start("study", "%s for %s = %s" % (path, expression, format_eng(target)),
-                   lambda job: dict(solve(s.sim, s.project, path, expression, target, low, high, what, job.cancel), unit=unit, analysis=title(what)))
+                   lambda job: dict(solve(s.sim, _own(s), path, expression, target, low, high, what, job.cancel), unit=unit, analysis=title(what)))
 
 
 # ---- requests --------------------------------------------------------------------------------------------------------------------
