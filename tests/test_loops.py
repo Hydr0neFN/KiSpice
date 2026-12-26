@@ -7,8 +7,10 @@ import math
 import time
 import unittest
 from typing import Dict, List, Mapping, Sequence, Tuple
+from unittest import mock
 
 from kispice.emi import Edge, Loop, LoopReport, find_edges, find_loops
+from kispice.emi import loops
 from kispice.emi.loops import _RINGING_NOTE
 
 
@@ -204,6 +206,15 @@ def _pulses(shape: Sequence[Tuple[float, float]], periods: int, period: float = 
     vals.append(shape[0][1])
     back = [-v for v in vals]
     return times, {"A.1": vals, "A.2": back, "B.1": list(back), "B.2": list(vals)}, {"A.1": "x", "B.1": "x", "A.2": "y", "B.2": "y"}, {"A.1": "A", "A.2": "A", "B.1": "B", "B.2": "B"}
+
+
+def _sampled(times: Sequence[float], vals: Sequence[float], at: Sequence[float]) -> List[float]:
+    """Return a piecewise-linear waveform at other times."""
+    out: List[float] = []
+    for t in at:
+        k = min(max(bisect.bisect_right(times, t) - 1, 0), len(times) - 2)
+        out.append(vals[k] + (vals[k + 1] - vals[k]) * min((t - times[k]) / (times[k + 1] - times[k]), 1.0))
+    return out
 
 
 class TestLoops(unittest.TestCase):
@@ -422,6 +433,14 @@ class TestLoops(unittest.TestCase):
         self.assertEqual(set(rep.loops[0].parts), {"C1", "Q1", "D1"})
         self.assertAlmostEqual(rep.loops[0].step, 2.5, delta=0.05 * 2.5)
 
+    def test_a_diode_that_snaps_off(self) -> None:
+        """As in a run of ngspice: 4.5 A of reverse recovery in 5 ns, then 3 A come back in 50 ps. The step is 1 A. Before, the 50 ps were the edge."""
+        rep = find_loops(*_pulses([(0.0, 0.0), (5e-9, 4.5), (5.05e-9, 1.5), (8e-9, 1.0), (0.4e-6, 1.0), (0.41e-6, 0.0)], 20))
+        self.assertEqual([lp.parts for lp in rep.loops], [("A", "B")])
+        self.assertEqual(len(rep.edges), 39)
+        self.assertAlmostEqual(rep.loops[0].step, 1.0, delta=0.05)
+        self.assertGreater(min(e.rise for e in rep.edges), 0.5e-9)
+
     def test_ringing_current_keeps_the_sum_and_the_loop(self) -> None:
         """A ringing after each edge, up to 4 A. The steps are 1.5 A and 2.5 A."""
         for amps, ring_freq, decay, count in ((1.0, 30e6, 60e-9, 9), (4.0, 30e6, 60e-9, 9), (1.0, 60e6, 60e-9, 9), (4.0, 60e6, 60e-9, 0), (4.0, 100e6, 40e-9, 9), (4.0, 250e6, 20e-9, 9)):
@@ -448,6 +467,9 @@ class TestLoops(unittest.TestCase):
                     self.assertAlmostEqual(edge.steps["C1.1"] / edge.steps["C2.1"], 4.0, delta=0.01)
                 self.assertEqual([set(lp.parts) for lp in rep.loops], [{"C1", "Q1", "D1"}, {"C2", "Q1", "D1"}])
                 self.assertAlmostEqual(rep.loops[0].step / rep.loops[1].step, 4.0, delta=0.8)  # the step of the inductor current goes through one of them
+                if amps == 1.0:
+                    self.assertAlmostEqual(rep.loops[0].step, 2.0, delta=0.1)
+                    self.assertAlmostEqual(rep.loops[0].rise, 1.6e-9, delta=0.3e-9)
 
     def test_a_slow_edge_keeps_its_step_and_rise_time(self) -> None:
         for edge_time in (10e-9, 50e-9, 100e-9):
@@ -488,6 +510,62 @@ class TestLoops(unittest.TestCase):
                 with self.subTest(name=name, periods=periods):
                     rep = find_loops(*_pulses(shape, periods))
                     self.assertEqual((rep.loops, rep.edges, rep.notes), ([], [], ["No switching edges found."]))
+
+    def test_short_and_long_duty_cycles(self) -> None:
+        """The pulse (or the pause) is 3 edges long or a thirtieth of the period. Before, one long window for all edges hid this pulse, and the loop of the inductor came first."""
+        for duty, edge_time, periods in ((0.03, 20e-9, 20), (0.97, 20e-9, 20), (0.97, 20e-9, 300), (0.015, 10e-9, 50)):
+            with self.subTest(duty=duty, edge_time=edge_time, periods=periods):
+                rep = find_loops(*_buck_waveforms(periods=periods, duty=duty, edge_time=edge_time))
+                self.assertEqual(set(rep.loops[0].parts), {"C1", "Q1", "D1"})
+                self.assertAlmostEqual(rep.loops[0].step, 2.5, delta=0.2)
+                self.assertAlmostEqual(rep.loops[0].rise, 0.8 * edge_time, delta=0.1 * edge_time)
+                self.assertTrue(all(e.clear for e in rep.edges))
+
+    def test_a_pulse_that_is_too_short_gets_a_note(self) -> None:
+        rep = find_loops(*_buck_waveforms(periods=20, duty=0.1, edge_time=0.2e-6 / 1.5))
+        self.assertTrue(any("too near to the next edge" in note for note in rep.notes))
+
+    def test_edges_of_a_tenth_of_the_period(self) -> None:
+        for duty, edge_time in ((0.3, 0.2e-6), (0.5, 0.2e-6), (0.8, 0.16e-6)):
+            with self.subTest(duty=duty):
+                rep = find_loops(*_buck_waveforms(periods=20, duty=duty, edge_time=edge_time))
+                self.assertEqual(set(rep.loops[0].parts), {"C1", "Q1", "D1"})
+                self.assertAlmostEqual(rep.loops[0].step, 2.5, delta=0.25)
+
+    def test_a_few_pulses_and_a_long_pause(self) -> None:
+        """5 pulses, then 1000 periods without a pulse. A run that is cut at the start says so, also when nothing is left."""
+        times, currents, nets, parts = _pulses([(0.0, 0.0), (5e-9, 1.0), (0.4e-6, 1.0), (0.405e-6, 0.0)], 5)
+        rest = [times[-1] + 1e-6 * k for k in range(1, 1001)]
+        still = {pin: list(vals) + [vals[-1]] * len(rest) for pin, vals in currents.items()}
+        rep = find_loops(times + rest, still, nets, parts)
+        self.assertEqual([lp.parts for lp in rep.loops], [("A", "B")])
+        self.assertAlmostEqual(rep.loops[0].step, 1.0, delta=0.02)
+        with mock.patch.object(loops, "_MOST_SAMPLES", 500):
+            rep = find_loops(times + rest, still, nets, parts)
+        self.assertEqual(rep.loops, [])
+        self.assertTrue(any("only the part after" in note for note in rep.notes))
+
+    def test_two_converters_with_different_edges(self) -> None:
+        """2.5 A in 10 ns each 2 us, and 7.5 A in 200 ns each 13 us. Each has its own loop and its own rise time."""
+        a = _buck_waveforms(periods=60, edge_time=10e-9)
+        b = _buck_waveforms(periods=10, freq=1.0 / 13e-6, edge_time=200e-9, i_min=4.5, i_max=7.5)
+        times = sorted(set(a[0]) | {t for t in b[0] if t <= a[0][-1]})
+        currents: Dict[str, List[float]] = {}
+        nets: Dict[str, str] = {}
+        parts: Dict[str, str] = {}
+        for sfx, (ts, cur, nts, _) in (("a", a), ("b", b)):
+            for pin, vals in cur.items():
+                name = pin.replace(".", sfx + ".")
+                currents[name] = _sampled(ts, vals, times)
+                nets[name] = nts[pin] if nts[pin] == "GND" else nts[pin] + sfx
+                parts[name] = name.split(".")[0]
+        rep = find_loops(times, currents, nets, parts)
+        found = {frozenset(lp.parts): lp for lp in rep.loops}
+        fast, slow = found[frozenset({"C1a", "Q1a", "D1a"})], found[frozenset({"C1b", "Q1b", "D1b"})]
+        self.assertAlmostEqual(fast.step, 2.5, delta=0.1)
+        self.assertAlmostEqual(fast.rise, 8e-9, delta=1e-9)
+        self.assertAlmostEqual(slow.step, 7.5, delta=0.3)
+        self.assertAlmostEqual(slow.rise, 160e-9, delta=16e-9)
 
     def test_an_inrush_does_not_hide_the_edges(self) -> None:
         """40 A at the start that decay in 1 us, then edges of 1 A for 200 us."""
@@ -592,11 +670,10 @@ class TestLoops(unittest.TestCase):
             i_max=1.0,
             cap_shares=(0.6, 0.4),
         )
-        # Keep only one clean edge window by passing window=20e-9.
-        edges = find_edges(times, currents, window=20e-9)
+        edges = find_edges(times, currents)
         self.assertGreater(len(edges), 0)
         edge = edges[-1]
-        rep = find_loops(times, currents, nets, parts, window=20e-9, least=0.05)
+        rep = find_loops(times, currents, nets, parts, least=0.05)
         self.assertEqual(len(rep.loops), 2)
 
         # Sum of loop flows must equal each pin's step at the edge within 1%.
@@ -606,7 +683,7 @@ class TestLoops(unittest.TestCase):
         idxs = [i for i, t in enumerate(times) if t_c - half_span <= t <= t_c + half_span]
         sub_t = [times[i] for i in idxs]
         sub_c = {p: [v[i] for i in idxs] for p, v in currents.items()}
-        sub_rep = find_loops(sub_t, sub_c, nets, parts, window=20e-9, least=0.05)
+        sub_rep = find_loops(sub_t, sub_c, nets, parts, least=0.05)
         sub_edge = sub_rep.edges[0]
         recon = _sum_loop_pin_flows(sub_rep.loops, list(sub_edge.steps))
         for pin, expected in sub_edge.steps.items():
