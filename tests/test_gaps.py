@@ -400,6 +400,241 @@ class GapTests(unittest.TestCase):
         self.assertLess(dt, 5.0)
         self.assertIsInstance(report, GapReport)
 
+    def _check_slot_with_stubs(self, name: str, stubs: Sequence[Tuple[float, float, float, float]]) -> None:
+        # Slot x 60..140, y 95..105 in 200 x 200 plane; trunk at y = 100.
+        # Shortest path around slot goes via y = 95 or y = 105: detour = 2 * (105 - 100) = 10 mm.
+        poly = _slotted_plane(200.0, 200.0, 60.0, 140.0, 95.0, 105.0)
+        segs = [("F.Cu", 1, 0.2, 10.0, 100.0, 190.0, 100.0)]
+        segs.extend(("F.Cu", 1, 0.2, ax, ay, bx, by) for ax, ay, bx, by in stubs)
+        with tempfile.TemporaryDirectory() as tmp:
+            text = _pcb_text(
+                edges=(0.0, 0.0, 200.0, 200.0),
+                stackup_gaps=[0.2],
+                segments=segs,
+                zones=[("B.Cu", 2, "GND", [poly])],
+            )
+            report = find_gaps(_load_board(tmp, text, name + ".kicad_pcb"))
+        self.assertEqual(len(report.crossings), 1)
+        c = report.crossings[0]
+        self.assertEqual(c.kind, "gap")
+        self.assertIsNotNone(c.detour)
+        self.assertAlmostEqual(c.detour, 2.0 * (105.0 - 100.0), delta=1.5)
+        self.assertAlmostEqual(c.y, 100.0, delta=0.5)
+
+    def test_branches_two_stubs(self) -> None:
+        self._check_slot_with_stubs("two_stubs", [(61.0, 100.0, 61.0, 110.0), (139.0, 100.0, 139.0, 110.0)])
+
+    def test_branches_three_stubs(self) -> None:
+        self._check_slot_with_stubs(
+            "three_stubs",
+            [(61.0, 100.0, 61.0, 110.0), (100.0, 100.0, 100.0, 110.0), (139.0, 100.0, 139.0, 110.0)],
+        )
+
+    def test_branches_stub_in_slot(self) -> None:
+        self._check_slot_with_stubs(
+            "stub_in_slot",
+            [(61.0, 100.0, 61.0, 110.0), (100.0, 100.0, 100.0, 103.0), (139.0, 100.0, 139.0, 110.0)],
+        )
+
+    def test_branches_many_stubs_fast(self) -> None:
+        # 200 stubs of 3 mm crossing the bottom edge of a slot (y 90..101.5) with trunk at y = 100.
+        # Half of each stub (1.5 mm) is over copper, so > 50 % of the track is covered.
+        # Shortest detour goes around y = 101.5: 2 * (101.5 - 100) = 3 mm.
+        poly = _slotted_plane(200.0, 200.0, 60.0, 140.0, 90.0, 101.5)
+        segs = [("F.Cu", 1, 0.2, 10.0, 100.0, 190.0, 100.0)]
+        for i in range(200):
+            x = round(61.0 + 0.39 * i, 3)
+            segs.append(("F.Cu", 1, 0.2, x, 100.0, x, 103.0))
+        with tempfile.TemporaryDirectory() as tmp:
+            text = _pcb_text(
+                edges=(0.0, 0.0, 200.0, 200.0),
+                stackup_gaps=[0.2],
+                segments=segs,
+                zones=[("B.Cu", 2, "GND", [poly])],
+            )
+            board = _load_board(tmp, text)
+            t0 = time.perf_counter()
+            report = find_gaps(board)
+            dt = time.perf_counter() - t0
+        self.assertLess(dt, 5.0)
+        self.assertEqual(len(report.crossings), 1)
+        c = report.crossings[0]
+        self.assertEqual(c.kind, "gap")
+        self.assertIsNotNone(c.detour)
+        self.assertAlmostEqual(c.detour, 2.0 * (101.5 - 100.0), delta=1.5)
+
+    def test_own_via_in_slot_keeps_gap(self) -> None:
+        # Slot y = 5..55, track at y = 30: detour = 2 * (55 - 30) = 50 mm.
+        expected = 2.0 * (55.0 - 30.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            for slot_w, name in ((3.4, "slot34"), (8.0, "slot80")):
+                with self.subTest(slot_w=slot_w):
+                    poly = _slotted_plane(60.0, 60.0, 30.0 - slot_w * 0.5, 30.0 + slot_w * 0.5, 5.0, 55.0)
+                    text = _pcb_text(
+                        edges=(0.0, 0.0, 60.0, 60.0),
+                        stackup_gaps=[0.2],
+                        segments=[("F.Cu", 1, 0.2, 5.0, 30.0, 55.0, 30.0)],
+                        vias=[(1, 30.0, 30.0, 0.6, 0.3)],
+                        zones=[("B.Cu", 2, "GND", [poly])],
+                    )
+                    report = find_gaps(_load_board(tmp, text, name + ".kicad_pcb"))
+                    self.assertEqual(len(report.crossings), 1)
+                    c = report.crossings[0]
+                    self.assertEqual(c.kind, "gap")
+                    self.assertIsNotNone(c.detour)
+                    self.assertAlmostEqual(c.detour, expected, delta=1.5)
+
+    def test_end_length_excludes_neutral_via(self) -> None:
+        # Plane covers x = 0..40; track runs x = 25..45; own via at x = 42 has neutral radius 0.3 + 0.6 = 0.9 mm.
+        # Neutral covers [41.1, 42.9]; open pieces are [40.0, 41.1] (1.1 mm) and [42.9, 45.0] (2.1 mm) = 3.2 mm.
+        with tempfile.TemporaryDirectory() as tmp:
+            text = _pcb_text(
+                edges=(0.0, 0.0, 60.0, 60.0),
+                stackup_gaps=[0.2],
+                segments=[("F.Cu", 1, 0.2, 25.0, 30.0, 45.0, 30.0)],
+                vias=[(1, 42.0, 30.0, 0.6, 0.3)],
+                zones=[("B.Cu", 2, "GND", [_rect(0.0, 0.0, 40.0, 60.0)])],
+            )
+            report = find_gaps(_load_board(tmp, text))
+        self.assertEqual(len(report.crossings), 1)
+        c = report.crossings[0]
+        self.assertEqual(c.kind, "end")
+        expected = (41.1 - 40.0) + (45.0 - 42.9)
+        self.assertAlmostEqual(c.length, expected, delta=0.2)
+
+    def test_skipped_near_plane_notes(self) -> None:
+        # Singular note when one net has 30% on In1.Cu and falls back to B.Cu.
+        with tempfile.TemporaryDirectory() as tmp:
+            text_one = _pcb_text(
+                layers=("F.Cu", "In1.Cu", "B.Cu"),
+                nets=((1, "A"), (2, "GND")),
+                edges=(0.0, 0.0, 60.0, 60.0),
+                stackup_gaps=[0.2, 1.0],
+                segments=[("F.Cu", 1, 0.2, 5.0, 30.0, 55.0, 30.0)],
+                zones=[
+                    ("In1.Cu", 2, "GND", [_rect(5.0, 25.0, 20.0, 35.0)]),
+                    ("B.Cu", 2, "GND", [_rect(0.0, 0.0, 60.0, 60.0)]),
+                ],
+            )
+            rep_one = find_gaps(_load_board(tmp, text_one, "one.kicad_pcb"))
+        self.assertIn(
+            "In1.Cu is nearer to F.Cu but has copper below less than half of the track of A. The list uses B.Cu: look at the gaps of In1.Cu yourself.",
+            rep_one.notes,
+        )
+
+        # Grouped note with natural order and 5-name cap for 7 nets.
+        net_names = ["N10", "N2", "N1", "N6", "N3", "N5", "N4"]
+        nets_7 = tuple((i + 1, name) for i, name in enumerate(net_names)) + ((20, "GND"),)
+        segs_7 = [("F.Cu", i + 1, 0.2, 5.0, 10.0 + 5.0 * i, 55.0, 10.0 + 5.0 * i) for i in range(7)]
+        with tempfile.TemporaryDirectory() as tmp:
+            text_many = _pcb_text(
+                layers=("F.Cu", "In1.Cu", "B.Cu"),
+                nets=nets_7,
+                edges=(0.0, 0.0, 60.0, 60.0),
+                stackup_gaps=[0.2, 1.0],
+                segments=segs_7,
+                zones=[
+                    ("In1.Cu", 20, "GND", [_rect(5.0, 0.0, 20.0, 60.0)]),
+                    ("B.Cu", 20, "GND", [_rect(0.0, 0.0, 60.0, 60.0)]),
+                ],
+            )
+            rep_many = find_gaps(_load_board(tmp, text_many, "many.kicad_pcb"))
+        self.assertIn(
+            "In1.Cu is nearer to F.Cu but has copper below less than half of the tracks of N1, N2, N3, N4, N5 and 2 more. The list uses B.Cu: look at the gaps of In1.Cu yourself.",
+            rep_many.notes,
+        )
+
+        # Bare note when no layer covers half: 20 mm / 50 mm = 40 %.
+        with tempfile.TemporaryDirectory() as tmp:
+            text_bare = _pcb_text(
+                layers=("F.Cu", "In1.Cu", "B.Cu"),
+                nets=((1, "A"), (2, "GND")),
+                edges=(0.0, 0.0, 60.0, 60.0),
+                stackup_gaps=[0.2, 1.0],
+                segments=[("F.Cu", 1, 0.2, 5.0, 30.0, 55.0, 30.0)],
+                zones=[
+                    ("In1.Cu", 2, "GND", [_rect(5.0, 25.0, 25.0, 35.0)]),
+                ],
+            )
+            rep_bare = find_gaps(_load_board(tmp, text_bare, "bare.kicad_pcb"))
+        self.assertEqual(rep_bare.bare, ["A on F.Cu"])
+        self.assertIn("In1.Cu has copper below less than half of the track of A (40 %) on F.Cu. Its gaps are not listed.", rep_bare.notes)
+
+        # One note for all tracks of a layer.
+        with tempfile.TemporaryDirectory() as tmp:
+            text_all = _pcb_text(
+                layers=("F.Cu", "In1.Cu", "B.Cu"),
+                nets=nets_7,
+                edges=(0.0, 0.0, 60.0, 60.0),
+                stackup_gaps=[0.2, 1.0],
+                segments=segs_7,
+                zones=[("In1.Cu", 20, "GND", [_rect(5.0, 0.0, 25.0, 60.0)])],
+            )
+            rep_all = find_gaps(_load_board(tmp, text_all, "all.kicad_pcb"))
+        self.assertEqual(
+            [n for n in rep_all.notes if "less than half" in n],
+            ["In1.Cu has copper below less than half of the tracks of N1 (40 %), N2 (40 %), N3 (40 %), N4 (40 %), N5 (40 %) and 2 more on F.Cu. Their gaps are not listed."],
+        )
+
+    def test_narrow_split_between_two_nets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(10):
+                s = round(25.0 + 0.05 * i, 3)
+                with self.subTest(split_x=s):
+                    text = _pcb_text(
+                        nets=((1, "SIG"), (2, "GND"), (3, "+5V")),
+                        edges=(0.0, 0.0, 60.0, 60.0),
+                        stackup_gaps=[0.2],
+                        segments=[("F.Cu", 1, 0.2, 5.0, 30.0, 55.0, 30.0)],
+                        zones=[
+                            ("B.Cu", 2, "GND", [_rect(0.0, 0.0, s, 60.0)]),
+                            ("B.Cu", 3, "+5V", [_rect(s + 0.05, 0.0, 60.0, 60.0)]),
+                        ],
+                    )
+                    report = find_gaps(_load_board(tmp, text, "split_%d.kicad_pcb" % i))
+                    self.assertEqual(len(report.crossings), 1)
+                    c = report.crossings[0]
+                    self.assertEqual(c.kind, "gap")
+                    self.assertIsNone(c.detour)
+                    self.assertEqual(set(c.plane_nets), {"GND", "+5V"})
+                    self.assertEqual(c.path, ())
+                    self.assertLessEqual(c.length, 0.25)
+
+            # One full plane gives no crossing.
+            text_full = _pcb_text(
+                edges=(0.0, 0.0, 60.0, 60.0),
+                stackup_gaps=[0.2],
+                segments=[("F.Cu", 1, 0.2, 5.0, 30.0, 55.0, 30.0)],
+                zones=[("B.Cu", 2, "GND", [_rect(0.0, 0.0, 60.0, 60.0)])],
+            )
+            self.assertEqual(find_gaps(_load_board(tmp, text_full, "full.kicad_pcb")).crossings, [])
+
+            # Track parallel to the split at 1 mm distance gives no crossing.
+            text_par = _pcb_text(
+                nets=((1, "SIG"), (2, "GND"), (3, "+5V")),
+                edges=(0.0, 0.0, 60.0, 60.0),
+                stackup_gaps=[0.2],
+                segments=[("F.Cu", 1, 0.2, 24.0, 5.0, 24.0, 55.0)],
+                zones=[
+                    ("B.Cu", 2, "GND", [_rect(0.0, 0.0, 25.0, 60.0)]),
+                    ("B.Cu", 3, "+5V", [_rect(25.05, 0.0, 60.0, 60.0)]),
+                ],
+            )
+            self.assertEqual(find_gaps(_load_board(tmp, text_par, "par.kicad_pcb")).crossings, [])
+
+            # Overlap inside GND where +5V sorts before GND must not report a split.
+            text_ov = _pcb_text(
+                nets=((1, "SIG"), (2, "GND"), (3, "+5V")),
+                edges=(0.0, 0.0, 60.0, 60.0),
+                stackup_gaps=[0.2],
+                segments=[("F.Cu", 1, 0.2, 5.0, 30.0, 55.0, 30.0)],
+                zones=[
+                    ("B.Cu", 2, "GND", [_rect(0.0, 0.0, 60.0, 60.0)]),
+                    ("B.Cu", 3, "+5V", [_rect(29.9, 25.0, 30.1, 35.0)]),
+                ],
+            )
+            self.assertEqual(find_gaps(_load_board(tmp, text_ov, "ov.kicad_pcb")).crossings, [])
+
 
 if __name__ == "__main__":
     unittest.main()
