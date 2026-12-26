@@ -1,5 +1,6 @@
 """A session: the values at the cursors of the plot, and a crash of ngspice."""
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -124,7 +125,9 @@ class StudyBench(unittest.TestCase):
     def test_a_damaged_board_file_stops_no_study_of_the_circuit(self):
         board = self.session.project.board_path
         text = board.read_text("utf-8")
-        for damaged in ("", text[:len(text) // 2], "<<<<<<< HEAD\n" + text):
+        no_start = re.sub(r"(\(segment\s*\(start )[^)]*", r"\1", text, count=1)
+        self.assertNotEqual(no_start, text)
+        for damaged in ("", text[:len(text) // 2], "<<<<<<< HEAD\n" + text, no_start):
             board.write_text(damaged, "utf-8")
             found, _ = self._answer(lambda: start_sweep(self.session, "R4", 1e4, 1e5, 2, analysis={"type": "op"}), False)
             self.assertEqual(len(found), 2)

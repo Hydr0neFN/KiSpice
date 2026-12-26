@@ -178,7 +178,11 @@ class Project:
                 return None
             mark = kicad.fingerprint([self.board_path])
             if self._board is None or mark != self._board_mark:
-                self._board, self._board_mark = Board(self.board_path), mark
+                try:
+                    self._board = Board(self.board_path)
+                except (AttributeError, IndexError, KeyError, TypeError) as exc:  # the text is a tree, but a value in it is missing or wrong
+                    raise ValueError("KiSpice cannot read %s: the file is damaged" % self.board_path.name) from exc
+                self._board_mark = mark
             return self._board
 
     # ---- bench ---------------------------------------------------------------------------------------------------------------
