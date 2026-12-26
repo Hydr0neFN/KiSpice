@@ -61,7 +61,7 @@ flowchart TD
 | | `heat_shares.py` | who heats whom: break the rise of the hottest parts into per-part and copper-loss shares |
 | | `heat_checks.py` | temperature limits as checks of the bench, with derating margin |
 | | `heat_compare.py` | compare the temperatures of two boards |
-| `kispice.emi` | `field.py`, `sheet.py`, `spectrum.py` | Biot-Savart near field, thin conductive sheet FFT solver, exact piecewise-linear phasors |
+| `kispice.emi` | `field.py`, `sheet.py`, `spectrum.py`, `loops.py` | Biot-Savart near field, thin conductive sheet FFT solver, exact piecewise-linear phasors, hot switching loops |
 | `kispice.layout` | `gaps.py` | places where a track crosses a gap in its reference plane |
 | `kispice.thermal` | `raster.py`, `grid.py` | the copper of the board as a grid of thermal links |
 | | `copper.py` | currents, voltage drop, resistance and Joule loss in the copper of a net |
