@@ -4,6 +4,7 @@ import { api, app, editBench, editText, fmt, fmtFlow, h, numberBox, on, panel, r
 import { line } from './charts.js';
 import { renderShares } from './shares.js';
 import { renderReachGroup } from './heat_reach.js';
+import { initCompare, renderCompareGroup } from './heat_compare.js';
 
 const running = { row: null, error: '' };
 const PAGE_ROWS = 12;
@@ -495,9 +496,10 @@ function renderCopperGroup() {
 }
 
 export async function init(root) {
-  const p = panel(root, () => [renderRunGroup(), renderBoardGroup(), renderPartsGroup(), renderCopperGroup(), renderReachGroup(() => draw())]);
+  const p = panel(root, () => [renderRunGroup(), renderBoardGroup(), renderPartsGroup(), renderCopperGroup(), renderReachGroup(() => draw()), renderCompareGroup()]);
   draw = p.draw;
   draw();
+  initCompare(p.later);
   on('heat', p.later);
   on('state', p.later);
   on('select', ({ item }) => {

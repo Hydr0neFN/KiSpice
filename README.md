@@ -118,6 +118,7 @@ kispice op                                       # print the operating point
 kispice run --ac 10 10k --measure "bw(V(/OUT))"
 kispice run --set R4=47k --measure "pp(V(/OUT))"
 kispice heat --power U1=0.8 --png heat.png       # temperature of the parts, and a map of the board (--no-traces, --pad PSU1+=J1.1)
+kispice heat-compare --rev HEAD~1                # temperatures before and now (--with OTHER.kicad_pro, --png FILE)
 kispice search ADP7102                           # search the LTspice library
 kispice import model.lib                         # make a KiCad symbol from a model
 kispice import bead.s2p --ref FB                 # make the symbol of a bead from its S-parameters
