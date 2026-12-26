@@ -1,5 +1,6 @@
 """Magnetic near-field, thin-sheet, waveform-phasor, and hot-loop primitives."""
 
+from .area import FieldMap
 from .field import MU0, Segment, loop_average, moment, segment_field
 from .loops import Edge, Loop, LoopReport, find_edges, find_loops
 from .sheet import (
@@ -21,6 +22,7 @@ from .spectrum import Phasors, kirchhoff_error, phasors
 __all__ = [
     "COPPER_RHO",
     "Edge",
+    "FieldMap",
     "Loop",
     "LoopReport",
     "MU0",
