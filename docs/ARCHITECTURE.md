@@ -36,7 +36,7 @@ flowchart TD
 | | `sexpr.py`, `design.py`, `schematic.py`, `board.py` | the KiCad files: parts and nets, click targets, copper |
 | | `spicefile.py` | the parts with `Sim.*` fields, from the SPICE netlist of KiCad |
 | | `writeback.py`, `link.py` | write values into the schematic; talk to the PCB editor |
-| `kispice.ltspice` | `library.py`, `translate.py` | find and read LTspice models; [translate them to ngspice](LTSPICE.md) |
+| `kispice.ltspice` | `library.py`, `database.py`, `translate.py` | find and read LTspice models (and unpack `LTspiceLib.db`); [translate them to ngspice](LTSPICE.md) |
 | | `schematic.py` | read an LTspice schematic (`.asc`) |
 | | `symgen.py` | make a KiCad symbol from a model |
 | `kispice.parts` | `choose.py` | choose a model for each part |
@@ -75,7 +75,7 @@ A module imports only from its own layer and the layers above it in this table, 
 | Layer | Modules |
 |---|---|
 | numbers and text | `kispice`, `values`, `safety`, `expr`, `log` |
-| files | `kicad`, `kicad.cli`, `kicad.sexpr`, `kicad.design`, `kicad.schematic`, `kicad.board`, `kicad.link`, `ltspice`, `ltspice.library`, `ltspice.schematic` |
+| files | `kicad`, `kicad.cli`, `kicad.sexpr`, `kicad.design`, `kicad.schematic`, `kicad.board`, `kicad.link`, `ltspice`, `ltspice.database`, `ltspice.library`, `ltspice.schematic` |
 | models | `ltspice.translate`, `kicad.spicefile`, `parts`, `parts.*` |
 | engines | `bench`, `ngspice`, `ngspice.*`, `thermal`, `thermal.*` |
 | project | `project` |

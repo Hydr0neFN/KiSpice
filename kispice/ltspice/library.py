@@ -383,12 +383,53 @@ def load(path) -> LibFile:
     return lib
 
 
+_last_database = None
+
+
+def database_info():
+    """Return the database unpack info from the last find_ltspice() call, or None."""
+    return _last_database
+
+
 def find_ltspice() -> List[Path]:
-    """Return the LTspice lib folders on this machine."""
+    """Return the LTspice lib folders on this machine, unpacking LTspiceLib.db if needed."""
+    global _last_database
+    _last_database = None
     override = os.environ.get("KISPICE_LTSPICE")
     if override:
-        found = [Path(p) for p in override.split(os.pathsep) if p]
-        return [p / "lib" if (p / "lib" / "sub").is_dir() else p for p in found if p.is_dir()]
+        from . import database
+        from ..kicad.cli import cache_dir
+
+        out: List[Path] = []
+        failed = None
+        for raw in override.split(os.pathsep):
+            if not raw:
+                continue
+            p = Path(raw)
+            if p.is_file():
+                info = database.unpack_info(p, cache_dir())
+                if info.folder is not None:
+                    _last_database = info
+                    out.append(info.folder)
+                elif failed is None:
+                    failed = info
+            elif p.is_dir():
+                if (p / "lib" / "sub").is_dir():
+                    out.append(p / "lib")
+                elif (p / "sub").is_dir() or (p / "cmp").is_dir():
+                    out.append(p)
+                elif (p / database.DB_NAME).is_file():
+                    info = database.unpack_info(p / database.DB_NAME, cache_dir())
+                    if info.folder is not None:
+                        _last_database = info
+                        out.append(info.folder)
+                    elif failed is None:
+                        failed = info
+                else:
+                    out.append(p)
+        if not out and failed is not None:
+            _last_database = failed
+        return out
     home = Path.home()
     roots: List[Path] = []
     if sys.platform == "darwin":
@@ -410,7 +451,24 @@ def find_ltspice() -> List[Path]:
         for pattern in ("users/*/AppData/Local/LTspice/lib", "users/*/Documents/LTspiceXVII/lib",
                         "users/*/My Documents/LTspiceXVII/lib", "Program Files*/LTC/*/lib", "Program Files/ADI/LTspice/lib"):
             roots.extend(sorted((prefix / "drive_c").glob(pattern)))
-    return [p for p in roots if (p / "sub").is_dir() or (p / "cmp").is_dir()]
+    folders = [p for p in roots if (p / "sub").is_dir() or (p / "cmp").is_dir()]
+    if folders:
+        return folders
+    from . import database
+
+    dbs = database.find_databases()
+    if dbs:
+        from ..kicad.cli import cache_dir
+
+        cache = cache_dir()
+        for db in dbs:
+            info = database.unpack_info(db, cache)
+            if info.folder is not None:
+                _last_database = info
+                return [info.folder]
+            if _last_database is None:
+                _last_database = info
+    return []
 
 
 def _side(x: int, y: int, justify: str) -> str:
