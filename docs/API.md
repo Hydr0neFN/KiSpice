@@ -9,7 +9,7 @@ API. All samples come from the example project in `examples/sensor-board`. `"...
 | [Change the bench](#change-the-bench) | `PUT` bench; `POST` set, part, supplies, undo, redo |
 | [Simulate](#simulate) | `POST` op, run, sweep, montecarlo, sensitivity, solve, checks, noise, loop |
 | [Debug a board](#debug-a-board) | `GET` debug/bringup; `POST` debug/find |
-| [Temperature](#temperature) | `GET`, `POST` heat; `POST` heat/network |
+| [Temperature](#temperature) | `GET`, `POST` heat; `POST` heat/network; `GET`, `POST` heat/compare; `GET` heat/revisions |
 | [Jobs and runs](#jobs-and-runs) | `GET`, `DELETE` jobs/ID; `POST`, `DELETE` runs/ID |
 | [Model files](#model-files) | `GET` models/search, models/files; `POST` upload, models/symbol |
 | [KiCad](#kicad) | `GET`, `POST` writeback; `POST` kicad/select |
@@ -532,6 +532,9 @@ not make older runs out of date.
 - `POST /api/heat` starts a job of the kind `heat` for `bench.analysis`. Its result has `state`, `notes`, `unknown`, `blind` and `runs`. `unknown` lists the parts without a known power, `blind` the parts that can be too hot while their thermal resistance is not known.
 - `GET /api/heat` returns the last study, or `{"ready": false}`. `stale` is true when the bench or the board changed after it. `copper` is `null` or `{loss, state, turns, skipped_small, nets, notes, open, pads}`. Each `open` entry is `{net, end, choices}`; each `pads` entry is `{net, end, pad, choices, named}`.
 - `POST /api/heat/network {"text": "0.5 1m; 2 100m"}` returns `{"pairs": [[0.5, 0.001], [2.0, 0.1]]}`. The text can also be a PLECS XML file.
+- `POST /api/heat/compare {"rev": "HEAD~1"}` or `{"project": "path/to/other.kicad_pro"}` (optional `"own_bench": false`) starts a job of the kind `heat_compare`. Only a KiCad project path is accepted.
+- `GET /api/heat/compare` returns the last comparison with `ready` and `stale`: `label_a`, `label_b`, `state_a`, `state_b`, `ambient_a`, `ambient_b`, `hottest_a`, `hottest_b`, `copper_loss_a`, `copper_loss_b`, `copper_state_a`, `copper_state_b`, `unknown`, `blind`, `notes`, `low`, `high`, `map_a`, `map_b` (both using the shared scale `low`..`high`), and `rows` (`{ref, power_a, power_b, high_a, high_b, change, state_a, state_b, only}` sorted by `|change|`, plus `note` when footprint or value changed).
+- `GET /api/heat/revisions` returns the last 30 commits that touched the project folder as `[{"hash", "date", "subject"}]`, or `[]` without git.
 
 `state` is `settled`, `too hot`, `runaway` or `not settled`. The `state` of a part is `ok`, `near limit`, `too hot`, `runaway`, `none` (it takes no power) or `no data`. `source` of the power
 is `simulation`, `typed`, `unknown` or `none`. `low` and `high` differ when the thermal resistance is a typical range. `how` is `junction` or `board` (no RthJB is known). `top` and `curve`

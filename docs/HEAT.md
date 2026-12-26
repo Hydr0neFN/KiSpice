@@ -77,6 +77,27 @@ KiSpice calculates the Joule loss, the voltage drop and the current density in t
 - An overlap below 0.05 mm can be missed.
 - A net with a large plane can take minutes on a slow or busy computer.
 
+## Compare two boards
+
+Comparing two layouts is more exact than reading one absolute temperature, because most model errors—such as convection, radiation, package thermal resistance and grid error—are the same in both runs and cancel in the difference. This is a reason to trust the direction and relative change, not a promise of an exact delta.
+
+```
+kispice heat-compare PROJECT --with OTHER.kicad_pro
+kispice heat-compare PROJECT --rev HEAD~1 --png compare.png
+```
+
+By default, both boards use the bench of `PROJECT`, so that only the board differs. Pass `--own-bench` to let the other board use its own bench file. `--with` accepts the same project forms as the other commands (`.kicad_pro`, `.kicad_pcb`, `.kicad_sch` or a project folder). `--rev` exports the project folder from that git revision into a temporary folder using safe git plumbing commands only.
+
+The exit code is the same as `heat` for `PROJECT`: 0 (cool enough), 1 (too hot, or thermal runaway), 2 (error) or 3 (not complete).
+
+The table lists each part with its temperature before and now, and the signed change (`+` hotter, `-` colder), sorted by the size of the change. Parts that exist on only one board are marked. A part with the same reference but a different footprint or value gets a note. The PNG output and the **Compare** group at the end of the **Heat** tab show both top-layer maps with one shared colour scale.
+
+### Limits of comparing two boards
+
+- Errors that differ between the two boards do not cancel: for example, a changed package, a different grid resolution or a part moved onto very little copper.
+- A revision that lacks project-local files or models is simulated without them, and KiSpice adds a note naming the missing files. Models and libraries outside the project folder stay where they are.
+- Symbolic links and submodules in a git revision are skipped.
+
 ## Limits
 
 - Still air only. No fan, no housing, no heatsink on the board. For another cooling, type `h` in W/m²K.
