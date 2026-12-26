@@ -31,6 +31,8 @@ _SNAP = 0.8  # of the step of a slow edge: a fast edge right after it that is sm
 _NO_STEP = 0.1  # of the largest step of an edge: when an inductor has a larger one, the levels before and after the edge are wrong
 _THROUGH = 0.5  # of the step of a steep part: when more of it goes through an inductor, it is a ramp
 _SLOW = 1.2  # times as long as the fastest current at its nets: an inductor needs this time for a move. A faster one is the wiring of a hot loop
+_SMALL = 0.2  # of the peak-to-peak current of an inductor: a smaller current at its nets says nothing about it
+_SERIES = 0.05  # of the ripple of an inductor (RMS): a part with a smaller difference in current is in series with it
 _ABOVE_RAMP = 1.5  # of the slope of an inductor: the edge ends where the current is slower
 _RETURN = 0.25  # of a move after the edge: with a smaller move back it is no ringing but a ramp that ends, as in a diode that stops to conduct
 _RING = 0.1  # of the step: a smaller move after the edge is no ringing
@@ -210,9 +212,44 @@ class _Ramps:
         for part in circuit.chokes:
             pins = circuit.pins_by_part.get(part, [])
             if len(pins) == 2:
-                near = [pin for own in pins for pin in circuit.pins_by_net[circuit.nets[own]] if circuit.parts[pin] != part]
+                least = _SMALL * _spread(currents[pins[0]])
+                near = [pin for pin in self._beside(part, pins) if _spread(currents[pin]) >= least]
                 if half_time(pins[0]) >= _SLOW * min(map(half_time, near), default=math.inf):
                     self.waves[part] = currents[pins[0]]
+
+    def _beside(self, part: str, pins: Sequence[str]) -> List[str]:
+        """Return the pins at both ends of an inductor. A part in series with it, such as the resistance of its winding or a sense resistor, belongs to it."""
+        c, times = self.circuit, self.times
+        own = self.currents[pins[0]]
+        weights = [0.5 * (b - a) for a, b in zip(times, times[1:])]
+        mean = sum(h * (a + b) for h, a, b in zip(weights, own, own[1:])) / (times[-1] - times[0])
+        limit = _SERIES * _SERIES * sum(h * ((a - mean) ** 2 + (b - mean) ** 2) for h, a, b in zip(weights, own, own[1:]))
+
+        def in_series(start: str, pin: str) -> bool:
+            total = 0.0
+            before = self.currents[start][0] + self.currents[pin][0]
+            for h, a, b in zip(weights, self.currents[start][1:], self.currents[pin][1:]):
+                here = a + b
+                total += h * (before * before + here * here)
+                if total > limit:
+                    return False
+                before = here
+            return True
+
+        chain, out = {part}, []
+        for start in pins:
+            net: Optional[str] = c.nets[start]
+            while net is not None:
+                here = [pin for pin in c.pins_by_net[net] if c.parts[pin] not in chain]
+                out += here
+                net = None
+                for pin in here:
+                    both = c.pins_by_part[c.parts[pin]]
+                    if len(both) == 2 and in_series(start, pin):
+                        chain.add(c.parts[pin])
+                        net = c.nets[both[0] if both[1] == pin else both[1]]
+                        break
+        return out
 
     def slope(self, first: int, last: int, least: float) -> float:
         """Return the slope of the fastest inductor that moves by `least` or more."""
@@ -423,8 +460,8 @@ class _Rest(NamedTuple):
     swings: int  # number of half waves of the ringing
 
 
-def _after(times: Sequence[float], vals: Sequence[float], edge: _Event, end: int) -> _Rest:
-    """Follow the largest current after an edge, up to the sample end."""
+def _after(times: Sequence[float], vals: Sequence[float], edge: _Event, end: int, pin: str = "", ramps: Optional[_Ramps] = None) -> _Rest:
+    """Follow the largest current after an edge, up to the sample end. It is the current of `pin`."""
     step = vals[edge.last] - vals[edge.first]
     length = times[edge.last] - times[edge.first]
     turns = _turns(vals, range(edge.last, end + 1), _RING * abs(step))
@@ -437,11 +474,13 @@ def _after(times: Sequence[float], vals: Sequence[float], edge: _Event, end: int
             break  # a ramp starts here
         if abs(vals[after] - vals[i]) < _RETURN * abs(vals[i] - vals[calm]):
             break
+        if ramps and ramps.carry(pin, calm, i):
+            break  # an inductor whose current changes its direction
         calm, swings = i, swings + 1
     sign = -1.0 if vals[end] < vals[calm] else 1.0
     if step:
         a, b = _steepest(times, vals, sign, calm, end, _FLANK * abs(step) / length if length > 0.0 else math.inf)
-        if abs(vals[b] - vals[a]) >= _RING * abs(step) and times[a] - times[calm] <= 2.0 * length:
+        if abs(vals[b] - vals[a]) >= _RING * abs(step) and times[a] - times[calm] <= 2.0 * length and not (ramps and ramps.carry(pin, a, b)):
             calm = b  # the end of a spike
     return _Rest(calm, swings)
 
@@ -465,6 +504,7 @@ class _Found(NamedTuple):
     total: int  # before the limit
     since: Optional[float]  # s, start of the part of the run that was searched, None: all of it
     rings: bool
+    inductors: Collection[str] = ()  # parts whose current counts as a ramp
 
 
 def _measure(times: Sequence[float], currents: Mapping[str, Sequence[float]], events: Sequence[_Event], limit: int, ramps: Optional[_Ramps]) -> Tuple[List[Edge], int]:
@@ -478,7 +518,8 @@ def _measure(times: Sequence[float], currents: Mapping[str, Sequence[float]], ev
     rests: Dict[int, _Rest] = {}
     for k in range(max(0, begin - 1), len(events)):
         end = events[k + 1].first if k + 1 < len(events) else len(times) - 1
-        rests[k] = _after(times, currents[largest(events[k])], events[k], end)
+        pin = largest(events[k])
+        rests[k] = _after(times, currents[pin], events[k], end, pin, ramps)
     edges: List[Edge] = []
     ringing = 0
     for k in wanted:
@@ -585,7 +626,7 @@ def _find_edges_with_total(
     events = _events(t, [cur[pin] for pin in different.values()], parts, least, _LEAST_FLOOR * most, limit)
     edges, ringing = _measure(t, cur, events, limit, ramps)
     edges = [e for e in edges if max(map(abs, e.steps.values())) >= _LEAST_FLOOR * most]  # a slow part of a current can have no step at all
-    return _Found(edges, sum(e.whole for e in events), since, ringing > 0.2 * len(edges))
+    return _Found(edges, sum(e.whole for e in events), since, ringing > 0.2 * len(edges), ramps.waves if ramps else ())
 
 
 def find_edges(
@@ -765,8 +806,9 @@ def find_loops(
 
     An edge can take up to 8 % of the period. The pulse and the pause must be 5 times as long as an edge, and also the time
     in which an inductor gets empty. The steps are right within 10 % then, and within 20 % when that time is 3 edges. A slower
-    edge or a shorter pulse can be missed. A converter with less than a fifth of the largest step is left out. Ringing after
-    the edges gets a note: a step can be wrong by 40 % then.
+    edge or a shorter pulse can be missed. An inductor current that goes as far below zero as above it needs an edge below
+    7 % of the period. A converter with less than a fifth of the largest step is left out. Ringing after the edges gets a
+    note: a step can be wrong by 40 % then.
     """
     notes: List[str] = []
     if len(times) < 2 or not currents or not nets or not parts:
@@ -808,7 +850,7 @@ def find_loops(
 
     circuit = _Circuit({p: nets[p] for p in active_pins}, {p: parts[p] for p in active_pins}, pins_by_net, pins_by_part, chokes)
     active_currents = {p: currents[p] for p in active_pins}
-    edges, total_edges, since, rings = _find_edges_with_total(times, active_currents, _DEFAULT_EDGE_LEAST, _DEFAULT_EDGE_LIMIT, circuit)
+    edges, total_edges, since, rings, inductors = _find_edges_with_total(times, active_currents, _DEFAULT_EDGE_LEAST, _DEFAULT_EDGE_LIMIT, circuit)
     if total_edges > _DEFAULT_EDGE_LIMIT:
         notes.append("Found %d switching edges; kept the last %d (limit %d)." % (total_edges, len(edges), _DEFAULT_EDGE_LIMIT))
     if since is not None:
@@ -884,7 +926,7 @@ def find_loops(
         )
         for rec in grouped.values()
     ]
-    fast = sorted({p for lp in loops for p in lp.parts if p in chokes}, key=_natural_key)
+    fast = sorted({p for lp in loops for p in lp.parts if p in chokes and p not in inductors}, key=_natural_key)
     if fast:
         notes.append(_FAST_CHOKE_NOTE % ", ".join(fast))
     loops.sort(

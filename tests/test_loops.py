@@ -178,6 +178,14 @@ def _buck_waveforms(
     return times, currents, nets, parts
 
 
+def _in_series(currents: Dict[str, List[float]], nets: Dict[str, str], parts: Dict[str, str], pin: str, name: str) -> None:
+    """Put the part `name` between a pin and its net."""
+    net, nets[pin] = nets[pin], name + "_N"
+    nets.update({name + ".1": net, name + ".2": nets[pin]})
+    parts.update({name + ".1": name, name + ".2": name})
+    currents.update({name + ".1": list(currents[pin]), name + ".2": [-v for v in currents[pin]]})
+
+
 def _sum_loop_pin_flows(loops: Sequence[Loop], active_pins: Sequence[str]) -> Dict[str, float]:
     """Reconstruct net pin step currents from a single edge's decomposed loops."""
     out = {p: 0.0 for p in active_pins}
@@ -573,6 +581,47 @@ class TestLoops(unittest.TestCase):
             [(0.0, 0.0), (0.7e-6, 2.5), (0.8e-6, 0.0), (2e-6, 0.0)],
             [(0.0, 0.0), (0.7e-6, 0.0), (0.8e-6, 2.5), (0.9e-6, 0.0), (2e-6, 0.0)], 2e-6, 20), chokes={"L1"})
         self.assertTrue(any(note.startswith("The current of L1 changes nearly as fast as the edges") for note in rep.notes))
+
+    def test_a_resistor_beside_the_inductor_belongs_to_it(self) -> None:
+        """The resistance of the winding, a sense resistor or a probe, on each side. A probe at the net between them takes a small current."""
+        for part, pin in ((("L1", "L1.1")), (("L1", "L1.2"))):
+            for duty, edges in ((0.03, 5), (0.1, 4), (0.1, 5), (0.1, 8), (0.9, 5)):
+                for i_min in (1.2, 0.3, 0.0, -0.8):
+                    with self.subTest(pin=pin, duty=duty, edges=edges, i_min=i_min):
+                        times, currents, nets, parts = _buck_waveforms(periods=20, duty=duty, edge_time=min(duty, 1.0 - duty) * 2e-6 / edges, i_min=i_min)
+                        _in_series(currents, nets, parts, pin, "RDCR")
+                        small = [2e-3 * math.sin(3e7 * t) for t in times]
+                        nets.update({"RP.1": nets[pin], "RP.2": "GND"})
+                        parts.update({"RP.1": "RP", "RP.2": "RP"})
+                        currents.update({"RP.1": small, "RP.2": [-v for v in small]})
+                        for name, sign in (("RDCR.1", 1.0), ("RDCR.2", -1.0)):  # the supply side of the resistor carries both
+                            currents[name] = [v + sign * s for v, s in zip(currents[name], small)]
+                        rep = find_loops(times, currents, nets, parts, chokes={part})
+                        self.assertEqual(set(rep.loops[0].parts), {"C1", "Q1", "D1"})
+                        if edges >= 5:
+                            self.assertAlmostEqual(rep.loops[0].step, 2.5, delta=0.25)
+
+    def test_an_inductor_current_that_changes_its_direction(self) -> None:
+        for duty, edge, most in ((0.4, 160e-9, -2.25), (0.4, 130e-9, -2.5), (0.25, 100e-9, -2.5), (0.5, 40e-9, -2.5)):
+            for i_min in (-0.8, -1.0, -1.5, -2.0, most):
+                with self.subTest(duty=duty, i_min=i_min):
+                    rep = find_loops(*_buck_waveforms(periods=20, duty=duty, edge_time=edge, i_min=i_min), chokes={"L1"})
+                    self.assertEqual(set(rep.loops[0].parts), {"C1", "Q1", "D1"})
+                    self.assertAlmostEqual(rep.loops[0].step, 2.5, delta=0.25)
+                    self.assertFalse(any("too near" in note for note in rep.notes))
+
+    def test_a_very_small_current_beside_the_wiring(self) -> None:
+        """LW is wiring, given as an inductor. A part at its net has only numerical noise."""
+        times, currents, nets, parts = _buck_waveforms(periods=20, duty=0.3, edge_time=75e-9)
+        _in_series(currents, nets, parts, "Q1.1", "LW")
+        noise = [1e-12 * math.sin(7919.0 * k * k) for k in range(len(times))]
+        nets.update({"CX.1": "VIN", "CX.2": "GND"})
+        parts.update({"CX.1": "CX", "CX.2": "CX"})
+        currents.update({"CX.1": noise, "CX.2": [-v for v in noise]})
+        rep = find_loops(times, currents, nets, parts, chokes={"L1", "LW"})
+        self.assertEqual(set(rep.loops[0].parts), {"C1", "LW", "Q1", "D1"})
+        self.assertAlmostEqual(rep.loops[0].step, 2.5, delta=0.25)
+        self.assertEqual([note[:21] for note in rep.notes if "wiring" in note], ["The current of LW cha"])  # and not L1
 
     def test_a_pulse_that_is_too_short_gets_a_note(self) -> None:
         rep = find_loops(*_buck_waveforms(periods=20, duty=0.1, edge_time=0.2e-6 / 1.5))
