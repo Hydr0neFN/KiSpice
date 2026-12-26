@@ -1,0 +1,528 @@
+// EMI tab: magnetic near-field map from a finished transient.
+
+import {
+  api, app, applyEmiData, currentRun, degrees, editBench, fmt, focusBoard, h, hasEmiChange,
+  hToDbua, isOld, needBoard, on, panel, parseNumber, readEmi, report, runStudy,
+  setEmiLine, setEmiLoop, setEmiMap, setEmiView, fmtDbChange, numberBox,
+} from './core.js';
+
+const running = { row: null, error: '' };
+const GAP_PAGE_ROWS = 10;
+
+const DEFAULT_SETTINGS = {
+  height: 5,
+  side: 'front',
+  plane: 'auto',
+  frequency: null,
+  lines: '',
+};
+
+const memStore = new Map();
+let draw = () => {};
+let loaded = false;
+let boardRequested = false;
+let gapsShowAll = false;
+let linesError = '';
+let refBusy = false;
+let refError = '';
+
+function projectKey() {
+  return `kispice.emi.${app.state?.file || app.state?.name || 'default'}`;
+}
+
+function readSettings() {
+  const key = projectKey();
+  let raw = null;
+  try {
+    raw = localStorage.getItem(key);
+  } catch {
+    raw = null;
+  }
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      return { ...DEFAULT_SETTINGS, ...parsed };
+    } catch { /* ignore broken JSON */ }
+  }
+  return { ...DEFAULT_SETTINGS, ...(memStore.get(key) || {}) };
+}
+
+function saveSettings(patch) {
+  const key = projectKey();
+  const next = { ...readSettings(), ...patch };
+  memStore.set(key, next);
+  try {
+    localStorage.setItem(key, JSON.stringify(next));
+  } catch { /* ignore storage errors */ }
+  return next;
+}
+
+function parseLinesText(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return { values: null, error: '' };
+  const parts = trimmed.split(',').map((s) => s.trim()).filter(Boolean);
+  if (!parts.length) return { values: null, error: '' };
+  const values = [];
+  for (const part of parts) {
+    const val = parseNumber(part);
+    if (!Number.isFinite(val) || val <= 0) {
+      return { values: null, error: `Could not read frequency "${part}". Use positive numbers such as 500k, 5M, 30M.` };
+    }
+    values.push(val);
+  }
+  return { values, error: '' };
+}
+
+function finishedTranRun() {
+  const run = currentRun();
+  if (!run) return null;
+  if (run.analysis?.type !== 'tran') return null;
+  if (!Array.isArray(run.steps) || !run.steps.some((s) => s.ok)) return null;
+  if (isOld(run)) return null;
+  return run;
+}
+
+function setCopperPad(end, pad) {
+  return editBench((bench) => {
+    bench.heat = bench.heat || {};
+    bench.heat.pads = bench.heat.pads || {};
+    if (!pad) delete bench.heat.pads[end];
+    else bench.heat.pads[end] = pad;
+    if (!Object.keys(bench.heat.pads).length) delete bench.heat.pads;
+    if (!Object.keys(bench.heat).length) delete bench.heat;
+  }).catch(report);
+}
+
+const fmtDbua = (value) => {
+  const db = hToDbua(value);
+  if (!Number.isFinite(db)) return 'no data';
+  return `${Math.round(db).toString().replace('-', '−')}\u00a0dBµA/m`;
+};
+
+const fmtArea = (value) => (typeof value === 'number' && Number.isFinite(value) ? `${Number(value.toPrecision(3))}\u00a0mm²` : '—');
+
+function fmtRefTime(value) {
+  if (value === null || value === undefined || value === '') return '';
+  if (typeof value === 'number') {
+    const d = new Date(value > 1e11 ? value : value * 1000);
+    if (!Number.isNaN(d.getTime())) return d.toLocaleString();
+  }
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleString();
+}
+
+function resultLine(emi) {
+  const bits = [];
+  if (typeof emi.frequency === 'number' && Number.isFinite(emi.frequency)) bits.push(fmt(emi.frequency, 'Hz', 3));
+  if (typeof emi.periods === 'number' && Number.isFinite(emi.periods)) {
+    bits.push(`${emi.periods} ${emi.periods === 1 ? 'period' : 'periods'}`);
+  }
+  const lead = bits.length ? `${bits.join(', ')}. ` : '';
+  if (!emi.plane) return `${lead}No reference plane.`;
+  const parts = [`Reference plane ${emi.plane.net || ''} on ${emi.plane.layer || ''}`.trim()];
+  if (typeof emi.plane.gap === 'number' && Number.isFinite(emi.plane.gap)) {
+    const refLayer = emi.side === 'back' ? 'B.Cu' : 'F.Cu';
+    parts.push(`${Number(emi.plane.gap.toPrecision(3))} mm below ${refLayer}`);
+  }
+  if (typeof emi.plane.share === 'number' && Number.isFinite(emi.plane.share)) {
+    const pct = Math.round(emi.plane.share <= 1 ? emi.plane.share * 100 : emi.plane.share);
+    parts.push(`covers ${pct}\u00a0% of the board`);
+  }
+  return `${lead}${parts.join(', ')}.`;
+}
+
+function planeOptions(settings) {
+  const layers = [];
+  const add = (name) => {
+    if (name && name !== 'auto' && name !== 'none' && !layers.includes(name)) layers.push(name);
+  };
+  for (const name of app.board?.layers || []) add(name);
+  if (app.emi?.plane?.layer) add(app.emi.plane.layer);
+  if (settings.plane && settings.plane !== 'auto' && settings.plane !== 'none') add(settings.plane);
+  return [
+    ['auto', 'Automatic'],
+    ['none', 'None'],
+    ...layers.map((l) => [l, l]),
+  ];
+}
+
+function findChangeLine(emi, line, index) {
+  const list = emi?.change && !emi.change.refused ? emi.change.lines : null;
+  if (!Array.isArray(list)) return null;
+  const exact = list.find((c) => c.harmonic === line.harmonic && Math.abs((c.freq ?? 0) - (line.freq ?? 0)) <= 1e-6 * Math.max(1, line.freq ?? 0));
+  if (exact) return exact;
+  return list.find((c) => c.harmonic === line.harmonic) || list[index] || null;
+}
+
+function findChangeLoop(emi, loop, index) {
+  const list = emi?.change && !emi.change.refused ? emi.change.loops : null;
+  if (!Array.isArray(list)) return null;
+  const key = (loop.parts || []).join('\u0000');
+  return list.find((c) => (c.parts || []).join('\u0000') === key) || list[index] || null;
+}
+
+async function runEmi() {
+  const run = finishedTranRun();
+  if (!run) return;
+  const settings = readSettings();
+  const parsed = parseLinesText(settings.lines);
+  if (parsed.error) {
+    linesError = parsed.error;
+    draw();
+    return;
+  }
+  linesError = '';
+  const body = {
+    run: run.id,
+    frequency: settings.frequency ?? null,
+    lines: parsed.values,
+    plane: settings.plane || 'auto',
+    side: settings.side || 'front',
+    height: settings.height,
+  };
+  const wasReady = Boolean(app.emi?.ready);
+  const job = await runStudy(running, draw, '/api/emi', body);
+  if (job) {
+    try {
+      await readEmi();
+      if (!wasReady && app.emi?.ready) setEmiMap(true);
+    } catch (error) {
+      report(error);
+    }
+  }
+}
+
+async function setReference(keep) {
+  refBusy = true;
+  refError = '';
+  draw();
+  try {
+    const data = await api('POST', '/api/emi/reference', { keep });
+    applyEmiData(data);
+  } catch (error) {
+    refError = error.message || String(error);
+  } finally {
+    refBusy = false;
+    draw();
+  }
+}
+
+function renderPadSelect(entry, savedPads, label, firstLabel) {
+  const key = entry.end;
+  const choices = entry.choices || [];
+  const current = Object.prototype.hasOwnProperty.call(savedPads, key) ? String(savedPads[key] ?? '').trim() : '';
+  const wrong = current && !choices.includes(current);
+  return [
+    h('label', null, label),
+    h('select', {
+      'aria-label': `${key} pad`,
+      title: label,
+      data: { end: key, net: entry.net || '' },
+      onchange: (e) => setCopperPad(key, e.currentTarget.value),
+    },
+    h('option', { value: '', selected: current === '' }, firstLabel),
+    wrong && h('option', { value: current, selected: true }, `${current} (not on this net)`),
+    choices.map((pad) => h('option', { value: pad, selected: current === pad }, pad))),
+  ];
+}
+
+function renderFieldGroup() {
+  const emi = app.emi || { ready: false };
+  const settings = readSettings();
+  const tran = finishedTranRun();
+
+  const sideSeg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Side' },
+    [['front', 'Front'], ['back', 'Back']].map(([id, label]) => h('button', {
+      type: 'button',
+      'aria-pressed': String(settings.side === id),
+      onclick: () => {
+        saveSettings({ side: id });
+        draw();
+      },
+    }, label)));
+
+  const planeSelect = h('select', {
+    'aria-label': 'Reference plane',
+    onchange: (e) => {
+      saveSettings({ plane: e.currentTarget.value });
+      draw();
+    },
+  }, planeOptions(settings).map(([value, label]) => h('option', { value, selected: settings.plane === value }, label)));
+
+  const linesInput = h('input', {
+    type: 'text',
+    class: ['code', linesError && 'wrong'],
+    value: settings.lines,
+    placeholder: 'automatic (e.g. 500k, 5M, 30M)',
+    'aria-label': 'Frequencies',
+    title: linesError || 'Comma-separated list of frequencies in Hz, such as 500k, 5M, 30M',
+    onchange: (e) => {
+      const value = e.currentTarget.value;
+      saveSettings({ lines: value });
+      linesError = parseLinesText(value).error;
+      draw();
+    },
+  });
+
+  const calcBtn = h('button', {
+    class: 'btn primary',
+    type: 'button',
+    disabled: !tran || Boolean(running.row),
+    onclick: runEmi,
+  }, 'Calculate the field');
+
+  const savedPads = app.state?.bench?.heat?.pads || {};
+  const openEntries = emi.ready ? (emi.open || []) : [];
+  const padEntries = emi.ready ? (emi.pads || []) : [];
+  const openBlock = openEntries.length > 0 && h('div', { class: 'panel-form emi-pads' },
+    openEntries.flatMap((entry) => renderPadSelect(entry, savedPads, `Where does ${entry.end} enter the board?`, 'Choose a pad')));
+  const padsFolded = padEntries.length > 0 && h('details', { class: 'emi-pads-more' },
+    h('summary', null, `Other pads (${padEntries.length})`),
+    h('div', { class: 'panel-form emi-pads' },
+      padEntries.flatMap((entry) => {
+        const firstLabel = entry.named ? 'Automatic' : `Automatic (${entry.pad || ''})`;
+        return renderPadSelect(entry, savedPads, `${entry.end} (${entry.net})`, firstLabel);
+      })));
+
+  return h('div', { class: 'group emi-field-group' },
+    h('header', null, h('h3', null, 'Magnetic field')),
+    !tran && h('p', { class: 'hint emi-need-tran' }, 'Run a transient first. The map uses its currents.'),
+    h('div', { class: 'panel-form' },
+      h('label', null, 'Height (mm)'),
+      numberBox({
+        value: settings.height,
+        title: 'Height (mm)',
+        min: 1,
+        max: 50,
+        digits: 4,
+        onChange: (v) => {
+          if (typeof v === 'number' && Number.isFinite(v)) {
+            saveSettings({ height: v });
+            draw();
+          }
+        },
+      }),
+      h('label', null, 'Side'),
+      sideSeg,
+      h('label', null, 'Reference plane'),
+      planeSelect,
+      h('label', null, 'Switching frequency'),
+      numberBox({
+        value: settings.frequency,
+        unit: 'Hz',
+        title: 'Switching frequency',
+        empty: 'from the currents',
+        min: 1,
+        onChange: (v) => {
+          saveSettings({ frequency: v });
+          draw();
+        },
+      }),
+      h('label', null, 'Frequencies'),
+      linesInput),
+    linesError && h('p', { class: 'error-inline' }, linesError),
+    h('div', { class: 'panel-run' }, calcBtn),
+    running.row,
+    running.error && h('p', { class: 'error-inline' }, running.error),
+    emi.ready && h('div', { class: 'emi-summary' },
+      h('strong', null, resultLine(emi)),
+      emi.stale && h('span', { class: 'badge warn' }, 'out of date')),
+    openBlock,
+    padsFolded);
+}
+
+function renderLinesGroup() {
+  const emi = app.emi || { ready: false };
+  if (!emi.ready) return null;
+  const lines = emi.lines || [];
+  const showChange = Boolean(emi.change && !emi.change.refused);
+
+  return h('div', { class: 'group emi-lines-group' },
+    h('header', null, h('h3', null, 'Frequencies')),
+    lines.length
+      ? h('table', { class: 'emi-table emi-lines-table' },
+        h('thead', null, h('tr', null,
+          h('th', null, 'Frequency'),
+          h('th', { class: 'num' }, 'Largest field'),
+          showChange && h('th', { class: 'num' }, 'Change'))),
+        h('tbody', null, lines.map((line, i) => {
+          const isRefused = Boolean(line.refused);
+          const isSel = !isRefused && app.emiLine === i;
+          const changeRow = showChange ? findChangeLine(emi, line, i) : null;
+          if (isRefused) {
+            return h('tr', { class: 'emi-refused', data: { index: String(i) } },
+              h('td', null, fmt(line.freq, 'Hz', 3)),
+              h('td', { colspan: showChange ? '2' : '1', class: 'hint' }, line.refused));
+          }
+          const delta = changeRow?.change;
+          const deltaClass = typeof delta === 'number' && delta < -0.05 ? 'emi-less' : typeof delta === 'number' && delta > 0.05 ? 'emi-more' : '';
+          return h('tr', {
+            class: ['link', isSel && 'marked'],
+            data: { index: String(i) },
+            onclick: () => setEmiLine(i),
+          },
+          h('td', null, fmt(line.freq, 'Hz', 3)),
+          h('td', { class: 'num' }, fmtDbua(line.peak)),
+          showChange && h('td', { class: ['num', deltaClass] }, fmtDbChange(delta)));
+        })))
+      : h('p', { class: 'panel-empty' }, 'No frequencies calculated.'));
+}
+
+function renderLoopsGroup() {
+  const emi = app.emi || { ready: false };
+  if (!emi.ready) return null;
+  const loops = emi.loops || [];
+  const showChange = Boolean(emi.change && !emi.change.refused);
+
+  return h('div', { class: 'group emi-loops-group' },
+    h('header', null, h('h3', null, 'Hot loops')),
+    loops.length
+      ? h('table', { class: 'emi-table emi-loops-table' },
+        h('thead', null, h('tr', null,
+          h('th', null, 'Loop'),
+          h('th', { class: 'num' }, 'Step'),
+          h('th', { class: 'num' }, 'Rise'),
+          h('th', { class: 'num' }, 'Area'),
+          h('th', { class: 'num' }, 'Largest field'),
+          showChange && h('th', { class: 'num' }, 'Change'))),
+        h('tbody', null, loops.map((loop, i) => {
+          const isSel = app.emiLoop === i;
+          const changeLoop = showChange ? findChangeLoop(emi, loop, i) : null;
+          const delta = changeLoop?.change;
+          const deltaClass = typeof delta === 'number' && delta < -0.05 ? 'emi-less' : typeof delta === 'number' && delta > 0.05 ? 'emi-more' : '';
+          return h('tr', {
+            class: ['link', isSel && 'marked'],
+            data: { index: String(i) },
+            onclick: () => setEmiLoop(isSel ? null : i),
+          },
+          h('td', { class: 'emi-loop-name', title: (loop.parts || []).join(' - ') }, (loop.parts || []).join(' - ')),
+          h('td', { class: 'num' }, fmt(loop.step, 'A', 3)),
+          h('td', { class: 'num' }, fmt(loop.rise, 's', 3)),
+          h('td', { class: 'num' }, fmtArea(loop.area)),
+          h('td', { class: loop.refused ? 'hint' : 'num' }, loop.refused || fmtDbua(loop.peak)),
+          showChange && h('td', { class: ['num', deltaClass] }, fmtDbChange(delta)));
+        })))
+      : h('p', { class: 'panel-empty' }, 'No switching loop found.'));
+}
+
+function renderGapsGroup() {
+  const emi = app.emi || { ready: false };
+  if (!emi.ready) return null;
+  const gaps = emi.gaps || [];
+  const visible = gapsShowAll ? gaps : gaps.slice(0, GAP_PAGE_ROWS);
+
+  return h('div', { class: 'group emi-gaps-group' },
+    h('header', null, h('h3', null, 'Tracks over a gap')),
+    h('p', { class: 'hint emi-gaps-intro' }, 'The map counts the plane as solid. At these places the return current takes a longer way.'),
+    gaps.length
+      ? h('table', { class: 'emi-table emi-gaps-table' },
+        h('thead', null, h('tr', null,
+          h('th', null, 'Net'),
+          h('th', null, 'Layer'),
+          h('th', { class: 'num' }, 'Length'),
+          h('th', { class: 'num' }, 'Current'))),
+        h('tbody', null, visible.map((gap, i) => h('tr', {
+          class: 'link',
+          data: { index: String(i) },
+          onclick: () => focusBoard(gap.x, gap.y),
+        },
+        h('td', { class: 'emi-gap-net', title: gap.net || '' }, gap.net || ''),
+        h('td', null, gap.layer || ''),
+        h('td', { class: 'num' }, typeof gap.length === 'number' && Number.isFinite(gap.length) ? `${Number(gap.length.toPrecision(3))}\u00a0mm` : '—'),
+        h('td', { class: 'num' }, typeof gap.current === 'number' && Number.isFinite(gap.current) ? fmt(gap.current, 'A', 3) : '—')))))
+      : h('p', { class: 'panel-empty' }, 'No tracks over a gap.'),
+    !gapsShowAll && gaps.length > GAP_PAGE_ROWS && h('button', {
+      class: 'btn small emi-show-all',
+      type: 'button',
+      onclick: () => {
+        gapsShowAll = true;
+        draw();
+      },
+    }, `Show all ${gaps.length}`));
+}
+
+function renderCompareGroup() {
+  const emi = app.emi || { ready: false };
+  if (!emi.ready && !emi.reference) return null;
+  const ref = emi.reference;
+  const canShowChange = hasEmiChange(emi);
+
+  if (!ref) {
+    return h('div', { class: 'group emi-compare-group' },
+      h('header', null, h('h3', null, 'Compare two layouts')),
+      h('p', { class: 'hint' }, 'Keep this result as the reference, change the layout in KiCad, save, and calculate again.'),
+      h('div', { class: 'panel-run' },
+        h('button', {
+          class: 'btn',
+          type: 'button',
+          disabled: !emi.ready || refBusy,
+          onclick: () => setReference(true),
+        }, 'Keep as reference')),
+      refError && h('p', { class: 'error-inline' }, refError));
+  }
+
+  const viewSeg = canShowChange && h('div', { class: 'seg', role: 'group', 'aria-label': 'Field map view' },
+    [['now', 'Now'], ['change', 'Change']].map(([id, label]) => h('button', {
+      type: 'button',
+      'aria-pressed': String(app.emiView === id),
+      onclick: () => setEmiView(id),
+    }, label)));
+
+  const refDesc = [ref.board, fmtRefTime(ref.time)].filter(Boolean).join(', ');
+
+  return h('div', { class: 'group emi-compare-group' },
+    h('header', null, h('h3', null, 'Compare two layouts')),
+    refDesc && h('p', { class: 'hint' }, `Reference: ${refDesc}`),
+    h('div', { class: 'row emi-compare-actions' },
+      viewSeg,
+      h('button', {
+        class: 'btn',
+        type: 'button',
+        disabled: refBusy,
+        onclick: () => setReference(false),
+      }, 'Remove the reference')),
+    emi.change?.refused && h('p', { class: 'note' }, emi.change.refused),
+    emi.change?.notes?.length > 0 && h('div', { class: 'emi-notes' }, emi.change.notes.map((n) => h('p', { class: 'note' }, degrees(n)))),
+    refError && h('p', { class: 'error-inline' }, refError));
+}
+
+function renderNotesGroup() {
+  const emi = app.emi || { ready: false };
+  return h('div', { class: 'group emi-footer-group' },
+    emi.notes?.length > 0 && h('div', { class: 'emi-notes' }, emi.notes.map((n) => h('p', { class: 'note' }, degrees(n)))),
+    h('p', { class: 'hint' }, 'The map compares two layouts of one circuit. It is not an EMC test.'));
+}
+
+function loadWhenShown() {
+  if (!boardRequested && app.board === undefined) {
+    boardRequested = true;
+    needBoard().catch(() => {});
+  }
+  if (!loaded) {
+    loaded = true;
+    readEmi().catch(report);
+  }
+}
+
+export async function init(root) {
+  const p = panel(root, () => [
+    renderFieldGroup(),
+    renderLinesGroup(),
+    renderLoopsGroup(),
+    renderGapsGroup(),
+    renderCompareGroup(),
+    renderNotesGroup(),
+  ]);
+  draw = p.draw;
+  draw();
+  if (app.tab === 'emi') loadWhenShown();
+  on('tab', ({ name }) => {
+    if (name === 'emi') loadWhenShown();
+    p.later();
+  });
+  on('emi', p.later);
+  on('state', p.later);
+  on('runs', p.later);
+  on('board', p.later);
+  on('circuit', p.later);
+}

@@ -8,5 +8,6 @@ export const TABS = [
   ['parts', 'Parts'],
   ['debug', 'Debug'],
   ['heat', 'Heat'],
+  ['emi', 'EMI'],
   ['checks', 'Checks'],
 ];
