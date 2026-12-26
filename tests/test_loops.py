@@ -217,6 +217,29 @@ def _sampled(times: Sequence[float], vals: Sequence[float], at: Sequence[float])
     return out
 
 
+def _corners(switch: Sequence[Tuple[float, float]], diode: Sequence[Tuple[float, float]], period: float, periods: int, wiring: bool = False) -> Tuple[List[float], Dict[str, List[float]], Dict[str, str], Dict[str, str]]:
+    """Return the waves of a buck converter from the corners (time, value) of its switch and its diode. wiring: the switch has the inductor LW in series."""
+    spots = sorted({a + (b - a) * j / 8 for wave in (switch, diode) for (a, _), (b, _) in zip(wave, wave[1:]) for j in range(8)})
+    times = [k * period + t for k in range(periods) for t in spots] + [periods * period]
+
+    def wave(corners: Sequence[Tuple[float, float]]) -> List[float]:
+        once = [_value([t for t, _ in corners], [v for _, v in corners], t) for t in spots]
+        return once * periods + [corners[-1][1]]
+
+    i_q, i_d = wave(switch), wave(diode)
+    i_l = [a + b for a, b in zip(i_q, i_d)]
+    mean = sum(0.5 * (i_l[i] + i_l[i + 1]) * (times[i + 1] - times[i]) for i in range(len(times) - 1)) / times[-1]
+    currents: Dict[str, List[float]] = {}
+    nets: Dict[str, str] = {}
+    for name, net1, net2, vals in (
+        ("C1", "GND", "VIN", i_q), ("Q1", "DRAIN" if wiring else "VIN", "SW", i_q), ("D1", "GND", "SW", i_d), ("L1", "SW", "VOUT", i_l),
+        ("Cout", "VOUT", "GND", [v - mean for v in i_l]), ("RL", "VOUT", "GND", [mean] * len(times)),
+    ) + ((("LW", "VIN", "DRAIN", i_q),) if wiring else ()):
+        nets[name + ".1"], nets[name + ".2"] = net1, net2
+        currents[name + ".1"], currents[name + ".2"] = list(vals), [-v for v in vals]
+    return times, currents, nets, {pin: pin.split(".")[0] for pin in nets}
+
+
 class TestLoops(unittest.TestCase):
     def test_ideal_buck(self) -> None:
         times, currents, nets, parts = _buck_waveforms(
@@ -434,7 +457,7 @@ class TestLoops(unittest.TestCase):
         self.assertAlmostEqual(rep.loops[0].step, 2.5, delta=0.05 * 2.5)
 
     def test_a_diode_that_snaps_off(self) -> None:
-        """As in a run of ngspice: 4.5 A of reverse recovery in 5 ns, then 3 A come back in 50 ps. The step is 1 A. Before, the 50 ps were the edge."""
+        """As in a run of ngspice: 4.5 A of reverse recovery in 5 ns, then 3 A come back in 50 ps. The step is 1 A. The 50 ps are no edge."""
         rep = find_loops(*_pulses([(0.0, 0.0), (5e-9, 4.5), (5.05e-9, 1.5), (8e-9, 1.0), (0.4e-6, 1.0), (0.41e-6, 0.0)], 20))
         self.assertEqual([lp.parts for lp in rep.loops], [("A", "B")])
         self.assertEqual(len(rep.edges), 39)
@@ -520,6 +543,36 @@ class TestLoops(unittest.TestCase):
                 self.assertAlmostEqual(rep.loops[0].step, 2.5, delta=0.2)
                 self.assertAlmostEqual(rep.loops[0].rise, 0.8 * edge_time, delta=0.1 * edge_time)
                 self.assertTrue(all(e.clear for e in rep.edges))
+
+    def test_a_short_pulse_with_a_large_ripple(self) -> None:
+        """The ramp of the inductor is nearly as steep as the edge. Before, it was the edge, and the loop of the inductor came first."""
+        for duty, edges in ((0.03, 3), (0.03, 5), (0.1, 4), (0.9, 3)):
+            for i_min in (1.2, 0.3, 0.0, -0.8):
+                with self.subTest(duty=duty, edges=edges, i_min=i_min):
+                    rep = find_loops(*_buck_waveforms(periods=20, duty=duty, edge_time=min(duty, 1.0 - duty) * 2e-6 / edges, i_min=i_min), chokes={"L1"})
+                    self.assertEqual({lp.parts for lp in rep.loops}, {("C1", "D1", "Q1")})
+                    self.assertAlmostEqual(rep.loops[0].step, 2.5, delta=0.25)
+
+    def test_a_converter_whose_inductor_gets_empty(self) -> None:
+        """The switch starts at 0 A, so it has one edge in a period, and the diode current ends in a ramp. Before, both ramps could be edges."""
+        period = 2e-6
+        for on, edges, empty in ((0.2e-6, 3.0, 0.7e-6), (0.2e-6, 3.5, 0.3e-6), (0.2e-6, 10.0, 0.7e-6), (0.05e-6, 3.0, 0.9e-6), (0.8e-6, 20.0, 0.2e-6)):
+            for wiring in (False, True):
+                with self.subTest(on=on, edges=edges, empty=empty, wiring=wiring):
+                    off = on + on / edges
+                    rep = find_loops(*_corners(
+                        [(0.0, 0.0), (on, 2.5), (off, 0.0), (period, 0.0)],
+                        [(0.0, 0.0), (on, 0.0), (off, 2.5), (off + empty, 0.0), (period, 0.0)], period, 20, wiring), chokes={"L1", "LW"})
+                    self.assertEqual([set(lp.parts) for lp in rep.loops], [{"C1", "Q1", "D1"} | ({"LW"} if wiring else set())])
+                    self.assertAlmostEqual(rep.loops[0].step, 2.5, delta=0.25)
+                    self.assertEqual(rep.loops[0].count, 20)
+                    self.assertEqual(any("LW changes nearly as fast" in note for note in rep.notes), wiring)
+
+    def test_an_inductor_that_is_as_fast_as_the_edges_gets_a_note(self) -> None:
+        rep = find_loops(*_corners(
+            [(0.0, 0.0), (0.7e-6, 2.5), (0.8e-6, 0.0), (2e-6, 0.0)],
+            [(0.0, 0.0), (0.7e-6, 0.0), (0.8e-6, 2.5), (0.9e-6, 0.0), (2e-6, 0.0)], 2e-6, 20), chokes={"L1"})
+        self.assertTrue(any(note.startswith("The current of L1 changes nearly as fast as the edges") for note in rep.notes))
 
     def test_a_pulse_that_is_too_short_gets_a_note(self) -> None:
         rep = find_loops(*_buck_waveforms(periods=20, duty=0.1, edge_time=0.2e-6 / 1.5))
