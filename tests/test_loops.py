@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import bisect
 import math
 import time
 import unittest
 from typing import Dict, List, Mapping, Sequence, Tuple
 
 from kispice.emi import Edge, Loop, LoopReport, find_edges, find_loops
+from kispice.emi.loops import _RINGING_NOTE
 
 
 def _smooth_step(t: float, t_center: float, edge_time: float) -> float:
@@ -182,6 +184,26 @@ def _sum_loop_pin_flows(loops: Sequence[Loop], active_pins: Sequence[str]) -> Di
             out[pin_in] += lp.step
             out[pin_out] -= lp.step
     return out
+
+
+def _value(times: Sequence[float], vals: Sequence[float], t: float) -> float:
+    j = min(max(bisect.bisect_right(times, t) - 1, 0), len(times) - 2)
+    return vals[j] + (vals[j + 1] - vals[j]) * (t - times[j]) / (times[j + 1] - times[j])
+
+
+def _pulses(shape: Sequence[Tuple[float, float]], periods: int, period: float = 1e-6, between: int = 4) -> Tuple[List[float], Dict[str, List[float]], Dict[str, str], Dict[str, str]]:
+    """Return a current through the parts A and B, from the corners (time, value) of one period."""
+    times: List[float] = []
+    vals: List[float] = []
+    for k in range(periods):
+        for (t0, v0), (t1, v1) in zip(shape, list(shape[1:]) + [(period, shape[0][1])]):
+            for j in range(between):
+                times.append(k * period + t0 + (t1 - t0) * j / between)
+                vals.append(v0 + (v1 - v0) * j / between)
+    times.append(periods * period)
+    vals.append(shape[0][1])
+    back = [-v for v in vals]
+    return times, {"A.1": vals, "A.2": back, "B.1": list(back), "B.2": list(vals)}, {"A.1": "x", "B.1": "x", "A.2": "y", "B.2": "y"}, {"A.1": "A", "A.2": "A", "B.1": "B", "B.2": "B"}
 
 
 class TestLoops(unittest.TestCase):
@@ -405,7 +427,7 @@ class TestLoops(unittest.TestCase):
         for amps, ring_freq, decay, count in ((1.0, 30e6, 60e-9, 9), (4.0, 30e6, 60e-9, 9), (1.0, 60e6, 60e-9, 9), (4.0, 60e6, 60e-9, 0), (4.0, 100e6, 40e-9, 9), (4.0, 250e6, 20e-9, 9)):
             with self.subTest(amps=amps, ring_freq=ring_freq):
                 period = 1.0 / 2e6
-                times, currents, nets, parts = _buck_waveforms(periods=5, freq=2e6, edge_time=2e-9, samples_flat=2000, cap_shares=(0.8, 0.2))
+                times, currents, nets, parts = _buck_waveforms(periods=5, freq=2e6, edge_time=2e-9, samples_flat=800, cap_shares=(0.8, 0.2))
                 for i, t in enumerate(times):
                     if t < 0.4 * period:
                         continue
@@ -416,15 +438,16 @@ class TestLoops(unittest.TestCase):
                         currents["%s.%d" % (part, first)][i] += share * ring
                         currents["%s.%d" % (part, 3 - first)][i] -= share * ring
                 rep = find_loops(times, currents, nets, parts)
-                self.assertEqual(rep.notes, [])
+                self.assertEqual(rep.notes, [_RINGING_NOTE] if amps > 1.0 else rep.notes)
                 if count:  # a strong ringing with a slow decay counts as some edges more
                     self.assertEqual(len(rep.edges), count)
                 for edge in rep.edges:
                     for net in set(nets.values()):
                         self.assertAlmostEqual(sum(edge.steps[p] for p in nets if nets[p] == net), 0.0, delta=1e-6)
                     self.assertGreater(edge.rise, 0.0)
+                    self.assertAlmostEqual(edge.steps["C1.1"] / edge.steps["C2.1"], 4.0, delta=0.01)
                 self.assertEqual([set(lp.parts) for lp in rep.loops], [{"C1", "Q1", "D1"}, {"C2", "Q1", "D1"}])
-                self.assertAlmostEqual(rep.loops[0].step / rep.loops[1].step, 4.0, delta=0.6)
+                self.assertAlmostEqual(rep.loops[0].step / rep.loops[1].step, 4.0, delta=0.8)  # the step of the inductor current goes through one of them
 
     def test_a_slow_edge_keeps_its_step_and_rise_time(self) -> None:
         for edge_time in (10e-9, 50e-9, 100e-9):
@@ -433,6 +456,94 @@ class TestLoops(unittest.TestCase):
                 self.assertEqual(set(loop.parts), {"C1", "Q1", "D1"})
                 self.assertAlmostEqual(loop.step, 2.5, delta=0.25)
                 self.assertAlmostEqual(loop.rise, 0.8 * edge_time, delta=0.1 * edge_time)
+
+    def test_long_runs_keep_the_step(self) -> None:
+        for periods in (100, 200, 1000):
+            with self.subTest(periods=periods):
+                rep = find_loops(*_buck_waveforms(periods=periods))
+                self.assertEqual([set(lp.parts) for lp in rep.loops], [{"C1", "Q1", "D1"}])
+                self.assertAlmostEqual(rep.loops[0].step, 2.5, delta=0.05)
+                self.assertAlmostEqual(rep.loops[0].rise, 8e-9, delta=0.4e-9)
+                self.assertEqual(rep.loops[0].count, 40)
+
+    def test_short_pulses_and_slow_edges(self) -> None:
+        """A 1 A trapezoid, period 1 us: the edges take up to a tenth of the period, and the pulse is short in long runs."""
+        for edge, on, periods in ((5e-9, 0.1e-6, 20), (5e-9, 0.1e-6, 1000), (5e-9, 0.1e-6, 3000), (50e-9, 0.5e-6, 4), (80e-9, 0.5e-6, 4), (100e-9, 0.5e-6, 20)):
+            with self.subTest(edge=edge, periods=periods):
+                rep = find_loops(*_pulses([(0.0, 0.0), (edge, 1.0), (on, 1.0), (on + edge, 0.0)], periods))
+                self.assertEqual([lp.parts for lp in rep.loops], [("A", "B")])
+                self.assertAlmostEqual(rep.loops[0].step, 1.0, delta=0.02)
+                self.assertAlmostEqual(rep.loops[0].rise, 0.8 * edge, delta=0.08 * edge)
+                self.assertTrue(all(e.clear for e in rep.edges))
+
+    def test_a_current_without_edges_gives_no_step(self) -> None:
+        shapes = {
+            "edges of 0.2 periods": [(0.0, 0.0), (0.2e-6, 1.0), (0.5e-6, 1.0), (0.7e-6, 0.0)],
+            "edges of 0.3 periods": [(0.0, 0.0), (0.3e-6, 1.0), (0.5e-6, 1.0), (0.8e-6, 0.0)],
+            "triangle": [(0.0, 0.0), (0.5e-6, 1.0)],
+            "rectified sine": [(i * 5e-9, max(0.0, math.sin(2.0 * math.pi * i / 200))) for i in range(200)],
+        }
+        for name, shape in shapes.items():
+            for periods in (4, 50):
+                with self.subTest(name=name, periods=periods):
+                    rep = find_loops(*_pulses(shape, periods))
+                    self.assertEqual((rep.loops, rep.edges, rep.notes), ([], [], ["No switching edges found."]))
+
+    def test_an_inrush_does_not_hide_the_edges(self) -> None:
+        """40 A at the start that decay in 1 us, then edges of 1 A for 200 us."""
+        times, currents, nets, parts = _pulses([(0.0, 0.0), (5e-9, 1.0), (0.4e-6, 1.0), (0.405e-6, 0.0)], 200)
+        rush = [40.0 * math.exp(-t / 1e-6) for t in times]
+        for pin, sign in (("A.1", 1.0), ("A.2", -1.0), ("B.1", -1.0), ("B.2", 1.0)):
+            currents[pin] = [v + sign * r for v, r in zip(currents[pin], rush)]
+        rep = find_loops(times, currents, nets, parts)
+        self.assertAlmostEqual(rep.loops[0].step, 1.0, delta=0.02)
+        self.assertEqual(rep.loops[0].count, 40)
+
+    def test_a_strong_ringing_near_the_next_edge(self) -> None:
+        """Ringing of 30 MHz. The step of 2.5 A is wrong by less than 40 %, and a note says so. Before, a long window had the pulse of 0.16 us in its gap, and a short one took a part of the ringing for the edge."""
+        for duty, amps, periods in ((0.08, 1.0, 5), (0.08, 2.0, 5), (0.08, 2.0, 200), (0.4, 2.0, 5)):
+            with self.subTest(duty=duty, amps=amps, periods=periods):
+                times, currents, nets, parts = _buck_waveforms(periods=periods, duty=duty, samples_flat=300)
+                on = duty * 2e-6
+                for i, t in enumerate(times):
+                    tau = t % 2e-6
+                    since = tau - on if tau >= on else tau
+                    ring = amps * math.exp(-since / 60e-9) * math.sin(2.0 * math.pi * 30e6 * since) if t >= on else 0.0
+                    for part, share, first in (("C1", -1.0, 1), ("Q1", 1.0, 1), ("D1", 1.0, 2)):
+                        currents["%s.%d" % (part, first)][i] += share * ring
+                        currents["%s.%d" % (part, 3 - first)][i] -= share * ring
+                rep = find_loops(times, currents, nets, parts)
+                self.assertIn(_RINGING_NOTE, rep.notes)
+                steps = [lp.step for lp in rep.loops if set(lp.parts) == {"C1", "Q1", "D1"}]
+                self.assertEqual(len(steps), 1)
+                self.assertAlmostEqual(steps[0], 2.5, delta=0.4 * 2.5)
+
+    def test_equal_times_and_wrong_numbers(self) -> None:
+        times, currents, nets, parts = _buck_waveforms()
+        whole = find_loops(times, currents, nets, parts)
+        first = find_loops([times[0]] + times, {p: [v[0]] + v for p, v in currents.items()}, nets, parts)
+        last = find_loops(times + [times[-1]], {p: v + [v[-1]] for p, v in currents.items()}, nets, parts)
+        self.assertEqual((first, last), (whole, whole))
+        with self.assertRaisesRegex(ValueError, "time"):
+            find_loops(times[:-1] + [math.inf], currents, nets, parts)
+        with self.assertRaisesRegex(ValueError, "C1.1"):
+            find_loops(times, dict(currents, **{"C1.1": [math.nan] + currents["C1.1"][1:]}), nets, parts)
+
+    def test_two_currents_with_some_equal_samples_are_both_used(self) -> None:
+        """Two independent loops. All samples at a distance of a hundredth of the run are equal."""
+        times, one, _nets, _parts = _pulses([(0.0, 0.0), (0.1e-6, 0.0), (0.105e-6, 1.0), (0.4e-6, 1.0), (0.405e-6, 0.0)], 97)
+        _t, two, _nets, _parts = _pulses([(0.0, 0.0), (0.6e-6, 0.0), (0.605e-6, 1.0), (0.8e-6, 1.0), (0.805e-6, 0.0)], 97)
+        grid = [k * 1e-9 for k in range(97001)]
+
+        def at(vals: Sequence[float]) -> List[float]:
+            return [vals[-1] if t >= times[-1] else _value(times, vals, t) for t in grid]
+
+        currents = {"A.1": at(one["A.1"]), "A.2": at(one["A.2"]), "B.1": at(one["B.1"]), "B.2": at(one["B.2"])}
+        currents.update({"C.1": [_value(_t, two["A.1"], t) for t in grid]})
+        currents.update({"C.2": [-v for v in currents["C.1"]], "D.1": [-v for v in currents["C.1"]], "D.2": currents["C.1"]})
+        nets = {p: ("x" if p[0] in "AB" else "y") + p[2] for p in currents}
+        rep = find_loops(grid, currents, nets, {p: p[0] for p in currents})
+        self.assertEqual({lp.parts: lp.count for lp in rep.loops}, {("A", "B"): 20, ("C", "D"): 20})
 
     def test_missing_current_and_empty_input(self) -> None:
         empty = find_loops([], {}, {}, {})

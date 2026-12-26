@@ -5,8 +5,9 @@ from __future__ import annotations
 import bisect
 import math
 import re
+from array import array
 from dataclasses import dataclass
-from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 _NAT_RE = re.compile(r"(\d+)")
 _MAX_LOOPS_PER_EDGE = 20
@@ -19,7 +20,22 @@ _STEP_FLOOR = 0.05  # of the largest peak-to-peak current: a smaller step is no 
 _APART = 5  # shortest distance of two edges in windows. A sine wave gives false edges that are nearer, and an edge that rings gives some behind it
 _SAME_COUNT = 3  # windows in a row, each 1.5 times shorter, that must find the same number of edges
 _LONGEST_RISE = 0.4  # of the window: an edge with a longer rise time needs a longer window
-_LEAST_GRID = 20000  # grid points that the search for the window may use when the wave has only a few points
+_LEAST_KEPT = 0.8  # of the step: a window 1.5 times shorter must still find this part, or both windows lie on the edge itself
+_STEEPER = 0.6  # the slope before or after an edge is at most this part of the slope of the edge. More: a piece of a ramp or a corner, no edge
+_NEAR = 1.5  # as _APART, for a current without ringing. The false steps beside an edge end at 1.25 windows
+_CALM = 0.5  # of the largest step: a current without ringing changes at most this much more than its own step, in both windows and between them
+_LOOK = 10.0  # rise times on each side of the edge, up to half the way to the next edge: a current that rings there is not calm, also when the window is shorter
+_FINER = 1.2  # ratio of two windows in the search for a current without ringing
+_PULSE = 0.2  # of the largest step times the window: a larger area between the two windows is a pulse. Ringing has almost no area
+_MOST_CALM = 0.8  # of the edges: this part must be calm, or the current rings
+_MOST_GRID = 20000  # grid points for one window in the search for the best one
+_MOST_SCAN = 200000  # grid points for the last scan with the best window
+_NEXT_PART = 8  # each search looks at a part of the run that is this much shorter, for shorter windows
+_LEAST_POINTS = 16  # shortest part of the run
+_LEAST_EDGES = 4  # a shorter part must have this number of edges
+_BETTER = 1.5  # and they must be this much steeper
+_UNCLEAR, _CLEAR_EDGES, _SINGLE_EDGES, _CALM_EDGES = range(4)  # how good a window is: most of its places are clear edges, have no pulse between the two windows, are in a calm current
+_RINGING_NOTE = "The current rings after the edges, so the steps are less exact: they can be wrong by 40 %."
 _KCL_MISSING_NOTE = "the currents do not add up at %d edges: a part has pins without a current"
 
 
@@ -30,6 +46,7 @@ class Edge:
     time: float               # s, middle of the step
     rise: float               # s, 10 % to 90 % time of the pin with the largest step
     steps: Dict[str, float]   # A, step of the current INTO the part at each pin
+    clear: bool = True        # False: no window holds the whole edge, so the steps can be too small
 
 
 @dataclass(frozen=True)
@@ -65,15 +82,25 @@ def _validate_waveforms(
 ) -> Tuple[List[float], Dict[str, List[float]]]:
     t = [float(x) for x in times]
     n = len(t)
+    if not all(map(math.isfinite, t)):
+        raise ValueError("a time is not a finite number.")
     for k in range(n - 1):
         if t[k + 1] < t[k]:
             raise ValueError("times must be non-decreasing.")
+    # Equal times at an end make a piece without a length. In the middle they are an ideal step.
+    first, last = 0, n
+    while last - first > 1 and t[first + 1] == t[first]:
+        first += 1
+    while last - first > 1 and t[last - 2] == t[last - 1]:
+        last -= 1
     cur: Dict[str, List[float]] = {}
     for pin, vals in currents.items():
         if len(vals) != n:
             raise ValueError("current for pin %s has length %d, expected %d." % (pin, len(vals), n))
-        cur[pin] = [float(v) for v in vals]
-    return t, cur
+        cur[pin] = [float(v) for v in vals[first:last]]
+        if not all(map(math.isfinite, cur[pin])):
+            raise ValueError("current for pin %s has a value that is not a finite number." % pin)
+    return t[first:last], cur
 
 
 def _running_integrals(times: Sequence[float], vals: Sequence[float]) -> Tuple[List[float], List[float]]:
@@ -116,14 +143,17 @@ def _place(times: Sequence[float], t: float) -> Tuple[int, float]:
     return j, min(max(t - times[j], 0.0), times[j + 1] - times[j])
 
 
-def _levels(a0: float, a1: float, m0: float, m1: float, middle: float, window: float, to: float) -> float:
-    """Fit a line to the wave in one window (least squares) and return its value at the time `to` after the middle."""
+def _line(a0: float, a1: float, m0: float, m1: float, middle: float, window: float, to: float) -> Tuple[float, float]:
+    """Fit a line to the wave in one window (least squares). Return its value at the time `to` after the middle, and its slope."""
     area = a1 - a0
-    return area / window + 12.0 * (m1 - m0 - middle * area) / (window * window * window) * to
+    slope = 12.0 * (m1 - m0 - middle * area) / (window * window * window)
+    return area / window + slope * to, slope
 
 
-def _step_at(times: Sequence[float], vals: Sequence[float], sums: Tuple[List[float], List[float]], t: float, window: float) -> Tuple[float, float]:
-    """Return the level before and after the time t.
+def _step_at(times: Sequence[float], vals: Sequence[float], sums: Tuple[List[float], List[float]], t: float, window: float) -> Tuple[Tuple[float, float], Tuple[float, float], float]:
+    """Return the level and the slope before and after the time t, and the area of what the two windows do not see.
+
+    The area is the difference between the wave in the gap and an ideal step at the time t.
 
     Both levels are linear in the wave, with the same weights for each pin. So the steps of the pins of a net or
     of a part add up to zero when their currents do, also when the current rings after the edge.
@@ -132,7 +162,8 @@ def _step_at(times: Sequence[float], vals: Sequence[float], sums: Tuple[List[flo
     marks = [_place(times, x) for x in (t - gap - window, t - gap, t + gap, t + gap + window)]
     a, m = _integrals_at(times, vals, sums, marks)
     far = gap + 0.5 * window
-    return _levels(a[0], a[1], m[0], m[1], t - far, window, far), _levels(a[2], a[3], m[2], m[3], t + far, window, -far)
+    before, after = _line(a[0], a[1], m[0], m[1], t - far, window, far), _line(a[2], a[3], m[2], m[3], t + far, window, -far)
+    return before, after, a[2] - a[1] - gap * (before[0] + after[0]) + 0.5 * gap * gap * (before[1] - after[1])
 
 
 def _scan(
@@ -142,6 +173,7 @@ def _scan(
     window: float,
     least: float,
     floor: float,
+    distance: float = _APART,
 ) -> List[Tuple[float, float]]:
     """Return (time, largest step of a pin) for each edge that a window of this length finds."""
     pitch = window / _PER_WINDOW
@@ -176,7 +208,7 @@ def _scan(
     if threshold <= 0.0:
         return []
     # The line fit also gives a smaller false step on both sides of an edge: keep only the largest one.
-    apart = _APART * _PER_WINDOW
+    apart = round(distance * _PER_WINDOW)
     taken = bytearray(count)
     found: List[Tuple[float, float]] = []
     for k in sorted((k for k in range(count) if score[k] >= threshold), key=lambda k: (-score[k], k)):
@@ -192,21 +224,19 @@ def _scan(
     return found
 
 
-def _best_scan(times: Sequence[float], waves: Sequence[Sequence[float]], sums: Sequence[Tuple[List[float], List[float]]], least: float, floor: float) -> Tuple[List[Tuple[float, List[Tuple[float, float]]]], int]:
-    """Choose the window from the wave. Return a range of windows that find the same edges, the longest first, and the place of the best one.
+def _best_scan(times: Sequence[float], waves: Sequence[Sequence[float]], sums: Sequence[Tuple[List[float], List[float]]], least: float, floor: float) -> Tuple[List[Tuple[float, List[Tuple[float, float]]]], List[Tuple[float, List[Tuple[float, float]]]]]:
+    """Find windows that fit the wave. Return them with the edges that they find, the window with the steepest edges first, and then all windows, the longest first.
 
     A long window averages the ringing, but it must fit between two edges. The number of real edges stays the same for a
     wide range of windows. The number of false edges in a ringing current changes with each window.
     """
     duration = times[-1] - times[0]
-    most = max(_LEAST_GRID, len(times))
     tried: List[Tuple[float, List[Tuple[float, float]]]] = []
     window = duration / 8.0
-    while duration / window * _PER_WINDOW <= most:
+    while duration / window * _PER_WINDOW <= _MOST_GRID:
         tried.append((window, _scan(times, waves, sums, window, least, floor)))
         window /= 1.5
-    best: List[Tuple[float, List[Tuple[float, float]]]] = []
-    fastest = 0.0
+    fit: List[Tuple[float, float, List[Tuple[float, float]]]] = []
     at = 0
     while at < len(tried):
         first = len(tried[at][1])
@@ -219,10 +249,9 @@ def _best_scan(times: Sequence[float], waves: Sequence[Sequence[float]], sums: S
         if not first or len(run) < _SAME_COUNT:
             continue
         window, found = run[len(run) // 3]  # more to the long side, which averages more
-        speed = sum(step for _t, step in found) / window
-        if speed > fastest:  # a slow ringing between two capacitors also has a range, at longer windows
-            fastest, best = speed, run
-    return best, len(best) // 3
+        fit.append((sum(step for _t, step in found) / window, window, found))
+    fit.sort(key=lambda f: -f[0])  # a slow ringing between two capacitors also has a range, at longer windows
+    return [(window, found) for _speed, window, found in fit], tried
 
 
 def _crossings(times: Sequence[float], vals: Sequence[float], t0: float, t1: float, before: float, step: float) -> Optional[Tuple[float, float]]:
@@ -239,26 +268,206 @@ def _crossings(times: Sequence[float], vals: Sequence[float], t0: float, t1: flo
     return None
 
 
-def _build_edge(
+class _Measured(NamedTuple):
+    edge: Edge
+    top: str  # pin with the largest step
+    real: bool  # False: a piece of a ramp or a corner of the wave
+    calm: bool  # False: a current rings, or has a pulse or a spike, near the edge
+    pulse: bool  # True: a current has a whole pulse between the two windows, so this is no single edge
+
+
+def _measure(
     times: Sequence[float],
     currents: Mapping[str, Sequence[float]],
     sums: Mapping[str, Tuple[List[float], List[float]]],
     t: float,
     window: float,
-) -> Edge:
-    def steps_at(when: float) -> Tuple[Dict[str, Tuple[float, float]], str]:
-        levels = {pin: _step_at(times, vals, sums[pin], when, window) for pin, vals in currents.items()}
-        return levels, max(levels, key=lambda p: (abs(levels[p][1] - levels[p][0]), _natural_key(p)))
+    room: float,
+    moves: int = 1,
+) -> _Measured:
+    """Measure the edge near the time t with one window. Move `moves` times to the middle of the edge. `room` is the way to the next edge."""
+
+    def fits_at(when: float) -> Tuple[Dict[str, Tuple[Tuple[float, float], Tuple[float, float], float]], Dict[str, float], str]:
+        fits = {pin: _step_at(times, vals, sums[pin], when, window) for pin, vals in currents.items()}
+        steps = {pin: after[0] - before[0] for pin, (before, after, _area) in fits.items()}
+        return fits, steps, max(steps, key=lambda p: (abs(steps[p]), _natural_key(p)))
 
     reach = 2.0 * _GUARD * window
-    levels, top = steps_at(t)
-    before, after = levels[top]
-    ends = _crossings(times, currents[top], t - reach, t + reach, before, after - before) if after != before else None
-    if ends:
-        t = min(max(0.5 * (ends[0] + ends[1]), times[0] + (1.0 + _GUARD) * window), times[-1] - (1.0 + _GUARD) * window)
-        levels, top = steps_at(t)
-    # A step that is slower than the search range gets this range as its rise time, so it never looks faster than it is.
-    return Edge(time=t, rise=ends[1] - ends[0] if ends else 2.0 * reach, steps={pin: b - a for pin, (a, b) in levels.items()})
+    fits, steps, top = fits_at(t)
+    ends: Optional[Tuple[float, float]] = None
+    for k in range(moves + 1):
+        new = _crossings(times, currents[top], t - reach, t + reach, fits[top][0][0], steps[top]) if steps[top] else None
+        ends = new or ends  # the last pass only gets the rise time from the better levels
+        if not new or k == moves:
+            break
+        t = min(max(0.5 * (new[0] + new[1]), times[0] + (1.0 + _GUARD) * window), times[-1] - (1.0 + _GUARD) * window)
+        fits, steps, top = fits_at(t)
+    rise = ends[1] - ends[0] if ends else 2.0 * reach
+    size = abs(steps[top])
+    around = max(abs(fits[top][0][1]), abs(fits[top][1][1]))
+    real = ends is not None and around * rise <= _STEEPER * 0.8 * size
+    # A shorter window finds less of the step when both windows lie on the edge itself, and another step when a window reaches the next edge.
+    before, after, _area = _step_at(times, currents[top], sums[top], t, window / 1.5)
+    shorter = abs(after[0] - before[0])
+    pulse = max(abs(fit[2]) for fit in fits.values()) > _PULSE * size * window
+    clear = real and rise <= _LONGEST_RISE * window and _LEAST_KEPT * size <= shorter and _LEAST_KEPT * shorter <= size
+    look = max((1.0 + _GUARD) * window, min(_LOOK * rise, 0.5 * room))
+    a, b = _place(times, t - look)[0] + 1, _place(times, t + look)[0] + 1
+    calm = all(max(vals[a:b]) - min(vals[a:b]) <= abs(steps[pin]) + _CALM * size for pin, vals in currents.items()) if a < b else True
+    return _Measured(Edge(time=t, rise=rise, steps=steps, clear=clear), top, real, calm, pulse)
+
+
+class _Built(NamedTuple):
+    edges: List[Edge]
+    rest: int  # places before them that were not measured
+    rings: bool  # the current is not calm around the edges, so the steps are less exact
+    single: int  # number of clear edges without a pulse between the windows
+    places: int  # number of measured places. In a ringing current many of them are no edge
+
+
+def _room(times: Sequence[float], found: Sequence[Tuple[float, float]], i: int) -> float:
+    """Return the time from edge i to the nearest other edge, or a little more than to the nearest end of the run."""
+    t = found[i][0]
+    room = 1.2 * min(t - times[0], times[-1] - t)
+    if i > 0:
+        room = min(room, t - found[i - 1][0])
+    if i + 1 < len(found):
+        room = min(room, found[i + 1][0] - t)
+    return room
+
+
+def _build_edges(
+    times: Sequence[float],
+    currents: Mapping[str, Sequence[float]],
+    sums: Mapping[str, Tuple[List[float], List[float]]],
+    found: Sequence[Tuple[float, float]],
+    window: float,
+    limit: int,
+    grow: bool = True,
+    moves: int = 1,
+) -> _Built:
+    """Measure the last edges, at most `limit`, each with the shortest window that holds the whole edge and stays away from the next one."""
+    edges: List[Edge] = []
+    calm = single = places = 0
+    i = len(found)
+    while i > 0 and len(edges) < limit:
+        i -= 1
+        t = found[i][0]
+        room = _room(times, found, i)
+        w = window
+        got = _measure(times, currents, sums, t, w, room, moves)
+        while grow and not got.edge.clear and 1.5 * 1.5 * w <= room:
+            w *= 1.5
+            got = _measure(times, currents, sums, t, w, room, moves)
+        cut = len(found) > 1 and min(t - times[0], times[-1] - t) <= 2.0 * w  # the run starts or ends on this edge
+        places += not cut or got.edge.clear
+        if got.edge.clear or (got.real and not cut):
+            edges.append(got.edge)
+            calm += got.calm
+            single += got.edge.clear and not got.pulse
+    edges.reverse()
+    return _Built(edges, i, calm < _MOST_CALM * places, single, places)
+
+
+def _calm_scan(
+    times: Sequence[float],
+    currents: Mapping[str, Sequence[float]],
+    sums: Mapping[str, Tuple[List[float], List[float]]],
+    least: float,
+    floor: float,
+) -> Tuple[float, List[Tuple[float, float]]]:
+    """Find the edges of a current that does not ring: it must be calm before and after each edge.
+
+    Then the window can be much longer than in _best_scan() for the same distance of two edges. So this scan also finds short
+    pulses and slow edges. Return the window and the edges, or no edges. A sine wave has no calm part.
+    """
+
+    waves, areas = list(currents.values()), [sums[p] for p in currents]
+    duration = times[-1] - times[0]
+    window = duration * _PER_WINDOW / _MOST_GRID
+    before = 0
+    while window <= duration / 3.0:
+        found = _scan(times, waves, areas, window, least, floor, _NEAR)
+        last = range(max(0, len(found) - _DEFAULT_EDGE_LIMIT), len(found))
+        good = 0
+        for i in last:
+            got = _measure(times, currents, sums, found[i][0], window, _room(times, found, i), 2)
+            good += got.edge.clear and got.calm
+        if found and good >= _MOST_CALM * len(last):
+            if len(found) == before:
+                return window, found
+            before = len(found)
+        else:
+            before = 0
+        window *= _FINER
+    return 0.0, []
+
+
+class _Found(NamedTuple):
+    edges: List[Edge]
+    total: int  # before the limit
+    since: Optional[float]  # s, start of the part of the run that was searched, None: all of it
+    rings: bool  # the current is not calm around the edges, so the steps are less exact
+
+
+def _spread(waves: Sequence[Sequence[float]]) -> float:
+    return max(max(v) - min(v) for v in waves)
+
+
+def _choose_window(times: Sequence[float], different: Mapping[str, Sequence[float]], least: float) -> Tuple[float, float, float]:
+    """Return the window, the smallest step of an edge and the distance of two edges in windows. A window of 0: no edges.
+
+    The first search looks at the whole run. A long run has more periods than its grid can show, so each next search
+    looks at a shorter part at the end, with shorter windows. The part with the best edges wins (see _CALM_EDGES), then the steepest.
+    """
+    everywhere = _STEP_FLOOR * _spread(list(different.values()))
+    best = (0.0, 0.0, 0.0)
+    rank = _UNCLEAR
+    most = 0.0  # A/s, slope of the edges of the best result
+    worse = 0
+    span = times[-1] - times[0]
+    first = 0
+    while len(times) - first >= _LEAST_POINTS or not first:
+        t = times[first:]
+        cur = {pin: vals[first:] for pin, vals in different.items()}
+        floor = max(_STEP_FLOOR * _spread(list(cur.values())), 0.1 * everywhere)  # the inrush at the start can be much larger than the edges
+        cur = {pin: vals for pin, vals in cur.items() if max(vals) - min(vals) > 0.5 * floor}
+        if not cur:
+            break
+        sums = {pin: _running_integrals(t, vals) for pin, vals in cur.items()}
+        window, found = _calm_scan(t, cur, sums, least, floor)
+        level, distance = (_CALM_EDGES, _NEAR) if found else (_UNCLEAR, _APART)
+        edges = _build_edges(t, cur, sums, found, window, _DEFAULT_EDGE_LIMIT, moves=2).edges if found else []
+        if not found:
+            at = 0
+            fit, tried = _best_scan(t, list(cur.values()), [sums[p] for p in cur], least, floor)
+            for some, places in fit + tried:
+                if len(fit) == at and level == _UNCLEAR:
+                    break
+                at += 1
+                if at > len(fit) and (some >= window or len(places) < _LEAST_EDGES):
+                    continue  # a long window has whole pulses in its gap: only a shorter one can show their edges
+                built = _build_edges(t, cur, sums, places, some, _DEFAULT_EDGE_LIMIT)
+                half = 0.5 * built.places
+                new = _SINGLE_EDGES if built.single > half else _CLEAR_EDGES if sum(e.clear for e in built.edges) > half else _UNCLEAR
+                if new > level:
+                    level, window, found, edges = new, some, places, built.edges
+                if level == _SINGLE_EDGES:
+                    break
+        if len(edges) >= (_LEAST_EDGES if first else 1):
+            steep = sum(max(map(abs, e.steps.values())) / e.rise if e.rise > 0.0 else math.inf for e in edges) / len(edges)
+            # Without a calm current, a short part shows the ringing itself as steep edges. So there the first good result stays.
+            if level > rank or (level == rank == _CALM_EDGES and steep > _BETTER * most):
+                rank, most = level, steep
+                best = (window, max(least * max(s for _t, s in found), floor), distance)
+                worse = -1
+        if rank >= _SINGLE_EDGES:
+            worse += 1
+            if worse == 2:
+                break
+        span /= _NEXT_PART
+        first = max(first + 1, bisect.bisect_right(times, times[-1] - span) - 1)
+    return best
 
 
 def _find_edges_with_total(
@@ -267,10 +476,11 @@ def _find_edges_with_total(
     window: Optional[float] = None,
     least: float = _DEFAULT_EDGE_LEAST,
     limit: int = _DEFAULT_EDGE_LIMIT,
-) -> Tuple[List[Edge], int]:
+) -> _Found:
     """Detect switching edges and also return the total count before applying limit."""
+    nothing = _Found([], 0, None, False)
     if len(times) < 2 or not currents:
-        return [], 0
+        return nothing
     if least < 0.0:
         raise ValueError("least must be non-negative.")
     if limit < 0:
@@ -280,27 +490,29 @@ def _find_edges_with_total(
 
     t, cur = _validate_waveforms(times, currents)
     if t[-1] <= t[0]:
-        return [], 0
-    floor = _STEP_FLOOR * max(max(v) - min(v) for v in cur.values())
+        return nothing
+    floor = _STEP_FLOOR * _spread(list(cur.values()))
     if floor <= 0.0:
-        return [], 0
-    sums = {pin: _running_integrals(t, vals) for pin, vals in cur.items()}
-    # The two pins of a part have the same current, and a small current has no edge: scan each current one time.
-    different = {tuple(abs(v) for v in vals[:: max(1, len(t) // 97)]): pin for pin, vals in cur.items() if max(vals) - min(vals) > 0.5 * floor}
-    waves, areas = [cur[p] for p in different.values()], [sums[p] for p in different.values()]
+        return nothing
+    # The two pins of a part have the same current: scan each current one time.
+    different = {array("d", map(abs, vals)).tobytes(): pin for pin, vals in cur.items() if max(vals) > min(vals)}
+    since = None
     if window is not None:
-        levels, at = [(float(window), _scan(t, waves, areas, float(window), least, floor))], 0
+        used, distance = float(window), _APART
     else:
-        levels, at = _best_scan(t, waves, areas, least, floor)
-    if not levels:
-        return [], 0
-    while True:
-        w, found = levels[at]
-        edges = [_build_edge(t, cur, sums, when, w) for when, _score in (found[-limit:] if limit else [])]
-        rises = sorted(e.rise for e in edges)
-        if not at or not rises or rises[len(rises) // 2] <= _LONGEST_RISE * w:
-            return edges, len(found)
-        at -= 1  # the edge is longer than the part that the window leaves out, so the step is too small
+        used, floor, distance = _choose_window(t, {pin: cur[pin] for pin in different.values()}, least)
+        if not used:
+            return nothing
+        least = 0.0  # the floor is now the smallest step of the best part
+        first = bisect.bisect_right(t, t[-1] - _MOST_SCAN * used / _PER_WINDOW) - 1
+        if first > 0:
+            t, since = t[first:], t[first]
+            cur = {pin: vals[first:] for pin, vals in cur.items()}
+    sums = {pin: _running_integrals(t, vals) for pin, vals in cur.items()}
+    large = [pin for pin in different.values() if max(cur[pin]) - min(cur[pin]) > 0.5 * floor]
+    found = _scan(t, [cur[p] for p in large], [sums[p] for p in large], used, least, floor, distance) if large else []
+    built = _build_edges(t, cur, sums, found, used, limit, grow=window is None, moves=2 if distance == _NEAR else 1)
+    return _Found(built.edges, len(built.edges) + built.rest, since, built.rings)
 
 
 def find_edges(
@@ -311,8 +523,7 @@ def find_edges(
     limit: int = _DEFAULT_EDGE_LIMIT,
 ) -> List[Edge]:
     """Find switching edges from piecewise-linear pin current waveforms."""
-    edges, _ = _find_edges_with_total(times, currents, window=window, least=least, limit=limit)
-    return edges
+    return _find_edges_with_total(times, currents, window=window, least=least, limit=limit).edges
 
 
 def _balance_kcl(
@@ -509,12 +720,19 @@ def find_loops(
         return LoopReport(loops=[], edges=[], notes=notes)
 
     active_currents = {p: currents[p] for p in active_pins}
-    edges, total_edges = _find_edges_with_total(times, active_currents, window=window, least=_DEFAULT_EDGE_LEAST, limit=_DEFAULT_EDGE_LIMIT)
+    edges, total_edges, since, rings = _find_edges_with_total(times, active_currents, window=window, least=_DEFAULT_EDGE_LEAST, limit=_DEFAULT_EDGE_LIMIT)
     if total_edges > _DEFAULT_EDGE_LIMIT:
         notes.append("Found %d switching edges; kept the last %d (limit %d)." % (total_edges, len(edges), _DEFAULT_EDGE_LIMIT))
+    if since is not None:
+        notes.append("The run is long: only the part after %.6g ms was searched for edges." % (since * 1e3))
     if not edges:
         notes.append("No switching edges found.")
         return LoopReport(loops=[], edges=[], notes=notes)
+    unclear = sum(not e.clear for e in edges)
+    if rings:
+        notes.append(_RINGING_NOTE)
+    elif unclear:
+        notes.append("%d of %d edges are too slow or too near to the next edge for a clear step: their steps can be too small." % (unclear, len(edges)))
 
     pins_by_net: Dict[str, List[str]] = {}
     pins_by_part: Dict[str, List[str]] = {}

@@ -790,6 +790,42 @@ class TestPlaneField(unittest.TestCase):
         dt = time.perf_counter() - t0
         self.assertLess(dt, 15.0, msg=f"P6 took {dt:.3f} s (limit 15 s)")
 
+    def test_a_track_below_the_sheet(self):
+        """The sheet is between the track and the probe. Its current is the same as for a track at the same distance above."""
+        rs = sheet_resistance(35e-6, COPPER_RHO)
+        z = 0.0035
+        pg = SheetGrid(nx=16, ny=16, dx=0.002, dy=0.002, x0=-0.015, y0=-0.015)
+        pts = [(x, y, z) for y in pg.y_coords() for x in pg.x_coords()]
+        for name, segs in (("vias", self._via_circuit(h=-0.0015)), ("loop", self._slanted_loop(h=-0.0015))):
+            with self.subTest(case=name):
+                alone = segment_field(pts, segs)
+                peak = max(self._vec_mag(*v) for v in alone)
+                res = plane_field(segs, rs, 1e13, pg, z)
+                left = max(self._vec_mag(*(a + b for a, b in zip(alone[j * pg.nx + i], (res.hx[j][i], res.hy[j][i], res.hz[j][i])))) for j in range(pg.ny) for i in range(pg.nx))
+                self.assertGreater(peak, 10.0)
+                self.assertLess(left, 1e-9 * peak)
+        for freq in (0.0, 1e5):
+            below = plane_field(self._slanted_loop(h=-0.0015), rs, freq, pg, z)
+            above = plane_field(self._slanted_loop(h=0.0015), rs, freq, pg, z)
+            self.assertFalse(below.rest_skipped)
+            self.assertEqual((below.hx, below.hy, below.hz), (above.hx, above.hy, above.hz))
+
+    def test_a_segment_through_the_sheet_equals_its_two_halves(self):
+        rs = sheet_resistance(35e-6, COPPER_RHO)
+        pg = SheetGrid(nx=16, ny=16, dx=0.002, dy=0.002, x0=-0.015, y0=-0.015)
+        start, end = (0.001, 0.002, 0.001), (0.001, 0.002, -0.003)
+        for shift in (0.0, 0.004):  # a via, and a slanted piece. It goes through the sheet after a quarter of its length
+            with self.subTest(shift=shift):
+                stop = (end[0] + shift, end[1], end[2])
+                middle = (start[0] + 0.25 * shift, start[1], 0.0)
+                whole, halves = [Segment(start, stop, 1.0)], [Segment(start, middle, 1.0), Segment(middle, stop, 1.0)]
+                one, two = plane_field(whole, rs, 1e5, pg, 0.0035), plane_field(halves, rs, 1e5, pg, 0.0035)
+                k_one, k_two = sheet_current(whole, rs, 1e5, pg), sheet_current(halves, rs, 1e5, pg)
+                for a, b in zip(list(one) + list(k_one), list(two) + list(k_two)):
+                    self.assertLess(max(abs(p - q) for r, s in zip(a, b) for p, q in zip(r, s)), 1e-9)
+                if not shift:  # the current goes through and spreads nowhere
+                    self.assertEqual(max(abs(v) for part in k_one for row in part for v in row), 0.0)
+
     def test_skip_rule_and_dc_and_validation(self):
         rs = sheet_resistance(35e-6, COPPER_RHO)
         h = 0.0015
