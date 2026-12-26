@@ -185,6 +185,17 @@ const copper = (theme) => async ({ page, shot, until, click }) => {
   await until(() => document.querySelector('#tab-heat .copper-pads select[data-end="LOAD1+"]').value === 'Z9.9');
   assert(await shown('LOAD1+') === 'Z9.9 (not on this net)', `Expected a sign for the wrong pad, got ${await shown('LOAD1+')}`);
   await choose('LOAD1+', '');
+
+  // A saved pad of a whole net has its own row, so that the user can remove a wrong one. Spaces around a pad do not count.
+  await page.evaluate(() => import('/js/core.js').then((c) => c.editBench((b) => { b.heat.pads = { GND: 'Z9.9', 'LOAD1+': ' J2.1 ' }; })));
+  await until(() => document.querySelector('#tab-heat .copper-pads select[data-net-pad="GND"]')?.value === 'Z9.9');
+  assert(await shown('LOAD1+') === 'J2.1', `Expected the pad without spaces, got ${await shown('LOAD1+')}`);
+  const rows = await page.$$eval('#tab-heat .copper-pads select[data-net-pad]', (all) => all.map((s) => s.selectedOptions[0].textContent));
+  assert(rows.length === 1 && rows[0] === 'Z9.9 (not on this net)', `Expected one row for the net GND with a sign, got ${rows}`);
+  await page.select('#tab-heat .copper-pads select[data-net-pad="GND"]', '');
+  await until(() => import('/js/core.js').then((c) => !('GND' in (c.app.state.bench.heat?.pads || {}))));
+  await until(() => !document.querySelector('#tab-heat .copper-pads select[data-net-pad]'));
+  await choose('LOAD1+', '');
   await page.evaluate(() => [...document.querySelectorAll('#tab-heat [aria-label="Copper currents"] button')].find((b) => b.textContent === 'Off').click());
   await until(() => import('/js/core.js').then((c) => c.app.state.bench.heat?.traces === false));
   await page.evaluate(() => [...document.querySelectorAll('#tab-heat button')].find((b) => b.textContent === 'Work out temperatures').click());

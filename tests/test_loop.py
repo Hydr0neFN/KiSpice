@@ -158,6 +158,18 @@ class MarginTest(unittest.TestCase):
             notes = margins(freqs, [20 * math.log10(abs(v)) for v in t], unwrap_degrees(t))[2]
             self.assertTrue(any(want in n for n in notes), notes)
 
+    def test_a_late_start_with_a_phase_lead(self) -> None:
+        lead = lambda s: 1e3 * (1 + s) / ((1 + s / 10) * (1 + s / 100) ** 5)  # not stable; the band starts at +36 deg and 63 dB
+        for start in (0.01, 1.0):
+            unity, _, notes = self._notes(lead, start)
+            self.assertGreater(unity[0]["margin"], 100)
+            self.assertTrue(any("around" in n for n in notes), (start, notes))
+        peak = 210.0
+        late = lambda s: 1761.87 / ((1 + s / 36.2) * (1 + s / 17.83) * (1 + s / peak / 3.65 + (s / peak) ** 2))  # the band starts above the peak
+        unity, _, notes = self._notes(late, 304.0)
+        self.assertLess(unity[0]["margin"], 0)
+        self.assertTrue(any("margin is negative" in n for n in notes), notes)
+
     def test_a_stable_loop_has_no_false_note(self) -> None:
         stage = lambda s: (s / 0.1) / (1 + s / 0.1) * 1e8 * (1 + s / 100) ** 2 / ((1 + s) ** 3 * (1 + s / 1e7))
         freqs = [1e-9 * 10 ** (k / 50.0) for k in range(525)]  # the band stops at 30 Hz, where the gain is above 1

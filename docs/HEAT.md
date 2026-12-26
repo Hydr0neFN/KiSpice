@@ -54,7 +54,7 @@ The comparison used a prototype of the solver. The solver of KiSpice gives the s
 
 ## Copper currents
 
-KiSpice calculates the Joule loss, the voltage drop and the current density in the copper of each net that carries 50 mA or more. It adds the loss to the thermal grid. The PCB shows the 20 tracks and the 20 vias with the most loss of each net. It also shows the ones with the highest current density.
+KiSpice calculates the Joule loss, the voltage drop and the current density in the copper of each net that carries 50 mA or more. It adds the loss to the thermal grid. The PCB shows the 20 tracks and the 20 vias with the most loss of each net. It also shows the track and the via with the highest current density, and the via with the highest current.
 
 - **Method.** KiSpice builds a DC resistance network for each net from its tracks, vias and filled zones. It takes RMS current modes from the operating point or the transient. It solves the network, adds the loss to the board heat map, and updates copper resistance with temperature for up to 4 turns.
 - **Bench terminals.** A bench terminal such as `PSU1+` has no pad on the PCB. If the net has one connector pad, KiSpice uses it automatically. Otherwise KiSpice leaves the net out and lists the terminal with its choices. Pick the pad in the **Copper** group on the tab **Heat**, write it in `bench.heat.pads` (`{"PSU1+": "J1.1"}` or `{"GND": "J1.2"}`), or pass `--pad PSU1+=J1.1` on the command line. A pad for a net on the command line replaces the saved pads of the terminals on that net.
