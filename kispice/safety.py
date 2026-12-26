@@ -10,10 +10,11 @@ import os
 import re
 import stat
 from pathlib import Path
-from typing import Iterable, List, Sequence, Tuple, Union
+from typing import Iterable, List, Sequence, Set, Tuple, Union
 
 MAX_FILE = 64 * 1024 * 1024
 TITLE = "* KiSpice"
+IS_WINDOWS = os.name == "nt"
 
 # What a model file may hold, and what a deck holds besides.
 MODEL_WORDS = frozenset(".subckt .ends .model .param .params .func .ic .nodeset .global .if .elseif .else .endif".split())
@@ -132,10 +133,66 @@ def fault(line: str) -> str:
     return ""
 
 
+_trusted: Set[str] = set()  # the file servers that the user named
+
+
+def trust(path: Union[str, Path]) -> None:
+    """Permit the computer in a path that the user gave, such as a project on a file server. Never call this with a name from a project."""
+    host = network_host(path).lower()
+    if host not in ("", "?", "."):
+        _trusted.add(host)
+
+
+def guarded() -> bool:
+    """Return whether KiSpice refuses files on another computer. Only Windows sends a login by itself, and the user can switch the guard off."""
+    return IS_WINDOWS and os.environ.get("KISPICE_NETWORK_FILES") != "1"
+
+
+def network_host(path: Union[str, Path]) -> str:
+    """Return the host of a Windows network path, or "". Pure string work: no file access."""
+    if not IS_WINDOWS:
+        return ""
+    text = str(path).replace("\0", " ").strip().replace("/", "\\")
+    if text.startswith("\\??\\"):  # the same as \\?\
+        text = "\\\\?\\" + text[4:]
+    if not text.startswith("\\\\"):
+        return ""
+    rest = text[2:].lstrip("\\")
+    if not rest:
+        return ""
+    head, _, tail = rest.partition("\\")
+    if head in ("?", "."):
+        if tail.upper().startswith("UNC\\"):
+            return tail[4:].lstrip("\\").split("\\", 1)[0] or head
+        if re.match(r"^[A-Za-z]:(?:\\|$)", tail) and not re.search(r"\\\s*\.", tail):  # \\.\C:\..\UNC\server leaves the drive
+            return ""
+        return head
+    return head
+
+
+def foreign_host(path: Union[str, Path]) -> str:
+    """Return the host of a path that KiSpice must not open, or ""."""
+    host = network_host(path)
+    return host if host and guarded() and host.lower() not in _trusted else ""
+
+
+def refuse_network(path: Union[str, Path]) -> None:
+    """Raise Refused when path is on another computer on Windows, and the user did not name that computer."""
+    if foreign_host(path):
+        raise Refused(
+            "%s is on another computer. KiSpice does not open it, because Windows would send your login to that computer. "
+            "Copy the file into the project, or set KISPICE_NETWORK_FILES=1 when you trust it." % path
+        )
+
+
 def _file_fault(text: str) -> str:
     if "file" in _FILE.sub("", text).lower():
         return "KiSpice cannot read the name of its file"
     for _, name in _FILE.findall(text):
+        try:
+            refuse_network(name)
+        except Refused as exc:
+            return str(exc).rstrip(".")
         if not os.path.isabs(name):
             return "the name of its file %s is not a full path" % name
         try:
@@ -152,7 +209,14 @@ def full_paths(line: str, folder: Path) -> str:
     found = _MODEL.match(line)
     if not found or found.group(1).lower() not in FILE_TYPES:
         return line
-    return _FILE.sub(lambda m: '%s%s"' % (m.group(1), (folder / m.group(2)).as_posix()), line)
+
+    def join(m: "re.Match[str]") -> str:
+        name = m.group(2)
+        if network_host(name):
+            return m.group(0)
+        return '%s%s"' % (m.group(1), (folder / name).as_posix())
+
+    return _FILE.sub(join, line)
 
 
 def first_fault(lines: Iterable[str]) -> str:
@@ -184,6 +248,7 @@ def check_commands(commands: Sequence[str]) -> List[str]:
 
 def check_file(path: Union[str, Path]) -> os.stat_result:
     """Return the size and the time of a normal file of 64 MB or less. The project can name a pipe or a device, and reading that has no end."""
+    refuse_network(path)
     info = os.stat(str(path))
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("%s is not a file." % Path(path).name)

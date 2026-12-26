@@ -19,7 +19,7 @@ from ..ltspice import library
 from ..ltspice.schematic import Placed, Sheet, read_asc
 from ..ltspice.translate import (WAVES, Node, Scope, Unsupported, first_level, fmt, in_order, node_name, num as constant, parse_expr, pulse_times, read_params,
                                  read_source, rebuild, source_fields)
-from ..safety import normalize, split_options
+from ..safety import Refused, normalize, split_options
 from . import discrete
 from .attach import Found, LtspiceLibrary, Part, connect, finish, shell
 from .choose import generic
@@ -83,7 +83,10 @@ def is_imported(comp: Component) -> bool:
 
 def _symbol_file(name: str, root: Path, ltspice: LtspiceLibrary) -> Optional[Path]:
     """Return the file of a symbol. name is in lower case, and it can have folders before it. A file beside the project wins."""
-    near = library.find_file(name.rsplit("/", 1)[-1] + ".asy", str(root), [])
+    try:
+        near = library.find_file(name.rsplit("/", 1)[-1] + ".asy", str(root), [])
+    except Refused:
+        return None
     return Path(near) if near else ltspice.symbol(name)
 
 
@@ -347,7 +350,12 @@ class Imported:
             lines += p.texts.params + p.texts.starts + p.texts.couplings + p.texts.elements + [value for _, value in p.given]
         self.words = set(re.findall(r"[a-z_]\w*", "\n".join(lines + used + [self.line(c).tail for c in self.parts.values()]).lower()))
         for target in dict.fromkeys(target for p in self.places for target in p.lib.includes):
-            if library.find_file(target, str(root), self.folders()) is None:
+            try:
+                found = library.find_file(target, str(root), self.folders())
+            except Refused as exc:
+                self.notes.append(str(exc))
+                continue
+            if found is None:
                 self._files.update(map(Path, library.expected(target, str(root), self.folders())))
                 self.notes.append("KiSpice cannot find the file %s that the schematic includes. Put it into the folder of the project." % target)
         out = list(dict.fromkeys(line for p in self.places for line in p.texts.dropped))

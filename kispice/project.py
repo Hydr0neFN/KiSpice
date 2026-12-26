@@ -23,7 +23,7 @@ from .parts.attach import LtspiceLibrary, bind, schematic_models
 from .parts.choose import Context, choose
 from .parts.imported import Imported, Setting, is_imported, restore_blocks
 from .parts.model import Model, num
-from .safety import normalize, read_text
+from .safety import Refused, normalize, read_text, refuse_network
 
 
 LTSPICE = LtspiceLibrary()
@@ -81,7 +81,13 @@ class Project:
         out = self.netlist.files + (self.imported.files() if self.imported else [])
         out += [self.folder / (b.name.rsplit("/", 1)[-1] + ".asy") for page in self.schematic.pages for b in page.blocks]
         out += [path for m in self.models.values() for path in m.files]
-        out += [self.folder / item["file"] for item in self.bench["sources"] if item.get("shape") == "csv" and item.get("file")]
+        for item in self.bench["sources"]:
+            if item.get("shape") == "csv" and item.get("file"):
+                try:
+                    refuse_network(item["file"])
+                except Refused:
+                    continue
+                out.append(self.folder / item["file"])
         return list(dict.fromkeys(out))
 
     def changed_files(self) -> List[Path]:
@@ -98,7 +104,7 @@ class Project:
             schematic = Schematic(self.root, settings)
             text = json.dumps(settings, sort_keys=True)
             read_mark = kicad.fingerprint(schematic.files, text, schematic.marks)
-            exports = kicad.Exports(self.root, schematic.files, self.info, schematic.marks, text)
+            exports = kicad.Exports(self.root, schematic.files, self.info, schematic.marks, text, schematic.trees)
             design = load_xml(exports.netlist(), self.root.stem)
             notes = restore_blocks(schematic, design, self.root, LTSPICE)
             schematic.attach(design)
@@ -245,6 +251,7 @@ class Project:
         """Return the analysis lines and the traces in the first tab of the KiCad simulator (the .wbk file of the project)."""
         try:
             name = json.loads(read_text(self.root.with_suffix(".kicad_pro")))["schematic"]["ngspice"]["workbook_filename"]
+            refuse_network(str(name))
             tab = json.loads(read_text(self.folder / name))["tabs"][0]
             lines, signals = [str(c) for c in tab["commands"]], [str(t["signal"]) for t in tab.get("traces", [])]
         except (OSError, ValueError, KeyError, IndexError, TypeError):

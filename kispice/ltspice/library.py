@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
 
-from ..safety import check_file, normalize
+from ..safety import Refused, check_file, foreign_host, normalize, refuse_network, trust
 
 _OPEN = {"(": ")", "{": "}", "[": "]"}
 _HSPICE = {"macro": ".subckt", "eom": ".ends"}
@@ -425,6 +425,7 @@ def find_ltspice_path() -> Optional[Path]:
         for raw in override.split(os.pathsep):
             if not raw:
                 continue
+            trust(raw)
             p = Path(raw)
             if p.is_file():
                 return p
@@ -459,6 +460,7 @@ def find_ltspice() -> List[Path]:
         for raw in override.split(os.pathsep):
             if not raw:
                 continue
+            trust(raw)
             p = Path(raw)
             if p.is_file():
                 info = database.unpack_info(p, cache_dir())
@@ -721,6 +723,7 @@ def _is_full(target: str) -> bool:
 
 
 def find_file(target: str, base: str, search_dirs: Sequence) -> Optional[str]:
+    refuse_network(target)
     if _is_full(target) and os.path.isfile(target):
         return target
     return next(filter(None, (_walk_nocase(folder, tail) for folder, tail in _places(target, base, search_dirs))), None)
@@ -732,6 +735,8 @@ def expected(target: str, base: str, search_dirs: Sequence) -> List[str]:
 
 
 def _walk_nocase(folder: str, parts: Sequence[str]) -> Optional[str]:
+    if foreign_host(folder):
+        return None
     for part in parts:
         direct = os.path.join(folder, part)
         if not os.path.exists(direct):
@@ -774,19 +779,29 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
     """Collect a definition and everything it needs."""
     result = Extract()
     pool: List[LibFile] = list(files)
-    known = {os.path.realpath(f.path) for f in pool}  # two files that include each other through ".." get a longer name each time
+    known = {os.path.realpath(f.path) for f in pool if f.path and not foreign_host(f.path)}  # two files that include each other through ".." get a longer name each time
     lost: List[str] = []
     done: Dict[str, bool] = {}
 
     def include(target: str, base: str) -> None:
-        path = find_file(target, base, search_dirs)
+        try:
+            path = find_file(target, base, search_dirs)
+        except Refused as exc:
+            if str(exc) not in result.missing:
+                result.missing.append(str(exc))
+            return
         if path is None:
             lost.extend(expected(target, base, search_dirs))
             if target not in result.missing:
                 result.missing.append(target)
         elif os.path.realpath(path) not in known:
             known.add(os.path.realpath(path))
-            lib = load(path)
+            try:
+                lib = load(path)
+            except Refused as exc:
+                if str(exc) not in result.missing:
+                    result.missing.append(str(exc))
+                return
             if lib.status == "text":
                 pool.append(lib)
             else:
