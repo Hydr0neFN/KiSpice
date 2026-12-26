@@ -62,6 +62,7 @@ flowchart TD
 | | `heat_checks.py` | temperature limits as checks of the bench, with derating margin |
 | | `heat_compare.py` | compare the temperatures of two boards |
 | `kispice.emi` | `field.py`, `sheet.py`, `spectrum.py` | Biot-Savart near field, thin conductive sheet FFT solver, exact piecewise-linear phasors |
+| `kispice.layout` | `gaps.py` | places where a track crosses a gap in its reference plane |
 | `kispice.thermal` | `raster.py`, `grid.py` | the copper of the board as a grid of thermal links |
 | | `copper.py` | currents, voltage drop, resistance and Joule loss in the copper of a net |
 | | `plane.py` | the filled copper of a net on one layer as nodes and links |
@@ -82,7 +83,7 @@ A module imports only from its own layer and the layers above it in this table, 
 | numbers and text | `kispice`, `values`, `safety`, `expr`, `log`, `emi`, `emi.*` |
 | files | `kicad`, `kicad.cli`, `kicad.sexpr`, `kicad.design`, `kicad.schematic`, `kicad.board`, `kicad.link`, `kicad.revision`, `ltspice`, `ltspice.database`, `ltspice.library`, `ltspice.schematic` |
 | models | `ltspice.translate`, `kicad.spicefile`, `parts`, `parts.*` |
-| engines | `bench`, `ngspice`, `ngspice.*`, `thermal`, `thermal.*` |
+| engines | `bench`, `ngspice`, `ngspice.*`, `thermal`, `thermal.*`, `layout`, `layout.*` |
 | project | `project` |
 | work on a project | `sim`, `sim.*`, `sim.heat_reach`, `kicad.writeback`, `ltspice.symgen` |
 | open project | `session`, `report` |
