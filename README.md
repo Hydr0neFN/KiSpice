@@ -19,7 +19,8 @@ To let an AI draw the schematic and lay out the board, see the sister project [K
 - **Measure.** Point at a net, a pin or a part to read voltage, current or power. Click to plot it. A second lead gives the voltage between two nets.
 - **Give power.** Attach a supply with a current limit, a battery, a signal generator or a load to a net. Meters and oscilloscope probes load the circuit as the real ones do.
 - **Tune.** Move a slider and see the result at once. Sweep a value, find the value that gives a result, take it from an E-series, and write it back to the schematic.
-  Variables move several values together. Monte Carlo and a sensitivity list show what the tolerances do.
+  Variables move several values together. Monte Carlo, a sensitivity list and the worst case show what the tolerances do.
+- **Analyze.** Get the spectrum of a signal, the noise and the parts that make most of it, the gain and phase margin of a loop that stays closed, and the power of each part with the efficiency.
 - **Use LTspice models.** Search the library of your LTspice installation, also for ICs. KiSpice translates the model for ngspice and connects it to the pins of your part.
 - **Use the files of part makers.** SPICE files work as they are, also those for PSpice and HSPICE. [S-parameter files](docs/TOUCHSTONE.md) give models of beads, inductors, capacitors
   and filters. [IBIS files](docs/IBIS.md) give the signals at the pins of digital ICs. KiSpice can make a KiCad symbol from a SPICE model or an S-parameter file.
@@ -99,7 +100,7 @@ not decrypt them. On LTspice 26.2 for Windows, KiSpice reads `LTspiceLib.db` dir
 
 ## Limits
 
-- Analyses: operating point, transient, AC and DC sweep. For noise, an S-parameter analysis or your own ngspice commands, use the simulator of KiCad.
+- Analyses: operating point, transient, AC and DC sweep, noise, loop gain and spectrum. For an S-parameter analysis or your own ngspice commands, use the simulator of KiCad.
 - Switching regulators and microcontrollers have no generic model. Put a supply on the output of the regulator, or choose a model. An IBIS file gives the signals of a microcontroller,
   but it does not run its program.
 - For the circuit, the copper is ideal: no track resistance, no crosstalk, no fields.
@@ -117,6 +118,9 @@ kispice check                                    # test the limits of the bench:
 kispice op                                       # print the operating point
 kispice run --ac 10 10k --measure "bw(V(/OUT))"
 kispice run --set R4=47k --measure "pp(V(/OUT))"
+kispice noise OUT --source SIG1 --band 10 100k   # noise at a net, and the parts that make most of it
+kispice loop U2.1 --band 10 10M                  # loop gain with phase and gain margin
+kispice power                                    # power of each part, and the efficiency
 kispice heat --power U1=0.8 --png heat.png       # temperature of the parts, and a map of the board (--no-traces, --pad PSU1+=J1.1)
 kispice heat --air 2 --sink U1=10 --box 0.06     # moving air, a heatsink of 10 K/W, a closed box (--plate 25: a cold plate)
 kispice heat --shares --html report.html         # where the heat comes from, and a report as one file
