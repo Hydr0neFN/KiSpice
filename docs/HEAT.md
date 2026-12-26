@@ -139,7 +139,7 @@ The face on the plate has no air. It loses `plate_h × (T - plate)` on all of it
 T_inside = ambient + Q / (box_u × box)
 ```
 
-`Q` is the heat that goes into the air of the box: the known power of all parts and the loss of the copper, less the heat that goes into a cold plate. `T_inside` replaces the ambient of the board, the parts and the circuit. KiSpice repeats this up to 6 times until `T_inside` moves by less than 0.5 K, else the result is "not settled". `ambient` stays the air outside the box.
+`Q` is the heat that goes into the air of the box: the known power of all parts and the loss of the copper, less the heat that goes into a cold plate. `T_inside` replaces the ambient of the board, the parts and the circuit. KiSpice repeats this up to 12 times until `T_inside` stays within 0.5 K, else the result is "not settled". When the air gets hotter than 250 °C, the result is "too hot": its numbers are for the hottest air that KiSpice could calculate, so the parts get hotter than they say, and no check passes. `ambient` stays the air outside the box.
 
 `box_u` is from the [calculation tool of STEGO](https://www.stego-group.com/en-gb/calculation-tool), a maker of thermal parts for enclosures: painted sheet steel 5.5, polyester 3.5 (use this for plastic), stainless steel 3.7, aluminium 12 W/m²K. `box` counts only the faces that are free: not a face on a wall or on the floor.
 
@@ -153,7 +153,7 @@ For the 12 hottest parts that have a temperature on the board, KiSpice breaks ea
 - **Time limit.** If computing shares takes more than 25 % of the study time, KiSpice stops and keeps the hottest parts done so far, with a note.
 - **Skipped.** No shares are computed when the state is `runaway` or `not settled`.
 - **What it means.** At the end state, with the present cooling `h`, these shares add up to the temperature rise of the part.
-- **With [cooling](#cooling).** The air in a closed box and a cold plate get a share of their own. A cold plate that is colder than the ambient has a negative share; the page then shows no percentages. A part with a heatsink counts only with the heat that goes into the board. When its heatsink also takes heat out of the board, its share for the other parts is negative.
+- **With [cooling](#cooling).** The air in a closed box and a cold plate get a share of their own. A cold plate that is colder than the ambient has a negative share, and so has the air of a box that such a plate cools; the page then shows no percentages. A part with a heatsink counts only with the heat that goes into the board. When its heatsink also takes heat out of the board, its share for the other parts is negative.
 - **What it does not mean.** Switching off or removing a part changes the circuit currents, the copper loss, and the cooling `h` of the air (free convection and radiation depend on temperature). The new temperature of the board will not simply drop by that share.
 
 ## Temperature checks

@@ -152,6 +152,10 @@ def compare_results(
             row["note"] = note
         rows.append(row)
 
+    said_a, said_b = list(dict.fromkeys(ans_a["notes"])), list(dict.fromkeys(ans_b["notes"]))  # what each study assumed, and why it did not settle
+    all_notes += [n for n in said_a if n in said_b]
+    all_notes += ["Before: %s" % n for n in said_a if n not in said_b] + ["Now: %s" % n for n in said_b if n not in said_a]
+
     rows.sort(key=lambda r: (
         r["change"] is None,
         -(abs(r["change"]) if r["change"] is not None else 0.0),

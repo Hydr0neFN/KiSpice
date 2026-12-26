@@ -9,6 +9,7 @@ import re
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .. import thermal
+from ..ngspice.engine import Cancelled, EngineError
 from ..thermal.data import Range, typical
 
 RCS = 0.5  # K/W from the case to the heatsink: a thin layer of paste
@@ -17,7 +18,9 @@ BOX_U = 5.5  # W/m2K through the wall of a painted sheet steel box with still ai
 AIR_K, AIR_NU, AIR_PR = 0.0278, 1.79e-5, 0.70  # air at 50 degC: W/mK, m2/s and the Prandtl number
 SOLDERED = re.compile(r"(?i)\dEP(?![a-z])|TO-252|TO-263|TO-268|DPAK|D2PAK|SOT-89|SOT-223|PowerPAK|PowerSO|tabdown")  # the case is soldered to the board
 SHARE_TURNS, SHARE_SETTLED = 20, 0.001  # the most turns for the heat of the heatsinks, and the relative change at which it stays
-BOX_TURNS, BOX_SETTLED = 6, 0.5  # K
+BOX_TURNS, BOX_SETTLED = 12, 0.5  # the most runs for the air of a box, and the K at which it stays
+BOX_PROBE, BOX_NEAR = 20.0, 0.05  # K: the first step beside a cold plate, and how near its air must be to the point that settles
+BOX_FAILS = 3  # the most runs of the circuit that may fail in too hot air
 
 
 def forced_h(speed: float, length: float) -> float:
@@ -58,6 +61,7 @@ class Cooling:
         self.sunk: Dict[str, float] = {}  # W that each of these heatsinks takes
         self.own_rise: Dict[str, float] = {}  # K at the part for 1 W that it gives into the board
         self.unsettled = False  # the last solve did not find what the heatsinks take
+        self.beyond = False  # the air of the box gets hotter than the study can follow
 
     def _value(self, entry: Mapping[str, Any], key: str) -> Optional[float]:
         return None if entry.get(key) in (None, "") else self.study._number(entry[key], 0.0)
@@ -242,32 +246,72 @@ class Cooling:
     # ---- the box -------------------------------------------------------------------------------------------------------------
 
     def enclose(self, once: Callable[[], Any], ceiling: float) -> Any:
-        """Run the study with the air of the box as its ambient, until that air agrees with the heat that goes into it."""
+        """Run the study with the air of the box as its ambient, until that air agrees with the heat that goes into it.
+
+        The air that settles lies between the colder one of the plate and the outer air, and the ceiling. Each run makes this range smaller.
+        """
         study = self.study
         outer, notes = study.ambient, list(study.notes)
         wall = (self.box_u or BOX_U) * self.box
-        inside = outer
+        low, high = outer if self.plate is None else min(outer, self.plate), ceiling
+        inside, end, fails = outer, "not settled", 0
         last: Optional[Tuple[float, float]] = None
-        for turn in range(BOX_TURNS):
+        best: Optional[Tuple[Any, float, float, List[str]]] = None  # the last run that gave an answer: result, heat, air and notes
+        tried: Set[float] = set()
+        for _ in range(BOX_TURNS):
             study.ambient, study.notes, self.sunk = inside, list(notes), {}
-            result = once()
+            tried.add(inside)
+            try:
+                result = once()
+            except Cancelled:
+                raise
+            except EngineError:
+                fails += 1
+                if best is None or fails > BOX_FAILS:
+                    if best is None:
+                        raise
+                    break
+                high, inside = inside, 0.5 * (low + inside)  # the circuit does not work in air this hot
+                continue
             heat = self._into_air(result)
-            want = outer + heat / wall
-            miss = want - inside
-            if result.state == "runaway" or abs(miss) < (BOX_SETTLED if turn else 0.01):
+            best = result, heat, inside, study.notes
+            miss = outer + heat / wall - inside
+            if result.state == "runaway":
+                if self.plate is None or inside - low < BOX_SETTLED:
+                    end = "runaway"
+                    break
+                high, inside = inside, 0.5 * (low + inside)  # beside a cold plate, the air can settle below this trial
+                continue
+            slope = (miss - last[1]) / (inside - last[0]) if last else 0.0
+            if abs(miss) < (BOX_SETTLED if last else 0.01) or slope < -0.05 and abs(miss / slope) < BOX_NEAR:
+                end = ""
                 break
-            if want > ceiling:
-                result.state = "too hot"
-                self._say("The air in the box goes above %.0f degC." % ceiling)
+            if miss > 0 and inside >= ceiling:
+                end = "too hot"
                 break
-            slope = (miss - last[1]) / (inside - last[0]) if last and inside != last[0] else 0.0
-            last, inside = (inside, miss), min(ceiling, inside - miss / slope if slope < -0.05 else want)
-        else:
-            result.state = "not settled"
-            self._say("The air in the box did not settle.")
+            last = inside, miss
+            if miss > 0:
+                low = inside
+            else:
+                high = inside
+            step = -miss / slope if slope < -0.05 else miss if self.plate is None else max(-BOX_PROBE, min(BOX_PROBE, miss))
+            guess = max(low, min(high, inside + step))
+            inside = 0.5 * (low + high) if guess in tried else guess
+        assert best is not None
+        result, heat, study.ambient, study.notes = best
+        if end == "not settled" and self.plate is None and outer + heat / wall > ceiling:
+            end = "too hot"  # the circuit gave no answer in hotter air
+        result.state = end or result.state
         result.ambient, result.inside, result.notes = outer, study.ambient, study.notes
-        self._say("Sealed box of %g m2 with U = %g W/m2K%s: %.2f W into its air give %.1f degC inside (estimate). All the air in the box has one temperature here."
-                  % (self.box, self.box_u or BOX_U, "" if self.box_u else " (assumed)", heat, study.ambient))
+        wall_text = "Sealed box of %g m2 with U = %g W/m2K%s" % (self.box, self.box_u or BOX_U, "" if self.box_u else " (assumed)")
+        if end == "too hot":
+            self.beyond = True
+            self._say("%s: the air in the box goes above %.0f degC. The numbers here are for %.1f degC inside, so the parts get hotter." % (wall_text, ceiling, study.ambient))
+            result.doubts.append("the air in the box gets hotter than here")
+        else:
+            if end == "not settled":
+                self._say("The air in the box did not settle.")
+            self._say("%s: %.2f W into its air give %.1f degC inside (estimate). All the air in the box has one temperature here." % (wall_text, heat, study.ambient))
         if result.unknown:
             self._say("The box counts only the known power.")
         return result

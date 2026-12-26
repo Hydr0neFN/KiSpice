@@ -707,7 +707,7 @@ class HeatStudy:
     def _who_heats(self, result: HeatResult) -> None:
         """Give each of the hottest parts its shares."""
         grid, base = result.grid, result.field
-        if grid is None or base is None or result.state in ("runaway", "not settled"):
+        if grid is None or base is None or result.state in ("runaway", "not settled") or self.cooling.beyond:
             return
         self.tell("Heat shares", 0.95)
         power, top, bottom = self.last

@@ -202,6 +202,7 @@ def reach(sim: Simulator, project: Project, what: str, margin: float = 0.0, low:
     notes: List[str] = [ASSUMPTION]
     unknown_parts: Set[str] = set()
     blind_parts: Set[str] = set()
+    said: List[List[str]] = []  # the notes of each study: what it assumed
 
     def run_trial(value: float) -> Optional[_Trial]:
         val = float(value)
@@ -234,6 +235,7 @@ def reach(sim: Simulator, project: Project, what: str, margin: float = 0.0, low:
             return trial
         unknown_parts.update(result.unknown)
         blind_parts.update(result.blind)
+        said.append(list(dict.fromkeys(result.notes)))
         trial = _evaluate(val, result, margin)
         trials.append(trial)
         seen[key] = trial
@@ -274,6 +276,7 @@ def reach(sim: Simulator, project: Project, what: str, margin: float = 0.0, low:
     else:
         end = "border"
 
+    notes += [n if all(n in other for other in said) else "At %s: %s" % (_fmt_val(start, unit), n) for n in said[0]]
     if unknown_parts:
         notes.append("Not complete: unknown parts: %s." % ", ".join(sorted(unknown_parts)))
     if blind_parts:

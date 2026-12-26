@@ -58,7 +58,7 @@ def _split(
         self_share = board_own + own_r * own_p
     if abs(self_share) > EPS:
         rows.append({"ref": "", "what": "self", "kelvin": self_share})
-    if box > EPS:
+    if abs(box) > EPS:  # beside a cold plate, the air of the box can be colder than the ambient
         rows.append({"ref": "", "what": "box", "kelvin": box})
     rows.sort(key=lambda r: (-abs(r["kelvin"]), r["ref"], r.get("what", "")))
     if len(rows) > MAX_SHARES:

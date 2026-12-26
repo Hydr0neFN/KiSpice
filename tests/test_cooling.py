@@ -13,11 +13,12 @@ from tests import ngrun
 from kispice import bench as benchmod
 from kispice import thermal
 from kispice.__main__ import main
+from kispice.ngspice.engine import Cancelled, EngineError
 from kispice.project import Project
-from kispice.sim import heat_checks, heat_shares
+from kispice.sim import cooling, heat_checks, heat_compare, heat_reach, heat_shares
 from kispice.sim.analysis import Simulator, operating_point
 from kispice.sim.cooling import AIR_K, AIR_NU, AIR_PR, Cooling, forced_h
-from kispice.sim.heat import WAY, HeatStudy
+from kispice.sim.heat import WAY, HeatResult, HeatStudy, PartHeat
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 KICAD = ngrun.installed()
@@ -225,6 +226,77 @@ class Study(unittest.TestCase):
     def test_a_box_that_is_too_small_is_too_hot(self):
         _, r = self.run_study({"cell": 2, "box": 0.001, "parts": {"U1": {"power": 5, "jb": 10}}})
         self.assertEqual(r.state, "too hot")
+
+    def test_a_box_above_the_ceiling_never_passes_a_check(self):
+        """By hand: 27 + 0.82 W / (0.3 W/m2K x 0.01 m2) = 302 degC inside. The numbers are for 250 degC then, so they are too low."""
+        for limit, status in ((125, "fail"), (400, "unverified")):
+            p, r = self.run_study({"cell": 2, "traces": False, "box": 0.01, "box_u": 0.3, "parts": {"U1": {"power": 0.8, "jb": 10, "limit": limit}}})
+            self.assertEqual((r.state, r.inside), ("too hot", 250.0))
+            self.assertGreater(r.parts["U1"].high, 250)
+            self.assertEqual(heat_checks.judge_heat(p, r, {"heat": "U1"})["status"], status)
+            self.assertIn("the air in the box gets hotter than here", r.doubts)
+            self.assertFalse([x.ref for x in r.parts.values() if x.shares])
+
+    def test_a_cold_plate_keeps_an_insulated_box_below_the_ceiling(self):
+        """The first guess is far above 250 degC, but the plate takes the heat as soon as the air gets warm. A search by halves gave 46.5 and 23.1 degC."""
+        for more, u1, air, part in (({"plate": 40, "plate_h": 1000, "box": 0.01, "box_u": 0.2}, {"power": 3, "jb": 1}, 46.5, 106.5),
+                                    ({"plate": 20, "box": 0.0005, "box_u": 5.5}, {"power": 1, "jb": 10}, 23.1, 51.4)):
+            p = self.project({"cell": 2, "traces": False, **more, "parts": {"U1": u1}})
+            study = HeatStudy(self.sim, p)
+            r = study.run()
+            self.assertEqual(r.state, "settled")
+            self.assertAlmostEqual(r.inside, air, delta=0.5)
+            self.assertAlmostEqual(r.parts["U1"].high, part, delta=0.5)
+            self.assertAlmostEqual((r.inside - r.ambient) * more["box_u"] * more["box"], study.cooling._into_air(r), delta=0.005)  # W through the wall
+            self.assertGreaterEqual(r.inside, min(more["plate"], r.ambient))
+
+    def test_a_box_colder_than_the_ambient_has_its_share(self):
+        _, r = self.run_study({"cell": 2, "traces": False, "plate": 5, "air": 1, "box": 0.02, "parts": {"U1": {"power": 1, "jb": 10, "jct": 5, "sink": 10}}})
+        u1 = r.parts["U1"]
+        self.assertLess(r.inside, r.ambient - 3)
+        self.assertAlmostEqual(sum(s["kelvin"] for s in u1.shares), u1.high - r.ambient, delta=0.05)
+        self.assertLess(next(s["kelvin"] for s in u1.shares if s.get("what") == "box"), -3)
+
+    def test_a_box_that_does_not_settle_says_so(self):
+        with mock.patch.object(cooling, "BOX_TURNS", 1):
+            p, r = self.run_study({"cell": 2, "traces": False, "box": 0.06, "box_u": 5, "parts": {"U1": {"power": 1, "jb": 10, "limit": 150}}})
+        self.assertEqual(r.state, "not settled")
+        self.assertIn("The air in the box did not settle.", r.notes)
+        self.assertEqual(heat_checks.judge_heat(p, r, {"heat": "U1"})["status"], "unverified")
+
+    def test_a_circuit_that_fails_in_hot_air_ends_the_search(self):
+        study = HeatStudy(self.sim, self.project({"cell": 2, "box": 0.01, "box_u": 0.3}))
+        seen = []
+
+        def once():
+            seen.append(study.ambient)
+            if study.ambient > 100:
+                raise EngineError("ngspice did not find an operating point")
+            return HeatResult("settled", {"U1": PartHeat("U1", 0.8, "typed")}, study.ambient)
+
+        r = study.cooling.enclose(once, 250.0)
+        self.assertEqual((r.state, r.inside), ("too hot", max(t for t in seen if t <= 100)))
+        self.assertLessEqual(len(seen), cooling.BOX_TURNS)
+        self.assertTrue(r.doubts)
+        with self.assertRaises(EngineError):
+            study.cooling.enclose(mock.Mock(side_effect=EngineError("no")), 250.0)
+        with self.assertRaises(Cancelled):
+            study.cooling.enclose(mock.Mock(side_effect=Cancelled("cancelled")), 250.0)
+
+    def test_the_loss_of_the_copper_goes_into_the_box(self):
+        study = HeatStudy(self.sim, self.project({"cell": 2, "box": 0.01}))
+        study.solved_loss = {(0, 1.0, 1.0): 0.25, (0, 2.0, 1.0): 0.5}
+        found = SimpleNamespace(parts={"U1": PartHeat("U1", 2.0, "typed"), "U2": PartHeat("U2")}, grid=object(), field=object())
+        self.assertAlmostEqual(study.cooling._into_air(found), 2.75)
+
+    def test_a_comparison_and_a_search_say_what_the_cooling_assumed(self):
+        p = self.project({"cell": 2, "traces": False, "plate": 20, "box": 0.02, "parts": {"U1": {"power": 1, "jb": 10, "jct": 5, "sink": 10}}})
+        both = heat_compare.compare(self.sim, p, p).notes
+        found = heat_reach.reach(self.sim, p, "ambient", high=60)["notes"]
+        for notes in (both, found):
+            for text in ("plate", "Sealed box", "case to heatsink"):
+                self.assertTrue([n for n in notes if "(assumed)" in n and text in n], (text, notes))
+            self.assertEqual(len(notes), len(set(notes)))
 
     def test_without_the_new_keys_nothing_changes(self):
         p, r = self.run_study({"cell": 2, "traces": False, "parts": {"U1": {"power": 1, "jb": 10}}})
