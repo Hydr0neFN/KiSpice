@@ -271,16 +271,27 @@ def _place(net: str, modes: Sequence[Dict[str, float]], ends: Sequence[str], des
                 return why
             last = last or pad
             own = [m.get(end, 0.0) for m in modes]
-            for other, spot, theirs in placed if amps >= MIN_CURRENT else ():
-                if spot == pad and math.fsum(a * b for a, b in zip(own, theirs)) < 0 and not (named.get(end) and named.get(other)):
-                    tell("Net %s: the currents of %s and %s meet at the pad %s, so the copper does not see them. If one of them is at another place, name its pad." % (net, other, end, pad))
-            if amps >= MIN_CURRENT:
-                placed.append((end, pad, own))
+            placed.append((end, pad, own))
             for m in modes:
                 m[pad] = m.get(pad, 0.0) + m.get(end, 0.0)
         for m in modes:
             m.pop(end, None)
+    _tell_meeting(net, placed, named, tell)
     return ""
+
+
+def _tell_meeting(net: str, placed: Sequence[Tuple[str, str, List[float]]], named: Mapping[str, str], tell: Callable[[str], None]) -> None:
+    """Tell where terminals at one pad cancel: the copper does not see the current between them. Many small terminals count together."""
+    told: Set[str] = set()
+    for i, (lead, pad, own) in enumerate(placed):  # the largest terminal first
+        against = [(end, amps) for end, spot, amps in placed[i + 1:]
+                   if spot == pad and math.fsum(a * b for a, b in zip(own, amps)) < 0 and not (named.get(lead) and named.get(end))]
+        total = math.sqrt(math.fsum(math.fsum(column) ** 2 for column in zip(*(amps for _end, amps in against))))
+        if pad in told or total < MIN_CURRENT:
+            continue
+        told.add(pad)
+        names = ", ".join(end for end, _amps in against[:6]) + (" (and %d more)" % (len(against) - 6) if len(against) > 6 else "")
+        tell("Net %s: the currents of %s and %s meet at the pad %s, so the copper does not see them. If one of them is at another place, name its pad." % (net, lead, names, pad))
 
 
 def _track_dict(t: TrackCurrent, layers: Sequence[str]) -> Dict[str, Any]:
@@ -361,7 +372,8 @@ def solve_copper(
         if not _closed(modes, stray):
             unknown = sorted({p.ref for p in design.nets.get(net, ())
                               if (models.get(p.ref) is None or models[p.ref].write is None) and design.components[p.ref].prefix not in CONNECTORS and len(design.components[p.ref].pins) > 1})
-            why = " (no model for %s)" % ", ".join(unknown[:6]) if unknown else " (the instruments take %.2g A)" % stray if stray else ""
+            rest = max(abs(math.fsum(m.values())) for m in raw_modes)
+            why = " (no model for %s)" % ", ".join(unknown[:6]) if unknown else " (the instruments take %.2g A)" % stray if rest <= 1.1 * stray else ""
             add_note("Net %s was left out of the copper heat: its currents do not add up to zero%s." % (net, why))
             continue
         why = _place(net, modes, snap.ends.get(net, ()), design, board, named, add_note)

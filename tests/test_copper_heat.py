@@ -393,6 +393,49 @@ class CopperPure(unittest.TestCase):
                 self.assertEqual(len(cop.nets), 1)
                 self.assertEqual(any("PSU1+" in n and "LOAD1+" in n and "J1.1" in n for n in cop.notes), told, cop.notes)
 
+    def test_many_small_loads_at_the_pad_of_the_supply_get_a_note(self) -> None:
+        design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
+        for amps, count, told in ((0.04, 3, True), (0.04, 8, True), (0.01, 3, False)):
+            loads = {"LOAD%d" % (i + 1): amps for i in range(count)}
+            res = _FakeResult(design, {"R1.1": 0.1}, voltages={"VCC": 5.0}, supplies={n: ("v", "VCC", "GND") for n in ("PSU1", *loads)},
+                              loads=tuple(loads), bench={"PSU1": 0.1 + amps * count, **loads})
+            snap = copper_sim.snapshot(res)
+            for pads in ({}, {"PSU1+": "J1.1", **{n + "+": "J1.1" for n in loads}}):
+                cop = copper_sim.solve_copper(_strip_board(), design, _models({"R1"}), snap, settings=Settings(cell=0.5), pads=pads)
+                notes = [n for n in cop.notes if "meet at the pad J1.1" in n]
+                with self.subTest(amps=amps, count=count, pads=len(pads)):
+                    self.assertEqual(len(cop.nets), 1, cop.notes)
+                    self.assertEqual(len(notes), int(told and not pads), cop.notes)
+                    if notes:
+                        self.assertIn("PSU1+", notes[0])
+                        self.assertIn("LOAD1+", notes[0])
+                        self.assertEqual("(and 2 more)" in notes[0], count == 8)
+
+    def test_a_larger_error_is_not_put_on_the_instruments(self) -> None:
+        design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
+        res = _FakeResult(design, {"R1.1": 0.5}, voltages={"VCC": 5.0}, supplies={"V1": ("v", "VCC", "GND")}, bench={"V1": 0.8},
+                          instruments={"SC1": ("VCC", "GND", 1e6, 0.0)})
+        cop = copper_sim.solve_copper(_strip_board(), design, _models({"R1"}), copper_sim.snapshot(res), settings=Settings(cell=0.5))
+        self.assertTrue(any("do not add up to zero" in n for n in cop.notes), cop.notes)
+        self.assertFalse(any("instruments" in n for n in cop.notes), cop.notes)
+
+    def test_the_trial_run_keeps_the_currents_of_the_answer(self) -> None:
+        study = HeatStudy.__new__(HeatStudy)
+        study.ambient, study.notes, study.copper_snap = 25.0, [], "first"  # type: ignore[assignment]
+        study.acts, study.bench = {"Q1": ""}, {"analysis": {"type": "op"}}
+        study.tell = lambda *_a: None  # type: ignore[assignment]
+        runs = []
+
+        def trial(_temperatures):
+            runs.append(1)
+            study.copper_snap = "trial"  # type: ignore[assignment]
+            return {"Q1": 0.0}
+
+        with mock.patch.object(study, "_solve", return_value=None), mock.patch.object(study, "_at", return_value=200.0), \
+                mock.patch.object(study, "_circuit", side_effect=trial), mock.patch.object(study, "_power", side_effect=lambda p: p):
+            _base, _loop, _power, acting = study._study_turn({"Q1": 0.0}, {"Q1": ("theta", (0.0, 1.0), "")}, None, None, None, None)  # type: ignore[arg-type]
+        self.assertEqual((runs, acting, study.copper_snap), ([1], [], "first"))
+
     def test_a_net_that_the_board_does_not_have_gets_a_note(self) -> None:
         design = _design({"J1": ("J", [("1", "VCC_NEW")]), "R1": ("R", [("1", "VCC_NEW")])})
         res = _FakeResult(design, {"R1.1": 1.0}, voltages={"VCC_NEW": 5.0}, supplies={"V1": ("v", "VCC_NEW", "GND")})

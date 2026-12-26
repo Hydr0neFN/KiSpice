@@ -443,7 +443,9 @@ class HeatStudy:
         leaky = [r for r in able if power[r] < SMALL and (hot[r] or self.ambient) - self.ambient > WARM]
         if leaky and self.bench["analysis"]["type"] != "tran":  # does the heat of the other parts wake them up?
             self.tell("Circuit at the new temperatures", 0.45)
+            snap = self.copper_snap
             warm = self._power(self._circuit(_known(hot, self.ambient)))
+            self.copper_snap = snap  # this run is only a trial: the answer keeps the power and the currents of one run
             leaky = [r for r in leaky if warm.get(r, 0.0) >= SMALL]
         acting = sorted(acting + leaky, key=lambda r: -power[r])
         if len(acting) > COLUMNS:
