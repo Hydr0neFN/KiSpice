@@ -21,7 +21,6 @@ ALPHA = 0.00393    # 1/K
 RES_TOL = 1e-9
 FINE = 0.25  # mm, the cell of the filled copper
 SUB = 0.05  # mm, the samples in a cell
-NECK = 0.75  # the current uses the full width of a wide track, so this part of a thin track in its copper has no resistance (from finite differences)
 NEAR = 2.5  # two tracks that touch with their width need no join when their centre lines meet within this many half widths
 MOST_CELLS = 3000000  # of a net. A larger one gets a cell of twice the size, and a note
 
@@ -611,6 +610,15 @@ def _own_width(w: float, laps: Sequence[Tuple[float, float, float, float, float]
     return max(0.02 * w, own)
 
 
+def _spread(ratio: float) -> float:
+    """The part of the length of a thin track in the copper of a wide one that counts. ratio is the wide width / the thin one.
+
+    The current uses the full width of the wide track up to the start of the thin one. There it meets 0.6 + 0.3 ln(ratio)
+    squares of the thin track: a fit to finite differences for ratios from 1.3 to 20.
+    """
+    return min(1.0, (1.2 + 0.6 * math.log(ratio)) / ratio)
+
+
 def _inside(thin: Sequence[float], wide: Sequence[float], t: float) -> Tuple[float, float]:
     """The part (t0, t1) of a track around t that lies in the copper of a wider track."""
     ax, ay, bx, by = thin[:4]
@@ -1043,7 +1051,8 @@ def solve_net(
         # Copper that touches only with its width: (distance, always, segment, t, other segment, its t, pad or via, its node)
         close: List[Tuple[float, bool, int, float, int, float, int, int]] = []
         shared: List[List[Tuple[float, float, float, float, float]]] = [[] for _ in range(ns)]  # (t0, t1, offset at each, width) of the tracks beside it
-        necks: List[List[Tuple[float, float, float]]] = [[] for _ in range(ns)]  # (t0, t1, part of the length that counts) in a wider track
+        necks: List[List[Tuple[float, float, float, float, int]]] = [[] for _ in range(ns)]  # (t0, t1, part of the length that counts, way to the centre line, segment) in a wider track
+        direct: Set[Tuple[int, int]] = set()  # the segments with a join from centre line to centre line, which skips the copper between them
         laps: Set[Tuple[int, float, int, float]] = set()  # the joins between tracks side by side: always needed
 
         # Track-track intersections and endpoint-on-segment touches (x-sorted sweep).
@@ -1088,9 +1097,10 @@ def solve_net(
                     else:
                         tries = [0.0, 1.0] + [_closest_point_t(*s[:4], x, y)[0] for x, y in (t[:2], t[2:4])]
                         mid = min(tries, key=lambda q: _closest_point_t(*t[:4], *lines.point(thin, q))[1])
-                    if _closest_point_t(*t[:4], *lines.point(thin, mid))[1] < 0.5 * t[4]:
+                    gap = _closest_point_t(*t[:4], *lines.point(thin, mid))[1]
+                    if gap < 0.5 * t[4]:
                         t0, t1 = _inside(s, t, mid)
-                        necks[thin].append((t0, t1, 1.0 - NECK * (1.0 - s[4] / t[4])))
+                        necks[thin].append((t0, t1, _spread(t[4] / s[4]), gap, wide_))
                         lines.add(thin, t0)
                         lines.add(thin, t1)
                 if hit is not None:
@@ -1198,6 +1208,8 @@ def solve_net(
                     group.union(i, mate)
                     continue
             group.union(i, mate)
+            if (i, ti, j, tj) not in laps:
+                direct |= {(i, j), (j, i)}
             lines.join(lines.add(i, ti), node)
 
         def under(i: int, t: float, inward: float, most: float = 0.0) -> None:
@@ -1271,7 +1283,11 @@ def solve_net(
                     under(i, tb, SUB if after else 0.0, after * lines.long[i])
                 rho = _rho(temp_at(li, (pa_x + pb_x) * 0.5, (pa_y + pb_y) * 0.5))
                 if not any(lap[0] <= tm <= lap[1] for lap in shared[i]):  # beside another track the joins do this
-                    piece_len *= min((part for t0, t1, part in necks[i] if t0 <= tm <= t1), default=1.0)
+                    counts = []
+                    for t0, t1, part, gap, j in necks[i]:
+                        if t0 <= tm <= t1:  # the copper that a join skips counts here
+                            counts.append(part * (1.0 + gap / ((t1 - t0) * lines.long[i])) if (i, j) in direct else part)
+                    piece_len *= min(counts, default=1.0)
                 own = _own_width(w, shared[i], tm)
                 g = (own * 1e-3 * t_cu[li]) / (rho * piece_len * 1e-3)
                 track_pieces.append((li, pa_x, pa_y, pb_x, pb_y, own, g, na, nb))

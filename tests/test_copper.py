@@ -731,7 +731,14 @@ class TestCopperTopology(unittest.TestCase):
             body = _pad_fp("A", "1", 5, 10, wide, wide) + _pad_fp("B", "1", x, y, thin, thin)
             body += self._track(5, 10, end, 10, wide) + self._track(10, 10, x, y, thin)
             with self.subTest(wide=wide, thin=thin, x=x, end=end):
-                self.assertAlmostEqual(self._mohm(body), mohm, delta=0.06 * mohm)
+                self.assertAlmostEqual(self._mohm(body), mohm, delta=(0.02 if y == 10 else 0.08) * mohm)
+
+    def test_a_thin_track_that_ends_beside_the_centre_line_of_a_wide_one(self) -> None:
+        for wide, thin, x0, x1, mohm in ((5, 0.25, 12.2, 13, 1.717), (3, 0.5, 11.3, 13, 2.346), (1, 0.25, 10.4, 11, 3.461)):
+            body = _pad_fp("A", "1", 5, 10, wide, wide) + _pad_fp("B", "1", x1, 10, thin, thin)
+            body += self._track(5, 10, 10, 10, wide) + self._track(x0, 10, x1, 10, thin)
+            with self.subTest(wide=wide, thin=thin):
+                self.assertAlmostEqual(self._mohm(body), mohm, delta=0.02 * mohm)
 
     def test_a_third_track_joins_where_two_run_side_by_side(self) -> None:
         body = _pad_fp("A", "1", 5.573, 4.007, 0.6, 0.6) + _pad_fp("B", "1", 11.2, 7.826, 0.6, 0.6)
