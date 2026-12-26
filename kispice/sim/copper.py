@@ -257,7 +257,7 @@ def _bench_pad(net: str, end: str, design: Design, board: Board, named: Mapping[
     The user names it for the terminal ("PSU1+") or for the net. Without a name it is the connector pad of the net when there is only one.
     """
     all_choices, choices, pins = _net_pads(net, design, board)
-    pick = str(named.get(end) or named.get(net) or "").strip()
+    pick = str(named.get(end) or "").strip() or str(named.get(net) or "").strip()
     if pick:
         return (pick, "", all_choices, True) if pick in pins else (None, "the pad %s for %s is not on this net" % (pick, end), all_choices, False)
     if len(choices) == 1:
@@ -429,7 +429,8 @@ def solve_copper(
             why = " (no model for %s)" % ", ".join(unknown[:6]) if unknown else " (the instruments take %.2g A)" % stray if rest <= 1.1 * stray else ""
             add_note("Net %s was left out of the copper heat: its currents do not add up to zero%s." % (net, why))
             continue
-        why = _place(net, modes, snap.ends.get(net, ()), design, board, named, add_note, open_out, pads_out)
+        place_notes: List[str] = []
+        why = _place(net, modes, snap.ends.get(net, ()), design, board, named, place_notes.append, open_out, pads_out)
         if why:
             add_note("Net %s was left out of the copper heat: %s." % (net, why))
             continue
@@ -450,6 +451,8 @@ def solve_copper(
             add_note("Net %s was left out of the copper heat: %s" % (net, exc))
             continue
 
+        for text in place_notes:
+            add_note(text)
         total_loss += res.loss
         for key, watts in res.loss_map.items():
             loss_map[key] = loss_map.get(key, 0.0) + watts
