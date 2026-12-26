@@ -268,7 +268,7 @@ def heat_compare(args: argparse.Namespace) -> int:
             print("note: %s" % text, file=sys.stderr)
     if answer["state_b"] in ("too hot", "runaway"):
         return FAIL
-    return UNVERIFIED if answer["state_b"] == "not settled" or answer["unknown"] or answer["blind"] else PASS
+    return UNVERIFIED if answer["state_b"] == "not settled" or answer["unknown"] or answer["blind"] or answer["doubts"] else PASS
 
 
 def add_commands(command: Command) -> None:

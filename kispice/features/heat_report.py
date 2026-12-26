@@ -221,7 +221,7 @@ def _overall_state(answer: Mapping[str, Any]) -> Tuple[str, str]:
     unknown = list(answer.get("unknown") or [])
     blind = list(answer.get("blind") or [])
     if raw == "settled":
-        if unknown or blind:
+        if unknown or blind or answer.get("doubts"):
             return "Not complete", "overall-warn"
         return "Settled", "overall-ok"
     if raw == "too hot":

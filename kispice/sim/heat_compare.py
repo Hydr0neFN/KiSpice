@@ -54,6 +54,7 @@ class HeatCompareResult:
             "copper_state_b": None if copper_b is None else copper_b.get("state"),
             "unknown": list(self.answer_b.get("unknown") or []),
             "blind": list(self.answer_b.get("blind") or []),
+            "doubts": list(self.answer_b.get("doubts") or []),
             "notes": list(self.notes),
             "rows": list(self.rows),
             "low": self.low,

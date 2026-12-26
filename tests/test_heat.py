@@ -1,5 +1,6 @@
 """The heat of a project: the loop of power and temperature, and the answer for each part."""
 import contextlib
+import copy
 import io
 import json
 import math
@@ -24,7 +25,9 @@ from kispice.ngspice.engine import Cancelled, EngineError, Worker
 from kispice.project import Project
 from kispice.sim.analysis import Simulator, operating_point
 from kispice.session import Session
-from kispice.sim.heat import HeatStudy, _short, iterate
+from kispice.sim.heat import HeatStudy, _mean, _short, iterate
+from kispice.expr import Wave
+from kispice.parts.model import Param
 from kispice.thermal.picture import png
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
@@ -279,6 +282,42 @@ class Study(unittest.TestCase):
         plain, typed = (self.run_study({"cell": 1.0, "parts": {"U2": dict(more, power=0.5)}})[1].parts["U2"] for more in ({}, {"jc": 15}))
         self.assertAlmostEqual(plain.high, typed.high, places=6)
         self.assertTrue(any("RthJC does not count" in n for n in typed.notes))
+
+    def study_of_waves(self, waves, periods=10):
+        """Return a study at 100 Hz whose transient gives these waves. All other parts take nothing."""
+        study = HeatStudy(self.sim, self.project({"traces": False}, {"type": "tran", "stop": periods / 100}, bare=True))
+        time = [periods / 100 * k / 1000 for k in range(1001)]
+        run = SimpleNamespace(ok=True, deck=SimpleNamespace(acts={}), axis=lambda: ("time", time), run=SimpleNamespace(close=lambda: None),
+                              trace=lambda name: Wave(time, [waves.get(name, lambda t: 0.0)(t) for t in time]))
+        study.sim = SimpleNamespace(run=lambda *args, **more: run)
+        return study
+
+    def test_stored_energy_is_not_heat(self):
+        study = self.study_of_waves({"P(C1)": lambda t: 5.0, "I(C1)": lambda t: 2.0, "P(C2)": lambda t: 5.0})
+        study.models = {**study.models, "C1": copy.deepcopy(study.models["C1"])}
+        study.models["C1"].params["ESR"] = Param(0.01, "ohm", 0.0, 1.0, False, "")
+        r = study.run()
+        self.assertAlmostEqual(r.parts["C1"].power, 0.04, places=9)
+        self.assertAlmostEqual(r.parts["C1"].peak, 0.04, places=9)
+        self.assertEqual(r.parts["C2"].power, 0.0)
+        self.assertEqual(r.doubts, [])
+
+    def test_a_power_that_still_changes_gets_a_note(self):
+        r = self.study_of_waves({"P(Q1)": lambda t: 10 * t, "P(R1)": lambda t: 0.5}).run()
+        self.assertEqual([n for n in r.notes if "did not settle" in n], ["The circuit did not settle in this run: the power of Q1 still changed from 600 mW to 900 mW. Make the run longer."])
+        self.assertEqual(r.doubts, ["the circuit did not settle in the run"])
+        for waves in ({"P(Q1)": lambda t: 1 + 0.5 * t, "P(R1)": lambda t: 0.5},  # it changes by 3 %
+                      {"P(Q1)": lambda t: 0.05 * t, "P(R1)": lambda t: 0.5},  # it has less than 10 % of the power
+                      {"P(Q1)": lambda t: 0.01 * t}):  # it is small
+            self.assertEqual(self.study_of_waves(waves).run().doubts, [])
+        self.assertEqual(self.study_of_waves({"P(Q1)": lambda t: 10 * t}, periods=2).run().doubts, [])  # one period has nothing to compare with
+
+    def test_the_mean_of_a_part_of_a_wave(self):
+        wave = Wave([0.0, 1.0, 3.0], [0.0, 2.0, -2.0])
+        self.assertAlmostEqual(_mean(wave, 0.0), 1 / 3)
+        self.assertAlmostEqual(_mean(wave, 0.5, 2.0), 1.75 / 1.5)
+        self.assertAlmostEqual(_mean(wave, 0.0, square=True), (4 / 3 + 8 / 3) / 3)
+        self.assertAlmostEqual(_mean(wave, 1.0, 2.0, square=True), 4 / 3)
 
     def test_a_transient_that_runs_away_is_not_settled(self):
         heat = {"cell": 1.0, "ambient": 25, "parts": {"U1": {"jc": 34}}}

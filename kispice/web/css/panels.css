@@ -199,6 +199,7 @@
 .heat-more { margin-top: 8px; }
 .heat-more summary { color: var(--ink-2); font-size: 13px; cursor: pointer; padding: 3px 0; }
 .heat-more .panel-form { margin-top: 6px; }
+.heat-notes-box { margin: 0; padding: 8px 14px; }
 .heat-table { table-layout: fixed; }
 .heat-table th, .heat-table td { padding: 4px 4px; }
 .heat-table td.heat-ref { font-weight: 600; white-space: nowrap; }

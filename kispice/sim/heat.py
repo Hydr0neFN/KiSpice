@@ -15,11 +15,13 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 from .. import thermal
 from ..expr import ExprError, Wave
 from ..ngspice.engine import Cancelled, EngineError
+from ..thermal.copper import ALPHA
 from ..thermal.data import Foster, Range, typical
 from ..thermal.grid import Grid, GridError, Settings
+from ..values import with_unit
 from . import copper as copper_heat
 from . import heat_shares
-from .analysis import Simulator, operating_point
+from .analysis import Result, Simulator, operating_point
 from .cooling import Cooling
 
 if TYPE_CHECKING:
@@ -38,6 +40,7 @@ MOST_CELLS = 400000  # with a typed cell size
 COLUMNS, SMALL, VISIBLE = 40, 1e-3, 1e-2  # the most parts whose power can change the board in the loop, the power in W from which a part counts, and from which a change gets a note
 AIR = {"upright": (1.42, 1.42), "flat": (1.32, 0.59)}  # the factor of the free convection for the top and the bottom face
 WAY = "pads"
+LEAST_DCR = 1e-4  # ohm. The model of a coil has no smaller resistance
 NEAR = 10.0  # K below the limit
 LIMITS = {"R": 155.0, "D": 150.0, "Q": 150.0}  # degC, typical for the letters of the reference
 IC_LIMIT = 125.0
@@ -117,7 +120,7 @@ class HeatResult:
                 del row["sink_power"]
             parts.append(row)
         parts.sort(key=lambda r: (r["source"] == "none", r["state"] != "runaway", -(r["top"] or r["high"] or -1e9), r["ref"]))
-        out = {k: getattr(self, k) for k in ("state", "ambient", "notes", "unknown", "blind", "runs", "gain", "window")}
+        out = {k: getattr(self, k) for k in ("state", "ambient", "notes", "unknown", "blind", "doubts", "runs", "gain", "window")}
         if self.inside is not None:
             out["inside"] = self.inside
         g, faces = self.grid, self.faces()
@@ -189,16 +192,20 @@ def iterate(power: Callable[[List[float]], List[float]], warm: Callable[[List[fl
     return Loop("not settled", t, watts, gain, STEPS)
 
 
-def _mean(wave: Wave, start: float) -> float:
-    """Return the mean over the time from start to the end."""
+def _mean(wave: Wave, start: float, end: float = math.inf, square: bool = False) -> float:
+    """Return the mean of the wave, or of its square, from start to end. The wave is a straight line from point to point."""
     area = span = 0.0
     for x0, x1, y0, y1 in zip(wave.x, wave.x[1:], wave.y, wave.y[1:]):
-        if x1 <= start or x1 <= x0:
+        if x1 <= start or x1 <= x0 or x0 >= end:
             continue
+        slope = (y1 - y0) / (x1 - x0)
+        if x1 > end:
+            y1, x1 = y0 + slope * (end - x0), end
         if x0 < start:
-            y0, x0 = y0 + (y1 - y0) * (start - x0) / (x1 - x0), start
-        area, span = area + (x1 - x0) * (y0 + y1) / 2, span + x1 - x0
-    return area / span if span else (wave.y[-1] if wave.y else 0.0)
+            y0, x0 = y0 + slope * (start - x0), start
+        area, span = area + (x1 - x0) * ((y0 * y0 + y0 * y1 + y1 * y1) / 3 if square else (y0 + y1) / 2), span + x1 - x0
+    last = wave.y[-1] if len(wave) else 0.0
+    return area / span if span else last * last if square else last
 
 
 class HeatStudy:
@@ -230,6 +237,8 @@ class HeatStudy:
         self.networks = {ref: Foster(*map(tuple, zip(*p["pairs"]))) for ref, p in self.own.items() if p.get("pairs")}
         self.waves: Dict[str, Tuple[List[float], List[float], float]] = {}  # time, power and the start of the mean
         self.window = ""
+        self.half = 0.0  # s, the whole periods in one half of the time for the mean. 0: the run has no periods to compare
+        self.drift: Optional[Tuple[str, float, float]] = None  # the part whose power still changed in the last run, and its power in both halves
         self.acts: Dict[str, str] = {}
         self.slopes = {ref: self._number(p["tc"], 0.0) for ref, p in self.own.items() if p.get("tc") not in (None, "")}
         self.typed = {ref: self._number(p["power"], 0.0) for ref, p in self.own.items() if p.get("power") not in (None, "")}
@@ -279,27 +288,54 @@ class HeatStudy:
                 start = self._window(x[0], x[-1])
                 for ref in refs:
                     try:
-                        wave = result.trace("P(%s)" % ref)
-                        out[ref] = _mean(wave, start)
-                        self.peaks[ref] = max(y for t, y in zip(wave.x, wave.y) if t >= start)
+                        wave, r = self._loss(result, ref)
+                        out[ref] = _mean(wave, start) if r is None else r * _mean(wave, start, square=True)
+                        watts = wave.y if r is None else [r * i * i for i in wave.y]
+                        self.peaks[ref] = max(y for t, y in zip(wave.x, watts) if t >= start)
                         if ref in self.networks:
-                            self.waves[ref] = list(wave.x), list(wave.y), start
+                            self.waves[ref] = list(wave.x), list(watts), start
                     except ExprError:
                         out[ref] = None
+                self.drift = self._drift(result, out, start, x[-1])
                 if self.traces:
                     self.copper_snap = copper_heat.snapshot(result, start, self.cancel)
             finally:
                 result.run.close()
         return {ref: None if w is None else max(0.0, w) for ref, w in out.items()}
 
+    def _loss(self, result: Result, ref: str) -> Tuple[Wave, Optional[float]]:
+        """Return the power of a part, or the current and the resistance of a coil or a capacitor.
+
+        The power of these two is mostly energy that they store and give back. In a run that is not settled, its mean is not zero and looks like heat.
+        """
+        m = self.models[ref]
+        name = {"C": "ESR", "L": "DCR"}.get(m.kind)
+        if name is None or set(m.params) != {m.kind, name} or ref in self.slopes:
+            return result.trace("P(%s)" % ref), None
+        r = m.p(name) / m.count
+        return result.trace("I(%s)" % ref), r if m.kind == "C" or m.element else max(r, LEAST_DCR)
+
+    def _drift(self, result: Result, found: Mapping[str, Optional[float]], start: float, end: float) -> Optional[Tuple[str, float, float]]:
+        """Compare the first and the last periods of the time for the mean. Return the part whose power changed the most, when that counts."""
+        watts = {ref: abs(w) for ref, w in found.items() if w is not None and ref not in self.typed}
+        least, worst = max(VISIBLE, 0.1 * sum(watts.values())), None
+        for ref in (r for r, w in watts.items() if w >= least and self.half):
+            wave, r = self._loss(result, ref)
+            a, b = (_mean(wave, t, t + self.half, r is not None) * (1.0 if r is None else r) for t in (start, end - self.half))
+            if abs(b - a) > 0.1 * max(abs(a), abs(b)) and (worst is None or abs(b - a) > abs(worst[2] - worst[1])):
+                worst = ref, a, b
+        return worst
+
     def _window(self, first: float, end: float) -> float:
         """Return the start of the time for the mean: the last whole periods when the generators have one period, else the whole run."""
+        self.half = 0.0
         periods = {1 / f for f in (self._number(s.get("frequency"), 0.0) for s in self.bench["sources"] if s.get("on", True) and s["type"] == "generator") if f > 0}
         if len(periods) == 1:
             period = periods.pop()
             count = math.floor((end - first) / 2 / period + 1e-6)
             if count >= 1:
                 self.window = "mean of the last %d periods" % count
+                self.half = count // 2 * period
                 return end - count * period
         self.window = "mean of the whole run"
         return first
@@ -419,12 +455,12 @@ class HeatStudy:
         top, bottom = self._faces(grid)
         use_copper = self.traces and grid is not None and self.copper_snap is not None
         if use_copper:
-            self.tell("Copper loss at ambient", 0.14)
             self.copper_result = copper_heat.solve_copper(
                 self.board, self.design, self.models, self.copper_snap,  # type: ignore[arg-type]
                 settings=self.settings, pads=self.copper_pads,
                 temperature=lambda _li, _x, _y: self.ambient,
                 cancel=self.cancel,
+                tell=lambda text: self.tell(text, 0.14),
             )
             self.copper_loss = self.copper_result.loss_map or None
         turns = COPPER_TURNS if use_copper and self.copper_loss else 1
@@ -434,13 +470,16 @@ class HeatStudy:
         moved = 0.0
         told = len(self.notes)
         self.cold = dict(power)
+        seen: Dict[Tuple[int, float, float], float] = {}  # the temperature of each place at the last solution of the copper. The first one was at the ambient
+        solved = self.copper_snap  # the currents of that solution
         for cturn in range(turns):
             del self.notes[told:]  # each turn tells its own notes again
             base, loop, power, acting = self._study_turn(power, paths, grid, base, top, bottom)
             if not (use_copper and self.copper_loss and grid is not None and base is not None and self.copper_snap is not None and self.copper_result is not None):
                 break
             temp_fn = lambda li, x, y, _g=grid, _b=base: self.ambient + _g.at(li, x, y, _b)  # noqa: E731
-            hot_cu = max((temp_fn(li, x, y) for (li, x, y) in self.copper_loss), default=self.ambient)
+            now = {place: temp_fn(*place) for place in self.copper_loss}
+            hot_cu = max(now.values(), default=self.ambient)
             if hot_cu > CEILING:
                 self.copper_result.state = "too hot"
                 self.copper_result.turns = cturn + 1
@@ -451,12 +490,18 @@ class HeatStudy:
                 self.copper_result.state = "not settled"
                 self.notes.append("The copper loss is the one before the parts got too hot. The real loss is higher.")
                 break
-            prev_loss = self.copper_result.loss
+            assert solved is not None
+            if ALPHA * max(abs(t - seen.get(place, self.ambient)) for place, t in now.items()) + 2 * copper_heat.moved(solved, self.copper_snap) < COPPER_SETTLED:
+                self.copper_result.turns = cturn + 1  # the loss is the resistance times the square of the current: it changes by less than this
+                self.copper_result.state = "settled"
+                break
+            seen, solved, prev_loss = now, self.copper_snap, self.copper_result.loss
             self.copper_result = copper_heat.solve_copper(
                 self.board, self.design, self.models, self.copper_snap,
                 settings=self.settings, pads=self.copper_pads,
                 temperature=temp_fn,
                 cancel=self.cancel,
+                tell=lambda text: self.tell(text, 0.65),
             )
             self.copper_result.turns = cturn + 1
             self.copper_loss = self.copper_result.loss_map or None
@@ -688,6 +733,10 @@ class HeatStudy:
                 if text not in self.notes:
                     self.notes.append(text)
         doubts = []
+        if self.drift is not None:
+            self.notes.append("The circuit did not settle in this run: the power of %s still changed from %s to %s. Make the run longer." % (
+                self.drift[0], with_unit(self.drift[1], "W", 3), with_unit(self.drift[2], "W", 3)))
+            doubts.append("the circuit did not settle in the run")
         if grid is not None and base is not None:
             self.notes += [n for n in grid.notes if n not in self.notes]
             if not base.settled or abs(base.balance) > 1e-3:

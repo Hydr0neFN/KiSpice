@@ -18,11 +18,12 @@ kispice heat --power U1=0.8 --png heat.png     # the list, and a picture of both
 kispice heat --tran 20m --ambient 50 --json
 ```
 
-The exit code is 0 (cool enough), 1 (too hot, or thermal runaway), 2 (error) or 3 (not complete: a power or a junction temperature is unknown, or the loop did not settle).
+The exit code is 0 (cool enough), 1 (too hot, or thermal runaway), 2 (error) or 3 (not complete: a power or a junction temperature is unknown, the loop did not settle, or the transient was too short).
 
 ## What it calculates
 
-- **Power.** The operating point, or the mean of a transient. A typed power replaces it.
+- **Power.** The operating point, or the mean of a transient. A typed power replaces it. A capacitor or an inductor gives only the heat in its resistance (`ESR` or `DCR`), not the energy that it stores.
+- **Run time.** A transient must be long enough to settle. When the power of an important part still changes by more than 10 % between the first and the last periods of the mean, KiSpice says so and the result is not complete. It can compare only when all generators have the same frequency and the run has 4 periods or more.
 - **Board.** The copper of each layer, the vias and the board material on a grid of 0.5 mm (1 mm for a large board). Both faces lose heat to the air and by radiation. The air is still, without another [cooling](#cooling). The heat of a part goes in through its pads.
 - **Junction.** The board under the part, plus the power times the thermal resistance. A part with an exposed pad or a tab uses `RthJC`, any other known package `RthJB`. When the thermal resistance of a part is not known and the part can be too hot, the result is not complete. A part that stands in free air (TO-220) uses
   `RthJA` and gives no heat to the board. A TO-220 with its tab down also uses `RthJA`, because its footprint has no copper for the tab, but it heats the board through its pins. `RthJA` knows nothing

@@ -226,6 +226,17 @@ def _rms(modes: Sequence[Mapping[str, float]], pin: str) -> float:
     return math.sqrt(math.fsum(m.get(pin, 0.0) ** 2 for m in modes))
 
 
+def moved(old: NetSnapshot, new: NetSnapshot) -> float:
+    """Return the largest change of the RMS current of a pin from one run to another, as a share of the largest current of its net."""
+    worst = 0.0
+    for net in set(old.modes) | set(new.modes):
+        a, b = ({k: _rms(s.modes.get(net) or (), k) for m in s.modes.get(net) or () for k in m} for s in (old, new))
+        most = max([*a.values(), *b.values()], default=0.0)
+        if most >= MIN_CURRENT:
+            worst = max(worst, max(abs(a.get(k, 0.0) - b.get(k, 0.0)) for k in {*a, *b}) / most)
+    return worst
+
+
 def _closed(modes: Sequence[Dict[str, float]], stray: float = 0.0) -> bool:
     """Tell whether the currents of each mode add up to zero. A small rest of the simulation goes to the largest current of the mode.
 
@@ -386,8 +397,9 @@ def solve_copper(
     pads: Optional[Mapping[str, str]] = None,
     temperature: Optional[TempFunc] = None,
     cancel: Optional[threading.Event] = None,
+    tell: Optional[Callable[[str], None]] = None,
 ) -> CopperResult:
-    """Solve copper Joule loss for all nets that pass current and balance rules."""
+    """Solve copper Joule loss for all nets that pass current and balance rules. A net with a plane takes seconds, so tell gets the name of each net."""
     named = dict(pads or {})
     loss_map: Dict[Tuple[int, float, float], float] = {}
     nets_out: List[NetHeat] = []
@@ -435,6 +447,8 @@ def solve_copper(
         if why:
             add_note("Net %s was left out of the copper heat: %s." % (net, why))
             continue
+        if tell is not None:
+            tell("Copper currents of %s" % net)
         try:
             res = solve_net(
                 board,

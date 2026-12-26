@@ -72,7 +72,7 @@ class Job:
         self.cancel = threading.Event()
         self.started, self.seconds = time.time(), 0.0
         self.finished = threading.Event()
-        self._session, self._told = session, 0.0
+        self._session, self._told, self._said = session, 0.0, ""
 
     def progress(self, done: float, total: float) -> None:
         self.done, self.total = done, total
@@ -86,8 +86,8 @@ class Job:
 
     def _tell(self) -> None:
         now = time.monotonic()
-        if now - self._told > 0.15:
-            self._told = now
+        if now - self._told > 0.15 or self.text != self._said:  # a new step can take long, so its text must not get lost
+            self._told, self._said = now, self.text
             self._session.emit("job", self.view())
 
     def view(self, full: bool = False) -> Dict[str, Any]:

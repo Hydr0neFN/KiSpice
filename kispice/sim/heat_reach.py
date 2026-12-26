@@ -185,7 +185,7 @@ def _evaluate(value: float, result: HeatResult, margin: float) -> _Trial:
         state = "over margin"
     else:
         state = result.state
-    complete = not result.unknown and not result.blind
+    complete = not result.unknown and not result.blind and not (good and result.doubts)
     return _Trial(value, good, state, worst_ref, worst_temp, worst_limit, worst_typical, clearance, complete)
 
 
@@ -232,6 +232,7 @@ def reach(sim: Simulator, project: Project, what: str, margin: float = 0.0, low:
     notes: List[str] = [ASSUMPTION]
     unknown_parts: Set[str] = set()
     blind_parts: Set[str] = set()
+    doubts: Set[str] = set()
     said: List[List[str]] = []  # the notes of each study: what it assumed
 
     def run_trial(value: float) -> Optional[_Trial]:
@@ -267,6 +268,7 @@ def reach(sim: Simulator, project: Project, what: str, margin: float = 0.0, low:
         blind_parts.update(result.blind)
         said.append(list(dict.fromkeys(result.notes)))
         trial = _evaluate(val, result, margin)
+        doubts.update(result.doubts if trial.good else ())
         trials.append(trial)
         seen[key] = trial
         return trial
@@ -311,6 +313,8 @@ def reach(sim: Simulator, project: Project, what: str, margin: float = 0.0, low:
         notes.append("Not complete: unknown parts: %s." % ", ".join(sorted(unknown_parts)))
     if blind_parts:
         notes.append("Not complete: blind parts: %s." % ", ".join(sorted(blind_parts)))
+    if doubts:
+        notes.append("Not certain: %s." % "; ".join(sorted(doubts)))
 
     if progress is not None:
         progress("Done", 1.0)
