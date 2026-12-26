@@ -341,16 +341,14 @@ class TestEmiRoutes(unittest.TestCase):
                         "The reference has another height or side. Remove the reference first.",
                     )
 
-            # Change board file -> stale becomes True
-            self.project.board_path.write_text(_board_text(pad_x=12.0), encoding="utf-8")
-            stale_ans = emi_feature._get_emi(self.session, None, {}, None)
-            self.assertTrue(stale_ans["stale"])
-            self.project.board_path.write_text(_board_text(), encoding="utf-8")
-            self.assertFalse(emi_feature._get_emi(self.session, None, {}, None)["stale"])
+            # Change a setting that the currents in the copper use, then the board file -> stale becomes True
             for key, value in (("copper", 70), ("thickness", "0.8"), ("pads", {"PSU1+": "J1.1"})):
                 with self.subTest(changed=key), mock.patch.dict(self.project.bench["heat"], {key: value}):
                     self.assertTrue(emi_feature._get_emi(self.session, None, {}, None)["stale"])
+            self.assertFalse(emi_feature._get_emi(self.session, None, {}, None)["stale"])
             self.project.board_path.write_text(_board_text(pad_x=12.0), encoding="utf-8")
+            stale_ans = emi_feature._get_emi(self.session, None, {}, None)
+            self.assertTrue(stale_ans["stale"])
 
             # Re-run omitting height/side/lines -> inherits reference height/side/lines and detects new board
             scale_ref["scale"] = 2.0
