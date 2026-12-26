@@ -1,0 +1,131 @@
+// UI checks for user walk fixes in Parts tab: F9, F10, M1, M7, M8, M9.
+import { bench } from './harness.mjs';
+
+const assert = (ok, message) => {
+  if (!ok) throw new Error(message);
+};
+
+function beadFile() {
+  const rows = ['# MHZ S RI R 50'];
+  for (let i = 0; i <= 24; i++) {
+    const f = 1e6 * 10 ** (i / 8);
+    const x = 2 * Math.PI * f * 1.5e-6;
+    const under = 600 ** 2 + x ** 2;
+    const [re, im] = [0.15 + 600 * x ** 2 / under, 600 ** 2 * x / under];
+    const size = (re + 100) ** 2 + im ** 2;
+    const same = [(re * (re + 100) + im ** 2) / size, 100 * im / size];
+    const through = [100 * (re + 100) / size, -100 * im / size];
+    rows.push([f / 1e6, ...same, ...through, ...through, ...same].map((v) => v.toPrecision(6)).join(' '));
+  }
+  return rows.join('\n');
+}
+
+const badIncludeLib = [
+  '.include missing_helper_cells.lib',
+  '.subckt BADREG 1 2 3',
+  'X1 1 2 3 HELPER_REG',
+  '.ends BADREG',
+].join('\n');
+
+await bench('parts', async ({ page, until, api, click }) => {
+  const openParts = async () => {
+    await page.evaluate(() => document.querySelector('#for-parts').click());
+    await until(() => document.querySelector('#tab-parts .parts-table'));
+  };
+  const openPart = async (ref) => {
+    if (await page.$('#tab-parts .part-back')) await click('#tab-parts .part-back');
+    await until((r) => document.querySelector(`#tab-parts tr[data-ref="${r}"]`), ref);
+    await page.evaluate((r) => document.querySelector(`#tab-parts tr[data-ref="${r}"]`).click(), ref);
+    await until((r) => document.querySelector('#tab-parts .part-head strong')?.textContent === r, ref);
+  };
+  const setFilter = async (mode) => {
+    if (await page.$('#tab-parts .part-back')) await click('#tab-parts .part-back');
+    await until(() => document.querySelector('#tab-parts .parts-table'));
+    await page.select('#tab-parts select', mode);
+    await new Promise((r) => setTimeout(r, 80));
+  };
+
+  await openParts();
+
+  // M1: "No model" filter includes origin === 'open' parts (connectors / test points / holes).
+  await setFilter('nomodel');
+  const noModelRefs = await page.$$eval('#tab-parts tr[data-ref]', (rows) => rows.map((r) => r.dataset.ref));
+  assert(noModelRefs.length > 0 && noModelRefs.includes('J1'), `M1: No model filter missed open parts: ${JSON.stringify(noModelRefs)}`);
+  await setFilter('all');
+
+  // F9: switching Model source scrolls newly revealed controls into view when out of view.
+  await openPart('U2');
+  const modeSel = '#tab-parts select[aria-label="Model source"]';
+  await page.evaluate(() => {
+    const root = document.querySelector('#tab-parts');
+    const sel = root.querySelector('select[aria-label="Model source"]');
+    const selBox = sel.getBoundingClientRect();
+    const rootBox = root.getBoundingClientRect();
+    root.scrollTop += selBox.bottom - rootBox.bottom + 4;
+  });
+  await page.select(modeSel, 'spice');
+  await until(() => document.querySelector('#tab-parts textarea[aria-label="SPICE text"]'));
+  const revealed = await page.evaluate(() => {
+    const root = document.querySelector('#tab-parts').getBoundingClientRect();
+    const sec = document.querySelector('#tab-parts .model-section').getBoundingClientRect();
+    return sec.bottom <= root.bottom + 2 && sec.top >= root.top - 2;
+  });
+  assert(revealed, 'F9: newly revealed Model source controls are still out of view');
+
+  // F10: "From the LTspice library" gives a next step when LTspice is missing or model is absent.
+  const hasLtspice = await page.evaluate(() => import('/js/core.js').then((c) => Boolean(c.app.state.ltspice)));
+  await page.select(modeSel, 'ltspice');
+  if (hasLtspice) {
+    await until(() => document.querySelector('#tab-parts input[aria-label="Search LTspice library"]'));
+    await page.evaluate(() => {
+      const box = document.querySelector('#tab-parts input[aria-label="Search LTspice library"]');
+      box.value = 'ZZZ_NO_SUCH_MODEL_999';
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await until(() => /No model has this name\./.test(document.querySelector('#tab-parts .model-list')?.textContent || ''));
+    const text = await page.$eval('#tab-parts .model-list', (e) => e.textContent);
+    assert(/shorter name/.test(text) && /From a file/.test(text), `F10 (absent): ${text}`);
+  } else {
+    await until(() => /KISPICE_LTSPICE/.test(document.querySelector('#tab-parts .model-section')?.textContent || ''));
+    const text = await page.$eval('#tab-parts .model-section', (e) => e.textContent);
+    assert(/From a file/.test(text) && /SPICE text/.test(text), `F10 (missing): ${text}`);
+  }
+
+  // M7: Touchstone RDC guess is amber warning and in "With a problem", cleared once RDC is set.
+  await api('POST', '/api/upload', { name: 'bead.s2p', data: Buffer.from(beadFile()).toString('base64') });
+  await api('POST', '/api/part', { ref: 'R7', changes: { model: { type: 'file', path: 'kispice-models/bead.s2p', name: 'series' } } });
+  await openPart('R7');
+  await until(() => Boolean(document.querySelector('#tab-parts .part-notes .note.warning')));
+  const warnText = await page.$eval('#tab-parts .part-notes .note.warning', (e) => e.textContent);
+  assert(/DC resistance \(RDC\) is a guess/.test(warnText), `M7 warning text: ${warnText}`);
+
+  // M8: "Make a KiCad symbol" toast lists created files and sharing hint, without guess note.
+  await page.evaluate(() => document.querySelectorAll('#toasts .toast').forEach((t) => t.remove()));
+  await page.evaluate(() => [...document.querySelectorAll('#tab-parts button')].find((b) => b.textContent === 'Make a KiCad symbol').click());
+  await until(() => /Symbol KiSpice:bead created\./.test(document.querySelector('#toasts')?.textContent || ''));
+  const toastText = await page.$eval('#toasts', (e) => e.textContent);
+  assert(/Files:/.test(toastText) && /Send them together with the project\./.test(toastText) && !/is a guess/.test(toastText), `M8 toast: ${toastText}`);
+
+  await setFilter('problem');
+  const problemRefs = await page.$$eval('#tab-parts tr[data-ref]', (rows) => rows.map((r) => r.dataset.ref));
+  assert(problemRefs.includes('R7'), `M7: R7 missing from With a problem: ${JSON.stringify(problemRefs)}`);
+  await api('POST', '/api/set', { changes: { 'R7.RDC': '0.5' } });
+  await setFilter('all');
+  await openPart('R7');
+  await until(() => !document.querySelector('#tab-parts .part-notes .note.warning'));
+  await setFilter('problem');
+  const problemAfter = await page.$$eval('#tab-parts tr[data-ref]', (rows) => rows.map((r) => r.dataset.ref));
+  assert(!problemAfter.includes('R7'), `M7: R7 still in With a problem after RDC set: ${JSON.stringify(problemAfter)}`);
+
+  // M9: Missing .include names kispice-models/ and Add a file, and hides the trust checkbox.
+  await api('POST', '/api/upload', { name: 'bad-include.lib', data: Buffer.from(badIncludeLib).toString('base64') });
+  await api('POST', '/api/part', { ref: 'U1', changes: { model: { type: 'file', path: 'kispice-models/bad-include.lib', name: 'BADREG' } } });
+  await openPart('U1');
+  await until(() => /kispice-models\//.test(document.querySelector('#tab-parts .note.warning')?.textContent || ''));
+  const m9Text = await page.$eval('#tab-parts .note.warning', (e) => e.textContent);
+  assert(/kispice-models\//.test(m9Text) && /Add a file/.test(m9Text), `M9 error text: ${m9Text}`);
+  const trustShown = await page.evaluate(() => /I compared this model/.test(document.querySelector('#tab-parts')?.textContent || ''));
+  assert(!trustShown, 'M9: trust checkbox should be hidden when the model is broken');
+
+  console.log('pass');
+});

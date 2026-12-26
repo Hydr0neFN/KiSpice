@@ -393,7 +393,7 @@ def finish(got: library.Extract, found: Found, params: Sequence[str] = ()) -> Fo
     if changes:
         found.notes.append("Approximate translation: %s." % ", ".join(changes[:6]))
     if got.missing:
-        found.problem = "The model needs %s, which KiSpice cannot find." % ", ".join(got.missing[:4])
+        found.problem = "The model needs %s, which KiSpice cannot find. Put it in kispice-models/ or click Add a file." % ", ".join(got.missing[:4])
     elif done.unsupported:
         reasons = sorted({"%s: %s" % (c.before[:40].strip(), c.after or c.rule) for c in done.unsupported})
         found.problem = "KiSpice cannot translate %d line%s. %s" % (len(done.unsupported), "s"[:len(done.unsupported) > 1], "; ".join(reasons[:3]))

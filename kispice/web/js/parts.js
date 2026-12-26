@@ -70,23 +70,35 @@ function isChanged(part) {
   return part.params.some((p) => p.set) || Object.keys(part.entry || {}).length > 0;
 }
 
+const isRdcGuess = (n) => /DC resistance \(RDC\) is a guess/i.test(n);
+const rdcIsSet = (part) => Boolean(part.params?.some((p) => p.name === 'RDC' && p.set));
+const hasRdcGuess = (part) => !rdcIsSet(part) && Boolean(part.notes?.some(isRdcGuess));
+const visibleNotes = (part) => (part.notes || []).filter((n) => !(isRdcGuess(n) && rdcIsSet(part)));
+
 function matchesFilter(part) {
-  if (filterMode === 'problem') return Boolean(part.issue);
+  if (filterMode === 'problem') return Boolean(part.issue || hasRdcGuess(part));
   if (filterMode === 'generic') return part.origin === 'generic';
-  if (filterMode === 'nomodel') return !part.origin || part.origin === 'stub' || part.origin === 'none' || part.origin === 'missing';
+  if (filterMode === 'nomodel') return !part.origin || part.origin === 'open' || part.origin === 'stub' || part.origin === 'none' || part.origin === 'missing';
   if (filterMode === 'changed') return isChanged(part);
   return true;
+}
+
+function nomodelRank(part) {
+  if (part.issue) return 0;
+  return part.kind === 'connector' || part.kind === 'excluded' ? 2 : 1;
 }
 
 function filterParts() {
   const q = searchText.trim().toLowerCase();
   const words = q ? q.split(/\s+/) : [];
-  return (app.state?.parts || []).filter((p) => {
+  const out = (app.state?.parts || []).filter((p) => {
     if (!matchesFilter(p)) return false;
     if (!words.length) return true;
     const hay = `${p.ref} ${p.value} ${p.part} ${p.title} ${p.description} ${p.origin} ${p.issue}`.toLowerCase();
     return words.every((w) => hay.includes(w));
   });
+  if (filterMode === 'nomodel') out.sort((a, b) => nomodelRank(a) - nomodelRank(b));
+  return out;
 }
 
 /** The value that the simulation uses. A value of the bench has the accent colour. */
@@ -110,7 +122,7 @@ function renderListRows(tbody, moreEl) {
   h('td', { class: 'part-ref' }, p.ref),
   h('td', { class: 'part-val', title: ownValue(p) ? `The schematic has ${p.value}` : p.value }, valueText(p)),
   h('td', null, h('span', { class: ['badge', ORIGIN_BADGE[p.origin] || ''] }, originLabel(p.origin))),
-  h('td', { class: 'part-flag' }, p.issue ? h('span', { title: p.issue }, icon('warn')) : null))));
+  h('td', { class: 'part-flag' }, (p.issue || hasRdcGuess(p)) ? h('span', { title: p.issue || p.notes.find(isRdcGuess) }, icon('warn')) : null))));
 
   const extra = matched.length - shown.length;
   moreEl.hidden = extra <= 0;
@@ -284,7 +296,7 @@ async function searchLtspice() {
 function ltspiceItems(part) {
   if (ltspiceRows === null) return [h('p', { class: 'hint' }, ltspiceRead ? 'Searching...' : 'Reading the LTspice library, only the first time.')];
   if (ltspiceRows instanceof Error) return [h('p', { class: 'error-inline' }, ltspiceRows.message)];
-  if (!ltspiceRows.length) return [h('p', { class: 'hint' }, 'No model has this name.')];
+  if (!ltspiceRows.length) return [h('p', { class: 'hint' }, 'No model has this name. Try a shorter name, or download the SPICE model from the maker and choose From a file.')];
   return ltspiceRows.slice(0, 60).map((m) => {
     const blocked = m.status !== 'text';
     return h('button', { class: 'model-item', type: 'button', disabled: blocked, onclick: () => applyPartModel(part, { type: 'ltspice', name: m.name }) },
@@ -453,6 +465,15 @@ function renderModelSection(part) {
       modelMode = e.target.value;
       modelError = '';
       view.draw();
+      const sec = rootEl?.querySelector('.model-section');
+      if (sec) {
+        const box = sec.getBoundingClientRect();
+        const viewBox = rootEl.getBoundingClientRect();
+        if (box.bottom > viewBox.bottom || box.top < viewBox.top) {
+          const el = box.height <= viewBox.height ? sec : (sec.querySelector('.model-search, textarea, .model-actions, .hint') || sec);
+          el.scrollIntoView({ block: 'nearest' });
+        }
+      }
     },
   }, [
     ['auto', 'Automatic'],
@@ -470,7 +491,7 @@ function renderModelSection(part) {
       h('button', { class: 'btn small', type: 'button', onclick: () => applyPartModel(part, null) }, 'Use automatic model')));
   } else if (modelMode === 'ltspice') {
     if (!app.state.ltspice) {
-      body.push(h('p', { class: 'hint' }, 'KiSpice did not find LTspice on this computer.'));
+      body.push(h('p', { class: 'hint' }, 'KiSpice did not find LTspice on this computer. Choose From a file or SPICE text, or set KISPICE_LTSPICE to its folder.'));
     } else {
       const qInput = h('input', {
         type: 'search',
@@ -553,8 +574,8 @@ function renderModelSection(part) {
     type: 'button',
     onclick: (e) => act(e.currentTarget, async () => {
       const res = await api('POST', '/api/models/symbol', { ref: part.ref, ...(m.type === 'ltspice' ? { name: m.name } : { file: m.path, name: m.name || '' }) });
-      const note = res.notes?.length ? ` ${res.notes.join(' ')}` : '';
-      toast('ok', `Symbol ${res.symbol} created.${note}`);
+      const files = res.files?.length ? ` Files: ${res.files.join(', ')}. Send them together with the project.` : '';
+      toast('ok', `Symbol ${res.symbol} created.${files}`);
     }),
   }, 'Make a KiCad symbol');
 
@@ -593,6 +614,7 @@ function renderModelSection(part) {
 
 /** A check that depends on a guess is "unverified". The user can compare the model with the data sheet and trust it. */
 function renderTrust(part) {
+  if (part.open || part.origin === 'open') return null;
   if (!part.entry?.accept && !part.issue && part.origin !== 'generic' && part.origin !== 'stub') return null;
   return h('label', { class: 'tick', title: `Without it, a check that depends on ${part.ref} is "unverified".` },
     h('input', { type: 'checkbox', checked: Boolean(part.entry?.accept), onchange: (e) => setPart(part.ref, { accept: e.target.checked || null }).catch(report) }),
@@ -623,7 +645,9 @@ function renderDetail(part) {
     part.title && h('p', { class: 'part-title' }, part.title),
     part.description && part.description !== part.title && h('p', { class: 'hint' }, part.description),
     part.issue && h('div', { class: 'note warning', style: { 'margin-top': '8px' } }, icon('warn'), h('p', null, part.issue)),
-    part.notes?.length > 0 && h('div', { class: 'part-notes' }, part.notes.map((n) => h('p', { class: 'hint' }, n))),
+    visibleNotes(part).length > 0 && h('div', { class: 'part-notes' }, visibleNotes(part).map((n) => (isRdcGuess(n)
+      ? h('div', { class: 'note warning', style: { 'margin-top': '8px' } }, icon('warn'), h('p', null, n))
+      : h('p', { class: 'hint' }, n)))),
     renderTrust(part),
     stateBtns);
 

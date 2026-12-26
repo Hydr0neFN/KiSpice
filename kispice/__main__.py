@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import signal
 import sys
 import time
@@ -210,6 +211,27 @@ def deck(args: argparse.Namespace) -> int:
     return 0
 
 
+_MODEL_STATES = {
+    "binary": "compiled, only for LTspice",
+    "encrypted": "encrypted, only for LTspice",
+    "missing": "no model file",
+}
+
+
+def _symbol_ref(sym_file: Path, symbol_name: str) -> str:
+    """Return the Reference prefix written in sym_file for symbol_name."""
+    text = sym_file.read_text(encoding="utf-8", errors="replace")
+    _, _, name = symbol_name.partition(":")
+    start = text.find('\t(symbol "%s"' % name)
+    if start < 0:
+        start = text.find("\t(symbol %s" % name)
+    if start >= 0:
+        found = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', text[start:])
+        if found:
+            return found.group(1)
+    return "U"
+
+
 def search(args: argparse.Namespace) -> int:
     if LTSPICE.folder is None:
         raise LookupError(LTSPICE.missing())
@@ -218,7 +240,7 @@ def search(args: argparse.Namespace) -> int:
     if args.json:
         show([dict(r._asdict(), problem=text) for r, text in zip(rows, problems)])
     elif rows:
-        table(["Name", "Type", "State", "Model", "Description"], [[r.name, r.mtype or r.kind, r.status if r.status != "text" else "no translation" if text else "usable",
+        table(["Name", "Type", "State", "Model", "Description"], [[r.name, r.mtype or r.kind, _MODEL_STATES.get(r.status, r.status) if r.status != "text" else "no translation" if text else "usable",
                ("%s %s" % (r.model, r.params)).strip()[:40] if r.params or r.model != r.name else "", r.description[:70]] for r, text in zip(rows, problems)])
     else:
         print("The LTspice library has no model with %r." % args.text)
@@ -235,8 +257,12 @@ def add(args: argparse.Namespace) -> int:
     print("Files: %s" % ", ".join(got["files"]))
     for note in got["notes"]:
         print("note: %s" % note)
+    if not args.ref:
+        prefix = _symbol_ref(folder / got["files"][1], got["symbol"])
+        print("Reference prefix: %s. Use --ref LETTERS to choose another, for example --ref FB." % prefix)
     if got["new_library"]:
         print("Open the project again in KiCad, so that it reads the new symbol library.")
+    print("Place %s in KiCad and check the pin order against the data sheet." % got["symbol"])
     return 0
 
 

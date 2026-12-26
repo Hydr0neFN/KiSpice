@@ -689,6 +689,8 @@ class _Circuit:
             if same and number not in same and user in self.states:
                 self.note("In the logic of the pin %s, %s is the pin with this number. The pin with the name %s has the number %s." % (self.signals[user].text, word, word, " or ".join(same[:4])))
             return number
+        if not same and not re.fullmatch(r"[A-Za-z0-9_~+-]+", word):
+            raise LookupError("KiSpice cannot read %r. Use pin names or numbers with ! (not), & (and), | (or), ^ (xor), brackets and if." % word)
         if len(same) != 1:
             raise LookupError(("More than one pin has the name %s: write its number." if same else "The chip has no connected signal pin %s.") % word)
         return same[0]
