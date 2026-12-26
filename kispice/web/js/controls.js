@@ -1,6 +1,6 @@
 // Panels and controls that know the state: the menu of a net, number boxes, sliders and lists.
 
-import { editText, fmt, parseNumber } from './numbers.js';
+import { canonicalUnit, checkNumber, editText, fmt, parseNumber } from './numbers.js';
 import { h, icon, menu, report, toast } from './elements.js';
 import { addEntry, allNets, app, editBench, holdState, netLabel, openTab, pinsOfNet, runJob, setValue, showInKiCad, stopJob, voltsInName } from './state.js';
 
@@ -80,6 +80,7 @@ export function panel(root, render) {
   const draw = () => {
     wanted = false;
     keepPlace(root, () => root.replaceChildren(...[render()].flat(Infinity).filter(Boolean)));
+    pruneFloatingErrors();
   };
   const later = () => {
     if (held || isEditing(root)) wanted = true;
@@ -140,18 +141,78 @@ export function dropEntry(list, entry) {
   return at >= 0;
 }
 
+const NON_NEGATIVE = new Set(['ohm', 'F', 'H', 's', 'Hz', 'W']);
+let numberErrors = 0;
+const floatingErrors = new Map();
+
+function positionFloatingError(input, err) {
+  const box = input.getBoundingClientRect();
+  err.style.left = `${Math.max(4, Math.min(box.left, innerWidth - err.offsetWidth - 6))}px`;
+  err.style.top = `${box.bottom + err.offsetHeight + 8 <= innerHeight ? box.bottom + 4 : Math.max(4, box.top - err.offsetHeight - 4)}px`;
+}
+
+function pruneFloatingErrors() {
+  for (const [input, err] of floatingErrors) {
+    if (!input.isConnected) {
+      err.remove();
+      floatingErrors.delete(input);
+    } else {
+      positionFloatingError(input, err);
+    }
+  }
+}
+
+addEventListener('resize', pruneFloatingErrors);
+addEventListener('scroll', pruneFloatingErrors, true);
+
 /**
  * A box for a number with a unit. onChange gets a number, or a text such as "{2*K}".
  * value: a number or such a text. empty: the text for no value (then onChange can get null).
  */
-export function numberBox({ value = null, unit = '', title = '', onChange, empty = null, digits = 5, min = -Infinity, max = Infinity }) {
-  const plain = typeof value === 'string' ? parseNumber(value) : NaN; // a bench file can hold "50m"
+export function numberBox({ value = null, unit = '', title = '', onChange, empty = null, digits = 5, min = undefined, max = Infinity }) {
+  const floor = min === undefined ? (NON_NEGATIVE.has(canonicalUnit(unit)) ? 0 : -Infinity) : min;
+  const plain = typeof value === 'string' ? parseNumber(value, unit) : NaN; // a bench file can hold "50m"
   let present = Number.isNaN(plain) ? value : plain;
   const show = () => (typeof present === 'string' ? present : present === null || present === undefined ? '' : fmt(present, unit, digits));
   const input = h('input', { class: 'number', type: 'text', inputmode: 'text', spellcheck: 'false', autocomplete: 'off', title, 'aria-label': title, value: show(), placeholder: empty ?? '' });
+  let errEl = null;
+  const placeError = () => {
+    if (!errEl || !input.isConnected) return;
+    if (input.closest('#analysis')) {
+      errEl.classList.add('floating');
+      if (errEl.parentElement !== document.body) document.body.append(errEl);
+      floatingErrors.set(input, errEl);
+      positionFloatingError(input, errEl);
+      return;
+    }
+    errEl.classList.remove('floating');
+    floatingErrors.delete(input);
+    const tune = input.parentElement?.classList.contains('tune') ? input.parentElement : null;
+    const range = tune?.querySelector('input[type="range"]');
+    if (range) tune.insertBefore(errEl, range);
+    else if (input.nextSibling !== errEl) input.after(errEl);
+  };
   const wrong = (text) => {
     input.classList.toggle('wrong', Boolean(text));
     input.title = text || title;
+    if (!text) {
+      input.removeAttribute('aria-invalid');
+      input.removeAttribute('aria-describedby');
+      if (errEl) {
+        errEl.remove();
+        floatingErrors.delete(input);
+        errEl = null;
+      }
+      return;
+    }
+    input.setAttribute('aria-invalid', 'true');
+    if (!errEl) {
+      const id = `num-err-${++numberErrors}`;
+      errEl = h('div', { class: 'error-inline number-error', role: 'alert', id });
+      input.setAttribute('aria-describedby', id);
+    }
+    errEl.textContent = text;
+    placeError();
   };
   const commit = () => {
     const text = input.value.trim();
@@ -165,9 +226,9 @@ export function numberBox({ value = null, unit = '', title = '', onChange, empty
       if (text !== present) onChange((present = text));
       return true;
     }
-    const number = parseNumber(text);
-    if (Number.isNaN(number)) wrong('This is not a number. Examples: 4.7k, 100n, 1M.');
-    else if (number < min || number > max) wrong(`The value must be ${Number.isFinite(max) ? `between ${editText(min)} and ${editText(max)}` : `${editText(min)} or more`}.`);
+    const { value: number, error } = checkNumber(text, unit);
+    if (Number.isNaN(number)) wrong(error);
+    else if (number < floor || number > max) wrong(`The value must be ${Number.isFinite(max) ? `between ${editText(floor)} and ${editText(max)}` : `${editText(floor)} or more`}.`);
     else {
       wrong('');
       if (number !== present) onChange((present = number));
@@ -177,7 +238,7 @@ export function numberBox({ value = null, unit = '', title = '', onChange, empty
   };
   let before = '';
   input.addEventListener('focus', () => {
-    input.value = before = editText(present, unit);
+    if (!input.classList.contains('wrong')) input.value = before = editText(present, unit);
     input.select();
   });
   input.addEventListener('blur', () => {
@@ -197,11 +258,11 @@ export function numberBox({ value = null, unit = '', title = '', onChange, empty
       wrong('');
       input.blur();
     } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && typeof present !== 'string') {
-      const number = parseNumber(input.value);
+      const number = parseNumber(input.value, unit);
       if (Number.isNaN(number)) return;
       const step = 10 ** (Math.floor(Math.log10(Math.abs(number) || 1)) - 1);
       const next = Number((number + (e.key === 'ArrowUp' ? step : -step)).toPrecision(6));
-      if (next >= min && next <= max) {
+      if (next >= floor && next <= max) {
         input.value = editText(next, unit);
         commit();
         before = input.value;
@@ -212,7 +273,14 @@ export function numberBox({ value = null, unit = '', title = '', onChange, empty
   });
   input.setValue = (next) => {
     present = next;
-    if (document.activeElement !== input) input.value = show();
+    if (document.activeElement !== input) {
+      wrong('');
+      input.value = show();
+    }
+  };
+  input.validate = () => {
+    if (input.classList.contains('wrong') || document.activeElement === input || input.value !== show()) return commit();
+    return true;
   };
   return input;
 }
