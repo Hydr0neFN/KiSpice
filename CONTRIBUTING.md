@@ -18,7 +18,7 @@ python3 -m kispice doctor
 ## Run the tests
 
 ```sh
-python3 -m unittest discover -s tests
+python3 tests/run.py                      # all, in parallel. Or: python3 tests/run.py test_deck
 for f in tests/ui/*.mjs; do node "$f" || exit 1; done
 ```
 

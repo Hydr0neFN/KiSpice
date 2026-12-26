@@ -158,7 +158,7 @@ text that it would never write, so the module permits only the usual forms of a 
 ## Tests
 
 ```
-python3 -m unittest discover -s tests     # the tests with a simulation need KiCad
+python3 tests/run.py     # each file in its own process; the tests with a simulation need KiCad
 for f in tests/ui/*.mjs; do node $f; done   # the page in a real browser, needs puppeteer-core and Chrome
 ```
 
