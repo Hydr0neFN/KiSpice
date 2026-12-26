@@ -457,6 +457,16 @@ class CopperPure(unittest.TestCase):
         cop = copper_sim.solve_copper(_strip_board(), design, _models({"R1"}), copper_sim.snapshot(res), settings=Settings(cell=0.5))
         self.assertTrue(any("VCC" in n and "no defined value" in n for n in cop.notes), cop.notes)
 
+    def test_many_nets_without_a_defined_current_share_one_note(self) -> None:
+        board = _strip_board()
+        for count, end in ((3, "(N00, N01, N02)."), (15, "N11, and 3 more).")):
+            names = ["N%02d" % i for i in range(count)]
+            board.nets = names  # type: ignore[assignment]
+            snap = copper_sim.NetSnapshot(modes={n: [] for n in names}, voltages={}, unsure=set(names))
+            notes = copper_sim.solve_copper(board, _design({}), {}, snap).notes
+            self.assertEqual(len(notes), 1, notes)
+            self.assertTrue(notes[0].startswith("%d nets were left out" % count) and notes[0].endswith(end), notes)
+
     def test_a_pad_for_an_unknown_name_gets_a_note(self) -> None:
         design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
         res = _FakeResult(design, {"R1.1": 1.0}, voltages={"VCC": 5.0}, supplies={"V1": ("v", "VCC", "GND")})

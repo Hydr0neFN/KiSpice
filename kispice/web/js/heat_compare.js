@@ -165,9 +165,12 @@ function renderSummary(data) {
       data.stale && h('span', { class: 'badge warn' }, 'out of date')),
     (data.hottest_a !== null || data.hottest_b !== null) && h('p', { class: 'hint' }, `Hottest cell: ${hotA} before, ${hotB} now.`),
     hasCu && h('p', { class: 'hint' }, `Copper loss: ${cuText(data.copper_loss_a, data.copper_state_a)} before, ${cuText(data.copper_loss_b, data.copper_state_b)} now.`),
-    data.notes?.length > 0 && h('div', { class: 'heat-notes' },
-      data.notes.map((n) => h('p', { class: 'note' }, degrees(n)))),
   ];
+}
+
+function renderNotes(data) {
+  return data.notes?.length > 0 && h('div', { class: 'heat-notes' },
+    data.notes.map((n) => h('p', { class: 'note' }, degrees(n))));
 }
 
 function renderTable(data) {
@@ -264,7 +267,8 @@ export function renderCompareGroup() {
     result.ready && h('div', { class: 'study-result' },
       ...renderSummary(result),
       renderMaps(result),
-      ...renderTable(result)));
+      ...renderTable(result),
+      renderNotes(result)));
 }
 
 export function initCompare(redraw) {

@@ -254,7 +254,7 @@ class Cooling:
         outer, notes = study.ambient, list(study.notes)
         wall = (self.box_u or BOX_U) * self.box
         low, high = outer if self.plate is None else min(outer, self.plate), ceiling
-        inside, end, fails = outer, "not settled", 0
+        inside, end, fails, probe = outer, "not settled", 0, BOX_PROBE
         last: Optional[Tuple[float, float]] = None
         best: Optional[Tuple[Any, float, float, List[str]]] = None  # the last run that gave an answer: result, heat, air and notes
         tried: Set[float] = set()
@@ -289,12 +289,14 @@ class Cooling:
             if miss > 0 and inside >= ceiling:
                 end = "too hot"
                 break
+            if last and miss > 0 and slope >= -0.05:
+                probe *= 2  # hotter air does not bring the answer nearer: reach the ceiling before the runs end
             last = inside, miss
             if miss > 0:
                 low = inside
             else:
                 high = inside
-            step = -miss / slope if slope < -0.05 else miss if self.plate is None else max(-BOX_PROBE, min(BOX_PROBE, miss))
+            step = -miss / slope if slope < -0.05 else miss if self.plate is None else max(-probe, min(probe, miss))
             guess = max(low, min(high, inside + step))
             inside = 0.5 * (low + high) if guess in tried else guess
         assert best is not None

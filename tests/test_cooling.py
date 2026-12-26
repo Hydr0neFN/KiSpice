@@ -283,6 +283,13 @@ class Study(unittest.TestCase):
         with self.assertRaises(Cancelled):
             study.cooling.enclose(mock.Mock(side_effect=Cancelled("cancelled")), 250.0)
 
+    def test_a_weak_cold_plate_does_not_hide_a_box_that_is_too_hot(self):
+        """The heat grows faster than the wall takes it, so no air settles. Steps of 20 K ended at 220 degC with "not settled"."""
+        study = HeatStudy(self.sim, self.project({"cell": 2, "plate": 40, "box": 0.00056, "box_u": 12}))
+        with mock.patch.object(study.cooling, "_into_air", side_effect=lambda _r: 5 + 0.1 * study.ambient):
+            r = study.cooling.enclose(lambda: HeatResult("settled", {"U1": PartHeat("U1", 5.0, "typed")}, study.ambient), 250.0)
+        self.assertEqual((r.state, r.inside), ("too hot", 250.0))
+
     def test_the_loss_of_the_copper_goes_into_the_box(self):
         study = HeatStudy(self.sim, self.project({"cell": 2, "box": 0.01}))
         study.solved_loss = {(0, 1.0, 1.0): 0.25, (0, 2.0, 1.0): 0.5}

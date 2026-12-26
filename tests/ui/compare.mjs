@@ -47,6 +47,10 @@ const scenario = (theme) => async ({ page, shot, until, click, fill, forgive }) 
   assert(/°C/.test(u1.before), `Expected Before value for U1, got: ${u1.before}`);
   assert(/°C/.test(u1.now), `Expected Now value for U1, got: ${u1.now}`);
 
+  // The notes come after the table: a long list must not push the answer out of the view.
+  const order = await page.evaluate(() => [...document.querySelectorAll('#tab-heat .heat-compare-table, #tab-heat .heat-compare-group .heat-notes')].map((el) => el.className));
+  assert(order.join() === 'heat-compare-table,heat-notes', `Expected the table before the notes, got: ${order}`);
+
   // Assert two canvases in .heat-compare-group.
   const canvasCount = await page.$$eval('#tab-heat .heat-compare-group canvas', (els) => els.length);
   assert(canvasCount === 2, `Expected 2 canvases in .heat-compare-group, got ${canvasCount}`);

@@ -396,6 +396,7 @@ def solve_copper(
     open_out: List[Dict[str, Any]] = []
     pads_out: List[Dict[str, Any]] = []
     skipped_small = len(snap.small)
+    undefined: List[str] = []
     total_loss = 0.0
 
     def add_note(text: str) -> None:
@@ -413,7 +414,7 @@ def solve_copper(
         raw_modes = snap.modes[net]
         if not raw_modes:
             if net in snap.unsure and net in board.nets:
-                add_note("Net %s was left out of the copper heat: its currents have no defined value." % net)
+                undefined.append(net)
             continue
         if max(_rms(raw_modes, k) for m in raw_modes for k in m) < MIN_CURRENT:
             skipped_small += 1
@@ -490,6 +491,11 @@ def solve_copper(
             notes=net_notes,
         ))
 
+    if len(undefined) == 1:
+        add_note("Net %s was left out of the copper heat: its currents have no defined value." % undefined[0])
+    elif undefined:
+        more = ", and %d more" % (len(undefined) - 12) if len(undefined) > 12 else ""
+        add_note("%d nets were left out of the copper heat: their currents have no defined value (%s%s)." % (len(undefined), ", ".join(undefined[:12]), more))
     if skipped_small:
         word = "net was" if skipped_small == 1 else "nets were"
         notes.append("%d %s left out of the copper heat (below %.0f mA RMS on every pin)." % (skipped_small, word, MIN_CURRENT * 1000.0))

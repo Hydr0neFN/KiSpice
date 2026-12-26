@@ -151,7 +151,7 @@ For the 12 hottest parts that have a temperature on the board, KiSpice breaks ea
 
 - **Method.** After the study settles, KiSpice freezes the cooling coefficient `h` of every cell at the end state so the thermal network is linear and symmetric. One solve per hot part gives the contribution of every other part and of the copper loss. For a part on the board, its own share includes `RthJB` (or `RthJC`) times its power. For a part that uses `RthJA`, its own share is `RthJA` times its power and the remaining rows are the heat brought by the other parts and copper.
 - **Time limit.** If computing shares takes more than 25 % of the study time, KiSpice stops and keeps the hottest parts done so far, with a note.
-- **Skipped.** No shares are computed when the state is `runaway` or `not settled`.
+- **Skipped.** No shares are computed when the state is `runaway` or `not settled`, or when the air in the box goes above 250 °C.
 - **What it means.** At the end state, with the present cooling `h`, these shares add up to the temperature rise of the part.
 - **With [cooling](#cooling).** The air in a closed box and a cold plate get a share of their own. A cold plate that is colder than the ambient has a negative share, and so has the air of a box that such a plate cools; the page then shows no percentages. A part with a heatsink counts only with the heat that goes into the board. When its heatsink also takes heat out of the board, its share for the other parts is negative.
 - **What it does not mean.** Switching off or removing a part changes the circuit currents, the copper loss, and the cooling `h` of the air (free convection and radiation depend on temperature). The new temperature of the board will not simply drop by that share.
