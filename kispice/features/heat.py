@@ -172,7 +172,7 @@ def heat(args: argparse.Namespace) -> int:
     if args.json:
         show(answer)
     else:
-        _heat_table(answer)
+        _heat_table(answer, shares=args.shares)
         if args.png:
             print("\n%s: %s, from %.1f degC (dark) to %.1f degC (light)" % (args.png, " and ".join(dict.fromkeys((m["layers"][0]["name"], m["layers"][-1]["name"]))), m["low"], m["high"]))
         for text in answer["notes"]:
@@ -182,7 +182,7 @@ def heat(args: argparse.Namespace) -> int:
     return UNVERIFIED if answer["state"] == "not settled" or answer["unknown"] or answer["blind"] else PASS
 
 
-def _heat_table(answer: Dict[str, Any]) -> None:
+def _heat_table(answer: Dict[str, Any], shares: bool = False) -> None:
     degrees = lambda v: "-" if v is None else "%.1f" % v  # noqa: E731
     rows = []
     for r in answer["parts"]:
@@ -196,6 +196,25 @@ def _heat_table(answer: Dict[str, Any]) -> None:
     copper = answer.get("copper")
     if copper is not None:
         _copper_table(copper)
+    if shares:
+        _shares_table(answer)
+
+
+def _shares_table(answer: Dict[str, Any]) -> None:
+    kelvin = lambda v: "%.1f K" % v if abs(v) >= 0.1 else "%.2f K" % v  # noqa: E731
+    parts = [r for r in answer["parts"] if r.get("shares")]
+    if not parts:
+        state = answer.get("state", "")
+        reason = " (%s)" % state if state in ("runaway", "not settled") else ""
+        print("\nWhere the heat comes from: none%s." % reason)
+        return
+    print("\nWhere the heat comes from:\n")
+    rows = []
+    for r in parts:
+        rise = sum(s["kelvin"] for s in r["shares"])
+        text = ", ".join("%s %s" % (s.get("ref") or s.get("what", ""), kelvin(s["kelvin"])) for s in r["shares"])
+        rows.append([r["ref"], kelvin(rise), text])
+    table(["Part", "Rise", "Shares"], rows)
 
 
 def _copper_table(copper: Dict[str, Any]) -> None:
@@ -228,6 +247,7 @@ def add_commands(command: Command) -> None:
     p.add_argument("--cell", type=float, metavar="MM", help="size of a cell of the board (default: 0.5, or 1 for a large board)")
     p.add_argument("--power", action="append", metavar="REF=W", help="power of a part, for example U1=0.8")
     p.add_argument("--no-traces", action="store_true", help="do not work out currents and loss in the copper")
+    p.add_argument("--shares", action="store_true", help="show which parts and copper loss heat the hottest parts")
     p.add_argument("--pad", action="append", metavar="END=PAD", help="pad where a bench terminal or net enters the copper, for example PSU1+=J1.1")
     p.add_argument("--png", metavar="FILE", help="write a picture of the top and the bottom of the board")
     p.add_argument("--json", action="store_true")

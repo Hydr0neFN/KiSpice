@@ -77,6 +77,16 @@ KiSpice calculates the Joule loss, the voltage drop and the current density in t
 - An overlap below 0.05 mm can be missed.
 - A net with a large plane can take minutes on a slow or busy computer.
 
+## Who heats whom
+
+For the 12 hottest parts that have a temperature on the board, KiSpice breaks each part's temperature rise into its own share, the shares of the other parts, and the share of the copper loss (5 largest shares plus a row for the rest). Pass `--shares` to `kispice heat`, or open a part in the tab **Heat** to see **Where the heat comes from**.
+
+- **Method.** After the study settles, KiSpice freezes the cooling coefficient `h` of every cell at the end state so the thermal network is linear and symmetric. One solve per hot part gives the contribution of every other part and of the copper loss. For a part on the board, its own share includes `RthJB` (or `RthJC`) times its power. For a part that uses `RthJA`, its own share is `RthJA` times its power and the remaining rows are the heat brought by the other parts and copper.
+- **Time limit.** If computing shares takes more than 25 % of the study time, KiSpice stops and keeps the hottest parts done so far, with a note.
+- **Skipped.** No shares are computed when the state is `runaway` or `not settled`.
+- **What it means.** At the end state, with the present cooling `h`, these shares add up to the temperature rise of the part.
+- **What it does not mean.** Switching off or removing a part changes the circuit currents, the copper loss, and the cooling `h` of the air (free convection and radiation depend on temperature). The new temperature of the board will not simply drop by that share.
+
 ## Limits
 
 - Still air only. No fan, no housing, no heatsink on the board. For another cooling, type `h` in W/m²K.
