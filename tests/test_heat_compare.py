@@ -297,6 +297,30 @@ class CompareBoard(unittest.TestCase):
                 if row["change"] is not None:
                     self.assertAlmostEqual(row["change"], 0.0, places=6)
 
+    def test_equal_labels_include_folder_names_and_missing_pro(self):
+        from kispice.features.heat_compare import _find_other
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pro_a = self._copy_example(base / "board-a")
+            pro_b = self._copy_example(base / "board-b")
+            pa = Project(pro_a)
+            pb = Project(pro_b)
+            bench = dict(pb.bench)
+            bench["analysis"] = {"type": "op"}
+            bench["heat"] = {"cell": 2, "traces": False, "parts": {"U1": {"power": 0.5}}}
+            pb.set_bench(bench, save=False)
+            sim = Simulator()
+            try:
+                ans = compare(sim, pa, pb).answer()
+            finally:
+                sim.close()
+            self.assertEqual(ans["label_a"], "board-a/sensor-board")
+            self.assertEqual(ans["label_b"], "board-b/sensor-board")
+            missing = base / "no-such-file.kicad_pro"
+            with self.assertRaises(ValueError) as ctx:
+                _find_other(str(missing))
+            self.assertIn("no-such-file.kicad_pro", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

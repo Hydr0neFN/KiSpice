@@ -1,6 +1,7 @@
 // Heat tab: compare temperatures of two boards side by side.
 
-import { api, cssVar, degrees, fmt, fmtFlow, h, on, report, runStudy } from './core.js';
+import { api, cssVar, degrees, fmtFlow, h, on, report } from './core.js';
+import { runHeatStudy } from './heat_reach.js';
 
 const running = { row: null, error: '' };
 const PAGE_ROWS = 12;
@@ -54,9 +55,9 @@ function drawMapCanvas(mapData, low, high, label) {
       width: '100%',
       height: 'auto',
       display: 'block',
-      imageRendering: 'pixelated',
+      'image-rendering': 'pixelated',
       border: '1px solid var(--line-weak)',
-      borderRadius: '3px',
+      'border-radius': '3px',
       background: 'var(--board)',
     },
   });
@@ -78,7 +79,7 @@ function drawMapCanvas(mapData, low, high, label) {
     }
     ctx.putImageData(img, 0, 0);
   }
-  return h('div', { style: { minWidth: '0', display: 'flex', flexDirection: 'column', gap: '3px' } },
+  return h('div', { style: { 'min-width': '0', display: 'flex', 'flex-direction': 'column', gap: '3px' } },
     h('span', { class: 'hint' }, label),
     canvas);
 }
@@ -88,21 +89,25 @@ function renderMaps(data) {
   const high = data.high;
   if ((!data.map_a && !data.map_b) || typeof low !== 'number' || typeof high !== 'number') return null;
   const gradient = `linear-gradient(to right, ${Array.from({ length: 8 }, (_, i) => `var(--heat-${i})`).join(', ')})`;
-  return h('div', { style: { marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '4px' } },
-    h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', alignItems: 'start' } },
+  return h('div', { style: { 'margin-top': '8px', display: 'flex', 'flex-direction': 'column', gap: '4px' } },
+    h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(140px, 1fr))', gap: '8px', 'align-items': 'start' } },
       drawMapCanvas(data.map_a, low, high, `Before (${data.label_a})`),
       drawMapCanvas(data.map_b, low, high, `Now (${data.label_b})`)),
-    h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
-      h('span', { class: 'hint' }, fmt(low, 'degC', 3)),
+    h('div', { style: { display: 'flex', 'align-items': 'center', gap: '6px' } },
+      h('span', { class: 'hint' }, tempText(low)),
       h('div', {
         'aria-hidden': 'true',
-        style: { flex: '1', height: '8px', borderRadius: '2px', background: gradient, border: '1px solid var(--line-weak)' },
+        style: { flex: '1', height: '8px', 'border-radius': '2px', background: gradient, border: '1px solid var(--line-weak)' },
       }),
-      h('span', { class: 'hint' }, fmt(high, 'degC', 3))));
+      h('span', { class: 'hint' }, tempText(high))));
+}
+
+function tempText(value) {
+  return `${value.toFixed(1).replace('-', '−')}\u00a0°C`;
 }
 
 function tempCell(value) {
-  return typeof value === 'number' && Number.isFinite(value) ? fmt(value, 'degC', 3) : '—';
+  return typeof value === 'number' && Number.isFinite(value) ? tempText(value) : '—';
 }
 
 function changeCell(row) {
@@ -110,9 +115,9 @@ function changeCell(row) {
   if (row.only === 'b') return h('td', { class: 'num hint' }, 'only now');
   const d = row.change;
   if (typeof d !== 'number' || !Number.isFinite(d)) return h('td', { class: 'num hint' }, '—');
-  if (d >= 0.05) return h('td', { class: 'num bad' }, `+${fmt(d, 'degC', 3)}`);
-  if (d <= -0.05) return h('td', { class: 'num good' }, `-${fmt(Math.abs(d), 'degC', 3)}`);
-  return h('td', { class: 'num' }, fmt(0, 'degC', 3));
+  if (d >= 0.05) return h('td', { class: 'num bad' }, `+${d.toFixed(1)}\u00a0K`);
+  if (d <= -0.05) return h('td', { class: 'num good' }, `−${Math.abs(d).toFixed(1)}\u00a0K`);
+  return h('td', { class: 'num' }, '0.0\u00a0K');
 }
 
 async function loadRevisions() {
@@ -149,7 +154,7 @@ async function runCompare() {
     draw();
     return;
   }
-  const job = await runStudy(running, draw, '/api/heat/compare', body);
+  const job = await runHeatStudy(running, draw, '/api/heat/compare', body);
   if (job) await loadCompare();
 }
 
@@ -185,7 +190,7 @@ function renderTable(data) {
         h('th', { class: 'num' }, 'Now'),
         h('th', { class: 'num' }, 'Change'))),
       h('tbody', null, visible.map((row) => h('tr', { title: row.note || undefined },
-        h('td', { style: { fontWeight: '600', whiteSpace: 'nowrap' } }, row.ref),
+        h('td', { style: { 'font-weight': '600', 'white-space': 'nowrap' } }, row.ref),
         h('td', { class: 'num' }, tempCell(row.high_a)),
         h('td', { class: 'num' }, tempCell(row.high_b)),
         changeCell(row))))),

@@ -416,6 +416,29 @@ class Study(unittest.TestCase):
         code, _, err = run("--power", "U77=1")
         self.assertEqual(code, 2)
         self.assertIn("U77", err)
+        # H12: invalid --power value gives a clear message.
+        code, _, err = run("--power", "U1=abc")
+        self.assertEqual(code, 2)
+        self.assertIn("'abc' is not a valid power in W", err)
+        # H3: --ac and --dc are not offered by heat.
+        with self.assertRaises(SystemExit) as cm:
+            run("--ac", "10", "1k")
+        self.assertEqual(cm.exception.code, 2)
+        with self.assertRaises(SystemExit) as cm:
+            run("--dc", "PSU1", "0", "5", "1")
+        self.assertEqual(cm.exception.code, 2)
+        # H3: a saved AC analysis is refused instead of silently running operating point.
+        p_ac = self.project({}, analysis={"type": "ac", "start": 10, "stop": "1k"})
+        with self.assertRaises(ValueError) as ctx:
+            HeatStudy(self.sim, p_ac)
+        self.assertIn("operating point or transient", str(ctx.exception))
+        # H11: CLI skips shares unless --shares or --html is passed.
+        code, text, _ = run("--power", "U1=1", "--json")
+        self.assertEqual(code, 0)
+        self.assertTrue(all(not part.get("shares") for part in json.loads(text)["parts"]))
+        code, text, _ = run("--power", "U1=1", "--shares", "--json")
+        self.assertEqual(code, 0)
+        self.assertTrue(any(part.get("shares") for part in json.loads(text)["parts"]))
 
 
 class Output(unittest.TestCase):

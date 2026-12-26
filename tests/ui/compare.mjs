@@ -51,9 +51,22 @@ const scenario = (theme) => async ({ page, shot, until, click, fill, forgive }) 
   const order = await page.evaluate(() => [...document.querySelectorAll('#tab-heat .heat-compare-table, #tab-heat .heat-compare-group .heat-notes')].map((el) => el.className));
   assert(order.join() === 'heat-compare-table,heat-notes', `Expected the table before the notes, got: ${order}`);
 
-  // Assert two canvases in .heat-compare-group.
-  const canvasCount = await page.$$eval('#tab-heat .heat-compare-group canvas', (els) => els.length);
-  assert(canvasCount === 2, `Expected 2 canvases in .heat-compare-group, got ${canvasCount}`);
+  // Assert two canvases in .heat-compare-group and visible colour bar (H8) and K unit for Change (H13).
+  const layout = await page.evaluate(() => {
+    const canvases = [...document.querySelectorAll('#tab-heat .heat-compare-group canvas')];
+    const bar = document.querySelector('#tab-heat .heat-compare-group [aria-hidden="true"]');
+    const changeTd = document.querySelector('#tab-heat .heat-compare-table tbody tr td:nth-child(4)');
+    return {
+      canvasCount: canvases.length,
+      barWidth: bar ? bar.getBoundingClientRect().width : 0,
+      sideBySide: canvases.length === 2 && Math.abs(canvases[0].getBoundingClientRect().top - canvases[1].getBoundingClientRect().top) < 5,
+      changeText: changeTd?.textContent?.trim() || '',
+    };
+  });
+  assert(layout.canvasCount === 2, `Expected 2 canvases in .heat-compare-group, got ${layout.canvasCount}`);
+  assert(layout.sideBySide, 'Expected Compare maps side by side at 1440 px');
+  assert(layout.barWidth > 50, `Expected visible shared colour bar, got width ${layout.barWidth}px`);
+  assert(/K$/.test(layout.changeText), `Expected Change in K, got ${layout.changeText}`);
 
   await shot(`compare-${theme}`);
 

@@ -139,7 +139,7 @@ class Cooling:
         known = typical(footprint)
         # The typical RthJC of a package with an exposed pad or a soldered tab is to that pad. It says nothing about the top.
         if SOLDERED.search(footprint) or known is not None and known.jc is not None and not self.study._in_air(ref) or basis == "RthJC typed":
-            return None, "Its RthJC is to the side on the board. Enter RthJC to the top (jct)."
+            return None, "Its RthJC is to the side on the board. Enter RthJC to the top (K/W)."
         jc = self._value(own, "jc")
         if jc is not None:
             self.jc.add(ref)

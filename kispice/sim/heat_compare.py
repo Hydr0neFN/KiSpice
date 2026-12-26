@@ -197,15 +197,26 @@ def compare(
     def tell_b(text: str, share: float) -> None:
         tell("Now: %s" % text, 0.5 + 0.5 * share)
 
-    result_a = work_out(sim, project_a, tell_a, cancel)
-    result_b = work_out(sim, project_b, tell_b, cancel)
+    result_a = work_out(sim, project_a, tell_a, cancel, shares=False)
+    result_b = work_out(sim, project_b, tell_b, cancel, shares=False)
+    la = label_a or project_a.name
+    lb = label_b or project_b.name
+    if la == lb:
+        fa = project_a.folder.name
+        fb = project_b.folder.name
+        if fa and fb and fa != fb:
+            la = "%s/%s" % (fa, la)
+            lb = "%s/%s" % (fb, lb)
+        else:
+            la = "before (%s)" % la
+            lb = "now (%s)" % lb
     return compare_results(
         result_a,
         result_b,
         comps_a=project_a.design.components,
         comps_b=project_b.design.components,
-        label_a=label_a or project_a.name,
-        label_b=label_b or project_b.name,
+        label_a=la,
+        label_b=lb,
         notes=notes,
     )
 
