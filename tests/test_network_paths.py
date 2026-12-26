@@ -6,13 +6,14 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from kispice import bench as benchmod
 from kispice import kicad, safety
-from kispice.kicad import cli, network
+from kispice.kicad import cli, network, sexpr
 from kispice.kicad.design import Component, Design, Pin
 from kispice.kicad.schematic import Schematic, find_root
 from kispice.kicad.spicefile import KicadNetlist
@@ -320,6 +321,28 @@ class NetworkPathRules(unittest.TestCase):
             p.settings["text_variables"] = {"X": NET}
             p.symbol(("Sim.Library", "${KIPRJMOD}/a.lib"))
             p.refused()
+
+    def test_the_lines_that_continue_an_include(self):
+        evil = NET + "/b.lib"
+        for text, names in (
+            (".include\n+ %s" % evil, [evil]), (".include\n* c\n\n+ %s" % evil, [evil]), (".include a.lib\n+ .include %s" % evil, ["a.lib", evil]),
+            ("* .include\n+ %s" % evil, [evil]), ("* .include\n* .include x\n\n+ %s" % evil, [evil]), (".include\n* .include %s\n+ a.lib" % evil, ["a.lib", evil]),
+            ("* .include x\n+ y", []), (".include a.lib\nR1 1 2 1k\n+ %s" % evil, ["a.lib"]), ("* .include x\nR1 1 2 1k\n+ %s" % evil, []),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(sorted(network._includes(text.encode())), sorted(names))
+
+    def test_a_large_or_damaged_file_takes_no_long_time(self):
+        """Some of these took minutes, because the time rose with the square of the length."""
+        p = Case(self)
+        p.write("sym-lib-table", "\n" * 300000 + "#")
+        start = time.perf_counter()
+        for text in ("* see x.include\n" * 20000, ".include a.lib\n" + "\n" * 300000, ".include\n" + "+ .include a.lib\n" * 20000, "* .include\n" + "+ .include a.lib\n" * 20000, ".inc" * 80000):
+            network._includes(text.encode())
+        for text in ('(a %s"x")' % ("a" * 300000), '(a "%s' % ('\\"' * 150000), "(a " + "|" * 300001):
+            self.assertFalse(sexpr.is_usual(text))
+        self.assertEqual(network.read_tree(p.folder / "sym-lib-table"), [])
+        self.assertLess(time.perf_counter() - start, 20)
 
     def test_files_that_name_themselves_in_a_longer_way_each_time(self):
         p = Case(self)

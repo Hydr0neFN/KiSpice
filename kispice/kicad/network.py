@@ -33,7 +33,9 @@ _OF_KICAD = re.compile(  # KiCad gives these a value from the schematic
     r"|DATASHEET|DESCRIPTION|KEYWORDS|UNIT|SYMBOL\w*|\w*NET_\w+|PIN_\w+|EXCLUDE_\w+|DNP|OP|CONNECTION_TYPE", re.I)
 _COMMENT = re.compile(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/', re.S)
 _CONTROL = re.compile(r"[\0-\x08\x0b\x0c\x0e-\x1f]")
-_INCLUDE = re.compile(r"\.inc\w*([^\n]*(?:(?:\n[ \t]*(?:\*[^\n]*)?)*\n[ \t(),=]*\+[^\n]*)*)", re.I)  # with the lines that continue it, and also in a comment
+_INCLUDE = re.compile(r"\.inc\w*(.*)", re.I)  # also in a comment
+_NO_CODE = re.compile(r"[ \t]*(?:\*|$)")  # an empty line or a comment. The line after it can continue the line before it
+_MORE = re.compile(r"[ \t(),=]*\+")
 _FIRST = re.compile(r"[\s(),=+]*(?:\"([^\"]*)\"|'([^']*)'|([^\s(),=]*)(\S*))")
 _OLD_SHEETS = 20200310  # up to this version of the file format, KiCad takes the second field of a sheet for its file name
 
@@ -72,7 +74,7 @@ def read_tree(path: Path) -> List[Any]:
             "KiSpice cannot be sure how KiCad reads %s: the file has text in a form that KiCad does not write. A file like this can lead to another computer, and Windows would send your login to it. "
             "Open the file in KiCad and save it, or set KISPICE_NETWORK_FILES=1 when you trust the project." % path.name
         )
-    return sexpr.parse(text) if re.search(r"^\s*[^\s#]", text, re.M) else []
+    return sexpr.parse(text) if re.search(r"^[^\S\n]*[^\s#]", text, re.M) else []
 
 
 def _paths_of_kicad() -> Dict[str, str]:
@@ -216,14 +218,34 @@ def _decode(data: bytes) -> str:
 
 def _includes(data: bytes) -> List[str]:
     """Return the names in the .include lines of a model file."""
+    content = _decode(data)
+    if not re.search(r"\.inc", content, re.I):
+        return []
+    found: List[Tuple[bool, List[str]]] = []  # for each .include: is it in a comment, and its text with the lines that continue it
+    code: Optional[List[str]] = None  # the text of the .include that the next line can continue
+    comment: Optional[List[str]] = None
+    for line in content.split("\n"):
+        remark = bool(_NO_CODE.match(line))
+        include = _INCLUDE.search(line)
+        text = [include.group(1)] if include else None
+        if text:
+            found.append((remark, text))
+        if remark:
+            comment = text or comment
+        elif _MORE.match(line) and (code or comment):
+            if code:
+                code.append(line)
+            if comment:
+                comment.append(line)
+                found.append((True, [line]))  # it can also continue an earlier comment
+        else:
+            code, comment = text, None
     out: List[str] = []
-    text = _decode(data)
-    for found in _INCLUDE.finditer(text):
-        line = found.group(1)
-        a, b, word, end = _FIRST.match(line).groups()  # type: ignore[union-attr]  # it also matches no text
-        names = [a or b or "", word or "", (word or "") + (end or "")] + re.findall(r'"([^"]*)"', line)
-        comment = text[text.rfind("\n", 0, found.start()) + 1:found.start()].lstrip().startswith("*")
-        out += [name for name in names if name and not (comment and not _TWO.match(name.strip()))]
+    for remark, lines in found:
+        whole = "\n".join(lines)
+        a, b, word, end = _FIRST.match(whole).groups()  # type: ignore[union-attr]  # it also matches no text
+        names = [a or b or "", word or "", (word or "") + (end or "")] + re.findall(r'"([^"]*)"', whole)
+        out += [name for name in names if name and (not remark or _TWO.match(name.strip()))]
     return list(dict.fromkeys(out))
 
 

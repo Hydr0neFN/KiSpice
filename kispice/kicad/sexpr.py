@@ -59,7 +59,7 @@ _USUAL = re.compile(r'"(?:[^"\\\n]|\\[^\n])*"(?=[\s()])|[()]|[^\s()"|]+(?=[\s()|
 def is_usual(text: str) -> bool:
     """Return whether each token has the form that KiCad writes. KiCad and parse() can read other text in different ways."""
     text = _HASH.sub("", text) if "#" in text else text
-    return not re.search(r"\r(?!\n)|[\0-\x08\x0b\x0c\x0e-\x1f]", text) and not any(_USUAL.findall(text))
+    return not re.search(r"\r(?!\n)|[\0-\x08\x0b\x0c\x0e-\x1f]", text) and not any(m.group(1) for m in _USUAL.finditer(text))
 
 
 def parse(text: str) -> List[Any]:
