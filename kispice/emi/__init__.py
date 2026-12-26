@@ -17,7 +17,7 @@ from .sheet import (
     sheet_field,
     sheet_resistance,
 )
-from .spectrum import Phasors, kirchhoff_error, phasors
+from .spectrum import Phasors, Rhythm, cut, find_rhythm, kirchhoff_error, phasors
 
 __all__ = [
     "COPPER_RHO",
@@ -28,12 +28,15 @@ __all__ = [
     "MU0",
     "Phasors",
     "PlaneField",
+    "Rhythm",
     "Segment",
     "SheetGrid",
+    "cut",
     "fft",
     "fft2",
     "find_edges",
     "find_loops",
+    "find_rhythm",
     "ifft",
     "ifft2",
     "kirchhoff_error",

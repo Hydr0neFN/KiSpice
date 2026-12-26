@@ -1,0 +1,532 @@
+"""Tests for kispice.layout.planes and kispice.sim.emi (frozen limits P1, S1-S8)."""
+
+from __future__ import annotations
+
+import json
+import math
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import List, Sequence, Tuple
+from unittest import mock
+
+from kispice.emi import Segment
+from kispice.expr import ExprError, Wave
+from kispice.kicad.board import Board
+from kispice.kicad.design import Component, Design, Pin
+from kispice.layout.planes import Plane, board_area, board_box, layer_plane, nearest_plane
+from kispice.ngspice.engine import Cancelled
+from kispice.sim import emi as emi_sim
+from kispice.thermal.grid import Settings
+from tests.test_currents import _pad_fp, _wrap_board, _zone_poly
+
+
+def _board_from_text(text: str) -> Board:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "test.kicad_pcb"
+        path.write_text(text, encoding="utf-8")
+        return Board(path)
+
+
+def _design(specs):
+    """Build a minimal Design from {ref: [(pin_num, net), ...]}."""
+    d = Design(name="test")
+    for ref, pin_list in specs.items():
+        comp = Component(ref=ref, value="")
+        d.components[ref] = comp
+        for num, net in pin_list:
+            pin = Pin(ref=ref, number=num, name="", type="passive", net=net)
+            comp.pins[num] = pin
+            d.nets.setdefault(net, []).append(pin)
+    return d
+
+
+class _FakeResult:
+    """Minimal transient stand-in for Result supporting capture()."""
+
+    def __init__(self, design, currents, kind="tran", supplies=None, loads=(), bench=None):
+        self.design = design
+        self.kind = kind
+        self._currents = dict(currents)  # positive INTO the part
+        self.deck = SimpleNamespace(
+            currents={k: (k, 1.0) for k in currents},
+            supplies=dict(supplies or {}),
+            loads=list(loads),
+            instruments={},
+        )
+        self._currents.update(bench or {})
+        self.unsure = set()
+        self.lost = set()
+
+    def trace(self, text):
+        assert text.startswith("I(") and text.endswith(")")
+        key = text[2:-1]
+        if key not in self._currents:
+            raise ExprError("missing %s" % key)
+        return self._currents[key]
+
+
+def _biot_savart_wire(
+    pt: Tuple[float, float, float],
+    segs: Sequence[Tuple[Tuple[float, float, float], Tuple[float, float, float], complex]],
+) -> Tuple[complex, complex, complex]:
+    """Independent finite straight-wire Biot-Savart formula in A/m."""
+    px, py, pz = pt
+    hx = hy = hz = 0j
+    inv_4pi = 1.0 / (4.0 * math.pi)
+    for (x1, y1, z1), (x2, y2, z2), cur in segs:
+        lx, ly, lz = x2 - x1, y2 - y1, z2 - z1
+        length = math.sqrt(lx * lx + ly * ly + lz * lz)
+        if length == 0.0 or cur == 0j:
+            continue
+        ux, uy, uz = lx / length, ly / length, lz / length
+        ax, ay, az = px - x1, py - y1, pz - z1
+        bx, by, bz = px - x2, py - y2, pz - z2
+        cx = uy * az - uz * ay
+        cy = uz * ax - ux * az
+        cz = ux * ay - uy * ax
+        d2 = cx * cx + cy * cy + cz * cz
+        if d2 == 0.0:
+            continue
+        s1 = ax * ux + ay * uy + az * uz
+        s2 = bx * ux + by * uy + bz * uz
+        r1 = math.sqrt(s1 * s1 + d2)
+        r2 = math.sqrt(s2 * s2 + d2)
+        s = cur * inv_4pi * (s1 / r1 - s2 / r2) / d2
+        hx += s * cx
+        hy += s * cy
+        hz += s * cz
+    return hx, hy, hz
+
+
+def _trapezoid_wave(
+    f0: float,
+    amp: float = 1.0,
+    periods: int = 6,
+    pts_per_period: int = 64,
+    tr_frac: float = 0.05,
+    duty: float = 0.5,
+) -> Tuple[List[float], List[float]]:
+    period = 1.0 / f0
+    tr = tr_frac * period
+    w = duty * period
+    t_end = periods * period
+    ts = sorted({
+        0.0,
+        t_end,
+        *[k * period + dt for k in range(periods) for dt in (0.0, tr, w, w + tr) if k * period + dt <= t_end],
+        *[i * t_end / (periods * pts_per_period) for i in range(periods * pts_per_period)],
+    })
+    vs: List[float] = []
+    for t in ts:
+        u = t % period
+        if u < tr:
+            vs.append(amp * u / tr)
+        elif u < w:
+            vs.append(amp)
+        elif u < w + tr:
+            vs.append(amp * (1.0 - (u - w) / tr))
+        else:
+            vs.append(0.0)
+    return ts, vs
+
+
+def _rect_loop_board(layer: str = "F.Cu", x0: float = 10.0, y0: float = 10.0, w: float = 20.0, h: float = 10.0, board_w: float = 40.0, board_h: float = 30.0) -> Board:
+    """Two parts, two tracks forming a 20 x 10 mm rectangle on `layer`."""
+    x1 = x0 + w
+    y1 = y0 + h
+    layers_attr = f'"{layer}"'
+    body = (
+        _pad_fp("U1", "1", x0, y0, 0.2, 0.2, layer=layer, layers=layers_attr, net='1 "N1"')
+        + _pad_fp("U1", "2", x0, y1, 0.2, 0.2, layer=layer, layers=layers_attr, net='2 "N2"')
+        + _pad_fp("U2", "1", x1, y0, 0.2, 0.2, layer=layer, layers=layers_attr, net='1 "N1"')
+        + _pad_fp("U2", "2", x1, y1, 0.2, 0.2, layer=layer, layers=layers_attr, net='2 "N2"')
+        + f'  (segment (start {x0} {y0}) (end {x1} {y0}) (width 0.3) (layer "{layer}") (net 1))\n'
+        + f'  (segment (start {x0} {y1}) (end {x1} {y1}) (width 0.3) (layer "{layer}") (net 2))\n'
+    )
+    stackup = (
+        '  (setup (stackup\n'
+        '    (layer "F.Cu" (type "copper") (thickness 0.035))\n'
+        '    (layer "dielectric 1" (type "core") (thickness 1.5))\n'
+        '    (layer "B.Cu" (type "copper") (thickness 0.035))\n'
+        '  ))\n'
+    )
+    return _wrap_board(body, w=board_w, h=board_h, stackup=stackup)
+
+
+def _rect_plane_board(board_w: float = 40.0, board_h: float = 30.0) -> Board:
+    """20 x 10 mm signal over a solid GND plane on B.Cu 1.5 mm below."""
+    nets = '  (net 0 "")\n  (net 1 "SIG")\n  (net 2 "GND")\n'
+    pts = [(1.0, 1.0), (board_w - 1.0, 1.0), (board_w - 1.0, board_h - 1.0), (1.0, board_h - 1.0)]
+    body = (
+        _zone_poly("B.Cu", pts, net=2, net_name="GND")
+        + _pad_fp("U1", "1", 10.0, 15.0, 0.5, 0.5, layer="F.Cu", layers='"F.Cu"', net='1 "SIG"')
+        + _pad_fp("U1", "2", 10.0, 15.0, 0.8, 0.8, shape="circle", layer="F.Cu", layers='"*.Cu"', net='2 "GND"', drill="0.4")
+        + _pad_fp("U2", "1", 30.0, 15.0, 0.5, 0.5, layer="F.Cu", layers='"F.Cu"', net='1 "SIG"')
+        + _pad_fp("U2", "2", 30.0, 15.0, 0.8, 0.8, shape="circle", layer="F.Cu", layers='"*.Cu"', net='2 "GND"', drill="0.4")
+        + '  (segment (start 10 15) (end 30 15) (width 0.3) (layer "F.Cu") (net 1))\n'
+    )
+    stackup = (
+        '  (setup (stackup\n'
+        '    (layer "F.Cu" (type "copper") (thickness 0.035))\n'
+        '    (layer "dielectric 1" (type "core") (thickness 1.5))\n'
+        '    (layer "B.Cu" (type "copper") (thickness 0.035))\n'
+        '  ))\n'
+    )
+    return _wrap_board(body, w=board_w, h=board_h, stackup=stackup, nets=nets)
+
+
+def _four_layer_board() -> Board:
+    pts = [(2.0, 2.0), (38.0, 2.0), (38.0, 28.0), (2.0, 28.0)]  # 36 x 26 = 936 mm2
+    # Wait: 40 x 30 = 1200 mm2; 90% = 1080 mm2 -> use (1.0, 1.0) to (39.0, 29.0) = 38 x 28 = 1064 ~ 88.7%
+    # Use (1.0, 1.0) to (39.0, 29.4) -> 38 * 28.4 = 1079.2 mm2 ~ 89.93 %
+    pts = [(1.0, 1.0), (39.0, 1.0), (39.0, 29.4), (1.0, 29.4)]
+    text = (
+        '(kicad_pcb (version 20221018) (generator pcbnew)\n'
+        '  (general (thickness 1.6))\n'
+        '  (layers\n'
+        '    (0 "F.Cu" signal)\n'
+        '    (1 "In1.Cu" signal)\n'
+        '    (2 "In2.Cu" signal)\n'
+        '    (31 "B.Cu" signal)\n'
+        '    (44 "Edge.Cuts" user)\n'
+        '  )\n'
+        '  (setup (stackup\n'
+        '    (layer "F.Cu" (type "copper") (thickness 0.035))\n'
+        '    (layer "dielectric 1" (type "prepreg") (thickness 0.2))\n'
+        '    (layer "In1.Cu" (type "copper") (thickness 0.035))\n'
+        '    (layer "dielectric 2" (type "core") (thickness 1.06))\n'
+        '    (layer "In2.Cu" (type "copper") (thickness 0.035))\n'
+        '    (layer "dielectric 3" (type "prepreg") (thickness 0.2))\n'
+        '    (layer "B.Cu" (type "copper") (thickness 0.035))\n'
+        '  ))\n'
+        '  (net 0 "")\n'
+        '  (net 1 "GND")\n'
+        '  (gr_line (start 0 0) (end 40 0) (width 0.1) (layer "Edge.Cuts"))\n'
+        '  (gr_line (start 40 0) (end 40 30) (width 0.1) (layer "Edge.Cuts"))\n'
+        '  (gr_line (start 40 30) (end 0 30) (width 0.1) (layer "Edge.Cuts"))\n'
+        '  (gr_line (start 0 30) (end 0 0) (width 0.1) (layer "Edge.Cuts"))\n'
+        + _zone_poly("In1.Cu", pts, net=1, net_name="GND")
+        + ')\n'
+    )
+    return _board_from_text(text)
+
+
+def _check_no_forbidden_words(tc: unittest.TestCase, ans: dict) -> None:
+    texts = list(ans["notes"])
+    for ln in ans["lines"]:
+        if ln["refused"]:
+            texts.append(ln["refused"])
+    for lp in ans["loops"]:
+        if lp["refused"]:
+            texts.append(lp["refused"])
+    for word in (" pass ", " fail ", " good ", " bad "):
+        for text in texts:
+            padded = " %s " % text.lower().replace(".", " ").replace(",", " ").replace(":", " ")
+            tc.assertNotIn(word, padded, f"Forbidden word {word!r} in {text!r}")
+
+
+class TestPlanes(unittest.TestCase):
+    def test_p1_nearest_plane_four_and_two_layer(self) -> None:
+        # P1: 4 layers, GND zone on In1.Cu with ~90 % of board; front and back both find In1.Cu.
+        b4 = _four_layer_board()
+        self.assertEqual(board_box(b4), (0.0, 0.0, 40.0, 30.0))
+        self.assertAlmostEqual(board_area(b4), 1200.0, delta=12.0)
+
+        p_front = nearest_plane(b4, side="front")
+        self.assertIsNotNone(p_front)
+        self.assertEqual(p_front.layer, "In1.Cu")
+        self.assertEqual(p_front.net, "GND")
+        self.assertAlmostEqual(p_front.share, 0.9, delta=0.02)
+        self.assertAlmostEqual(p_front.thickness, 0.035e-3, places=9)
+
+        p_back = nearest_plane(b4, side="back")
+        self.assertIsNotNone(p_back)
+        self.assertEqual(p_back.layer, "In1.Cu")
+        self.assertAlmostEqual(p_back.share, 0.9, delta=0.02)
+
+        # 2-layer board with 30 % filled zone on B.Cu: default least=0.6 -> None.
+        nets = '  (net 0 "")\n  (net 1 "GND")\n'
+        pts_30 = [(0.0, 0.0), (12.0, 0.0), (12.0, 30.0), (0.0, 30.0)]  # 360 / 1200 = 30 %
+        b2 = _wrap_board(_zone_poly("B.Cu", pts_30, net=1, net_name="GND"), w=40.0, h=30.0, nets=nets)
+        self.assertIsNone(nearest_plane(b2, side="front", least=0.6))
+        lp = layer_plane(b2, "B.Cu")
+        self.assertIsNotNone(lp)
+        self.assertAlmostEqual(lp.share, 0.3, delta=0.02)
+
+
+class TestEmiSim(unittest.TestCase):
+    def _loop_result(self, f0: float = 1e6, amp: float = 1.0, periods: int = 6):
+        ts, vs = _trapezoid_wave(f0, amp=amp, periods=periods, tr_frac=0.05)
+        design = _design({"U1": [("1", "N1"), ("2", "N2")], "U2": [("1", "N1"), ("2", "N2")]})
+        # Current flows clockwise: U1.1 -> U2.1 on N1, U2.2 -> U1.2 on N2.
+        # Into the part: U1.1 = -i, U2.1 = +i, U2.2 = -i, U1.2 = +i.
+        w_pos = Wave(ts, vs, "time")
+        w_neg = Wave(ts, [-v for v in vs], "time")
+        return _FakeResult(design, {"U1.1": w_neg, "U1.2": w_pos, "U2.1": w_pos, "U2.2": w_neg})
+
+    def test_s1_field_matches_finite_wire_sum(self) -> None:
+        # S1: 20 x 10 mm rectangle on F.Cu, no plane, trapezoid 1 A, 1 MHz; |H| near middle within 2 %.
+        board = _rect_loop_board(layer="F.Cu", x0=10.0, y0=10.0, w=20.0, h=10.0)
+        res = self._loop_result(f0=1e6, amp=1.0, periods=6)
+        cap = emi_sim.capture(res, board, lines=[1e6])
+        mod = emi_sim.model(cap, board, plane="none", side="front", settings=Settings(cell=0.5, copper=0.035))
+        ans = mod.answer(height=5.0)
+        json.dumps(ans, allow_nan=False)
+        _check_no_forbidden_words(self, ans)
+
+        ln = ans["lines"][0]
+        self.assertEqual(ln["refused"], "")
+        g = ans["grid"]
+        # Pick the grid point closest to the middle of the rectangle (20, 15) mm.
+        ix = round((20.0 - g["x0"]) / g["dx"])
+        iy = round((15.0 - g["y0"]) / g["dy"])
+        xb = g["x0"] + ix * g["dx"]
+        yb = g["y0"] + iy * g["dy"]
+        got_h = ln["h"][iy][ix]
+
+        # Independent Biot-Savart sum over the actual 3D wires (tracks + part leads).
+        z_probe = mod._z_viewer + 5.0e-3
+        pt_m = (xb * 1e-3, -yb * 1e-3, z_probe)
+        raw_segs = [(s.start, s.end, s.current) for s in mod._bc.lines[0]]
+        hx, hy, hz = _biot_savart_wire(pt_m, raw_segs)
+        expected_h = math.sqrt(abs(hx) ** 2 + abs(hy) ** 2 + abs(hz) ** 2)
+        rel_err = abs(got_h - expected_h) / expected_h
+        self.assertLess(rel_err, 0.02, f"got={got_h:.4g}, expected={expected_h:.4g}, err={rel_err:.4%}")
+
+    def test_s2_plane_reduces_30mhz_and_matches_images(self) -> None:
+        # S2: 30 MHz with GND plane on B.Cu (1.5 mm below) falls >= 2x vs no plane, and within 3 % of images.
+        f0 = 1e6
+        # Use duty=0.43 so even harmonic 30 has real non-zero amplitude (not zero by symmetry).
+        ts, vs = _trapezoid_wave(f0, amp=1.0, periods=6, tr_frac=0.05, duty=0.43)
+        w_pos = Wave(ts, vs, "time")
+        w_neg = Wave(ts, [-v for v in vs], "time")
+
+        # Without plane (20 x 10 mm open loop).
+        b_open = _rect_loop_board(layer="F.Cu", x0=10.0, y0=10.0, w=20.0, h=10.0)
+        d_open = _design({"U1": [("1", "N1"), ("2", "N2")], "U2": [("1", "N1"), ("2", "N2")]})
+        r_open = _FakeResult(d_open, {"U1.1": w_neg, "U1.2": w_pos, "U2.1": w_pos, "U2.2": w_neg})
+        m_open = emi_sim.model(
+            emi_sim.capture(r_open, b_open, lines=[30e6]),
+            b_open,
+            plane="none",
+            side="front",
+            settings=Settings(cell=0.5, copper=0.035),
+        )
+        a_open = m_open.answer(height=5.0)
+        peak_open = a_open["lines"][0]["peak"]
+
+        # With solid GND plane on B.Cu (1.5 mm below).
+        b_plane = _rect_plane_board()
+        d_plane = _design({"U1": [("1", "SIG"), ("2", "GND")], "U2": [("1", "SIG"), ("2", "GND")]})
+        r_plane = _FakeResult(d_plane, {"U1.1": w_neg, "U1.2": w_pos, "U2.1": w_pos, "U2.2": w_neg})
+        m_plane = emi_sim.model(
+            emi_sim.capture(r_plane, b_plane, lines=[30e6]),
+            b_plane,
+            plane="auto",
+            side="front",
+            settings=Settings(cell=0.5, copper=0.035),
+        )
+        self.assertIsNotNone(m_plane.plane)
+        a_plane = m_plane.answer(height=5.0)
+        json.dumps(a_plane, allow_nan=False)
+        ln = a_plane["lines"][0]
+        self.assertEqual(ln["refused"], "")
+        peak_plane = ln["peak"]
+        self.assertLessEqual(peak_plane * 2.0, peak_open, f"open={peak_open}, plane={peak_plane}")
+
+        # Independent Biot-Savart sum with perfect image plane at z = 0.
+        z_probe = m_plane._z_viewer + 5.0e-3
+        at_x, at_y = ln["at"]
+        pt_m = (at_x * 1e-3, -at_y * 1e-3, z_probe)
+        img_segs = []
+        for s in m_plane._bc.lines[0]:
+            img_segs.append((s.start, s.end, s.current))
+            img_segs.append(((s.start[0], s.start[1], -s.start[2]), (s.end[0], s.end[1], -s.end[2]), -s.current))
+        hx, hy, hz = _biot_savart_wire(pt_m, img_segs)
+        expected = math.sqrt(abs(hx) ** 2 + abs(hy) ** 2 + abs(hz) ** 2)
+        rel_err = abs(peak_plane - expected) / expected
+        self.assertLess(rel_err, 0.03, f"got={peak_plane:.4g}, expected={expected:.4g}, err={rel_err:.4%}")
+
+    def test_s3_hot_loop_area_matches_rectangle(self) -> None:
+        # S3: area of the hot loop of S1 within 2 % of 20 * 10 = 200 mm2.
+        board = _rect_loop_board(layer="F.Cu", x0=10.0, y0=10.0, w=20.0, h=10.0)
+        res = self._loop_result(f0=1e6, amp=1.0, periods=6)
+        cap = emi_sim.capture(res, board, lines=[1e6])
+        mod = emi_sim.model(cap, board, plane="none", side="front", settings=Settings(cell=0.5, copper=0.035))
+        ans = mod.answer(height=5.0)
+        self.assertTrue(ans["loops"], "expected at least one hot loop")
+        lp = ans["loops"][0]
+        self.assertEqual(lp["refused"], "")
+        expected_area = 200.0
+        rel_err = abs(lp["area"] - expected_area) / expected_area
+        self.assertLess(rel_err, 0.02, f"area={lp['area']}, expected={expected_area}")
+
+    def test_s4_back_side_same_peak_and_board_coords(self) -> None:
+        # S4: same current on B.Cu seen from back gives same peak (within 1 %) and board-coord position (within 1 pitch).
+        f0 = 1e6
+        b_front = _rect_loop_board(layer="F.Cu", x0=5.0, y0=8.0, w=20.0, h=10.0, board_w=40.0, board_h=30.0)
+        b_back = _rect_loop_board(layer="B.Cu", x0=5.0, y0=8.0, w=20.0, h=10.0, board_w=40.0, board_h=30.0)
+        res = self._loop_result(f0=f0, amp=1.0, periods=6)
+
+        a_front = emi_sim.model(emi_sim.capture(res, b_front, lines=[f0]), b_front, plane="none", side="front", settings=Settings(cell=0.5, copper=0.035)).answer(height=5.0)
+        a_back = emi_sim.model(emi_sim.capture(res, b_back, lines=[f0]), b_back, plane="none", side="back", settings=Settings(cell=0.5, copper=0.035)).answer(height=5.0)
+
+        pf = a_front["lines"][0]["peak"]
+        pb = a_back["lines"][0]["peak"]
+        self.assertLess(abs(pb - pf) / pf, 0.01)
+
+        pitch = max(a_front["grid"]["dx"], a_front["grid"]["dy"])
+        fx, fy = a_front["lines"][0]["at"]
+        bx, by = a_back["lines"][0]["at"]
+        self.assertLessEqual(abs(bx - fx), pitch + 1e-6)
+        self.assertLessEqual(abs(by - fy), pitch + 1e-6)
+
+        # Also check mirrored geometry on B.Cu: x0 shifted to 15.0 (40 - 25).
+        b_back_mir = _rect_loop_board(layer="B.Cu", x0=15.0, y0=8.0, w=20.0, h=10.0, board_w=40.0, board_h=30.0)
+        a_mir = emi_sim.model(emi_sim.capture(res, b_back_mir, lines=[f0]), b_back_mir, plane="none", side="back", settings=Settings(cell=0.5, copper=0.035)).answer(height=5.0)
+        mx, my = a_mir["lines"][0]["at"]
+        self.assertLessEqual(abs(mx - (40.0 - fx)), pitch + 1e-6)
+        self.assertLessEqual(abs(my - fy), pitch + 1e-6)
+
+    def test_s5_missing_pin_current_5pct_vs_1pct(self) -> None:
+        # S5: missing pin current of 5 % -> refused naming net and pin; 1 % -> not refused.
+        board = _rect_loop_board(layer="F.Cu", x0=10.0, y0=10.0, w=20.0, h=10.0)
+        ts, vs = _trapezoid_wave(1e6, amp=1.0, periods=6, tr_frac=0.05)
+        design = _design({
+            "U1": [("1", "N1"), ("2", "N2")],
+            "U2": [("1", "N1"), ("2", "N2")],
+            "U3": [("4", "N1")],
+        })
+        for frac, refused in ((0.05, True), (0.01, False)):
+            w_u1 = Wave(ts, [-v for v in vs], "time")
+            w_u2 = Wave(ts, [(1.0 - frac) * v for v in vs], "time")
+            w_ret = Wave(ts, vs, "time")
+            res = _FakeResult(design, {"U1.1": w_u1, "U1.2": w_ret, "U2.1": w_u2, "U2.2": w_u1})
+            cap = emi_sim.capture(res, board, lines=[1e6])
+            with self.subTest(frac=frac):
+                if refused:
+                    self.assertTrue(cap.lines[0].refused)
+                    self.assertIn("N1", cap.lines[0].refused)
+                    self.assertIn("U3.4", cap.lines[0].refused)
+                else:
+                    self.assertEqual(cap.lines[0].refused, "")
+
+    def test_s6_bench_supply_pad_open_and_named(self) -> None:
+        # S6: bench supply without a pad -> open has the row and lines refused; with pads={"PSU1+": "J1.1"} -> works.
+        body = (
+            _pad_fp("J1", "1", 5.0, 10.0, 1.0, 1.0, net='1 "VIN"')
+            + _pad_fp("J1", "2", 5.0, 20.0, 1.0, 1.0, net='2 "GND"')
+            + _pad_fp("R1", "1", 25.0, 10.0, 1.0, 1.0, net='1 "VIN"')
+            + _pad_fp("R1", "2", 25.0, 20.0, 1.0, 1.0, net='2 "GND"')
+            + '  (segment (start 5 10) (end 25 10) (width 0.5) (layer "F.Cu") (net 1))\n'
+            + '  (segment (start 5 20) (end 25 20) (width 0.5) (layer "F.Cu") (net 2))\n'
+        )
+        # Use R1/R2 as non-connectors so PSU1+ has no automatic connector pad.
+        nets = '  (net 0 "")\n  (net 1 "VIN")\n  (net 2 "GND")\n'
+        board = _wrap_board(body, w=35.0, h=30.0, nets=nets)
+        design = _design({"J1": [("1", "VIN"), ("2", "GND")], "R1": [("1", "VIN"), ("2", "GND")]})
+        # Make J1 prefix non-connector by naming pad with R prefix? Use two connectors instead!
+        body2 = body + (
+            _pad_fp("J2", "1", 10.0, 10.0, 1.0, 1.0, net='1 "VIN"')
+            + _pad_fp("J2", "2", 10.0, 20.0, 1.0, 1.0, net='2 "GND"')
+        )
+        board2 = _wrap_board(body2, w=35.0, h=30.0, nets=nets)
+        design2 = _design({
+            "J1": [("1", "VIN"), ("2", "GND")],
+            "J2": [("1", "VIN"), ("2", "GND")],
+            "R1": [("1", "VIN"), ("2", "GND")],
+        })
+        ts, vs = _trapezoid_wave(1e6, amp=1.0, periods=6, tr_frac=0.05)
+        w_pos = Wave(ts, vs, "time")
+        w_neg = Wave(ts, [-v for v in vs], "time")
+        res = _FakeResult(
+            design2,
+            {"R1.1": w_pos, "R1.2": w_neg},
+            supplies={"PSU1": ("v", "VIN", "GND")},
+            bench={"PSU1": w_pos},
+        )
+
+        cap_open = emi_sim.capture(res, board2, lines=[1e6])
+        self.assertTrue(any(r["end"] == "PSU1+" and r["net"] == "VIN" for r in cap_open.open), cap_open.open)
+        self.assertTrue(cap_open.lines[0].refused)
+        self.assertIn("PSU1+", cap_open.lines[0].refused)
+
+        cap_named = emi_sim.capture(res, board2, lines=[1e6], pads={"PSU1+": "J1.1", "PSU1-": "J1.2"})
+        self.assertEqual(cap_named.open, [])
+        self.assertEqual(cap_named.lines[0].refused, "")
+        self.assertTrue(any(p["end"] == "PSU1+" and p["pad"] == "J1.1" and p["named"] for p in cap_named.pads))
+
+    def test_s7_limits_and_refusals(self) -> None:
+        # S7: line above cap, height 0.5, area too large for height, 7 lines -> error or reason.
+        board = _rect_loop_board(layer="F.Cu", x0=10.0, y0=10.0, w=20.0, h=10.0, board_w=40.0, board_h=30.0)
+        res = self._loop_result(f0=1e6, amp=1.0, periods=6)
+
+        # Line above cap: diag = 0.05 m -> cap = c / 0.5 ~ 600 MHz.
+        cap_high = emi_sim.capture(res, board, lines=[1e9])
+        self.assertIn("above the limit", cap_high.lines[0].refused)
+
+        # 7 lines -> ValueError.
+        with self.assertRaises(ValueError):
+            emi_sim.capture(res, board, lines=[1e6, 2e6, 3e6, 4e6, 5e6, 6e6, 7e6])
+
+        # height 0.5 -> ValueError.
+        cap_ok = emi_sim.capture(res, board, lines=[1e6])
+        mod = emi_sim.model(cap_ok, board, plane="none", side="front", settings=Settings(cell=0.5, copper=0.035))
+        with self.assertRaises(ValueError):
+            mod.answer(height=0.5)
+
+        # Area too large for height -> ValueError naming minimum height in mm.
+        with self.assertRaises(ValueError) as ctx:
+            mod.answer(height=1.0, area=(0.0, 0.0, 2000.0, 2000.0))
+        self.assertIn("at least", str(ctx.exception))
+        self.assertIn("mm", str(ctx.exception))
+
+        # Non-transient result -> ValueError.
+        op_res = _FakeResult(res.design, res._currents, kind="op")
+        with self.assertRaises(ValueError) as ctx2:
+            emi_sim.capture(op_res, board)
+        self.assertEqual(str(ctx2.exception), "The magnetic field needs a transient.")
+
+    def test_s8_second_answer_reuses_cache_and_single_board_segments(self) -> None:
+        # S8: board_segments called once; second answer() with same height is much faster.
+        board = _rect_loop_board(layer="F.Cu", x0=10.0, y0=10.0, w=20.0, h=10.0)
+        res = self._loop_result(f0=1e6, amp=1.0, periods=6)
+        cap = emi_sim.capture(res, board, lines=[1e6, 5e6])
+
+        real_bs = emi_sim.board_segments
+        calls = []
+
+        def counted(*args, **kwargs):
+            calls.append(1)
+            return real_bs(*args, **kwargs)
+
+        with mock.patch.object(emi_sim, "board_segments", side_effect=counted):
+            mod = emi_sim.model(cap, board, plane="none", side="front", settings=Settings(cell=0.5, copper=0.035))
+        self.assertEqual(len(calls), 1)
+
+        t0 = time.monotonic()
+        a1 = mod.answer(height=5.0)
+        dt1 = time.monotonic() - t0
+
+        t1 = time.monotonic()
+        a2 = mod.answer(height=5.0)
+        dt2 = time.monotonic() - t1
+
+        self.assertEqual(a1["lines"][0]["peak"], a2["lines"][0]["peak"])
+        self.assertLessEqual(dt2 * 2.0, dt1, f"first={dt1:.4f}s, second={dt2:.4f}s")
+
+    def test_cancel_raises_ngspice_cancelled(self) -> None:
+        board = _rect_loop_board()
+        res = self._loop_result()
+        ev = threading.Event()
+        ev.set()
+        with self.assertRaises(Cancelled):
+            emi_sim.capture(res, board, cancel=ev)
+
+
+if __name__ == "__main__":
+    unittest.main()
