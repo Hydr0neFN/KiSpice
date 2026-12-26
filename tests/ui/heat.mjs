@@ -175,7 +175,16 @@ const copper = (theme) => async ({ page, shot, until, click }) => {
 
   // The first option gives the pad back to KiSpice. Off removes the group.
   await choose('LOAD1+', '');
+  const shown = (end) => page.$eval(`#tab-heat .copper-pads select[data-end="${end}"]`, (s) => s.selectedOptions[0].textContent);
+  await until(() => /out of date/.test(document.querySelector('#tab-heat .copper-summary').textContent));
+  assert(await shown('LOAD1+') === 'Automatic', `Expected Automatic before the next run, got ${await shown('LOAD1+')}`);
   assert(await page.evaluate(() => import('/js/core.js').then((c) => !('pads' in c.app.state.bench.heat))), 'Expected no empty pads in the bench');
+
+  // A saved pad that is not on the net is shown as such, and the first option removes it.
+  await page.evaluate(() => import('/js/core.js').then((c) => c.editBench((b) => { b.heat.pads = { 'LOAD1+': 'Z9.9' }; })));
+  await until(() => document.querySelector('#tab-heat .copper-pads select[data-end="LOAD1+"]').value === 'Z9.9');
+  assert(await shown('LOAD1+') === 'Z9.9 (not on this net)', `Expected a sign for the wrong pad, got ${await shown('LOAD1+')}`);
+  await choose('LOAD1+', '');
   await page.evaluate(() => [...document.querySelectorAll('#tab-heat [aria-label="Copper currents"] button')].find((b) => b.textContent === 'Off').click());
   await until(() => import('/js/core.js').then((c) => c.app.state.bench.heat?.traces === false));
   await page.evaluate(() => [...document.querySelectorAll('#tab-heat button')].find((b) => b.textContent === 'Work out temperatures').click());

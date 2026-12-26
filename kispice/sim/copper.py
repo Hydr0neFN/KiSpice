@@ -21,7 +21,7 @@ BAL_TOL = 1e-6  # relative sum tolerance for a net without a bench source
 DROP_NOTE = 0.01  # warn when a voltage drop exceeds this share of the net voltage
 MIN_VOLTAGE = 0.1  # V. Below this (e.g. ground), skip the relative drop note
 SMALL_PART = 0.01  # of the largest current of the net: a bench terminal below it needs no pad of its own
-TOP_MOST = 20  # tracks and vias kept per net in the answer
+TOP_MOST = 20  # tracks and vias with the most loss kept per net in the answer
 CONNECTORS = ("J", "P", "CN", "X")
 
 TempFunc = Callable[[int, float, float], float]
@@ -290,6 +290,8 @@ def _place(
         if amps:
             pad, why, all_choices, is_named = _bench_pad(net, end, design, board, named)
             if pad is None and last and amps <= SMALL_PART * peak:  # a signal source on a supply net: its place changes nothing
+                if named.get(end) or named.get(net):
+                    tell("Net %s: %s. Its current is small, so KiSpice uses %s." % (net, why, last))
                 pad, is_named = last, False
             if pad is None:
                 first_why = first_why or why
@@ -328,6 +330,16 @@ def _tell_meeting(net: str, placed: Sequence[Tuple[str, str, List[float]]], name
         told.add(pad)
         names = ", ".join(end for end, _amps in against[:6]) + (" (and %d more)" % (len(against) - 6) if len(against) > 6 else "")
         tell("Net %s: the currents of %s and %s meet at the pad %s, so the copper does not see them. If one of them is at another place, name its pad." % (net, lead, names, pad))
+
+
+def _most(items: Sequence[Any], *keys: Callable[[Any], Any]) -> List[Any]:
+    """Return the TOP_MOST items of the first key, plus the largest item of each other key."""
+    top = sorted(items, key=keys[0], reverse=True)[:TOP_MOST]
+    for key in keys[1:]:
+        best = max(items, key=key, default=None)
+        if best is not None and not any(key(t) >= key(best) for t in top):
+            top.append(best)
+    return top
 
 
 def _track_dict(t: TrackCurrent, layers: Sequence[str]) -> Dict[str, Any]:
@@ -459,8 +471,8 @@ def solve_copper(
             net_notes.append(msg)
             add_note(msg)
 
-        top_tracks = sorted(res.tracks, key=lambda t: (-t.loss, -t.density, -t.current))[:TOP_MOST]
-        top_vias = sorted(res.vias, key=lambda v: (-v.loss, -v.current, -v.density))[:TOP_MOST]
+        top_tracks = _most(res.tracks, lambda t: (t.loss, t.density, t.current), lambda t: t.density)
+        top_vias = _most(res.vias, lambda v: (v.loss, v.current, v.density), lambda v: v.density, lambda v: v.current)
         nets_out.append(NetHeat(
             net=net,
             loss=res.loss,

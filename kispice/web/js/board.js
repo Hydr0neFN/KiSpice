@@ -880,8 +880,8 @@ export async function init(root) {
       sctx.save();
       sctx.lineCap = 'round';
       sctx.lineJoin = 'round';
-      for (const t of copperOverlay.tracks) {
-        if (!layerVisible(t.layer)) continue;
+      const drawn = copperOverlay.tracks.filter((t) => layerVisible(t.layer)).sort((a, b) => order.indexOf(a.layer) - order.indexOf(b.layer));
+      for (const t of drawn) {
         sctx.strokeStyle = t.color;
         sctx.lineWidth = Math.max(t.width, 1.5 / cam.scale);
         sctx.beginPath();

@@ -719,6 +719,47 @@ class CopperPure(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(p2.bench["heat"]["pads"], {"PSU1+": "J1.1", "VCC": "J2.1"})
 
+        # A pad for the net replaces the saved pad of a terminal on that net, not the others.
+        p3 = fake_proj()
+        p3.bench["heat"]["pads"] = {"PSU1+": "J1.1", "X9+": "R1.1"}
+        with mock.patch.object(heat_feat, "open_project", return_value=p3), \
+                mock.patch.object(heat_feat, "Simulator", return_value=SimpleNamespace(close=lambda: None)), \
+                mock.patch.object(heat_feat, "work_out", return_value=fake_result), \
+                redirect_stdout(io.StringIO()):
+            code = main(["heat", "x", "--pad", "VCC=J2.1"])
+        self.assertEqual(code, 0)
+        self.assertEqual(p3.bench["heat"]["pads"], {"X9+": "R1.1", "VCC": "J2.1"})
+
+    def test_cli_pad_name_with_equals(self) -> None:
+        from kispice.features.heat import _pads_in
+
+        self.assertEqual(_pads_in(["A=B=J1.1", "PSU1+ = J2.1"]), {"A=B": "J1.1", "PSU1+": "J2.1"})
+        for bad in ("J1.1", "=J1.1", "PSU1+="):
+            with self.assertRaises(ValueError):
+                _pads_in([bad])
+
+    def test_wrong_pad_of_a_small_terminal_has_a_note(self) -> None:
+        from kispice.sim.copper import _place
+
+        design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
+        for named, count in (({"E2-": "Z9.9"}, 1), ({}, 0)):
+            told, pads = [], []
+            why = _place("VCC", [{"PSU1+": 1.0, "E2-": 0.001}], ["PSU1+", "E2-"], design, _strip_board(), named, told.append, [], pads)
+            self.assertEqual(why, "")
+            self.assertEqual([p["pad"] for p in pads], ["J1.1", "J1.1"])
+            self.assertEqual(len(told), count, told)
+        self.assertEqual(told, [])
+
+    def test_top_list_keeps_the_densest_track(self) -> None:
+        from kispice.sim.copper import TOP_MOST, _most
+
+        items = [SimpleNamespace(loss=100.0 - i, density=1.0) for i in range(30)] + [SimpleNamespace(loss=0.1, density=9.0)]
+        top = _most(items, lambda t: t.loss, lambda t: t.density)
+        self.assertEqual(len(top), TOP_MOST + 1)
+        self.assertIs(top[-1], items[-1])
+        self.assertEqual(len(_most(items[:30], lambda t: t.loss, lambda t: t.density)), TOP_MOST)
+        self.assertEqual(_most([], lambda t: t.loss, lambda t: t.density), [])
+
     def test_cli_copper_table_and_open(self) -> None:
         import io
         from contextlib import redirect_stdout

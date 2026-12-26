@@ -363,7 +363,7 @@ function renderCopperDetails(net) {
     h('td', { colspan: '5' },
       h('div', { class: 'heat-detail' },
         tracks.length > 0 && h('div', null,
-          h('p', { class: 'hint' }, 'Hottest tracks'),
+          h('p', { class: 'hint' }, 'Tracks with the most loss, and the highest A/mm²'),
           h('table', { class: 'copper-sub-table' },
             h('thead', null, h('tr', null,
               h('th', null, 'Layer'),
@@ -378,7 +378,7 @@ function renderCopperDetails(net) {
               h('td', { class: 'num' }, densityText(t.density)),
               h('td', { class: 'num' }, fmtFlow(t.loss, 'W', 3))))))),
         vias.length > 0 && h('div', null,
-          h('p', { class: 'hint' }, 'Hottest vias'),
+          h('p', { class: 'hint' }, 'Vias with the most loss, and the highest A/mm² and current'),
           h('table', { class: 'copper-sub-table' },
             h('thead', null, h('tr', null,
               h('th', null, 'Layers'),
@@ -408,7 +408,8 @@ function renderCopperGroup() {
   const padControls = padEntries.length > 0 && h('div', { class: 'panel-form copper-pads' },
     padEntries.flatMap((entry) => {
       const hasSaved = Object.prototype.hasOwnProperty.call(savedPads, entry.end);
-      const current = hasSaved ? savedPads[entry.end] : (!entry.isOpen && entry.named && !savedPads[entry.net] ? entry.pad : '');
+      const current = hasSaved ? savedPads[entry.end] : '';
+      const wrong = current && !(entry.choices || []).includes(current);
       const firstLabel = entry.isOpen
         ? 'Choose a pad'
         : (entry.named ? (savedPads[entry.net] ? `As the net (${savedPads[entry.net]})` : 'Automatic') : `Automatic (${entry.pad})`);
@@ -419,6 +420,7 @@ function renderCopperGroup() {
         onchange: (e) => setCopperPad(entry.end, e.currentTarget.value),
       },
       h('option', { value: '', selected: current === '' }, firstLabel),
+      wrong && h('option', { value: current, selected: true }, `${current} (not on this net)`),
       (entry.choices || []).map((pad) => h('option', { value: pad, selected: current === pad }, pad)));
       return [h('label', null, `${entry.end} (${entry.net})`), sel];
     }));
@@ -457,7 +459,8 @@ function renderCopperGroup() {
     h('header', null, h('h3', null, 'Copper')),
     h('div', { class: 'heat-summary copper-summary' },
       h('strong', null, `Loss: ${fmtFlow(copper.loss, 'W', 3)}`),
-      stateBadge),
+      stateBadge,
+      heat.stale && h('span', { class: 'badge warn' }, 'out of date')),
     padControls,
     nets.length
       ? h('table', { class: 'heat-table copper-table' },

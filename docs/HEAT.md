@@ -54,12 +54,12 @@ The comparison used a prototype of the solver. The solver of KiSpice gives the s
 
 ## Copper currents
 
-KiSpice calculates the Joule loss, the voltage drop and the current density in the copper of each net that carries 50 mA or more. It adds the loss to the thermal grid. The PCB shows the 20 tracks and the 20 vias with the most loss of each net.
+KiSpice calculates the Joule loss, the voltage drop and the current density in the copper of each net that carries 50 mA or more. It adds the loss to the thermal grid. The PCB shows the 20 tracks and the 20 vias with the most loss of each net. It also shows the ones with the highest current density.
 
 - **Method.** KiSpice builds a DC resistance network for each net from its tracks, vias and filled zones. It takes RMS current modes from the operating point or the transient. It solves the network, adds the loss to the board heat map, and updates copper resistance with temperature for up to 4 turns.
-- **Bench terminals.** A bench terminal such as `PSU1+` has no pad on the PCB. If the net has one connector pad, KiSpice uses it automatically. Otherwise KiSpice leaves the net out and lists the terminal with its choices. Pick the pad in the **Copper** group on the tab **Heat**, write it in `bench.heat.pads` (`{"PSU1+": "J1.1"}` or `{"GND": "J1.2"}`), or pass `--pad PSU1+=J1.1` on the command line.
+- **Bench terminals.** A bench terminal such as `PSU1+` has no pad on the PCB. If the net has one connector pad, KiSpice uses it automatically. Otherwise KiSpice leaves the net out and lists the terminal with its choices. Pick the pad in the **Copper** group on the tab **Heat**, write it in `bench.heat.pads` (`{"PSU1+": "J1.1"}` or `{"GND": "J1.2"}`), or pass `--pad PSU1+=J1.1` on the command line. A pad for a net on the command line replaces the saved pads of the terminals on that net.
 - **Switch.** **Copper currents** runs by default. Turn it off in **Board** on the tab **Heat**, set `traces: false` in `bench.heat`, or pass `--no-traces`.
-- **Time.** On the example board with its GND plane (3 solves), an operating point takes 19 s and a transient takes 45 s. Without the GND plane it takes about 1 s. A net with a large plane can take minutes on a slow or busy computer.
+- **Time.** The example as shipped has no net to solve: its loads are small. With a 10 ohm load on `+5V` and a pad for each terminal on GND (3 solves), an operating point takes 19 s and a transient takes 45 s. Without the GND plane it takes about 1 s. A net with a large plane can take minutes on a slow or busy computer.
 
 ### Limits of copper currents
 

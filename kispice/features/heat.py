@@ -94,7 +94,7 @@ ROUTES: List[Route] = [
 def _pads_in(rows: List[str]) -> Dict[str, str]:
     out: Dict[str, str] = {}
     for row in rows:
-        end, sign, pad = row.partition("=")
+        end, sign, pad = row.rpartition("=")  # a net name can have "="
         end, pad = end.strip(), pad.strip()
         if not sign or not end or not pad:
             raise ValueError("--pad needs END=PAD, for example --pad PSU1+=J1.1, not %r" % row)
@@ -102,7 +102,8 @@ def _pads_in(rows: List[str]) -> Dict[str, str]:
     return out
 
 
-def _check_pads(project: Any, named: Dict[str, str]) -> None:
+def _check_pads(project: Any, named: Dict[str, str]) -> Dict[str, str]:
+    """Refuse an unknown name or pad. Return the net of each bench terminal."""
     terminals: Dict[str, str] = {}
     for item in list(project.bench.get("sources") or []) + list(project.bench.get("loads") or []):
         name = item.get("id")
@@ -131,6 +132,7 @@ def _check_pads(project: Any, named: Dict[str, str]) -> None:
             if pad not in choices:
                 hint = ", ".join(choices[:12]) if choices else "none"
                 raise ValueError("pad %r for %s is not on net %s (choices: %s)" % (pad, end, net, hint))
+    return terminals
 
 
 def heat(args: argparse.Namespace) -> int:
@@ -146,8 +148,10 @@ def heat(args: argparse.Namespace) -> int:
         setting["traces"] = False
     if args.pad:
         cli_pads = _pads_in(args.pad)
-        _check_pads(project, cli_pads)
-        setting.setdefault("pads", {}).update(cli_pads)
+        terminals = _check_pads(project, cli_pads)
+        saved = setting.get("pads") or {}
+        # A pad for a net on the command line also replaces the saved pads of the terminals on that net.
+        setting["pads"] = {**{end: pad for end, pad in saved.items() if terminals.get(end) not in cli_pads}, **cli_pads}
     for ref, watts in changes_in(args.power or []).items():
         if ref not in project.design.components:
             raise ValueError("no part has the name %r" % ref)
