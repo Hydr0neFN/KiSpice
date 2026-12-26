@@ -11,3 +11,4 @@ dist/
 fp-info-cache
 *.lck
 .kispice-cache/
+kispice-report*.zip

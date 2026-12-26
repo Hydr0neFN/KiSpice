@@ -16,7 +16,7 @@ from ..kicad.design import Component, Design
 from ..kicad.spicefile import KicadNetlist, spice_net_name
 from ..ltspice.translate import number as spice_number
 from ..parts.model import Block, Model, Writer, num, rise, sink, smooth_positive
-from ..safety import check_deck, check_file, full_paths, join_lines, normalize
+from ..safety import check_deck, check_file, full_paths, join_lines, normalize, refuse_network
 from ..values import net_voltage, with_unit
 from .warm import Heat, Warmer
 
@@ -371,9 +371,11 @@ class Builder:
     def _points(self, item: Dict[str, Any]) -> List[Tuple[float, float]]:
         points: List[Tuple[float, float]] = []
         if item["shape"] == "csv":
-            path = Path(item.get("file") or "")
-            path = path if path.is_absolute() else (self.folder or Path(".")) / path
+            raw = item.get("file") or ""
+            path = Path(raw)
             try:
+                refuse_network(raw)
+                path = path if path.is_absolute() else (self.folder or Path(".")) / path
                 check_file(path)
                 with open(str(path), newline="", encoding="utf-8-sig") as f:
                     for row in csv.reader(f):

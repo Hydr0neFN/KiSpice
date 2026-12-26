@@ -110,6 +110,7 @@ not decrypt them. On LTspice 26.2 for Windows, KiSpice reads `LTspiceLib.db` dir
 
 A simulation file can start a program in ngspice. KiSpice tests each line before ngspice gets it and refuses what it does not know, so you can open the project of another person.
 The page is only for your computer: the server listens on 127.0.0.1 and needs a token. KiSpice sends nothing to the internet.
+A project can also name a file on another computer, such as `//server/share/model.lib`. When a program opens it, Windows can send your user name and a hash of your password to that computer. So on Windows, KiSpice opens no such file. It also does not start kicad-cli for a project that has such a name, a file name that KiSpice cannot work out, or a schematic, library table or project file in a form that KiCad does not write. The message tells you which name or file it is. A project that you open from a file server or a network drive can use the files on that server. When you trust a project and need files on a different server, set the environment variable `KISPICE_NETWORK_FILES=1`. This switches the test off for each project that you open.
 
 ## Command line
 
