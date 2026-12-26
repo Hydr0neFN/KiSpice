@@ -383,12 +383,15 @@ def load(path) -> LibFile:
     return lib
 
 
-def find_ltspice() -> List[Path]:
-    """Return the LTspice lib folders on this machine."""
-    override = os.environ.get("KISPICE_LTSPICE")
-    if override:
-        found = [Path(p) for p in override.split(os.pathsep) if p]
-        return [p / "lib" if (p / "lib" / "sub").is_dir() else p for p in found if p.is_dir()]
+_last_database = None
+
+
+def database_info():
+    """Return the database unpack info from the last find_ltspice() call, or None."""
+    return _last_database
+
+
+def _lib_roots() -> List[Path]:
     home = Path.home()
     roots: List[Path] = []
     if sys.platform == "darwin":
@@ -413,6 +416,98 @@ def find_ltspice() -> List[Path]:
     return [p for p in roots if (p / "sub").is_dir() or (p / "cmp").is_dir()]
 
 
+def find_ltspice_path() -> Optional[Path]:
+    """Return the path of the LTspice lib folder or LTspiceLib.db without unpacking."""
+    from . import database
+
+    override = os.environ.get("KISPICE_LTSPICE")
+    if override:
+        for raw in override.split(os.pathsep):
+            if not raw:
+                continue
+            p = Path(raw)
+            if p.is_file():
+                return p
+            if p.is_dir():
+                if (p / "lib" / "sub").is_dir():
+                    return p / "lib"
+                if (p / "sub").is_dir() or (p / "cmp").is_dir():
+                    return p
+                if (p / database.DB_NAME).is_file():
+                    return p / database.DB_NAME
+                return p
+        return None
+    folders = _lib_roots()
+    if folders:
+        return folders[0]
+    dbs = database.find_databases()
+    return dbs[0] if dbs else None
+
+
+def find_ltspice() -> List[Path]:
+    """Return the LTspice lib folders on this machine, unpacking LTspiceLib.db if needed."""
+    global _last_database
+    _last_database = None
+    override = os.environ.get("KISPICE_LTSPICE")
+    if override:
+        from dataclasses import replace as _replace
+        from . import database
+        from ..kicad.cli import cache_dir
+
+        out: List[Path] = []
+        failed = None
+        for raw in override.split(os.pathsep):
+            if not raw:
+                continue
+            p = Path(raw)
+            if p.is_file():
+                info = database.unpack_info(p, cache_dir())
+                if info.folder is not None and info.files > 0:
+                    _last_database = info
+                    out.append(info.folder)
+                elif failed is None:
+                    reason = info.reason or "Database contains no usable library files."
+                    failed = _replace(info, folder=None, reason=reason)
+            elif p.is_dir():
+                if (p / "lib" / "sub").is_dir():
+                    out.append(p / "lib")
+                elif (p / "sub").is_dir() or (p / "cmp").is_dir():
+                    out.append(p)
+                elif (p / database.DB_NAME).is_file():
+                    info = database.unpack_info(p / database.DB_NAME, cache_dir())
+                    if info.folder is not None and info.files > 0:
+                        _last_database = info
+                        out.append(info.folder)
+                    elif failed is None:
+                        reason = info.reason or "Database contains no usable library files."
+                        failed = _replace(info, folder=None, reason=reason)
+                else:
+                    out.append(p)
+        if not out and failed is not None:
+            _last_database = failed
+        return out
+    folders = _lib_roots()
+    if folders:
+        return folders
+    from dataclasses import replace as _replace
+    from . import database
+
+    dbs = database.find_databases()
+    if dbs:
+        from ..kicad.cli import cache_dir
+
+        cache = cache_dir()
+        for db in dbs:
+            info = database.unpack_info(db, cache)
+            if info.folder is not None and info.files > 0:
+                _last_database = info
+                return [info.folder]
+            if _last_database is None:
+                reason = info.reason or "Database contains no usable library files."
+                _last_database = _replace(info, folder=None, reason=reason)
+    return []
+
+
 def _side(x: int, y: int, justify: str) -> str:
     for word, side in (("LEFT", "left"), ("RIGHT", "right"), ("TOP", "top"), ("BOTTOM", "bottom")):
         if word in justify.upper():
@@ -427,7 +522,7 @@ def _numbers(words: Iterable[str]) -> List[int]:
     for word in words:
         try:
             out.append(int(float(word)))
-        except ValueError:
+        except (ValueError, OverflowError):
             break
     return out
 
@@ -679,7 +774,7 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
     """Collect a definition and everything it needs."""
     result = Extract()
     pool: List[LibFile] = list(files)
-    known = {f.path for f in pool}
+    known = {os.path.realpath(f.path) for f in pool}  # two files that include each other through ".." get a longer name each time
     lost: List[str] = []
     done: Dict[str, bool] = {}
 
@@ -689,8 +784,8 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
             lost.extend(expected(target, base, search_dirs))
             if target not in result.missing:
                 result.missing.append(target)
-        elif path not in known:
-            known.add(path)
+        elif os.path.realpath(path) not in known:
+            known.add(os.path.realpath(path))
             lib = load(path)
             if lib.status == "text":
                 pool.append(lib)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
@@ -79,40 +80,75 @@ class Part(NamedTuple):
     params: str
 
 
+LTSPICE_NOT_FOUND = "LTspice was not found on this computer. Set KISPICE_LTSPICE to its lib folder or LTspiceLib.db."
+LTSPICE_SET_HINT = "Set KISPICE_LTSPICE to its lib folder or LTspiceLib.db."
+LTSPICE_RETRY = 5.0  # seconds before KiSpice reads a database again that it could not read
+
+
 class LtspiceLibrary:
     """The model library of the LTspice installation of the user."""
 
     def __init__(self) -> None:
         self._index: Optional[library.LtIndex] = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._folders: Optional[List[Path]] = None
         self._symbols: Optional[Dict[str, Path]] = None
+        self._trouble = ""  # why the database cannot be read now, for example because LTspice writes it
+        self._retry_at = 0.0
+
+    @property
+    def path(self) -> Optional[Path]:
+        """Return the LTspice lib folder or database path without unpacking. It never waits for an unpack in another thread."""
+        folders = self._folders  # no lock: an unpack holds it for many seconds
+        if folders and folders[0].is_dir():
+            return folders[0]
+        return library.find_ltspice_path()
 
     @property
     def folder(self) -> Optional[Path]:
-        if self._folders is None:
-            self._folders = library.find_ltspice()
-        return self._folders[0] if self._folders else None
+        with self._lock:
+            if self._folders is not None and self._folders and not self._folders[0].is_dir():
+                self._folders = None
+                self._index = None
+                self._symbols = None
+            if self._folders is None and time.monotonic() >= self._retry_at:
+                found = library.find_ltspice()
+                info = library.database_info()
+                self._trouble = info.reason if info is not None and not found else ""
+                if self._trouble:
+                    self._retry_at = time.monotonic() + LTSPICE_RETRY  # the reason can go away, so the empty answer is not the last one
+                else:
+                    self._folders = found
+            return self._folders[0] if self._folders else None
+
+    def missing(self) -> str:
+        """Return why there is no library."""
+        return "KiSpice cannot read the LTspice library. %s" % self._trouble if self._trouble else LTSPICE_NOT_FOUND
 
     def index(self) -> Optional[library.LtIndex]:
         """Return the index. The first call builds it and can take some seconds."""
         with self._lock:
-            if self._index is None and self.folder is not None:
-                self._index = library.LtIndex(self.folder, cache_dir() / "ltspice-index.json")
+            folder = self.folder
+            if self._index is None and folder is not None:
+                self._index = library.LtIndex(folder, cache_dir() / "ltspice-index.json")
             return self._index
 
     def symbol(self, name: str) -> Optional[Path]:
         """Return the file of a symbol. name is in lower case, and it can have folders before it."""
-        if self._symbols is None:
-            table: Dict[str, Path] = {}
-            for path in sorted((self.folder / "sym").rglob("*.asy")) if self.folder else []:
-                if path.name.startswith("._"):
-                    continue
-                key = path.relative_to(self.folder / "sym").as_posix().lower()[:-4]  # type: ignore[operator]
-                table[key] = path
-                table.setdefault(key.rsplit("/", 1)[-1], path)
-            self._symbols = table
-        return self._symbols.get(name) or self._symbols.get(name.rsplit("/", 1)[-1])
+        with self._lock:
+            folder = self.folder
+            if self._symbols is None:
+                table: Dict[str, Path] = {}
+                for path in sorted((folder / "sym").rglob("*.asy")) if folder else []:
+                    if path.name.startswith("._"):
+                        continue
+                    key = path.relative_to(folder / "sym").as_posix().lower()[:-4]  # type: ignore[operator]
+                    table[key] = path
+                    table.setdefault(key.rsplit("/", 1)[-1], path)
+                if folder is None:
+                    return None
+                self._symbols = table
+            return self._symbols.get(name) or self._symbols.get(name.rsplit("/", 1)[-1])
 
     def search(self, query: str, limit: int = 50) -> List[Any]:
         found = self.index()
@@ -120,20 +156,24 @@ class LtspiceLibrary:
 
     def find(self, name: str) -> Found:
         """Read and translate the model of one part. Raise LookupError when that is not possible."""
-        index = self.index()
-        if index is None or self.folder is None:
-            raise LookupError("LTspice was not found on this computer. Set KISPICE_LTSPICE to its lib folder.")
-        entry = index.get(name)
-        if entry is None:
-            raise LookupError("The LTspice library has no model %r." % name)
-        return self._read(entry, self.folder)
+        with self._lock:
+            index = self.index()
+            folder = self.folder
+            if index is None or folder is None:
+                raise LookupError(self.missing())
+            entry = index.get(name)
+            if entry is None:
+                raise LookupError("The LTspice library has no model %r." % name)
+            return self._read(entry, folder)
 
     def problem(self, entry: library.Entry) -> str:
         """Return why KiSpice cannot use a part that the search found, or an empty text."""
-        try:
-            return self._read(entry, self.folder).problem if self.folder else ""
-        except LookupError as exc:
-            return str(exc)
+        with self._lock:
+            try:
+                folder = self.folder
+                return self._read(entry, folder).problem if folder else ""
+            except LookupError as exc:
+                return str(exc)
 
     @staticmethod
     def _read(entry: library.Entry, folder: Path) -> Found:

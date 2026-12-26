@@ -180,6 +180,21 @@ class LibraryTest(unittest.TestCase):
         got = library.extract("top", [library.load(path)], [str(self.root / "sub")])
         self.assertEqual((got.defs[-1].name.lower(), len(got.defs), got.missing), ("top", 4, []))
 
+    def test_two_files_that_include_each_other_through_the_folder_above(self):
+        for name, other in (("a", "b"), ("b", "a")):
+            (self.root / name).mkdir()
+            (self.root / name / (name + ".lib")).write_text(".include ../%s/%s.lib\n" % (other, other))
+        path = self.root / "a" / "a.lib"
+        with path.open("a") as out:
+            out.write(".subckt top x y\nX1 x y nowhere\n.ends\n")
+        found = library.extract("top", [library.load(path)])
+        self.assertEqual(found.missing, ["nowhere"])
+
+    def test_a_symbol_with_a_number_that_is_too_large(self):
+        path = self.root / "HUGE.asy"
+        path.write_text("Version 4\nSymbolType CELL\nPIN 1e309 0 LEFT 8\nPINATTR PinName A\nPINATTR SpiceOrder 1e309\n")
+        self.assertEqual([p.name for p in library.read_asy(path).pins], ["A"])
+
     def test_a_change_of_an_included_file_is_seen(self):
         path = self.root / "top.lib"
         path.write_text(".include part.lib\n.subckt top a b\nX1 a b part\n.ends\n")

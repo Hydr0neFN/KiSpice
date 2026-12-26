@@ -20,6 +20,9 @@ export function h(tag, props, ...children) {
   return el;
 }
 
+/** A text of the server for the page. The server writes degC, because a terminal does not show each character. */
+export const degrees = (text) => text.replaceAll('degC', '°C');
+
 // 16 x 16, stroke 1.5. A path that starts with "!" is filled.
 const ICONS = {
   run: '!M4.5 2.8v10.4L13 8z', stop: '!M4 4h8v8H4z', live: 'M1.5 8h3l2-5 3 10 2-5h3', undo: 'M3 6h6.5a3.5 3.5 0 0 1 0 7H6M3 6l3-3M3 6l3 3', redo: 'M13 6H6.5a3.5 3.5 0 0 0 0 7H10M13 6l-3-3M13 6l-3 3',

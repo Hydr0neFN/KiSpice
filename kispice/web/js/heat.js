@@ -1,7 +1,11 @@
 // Heat tab: board and part temperature study.
 
-import { api, app, editBench, editText, fmt, fmtFlow, h, numberBox, on, panel, readHeat, report, runStudy, select } from './core.js';
+import { api, app, degrees, editBench, editText, fmt, fmtFlow, h, NO_ANSWER, numberBox, on, panel, readHeat, report, runStudy, select } from './core.js';
 import { line } from './charts.js';
+import { renderShares } from './shares.js';
+import { renderReachGroup } from './heat_reach.js';
+import { initCompare, renderCompareGroup } from './heat_compare.js';
+import { coolingGroup, insideLine, partNotes, sinkFields, sinkLine } from './cooling.js';
 
 const running = { row: null, error: '' };
 const PAGE_ROWS = 12;
@@ -120,6 +124,23 @@ async function runHeat() {
   }
 }
 
+async function saveReport() {
+  const answer = await fetch('/api/heat/report').catch(() => { throw new Error(NO_ANSWER); });
+  if (!answer.ok) {
+    const isJson = (answer.headers.get('Content-Type') || '').includes('json');
+    const data = isJson ? await answer.json() : null;
+    throw new Error((data && data.error) || answer.statusText || 'Could not save the report.');
+  }
+  const blob = await answer.blob();
+  const url = URL.createObjectURL(blob);
+  const name = `${app.state?.name || 'board'}-heat.html`;
+  const link = h('a', { href: url, download: name });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
 function renderRunGroup() {
   const heat = app.heat || { ready: false };
   const btn = h('button', {
@@ -128,21 +149,28 @@ function renderRunGroup() {
     disabled: Boolean(running.row),
     onclick: runHeat,
   }, 'Work out temperatures');
+  const reportBtn = h('button', {
+    class: 'btn',
+    type: 'button',
+    disabled: !heat.ready,
+    onclick: () => saveReport().catch(report),
+  }, 'Save report');
 
   const summary = heat.ready
     ? [
       h('div', { class: 'heat-summary' },
         h('strong', null, resultLine(heat)),
         heat.stale && h('span', { class: 'badge warn' }, 'out of date')),
+      insideLine(heat),
       heat.window && h('p', { class: 'hint heat-window' }, heat.window),
       heat.notes?.length > 0 && h('div', { class: 'heat-notes' },
-        heat.notes.map((n) => h('p', { class: 'note' }, n))),
+        heat.notes.map((n) => h('p', { class: 'note' }, degrees(n)))),
     ]
     : [h('p', { class: 'hint', style: { 'margin-top': '6px' } }, 'Run to work out board and part temperatures.')];
 
   return h('div', { class: 'group' },
     h('header', null, h('h3', null, 'Heat')),
-    btn,
+    h('div', { class: 'row' }, btn, reportBtn),
     h('p', { class: 'hint' }, 'Use it to compare layouts. A single temperature can be wrong by 40 % of the rise, or more.'),
     running.row,
     running.error && h('p', { class: 'error-inline' }, running.error),
@@ -262,8 +290,10 @@ function renderPartDetails(part) {
     h('td', { colspan: '5' },
       h('div', { class: 'heat-detail' },
         part.basis && h('p', { class: 'hint' }, part.basis),
+        sinkLine(part),
         part.source !== undefined && h('p', { class: 'hint' }, actsText),
-        part.notes?.length > 0 && part.notes.map((n) => h('p', { class: 'note' }, n)),
+        partNotes(app.heat || {}, ref),
+        part.notes?.length > 0 && part.notes.map((n) => h('p', { class: 'note' }, degrees(n))),
         h('div', { class: 'panel-form' },
           h('label', null, 'Power (W)'),
           numberBox({ value: saved.power ?? null, unit: 'W', title: `${ref} power (W)`, empty: 'from the simulation', min: 0, onChange: (v) => setPartKey(ref, 'power', v) }),
@@ -273,6 +303,7 @@ function renderPartDetails(part) {
           numberBox({ value: saved.jc ?? null, title: `${ref} RthJC (K/W)`, empty: 'auto', min: 0, onChange: (v) => setPartKey(ref, 'jc', v) }),
           h('label', null, 'RthJA (K/W)'),
           numberBox({ value: saved.ja ?? null, title: `${ref} RthJA (K/W)`, empty: 'auto', min: 0, onChange: (v) => setPartKey(ref, 'ja', v) }),
+          sinkFields(ref, saved, setPartKey),
           h('label', null, 'Limit (°C)'),
           numberBox({ value: saved.limit ?? null, unit: 'degC', title: `${ref} limit (°C)`, empty: 'auto', onChange: (v) => setPartKey(ref, 'limit', v) }),
           h('label', null, 'Tempco (1/K)'),
@@ -283,6 +314,7 @@ function renderPartDetails(part) {
             h('button', { class: 'btn small', type: 'button', onclick: () => fileInput.click() }, 'XML'),
             fileInput)),
         err && h('p', { class: 'error-inline' }, err),
+        renderShares(part),
         pts.length > 0 && h('div', { class: 'heat-curve' },
           h('p', { class: 'hint' }, typeof part.top === 'number' ? `Peak: ${tempText(part.top)}` : 'Temperature over time'),
           line(pts, { xUnit: 's', yUnit: 'degC', width: 320, height: 130 })))));
@@ -492,9 +524,10 @@ function renderCopperGroup() {
 }
 
 export async function init(root) {
-  const p = panel(root, () => [renderRunGroup(), renderBoardGroup(), renderPartsGroup(), renderCopperGroup()]);
+  const p = panel(root, () => [renderRunGroup(), renderBoardGroup(), coolingGroup(app.state.bench.heat || {}, setBoardKey), renderPartsGroup(), renderCopperGroup(), renderReachGroup(() => draw()), renderCompareGroup()]);
   draw = p.draw;
   draw();
+  initCompare(p.later);
   on('heat', p.later);
   on('state', p.later);
   on('select', ({ item }) => {

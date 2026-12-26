@@ -332,21 +332,24 @@ def h_const(h: float) -> HFunc:
     return lambda dt: h
 
 
-def h_air(ta_c: float = 25.0, eps: float = 0.9, length: float = 0.1, c: float = 1.42) -> HFunc:
-    """Return free convection c (dT/length)^0.25 plus radiation to ambient."""
+def h_air(ta_c: float = 25.0, eps: float = 0.9, length: float = 0.1, c: float = 1.42, forced: float = 0.0) -> HFunc:
+    """Return free convection c (dT/length)^0.25 plus radiation to ambient. forced is h of moving air: the two mix as cubes."""
     ta = ta_c + 273.15
 
     def f(dt: float) -> float:
         t = ta + dt
-        return c * (abs(dt) / length) ** 0.25 + eps * SIGMA * (t * t + ta * ta) * (t + ta)
+        conv = c * (abs(dt) / length) ** 0.25
+        if forced:
+            conv = (conv ** 3 + forced ** 3) ** (1 / 3)
+        return conv + eps * SIGMA * (t * t + ta * ta) * (t + ta)
 
     return f
 
 
-def _balance(top_g: List[float], bot_g: List[float], x: Grid, tot: float) -> Tuple[float, float]:
-    """Return (total heat loss in W, relative energy balance error)."""
+def _balance(top_g: List[float], bot_g: List[float], x: Grid, tot: float, scale: float) -> Tuple[float, float]:
+    """Return (total heat loss in W, energy balance error relative to scale: the W of all sources, whatever their sign)."""
     out = sum(map(mul, top_g, x[0])) + sum(map(mul, bot_g, x[-1]))
-    return out, (out - tot) / tot if tot else 0.0
+    return out, (out - tot) / scale if scale else 0.0
 
 
 def solve(
@@ -408,7 +411,7 @@ def solve(
     assert x is not None
     ht = [a * htop(v) for a, v in zip(problem.area, x[0])]
     hb = [a * hbot(v) for a, v in zip(problem.area, x[-1])]
-    out, bal = _balance(ht, hb, x, tot)
+    out, bal = _balance(ht, hb, x, tot, sum(sum(map(abs, layer)) for layer in problem.q))  # a cold plate is a negative source
     if progress is not None:
         progress(1.0)
     return Field(
@@ -444,7 +447,7 @@ def respond(solver: Solver, sources: Sequence[Grid], tol: float = 1e-6) -> List[
             continue
         before = solver.iters
         x = solver.pcg(q, tol=tol)
-        out, bal = _balance(lv.top, lv.bot, x, tot)
+        out, bal = _balance(lv.top, lv.bot, x, tot, tot)
         fields.append(
             Field(
                 rise=x,

@@ -30,13 +30,13 @@ flowchart TD
 | | `safety.py` | the gate for each line, command and file that ngspice gets |
 | | `api.py`, `terminal.py` | what the features share: reading a request; arguments, tables and exit codes of the commands |
 | | `session.py`, `report.py`, `server.py`, `web/` | an open project with its jobs and results; the problem report; the [HTTP API](API.md); the [page](PAGE.md) |
-| `kispice.features` | `studies.py`, `faults.py`, `heat.py`, `report.py` | one module for each feature: its part of the HTTP API, its commands and what it keeps for a session |
+| `kispice.features` | `studies.py`, `faults.py`, `heat.py`, `heat_reach.py`, `heat_compare.py`, `heat_report.py`, `report.py` | one module for each feature: its part of the HTTP API, its commands and what it keeps for a session |
 | | `spectrum.py`, `noise.py`, `loop.py`, `balance.py` | spectrum, noise, loop gain and power balance routes and commands |
 | `kispice.kicad` | `cli.py` | find KiCad, run kicad-cli, keep its exports |
 | | `sexpr.py`, `design.py`, `schematic.py`, `board.py` | the KiCad files: parts and nets, click targets, copper |
 | | `spicefile.py` | the parts with `Sim.*` fields, from the SPICE netlist of KiCad |
-| | `writeback.py`, `link.py` | write values into the schematic; talk to the PCB editor |
-| `kispice.ltspice` | `library.py`, `translate.py` | find and read LTspice models; [translate them to ngspice](LTSPICE.md) |
+| | `writeback.py`, `link.py`, `revision.py` | write values into the schematic; talk to the PCB editor; export a project folder from a git revision |
+| `kispice.ltspice` | `library.py`, `database.py`, `translate.py` | find and read LTspice models (and unpack `LTspiceLib.db`); [translate them to ngspice](LTSPICE.md) |
 | | `schematic.py` | read an LTspice schematic (`.asc`) |
 | | `symgen.py` | make a KiCad symbol from a model |
 | `kispice.parts` | `choose.py` | choose a model for each part |
@@ -56,7 +56,11 @@ flowchart TD
 | | `balance.py` | power balance, losses and efficiency |
 | | `checks.py` | problems before a run, limits after it, parts under stress |
 | | `faults.py` | the list for the first power-on, and the fault finder |
-| | `heat.py` | the [temperature](HEAT.md) of each part: power, way of the heat, the loop between circuit and heat |
+| | `heat.py`, `heat_reach.py` | the [temperature](HEAT.md) of each part: power, way of the heat, the loop between circuit and heat; highest ambient and furthest tunable value |
+| | `cooling.py` | [cooling](HEAT.md#cooling) of the heat study: heatsink, moving air, cold plate, closed box |
+| | `heat_shares.py` | who heats whom: break the rise of the hottest parts into per-part and copper-loss shares |
+| | `heat_checks.py` | temperature limits as checks of the bench, with derating margin |
+| | `heat_compare.py` | compare the temperatures of two boards |
 | `kispice.thermal` | `raster.py`, `grid.py` | the copper of the board as a grid of thermal links |
 | | `copper.py` | currents, voltage drop, resistance and Joule loss in the copper of a net |
 | | `plane.py` | the filled copper of a net on one layer as nodes and links |
@@ -75,13 +79,13 @@ A module imports only from its own layer and the layers above it in this table, 
 | Layer | Modules |
 |---|---|
 | numbers and text | `kispice`, `values`, `safety`, `expr`, `log` |
-| files | `kicad`, `kicad.cli`, `kicad.sexpr`, `kicad.design`, `kicad.schematic`, `kicad.board`, `kicad.link`, `ltspice`, `ltspice.library`, `ltspice.schematic` |
+| files | `kicad`, `kicad.cli`, `kicad.sexpr`, `kicad.design`, `kicad.schematic`, `kicad.board`, `kicad.link`, `kicad.revision`, `ltspice`, `ltspice.database`, `ltspice.library`, `ltspice.schematic` |
 | models | `ltspice.translate`, `kicad.spicefile`, `parts`, `parts.*` |
 | engines | `bench`, `ngspice`, `ngspice.*`, `thermal`, `thermal.*` |
 | project | `project` |
-| work on a project | `sim`, `sim.*`, `kicad.writeback`, `ltspice.symgen` |
+| work on a project | `sim`, `sim.*`, `sim.heat_reach`, `kicad.writeback`, `ltspice.symgen` |
 | open project | `session`, `report` |
-| features | `api`, `terminal`, `features`, `features.*` |
+| features | `api`, `terminal`, `features`, `features.*`, `features.heat_reach`, `features.heat_report` |
 | server | `server` |
 | command line | `__main__` |
 

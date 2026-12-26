@@ -9,7 +9,7 @@ API. All samples come from the example project in `examples/sensor-board`. `"...
 | [Change the bench](#change-the-bench) | `PUT` bench; `POST` set, part, supplies, undo, redo |
 | [Simulate](#simulate) | `POST` op, run, sweep, montecarlo, sensitivity, solve, checks, noise, loop |
 | [Debug a board](#debug-a-board) | `GET` debug/bringup; `POST` debug/find |
-| [Temperature](#temperature) | `GET`, `POST` heat; `POST` heat/network |
+| [Temperature](#temperature) | `GET`, `POST` heat, heat/reach; `GET` heat/report; `POST` heat/network; `GET`, `POST` heat/compare; `GET` heat/revisions |
 | [Jobs and runs](#jobs-and-runs) | `GET`, `DELETE` jobs/ID; `POST`, `DELETE` runs/ID |
 | [Model files](#model-files) | `GET` models/search, models/files; `POST` upload, models/symbol |
 | [KiCad](#kicad) | `GET`, `POST` writeback; `POST` kicad/select |
@@ -454,6 +454,8 @@ Result: `{"pin", "f", "db", "phase", "crossover", "phase_margin", "gain_margin",
 
 `status` is `pass`, `fail`, `unverified` (in range, but it depends on typical models), `error` or `new`. `stale` is true when the bench changed after the check.
 
+A check in `bench.checks` has either `expr` or `heat` (`"*"` or a part reference), never both. Temperature checks accept optional `max` (degC), optional `margin` (K, 0 or more, default 0) and optional `analysis` (`op` or `tran`), and forbid `min`. Their result rows include `"heat"`, `"expr"` (`"T(all parts)"` or `"T(REF)"`), `"unit": "degC"`, `"value"` (worst part temperature) and `"max"` (its limit after `margin`). `stale` becomes true when the circuit, `bench.heat` or the board changes.
+
 ```json
 [
   {
@@ -524,14 +526,21 @@ Compares `bench.readings` with all single faults. `next` tells where to measure 
 
 ## Temperature
 
-`bench.heat` holds the settings: `ambient` (degC, default: `bench.temperature`), `position` (`upright` or `flat`), `h` (W/m2K for both faces instead of still air), `cell` (`auto` or mm),
-`copper` (um), `thickness` (mm), `traces` (`false` turns copper currents off; default on), `pads` (`{"PSU1+": "J1.1"}` for a bench terminal, or `{"GND": "J1.2"}` for a net)
-and `parts`: `{REF: {"power", "ja", "jb", "jc", "limit", "tc", "pairs"}}` in W, K/W, degC, 1/K and pairs of K/W and seconds. All are optional. A change of them does
+`bench.heat` holds the settings: `ambient` (degC, default: `bench.temperature`), `position` (`upright` or `flat`), `h` (W/m2K for both faces instead of the air), `cell` (`auto` or mm),
+`copper` (um), `thickness` (mm), `traces` (`false` turns copper currents off; default on), `pads` (`{"PSU1+": "J1.1"}` for a bench terminal, or `{"GND": "J1.2"}` for a net),
+the [cooling](HEAT.md#cooling) `air` (m/s), `plate` (degC), `plate_side` (`bottom` or `top`), `plate_h` (W/m2K), `box` (m2) and `box_u` (W/m2K),
+and `parts`: `{REF: {"power", "ja", "jb", "jc", "limit", "tc", "pairs", "sink", "rcs", "jct"}}` in W, K/W, degC, 1/K and pairs of K/W and seconds (`sink`, `rcs`, `jct`: K/W). All are optional. A change of them does
 not make older runs out of date.
 
 - `POST /api/heat` starts a job of the kind `heat` for `bench.analysis`. Its result has `state`, `notes`, `unknown`, `blind` and `runs`. `unknown` lists the parts without a known power, `blind` the parts that can be too hot while their thermal resistance is not known.
-- `GET /api/heat` returns the last study, or `{"ready": false}`. `stale` is true when the bench or the board changed after it. `copper` is `null` or `{loss, state, turns, skipped_small, nets, notes, open, pads}`. Each `open` entry is `{net, end, choices}`; each `pads` entry is `{net, end, pad, choices, named}`.
+- `GET /api/heat` returns the last study, or `{"ready": false}`. `stale` is true when the bench or the board changed after it. `copper` is `null` or `{loss, state, turns, skipped_small, nets, notes, open, pads}`. Each `open` entry is `{net, end, choices}`; each `pads` entry is `{net, end, pad, choices, named}`. With a box, `inside` is the temperature of the air in the box, and `ambient` stays that of the outer air. A part with a heatsink has `sink_power` (W). `shares` of a part says where its rise comes from, largest first: `{ref, kelvin}` for another part, or `{ref: "", what, kelvin}` with `what` = `self`, `copper`, `plate`, `box` or `rest`. Only the 12 hottest parts have it.
+- `GET /api/heat/report` returns the last heat study as one standalone HTML5 file (`text/html; charset=utf-8`, download `NAME-heat.html`), or 404 when there is no result yet. If the result is out of date, the report warns at the top.
 - `POST /api/heat/network {"text": "0.5 1m; 2 100m"}` returns `{"pairs": [[0.5, 0.001], [2.0, 0.1]]}`. The text can also be a PLECS XML file.
+- `POST /api/heat/reach {"what": "ambient", "margin": 0, "low": null, "high": null}` starts a job of the kind `heat_reach` that searches how far `what` (`"ambient"` or a tunable name such as `LOAD1.ohms` or `RLOAD`) can move without changing the saved bench. A value that is outside of `low` to `high` now, or an ambient above `high`, is an error. Its result is `{"what", "unit", "start", "value", "first_bad", "good", "limits_by": {"ref", "temperature", "limit", "typical"} | null, "trials": [{"value", "state", "worst", "temperature", "limit", "typical"}], "complete", "end", "stopped", "summary", "notes"}`. `end` is `"border"`, `"all_good"` (no limit in the range; `value` is `null` for a number and the highest value tried for the ambient), or `"stopped"`. `summary` is the sentence built by the server.
+- `GET /api/heat/reach` returns the last reach study with `"ready": true` and `"stale"`, or `{"ready": false}`.
+- `POST /api/heat/compare {"rev": "HEAD~1"}` or `{"project": "path/to/other.kicad_pro"}` (optional `"own_bench": false`) starts a job of the kind `heat_compare`. Only a KiCad project path is accepted.
+- `GET /api/heat/compare` returns the last comparison with `ready` and `stale`: `label_a`, `label_b`, `state_a`, `state_b`, `ambient_a`, `ambient_b`, `hottest_a`, `hottest_b`, `copper_loss_a`, `copper_loss_b`, `copper_state_a`, `copper_state_b`, `unknown`, `blind`, `notes`, `low`, `high`, `map_a`, `map_b` (both using the shared scale `low`..`high`), and `rows` (`{ref, power_a, power_b, high_a, high_b, change, state_a, state_b, only}` sorted by `|change|`, plus `note` when footprint or value changed).
+- `GET /api/heat/revisions` returns the last 30 commits that touched the project folder as `[{"hash", "date", "subject"}]`, or `[]` without git.
 
 `state` is `settled`, `too hot`, `runaway` or `not settled`. The `state` of a part is `ok`, `near limit`, `too hot`, `runaway`, `none` (it takes no power) or `no data`. `source` of the power
 is `simulation`, `typed`, `unknown` or `none`. `low` and `high` differ when the thermal resistance is a typical range. `how` is `junction` or `board` (no RthJB is known). `top` and `curve`

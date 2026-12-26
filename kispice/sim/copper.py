@@ -257,7 +257,7 @@ def _bench_pad(net: str, end: str, design: Design, board: Board, named: Mapping[
     The user names it for the terminal ("PSU1+") or for the net. Without a name it is the connector pad of the net when there is only one.
     """
     all_choices, choices, pins = _net_pads(net, design, board)
-    pick = str(named.get(end) or named.get(net) or "").strip()
+    pick = str(named.get(end) or "").strip() or str(named.get(net) or "").strip()
     if pick:
         return (pick, "", all_choices, True) if pick in pins else (None, "the pad %s for %s is not on this net" % (pick, end), all_choices, False)
     if len(choices) == 1:
@@ -396,6 +396,7 @@ def solve_copper(
     open_out: List[Dict[str, Any]] = []
     pads_out: List[Dict[str, Any]] = []
     skipped_small = len(snap.small)
+    undefined: List[str] = []
     total_loss = 0.0
 
     def add_note(text: str) -> None:
@@ -413,7 +414,7 @@ def solve_copper(
         raw_modes = snap.modes[net]
         if not raw_modes:
             if net in snap.unsure and net in board.nets:
-                add_note("Net %s was left out of the copper heat: its currents have no defined value." % net)
+                undefined.append(net)
             continue
         if max(_rms(raw_modes, k) for m in raw_modes for k in m) < MIN_CURRENT:
             skipped_small += 1
@@ -429,7 +430,8 @@ def solve_copper(
             why = " (no model for %s)" % ", ".join(unknown[:6]) if unknown else " (the instruments take %.2g A)" % stray if rest <= 1.1 * stray else ""
             add_note("Net %s was left out of the copper heat: its currents do not add up to zero%s." % (net, why))
             continue
-        why = _place(net, modes, snap.ends.get(net, ()), design, board, named, add_note, open_out, pads_out)
+        place_notes: List[str] = []
+        why = _place(net, modes, snap.ends.get(net, ()), design, board, named, place_notes.append, open_out, pads_out)
         if why:
             add_note("Net %s was left out of the copper heat: %s." % (net, why))
             continue
@@ -450,6 +452,8 @@ def solve_copper(
             add_note("Net %s was left out of the copper heat: %s" % (net, exc))
             continue
 
+        for text in place_notes:
+            add_note(text)
         total_loss += res.loss
         for key, watts in res.loss_map.items():
             loss_map[key] = loss_map.get(key, 0.0) + watts
@@ -487,6 +491,11 @@ def solve_copper(
             notes=net_notes,
         ))
 
+    if len(undefined) == 1:
+        add_note("Net %s was left out of the copper heat: its currents have no defined value." % undefined[0])
+    elif undefined:
+        more = ", and %d more" % (len(undefined) - 12) if len(undefined) > 12 else ""
+        add_note("%d nets were left out of the copper heat: their currents have no defined value (%s%s)." % (len(undefined), ", ".join(undefined[:12]), more))
     if skipped_small:
         word = "net was" if skipped_small == 1 else "nets were"
         notes.append("%d %s left out of the copper heat (below %.0f mA RMS on every pin)." % (skipped_small, word, MIN_CURRENT * 1000.0))

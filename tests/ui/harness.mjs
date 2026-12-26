@@ -73,7 +73,7 @@ export async function bench(name, scenario, { theme = 'light', width = 1440, hei
   mkdirSync(OUT, { recursive: true });
   const errors = [];
   const server = await serve(project, keepBench);
-  const browser = await (await puppeteer()).launch({ executablePath: chrome(), headless: true, args: ['--no-sandbox', '--force-color-profile=srgb'] });
+  const browser = await (await puppeteer()).launch({ executablePath: chrome(), headless: true, downloadBehavior: { policy: 'deny' }, args: ['--no-sandbox', '--force-color-profile=srgb'] }); // no file in the download folder of the user
   try {
     const page = await browser.newPage();
     await page.setViewport({ width, height, deviceScaleFactor: 2 });

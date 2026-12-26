@@ -158,6 +158,15 @@ class Project:
         known = benchmod.values(bench)
         return self.imported.at(known, _resolve(bench["temperature"], known))
 
+    def snapshot(self, bench: Dict[str, Any]) -> "Project":
+        """Return this project with a bench of its own, so that a long study does not see what the user changes after its start."""
+        with self.lock:
+            self.board()  # read it here, so that the next study does not read it again
+            out = copy.copy(self)
+            out.lock = threading.RLock()
+            out.bench = bench
+            return out
+
     def board(self) -> Optional[Board]:
         """Return the PCB, or None when the project has no board file."""
         with self.lock:
