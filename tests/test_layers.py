@@ -2,6 +2,7 @@
 
 import ast
 import re
+import sys
 import unittest
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -111,6 +112,25 @@ class Layers(unittest.TestCase):
         self.assertIn("sim.heat", self.uses["features.heat"])
         self.assertIn("project", self.uses["kicad.writeback"])
         self.assertNotIn("sim.analysis", self.uses["sim.checks"])  # only for the types
+
+    def test_emi_imports_only_stdlib(self):
+        emi = [n for n in self.files if n == "emi" or n.startswith("emi.")]
+        self.assertTrue(emi)
+        for name in emi:
+            with self.subTest(name):
+                # May only import from within kispice.emi itself, never other kispice modules.
+                outside = {u for u in self.uses[name] if u != "emi" and not u.startswith("emi.")}
+                self.assertEqual(outside, set())
+                if hasattr(sys, "stdlib_module_names"):
+                    tree = ast.parse(self.files[name].read_text(encoding="utf-8"))
+                    for node in ast.walk(tree):
+                        if isinstance(node, ast.Import):
+                            for alias in node.names:
+                                top = alias.name.split(".")[0]
+                                self.assertIn(top, sys.stdlib_module_names)
+                        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                            top = node.module.split(".")[0]
+                            self.assertIn(top, sys.stdlib_module_names)
 
 
 class Page(unittest.TestCase):
