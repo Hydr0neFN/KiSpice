@@ -47,7 +47,7 @@ def _design(specs):
 class _FakeResult:
     """Minimal transient stand-in for Result supporting capture()."""
 
-    def __init__(self, design, currents, kind="tran", supplies=None, loads=(), bench=None):
+    def __init__(self, design, currents, kind="tran", supplies=None, loads=(), bench=None, generators=()):
         self.design = design
         self.kind = kind
         self._currents = dict(currents)  # positive INTO the part
@@ -55,6 +55,7 @@ class _FakeResult:
             currents={k: (k, 1.0) for k in currents},
             supplies=dict(supplies or {}),
             loads=list(loads),
+            generators=list(generators),
             instruments={},
         )
         self._currents.update(bench or {})
@@ -351,6 +352,17 @@ class TestEmiSim(unittest.TestCase):
         rel_err = abs(peak_plane - expected) / expected
         self.assertLess(rel_err, 0.03, f"got={peak_plane:.4g}, expected={expected:.4g}, err={rel_err:.4%}")
 
+    def test_low_frequency_over_a_plane_gives_a_note(self) -> None:
+        design = _design({"U1": [("1", "SIG"), ("2", "GND")], "U2": [("1", "SIG"), ("2", "GND")]})
+        for f0, low in ((5e3, True), (1e6, False)):
+            with self.subTest(f0=f0):
+                ts, vs = _trapezoid_wave(f0, amp=1.0, periods=6, tr_frac=0.05)
+                w_pos, w_neg = Wave(ts, vs, "time"), Wave(ts, [-v for v in vs], "time")
+                res = _FakeResult(design, {"U1.1": w_neg, "U1.2": w_pos, "U2.1": w_pos, "U2.2": w_neg})
+                board = _rect_plane_board()
+                notes = emi_sim.model(emi_sim.capture(res, board, lines=[f0]), board, settings=Settings(cell=0.5, copper=0.035)).answer()["notes"]
+                self.assertEqual(any(n.startswith("At 5 kHz the field over the plane is about 1 % exact") for n in notes), low, notes)
+
     def test_s3_hot_loop_area_matches_rectangle(self) -> None:
         # S3: area of the hot loop of S1 within 2 % of 20 * 10 = 200 mm2.
         board = _rect_loop_board(layer="F.Cu", x0=10.0, y0=10.0, w=20.0, h=10.0)
@@ -459,6 +471,24 @@ class TestEmiSim(unittest.TestCase):
         self.assertEqual(cap_named.open, [])
         self.assertEqual(cap_named.lines[0].refused, "")
         self.assertTrue(any(p["end"] == "PSU1+" and p["pad"] == "J1.1" and p["named"] for p in cap_named.pads))
+
+        # With a name for PSU1+ only, PSU1- goes to the same connector.
+        cap_one = emi_sim.capture(res, board2, lines=[1e6], pads={"PSU1+": "J1.1"})
+        self.assertEqual((cap_one.open, cap_one.lines[0].refused), ([], ""))
+        self.assertEqual({p["end"]: (p["pad"], p["named"]) for p in cap_one.pads}, {"PSU1+": ("J1.1", True), "PSU1-": ("J1.2", False)})
+
+        # A wrong name is told as such. The connectors have no current of their own, so they are not a reason.
+        cap_wrong = emi_sim.capture(res, board2, lines=[1e6], pads={"PSU1+": "J9.1"})
+        self.assertIn("The pad J9.1 for PSU1+ is not on this net", cap_wrong.lines[0].refused)
+        self.assertNotIn("no current for", cap_wrong.lines[0].refused)
+
+        # Only a supply gets the warning about the current at high frequencies.
+        for kind, warned in (({}, True), ({"generators": ("PSU1",)}, False), ({"loads": ("PSU1",)}, False)):
+            with self.subTest(kind=kind):
+                wave = w_neg if "loads" in kind else w_pos
+                got = _FakeResult(design2, {"R1.1": w_pos, "R1.2": w_neg}, supplies={"PSU1": ("v", "VIN", "GND")}, bench={"PSU1": wave}, **kind)
+                notes = emi_sim.capture(got, board2, lines=[1e6, 3e6], pads={"PSU1+": "J1.1"}).notes
+                self.assertEqual(any("goes through the bench supply PSU1" in n for n in notes), warned, notes)
 
     def test_s7_limits_and_refusals(self) -> None:
         # S7: line above cap, height 0.5, area too large for height, 7 lines -> error or reason.
