@@ -14,6 +14,7 @@ from ..api import Query, Route, need
 from ..ngspice.engine import Cancelled
 from ..session import Job, Session
 from ..sim.analysis import Simulator
+from ..sim.copper import _net_pads
 from ..sim.heat import work_out
 from ..terminal import FAIL, PASS, UNVERIFIED, Command, add_analysis, analysis_in, changes_in, open_project, show, table, unit_text
 from ..thermal.data import foster_text, plecs
@@ -90,6 +91,50 @@ ROUTES: List[Route] = [
 
 # ---- command ---------------------------------------------------------------------------------------------------------------------
 
+def _pads_in(rows: List[str]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for row in rows:
+        end, sign, pad = row.rpartition("=")  # a net name can have "="
+        end, pad = end.strip(), pad.strip()
+        if not sign or not end or not pad:
+            raise ValueError("--pad needs END=PAD, for example --pad PSU1+=J1.1, not %r" % row)
+        out[end] = pad
+    return out
+
+
+def _check_pads(project: Any, named: Dict[str, str]) -> Dict[str, str]:
+    """Refuse an unknown name or pad. Return the net of each bench terminal."""
+    terminals: Dict[str, str] = {}
+    for item in list(project.bench.get("sources") or []) + list(project.bench.get("loads") or []):
+        name = item.get("id")
+        if not name or not item.get("on", True):
+            continue
+        try:
+            plus = project.design.resolve_net(item["plus"])
+            minus = project.design.resolve_net(item["minus"]) if item.get("minus") else (project.design.ground or "")
+        except KeyError:
+            continue
+        terminals[name + "+"] = plus
+        if minus:
+            terminals[name + "-"] = minus
+    nets, board = project.design.nets, project.board()
+    for end, pad in named.items():
+        if end in terminals:
+            net = terminals[end]
+        elif end in nets:
+            net = end
+        else:
+            known = sorted(terminals)
+            hint = ", ".join(known[:12]) if known else "none"
+            raise ValueError("no bench terminal or net has the name %r (terminals: %s)" % (end, hint))
+        if board is not None:
+            choices = _net_pads(net, project.design, board)[0]
+            if pad not in choices:
+                hint = ", ".join(choices[:12]) if choices else "none"
+                raise ValueError("pad %r for %s is not on net %s (choices: %s)" % (pad, end, net, hint))
+    return terminals
+
+
 def heat(args: argparse.Namespace) -> int:
     project = open_project(args)
     new = json.loads(json.dumps(project.bench))
@@ -99,6 +144,14 @@ def heat(args: argparse.Namespace) -> int:
             setting[key] = getattr(args, key)
     if args.flat:
         setting["position"] = "flat"
+    if args.no_traces:
+        setting["traces"] = False
+    if args.pad:
+        cli_pads = _pads_in(args.pad)
+        terminals = _check_pads(project, cli_pads)
+        saved = setting.get("pads") or {}
+        # A pad for a net on the command line also replaces the saved pads of the terminals on that net.
+        setting["pads"] = {**{end: pad for end, pad in saved.items() if terminals.get(end) not in cli_pads}, **cli_pads}
     for ref, watts in changes_in(args.power or []).items():
         if ref not in project.design.components:
             raise ValueError("no part has the name %r" % ref)
@@ -140,6 +193,31 @@ def _heat_table(answer: Dict[str, Any]) -> None:
                      degrees(r["limit"]) + (" typical" if r["limit_typical"] else ""), r["state"], r["basis"]])
     print("%s at %.1f degC ambient (%s)\n" % ("Not complete" if answer["state"] == "settled" and (answer["blind"] or answer["unknown"]) else answer["state"].capitalize(), answer["ambient"], answer["window"]))
     table(["Part", "Power", "Board", "Part degC", "Limit", "State", "Based on"], rows)
+    copper = answer.get("copper")
+    if copper is not None:
+        _copper_table(copper)
+
+
+def _copper_table(copper: Dict[str, Any]) -> None:
+    state = copper.get("state", "settled")
+    extra = "" if state == "settled" else " (%s)" % state
+    print("\nCopper: %s%s\n" % (unit_text(copper["loss"] if copper["loss"] >= 1e-9 else 0.0, "W"), extra))
+    if copper.get("nets"):
+        rows = [
+            [
+                n["net"],
+                unit_text(n["loss"] if n["loss"] >= 1e-9 else 0.0, "W"),
+                unit_text(n["drop"] if n["drop"] >= 1e-9 else 0.0, "V"),
+                "%.1f" % n["density"],
+                unit_text(n["via_current"] if n["via_current"] >= 1e-9 else 0.0, "A") if n.get("vias") else "-",
+            ]
+            for n in copper["nets"]
+        ]
+        table(["Net", "Loss", "Drop", "Hottest A/mm2", "Via A"], rows)
+    if copper.get("open"):
+        print("\nChoose a pad for these bench terminals with --pad END=PAD:")
+        for entry in copper["open"]:
+            print("  %s (%s): %s" % (entry["end"], entry["net"], ", ".join(entry["choices"]) or "no pads"))
 
 
 def add_commands(command: Command) -> None:
@@ -149,5 +227,7 @@ def add_commands(command: Command) -> None:
     p.add_argument("--flat", action="store_true", help="the board lies flat (default: the bench, else upright)")
     p.add_argument("--cell", type=float, metavar="MM", help="size of a cell of the board (default: 0.5, or 1 for a large board)")
     p.add_argument("--power", action="append", metavar="REF=W", help="power of a part, for example U1=0.8")
+    p.add_argument("--no-traces", action="store_true", help="do not work out currents and loss in the copper")
+    p.add_argument("--pad", action="append", metavar="END=PAD", help="pad where a bench terminal or net enters the copper, for example PSU1+=J1.1")
     p.add_argument("--png", metavar="FILE", help="write a picture of the top and the bottom of the board")
     p.add_argument("--json", action="store_true")

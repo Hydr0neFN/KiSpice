@@ -8,7 +8,9 @@ const PAGE_ROWS = 12;
 
 let draw = () => {};
 let showAll = false;
+let copperShowAll = false;
 let selectedRef = '';
+let selectedNet = '';
 let moreOpen = false;
 let networkErrors = new Map();
 
@@ -31,7 +33,16 @@ function editHeat(change) {
       }
       if (!Object.keys(bench.heat.parts).length) delete bench.heat.parts;
     }
+    if (bench.heat.pads && !Object.keys(bench.heat.pads).length) delete bench.heat.pads;
   }).catch(report);
+}
+
+function setCopperPad(end, pad) {
+  return editHeat((heat) => {
+    heat.pads = heat.pads || {};
+    if (!pad) delete heat.pads[end];
+    else heat.pads[end] = pad;
+  });
 }
 
 function setBoardKey(key, value) {
@@ -158,6 +169,14 @@ function renderBoardGroup() {
       onclick: () => setBoardKey('cell', id === 'auto' ? null : Number(id)),
     }, label)));
 
+  const tracesOn = heat.traces !== false;
+  const tracesSeg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Copper currents' },
+    [[true, 'On'], [false, 'Off']].map(([isOn, label]) => h('button', {
+      type: 'button',
+      'aria-pressed': String(tracesOn === isOn),
+      onclick: () => setBoardKey('traces', isOn ? null : false),
+    }, label)));
+
   const details = h('details', {
     class: 'heat-more',
     open: moreOpen,
@@ -180,7 +199,9 @@ function renderBoardGroup() {
       h('label', null, 'Ambient (°C)'),
       numberBox({ value: heat.ambient ?? null, unit: 'degC', title: 'Ambient (°C)', empty: fmt(benchTemp, 'degC', 4), onChange: (v) => setBoardKey('ambient', v) }),
       h('label', null, 'Position'),
-      posSeg),
+      posSeg,
+      h('label', null, 'Copper currents'),
+      tracesSeg),
     details);
 }
 
@@ -334,8 +355,135 @@ function renderPartsGroup() {
     }, `Show all ${rows.length}`));
 }
 
+function renderCopperDetails(net) {
+  const tracks = net.tracks || [];
+  const vias = net.vias || [];
+  const densityText = (v) => (typeof v === 'number' && Number.isFinite(v) ? fmt(v < 0.001 ? 0 : v, '', 3) : '—');
+  return h('tr', { class: 'heat-detail-row copper-detail-row' },
+    h('td', { colspan: '5' },
+      h('div', { class: 'heat-detail' },
+        tracks.length > 0 && h('div', null,
+          h('p', { class: 'hint' }, 'Tracks with the most loss, and the highest A/mm²'),
+          h('table', { class: 'copper-sub-table' },
+            h('thead', null, h('tr', null,
+              h('th', null, 'Layer'),
+              h('th', { class: 'num' }, 'Width'),
+              h('th', { class: 'num' }, 'Current'),
+              h('th', { class: 'num' }, 'A/mm²'),
+              h('th', { class: 'num' }, 'Loss'))),
+            h('tbody', null, tracks.map((t) => h('tr', null,
+              h('td', null, t.layer),
+              h('td', { class: 'num' }, `${fmt(t.width, '', 3)} mm`),
+              h('td', { class: 'num' }, fmtFlow(t.current, 'A', 3)),
+              h('td', { class: 'num' }, densityText(t.density)),
+              h('td', { class: 'num' }, fmtFlow(t.loss, 'W', 3))))))),
+        vias.length > 0 && h('div', null,
+          h('p', { class: 'hint' }, 'Vias with the most loss, and the highest A/mm² and current'),
+          h('table', { class: 'copper-sub-table' },
+            h('thead', null, h('tr', null,
+              h('th', null, 'Layers'),
+              h('th', { class: 'num' }, 'Drill'),
+              h('th', { class: 'num' }, 'Current'),
+              h('th', { class: 'num' }, 'A/mm²'),
+              h('th', { class: 'num' }, 'Loss'))),
+            h('tbody', null, vias.map((v) => h('tr', null,
+              h('td', null, (v.layers || []).join('–')),
+              h('td', { class: 'num' }, `${fmt(v.drill, '', 3)} mm`),
+              h('td', { class: 'num' }, fmtFlow(v.current, 'A', 3)),
+              h('td', { class: 'num' }, densityText(v.density)),
+              h('td', { class: 'num' }, fmtFlow(v.loss, 'W', 3))))))),
+        !tracks.length && !vias.length && h('p', { class: 'hint' }, 'No tracks or vias.'))));
+}
+
+function renderCopperGroup() {
+  const heat = app.heat || { ready: false };
+  const copper = heat.ready ? heat.copper : null;
+  if (!copper) return null;
+
+  const savedPads = app.state.bench.heat?.pads || {};
+  const padEntries = [
+    ...(copper.open || []).map((e) => ({ ...e, isOpen: true })),
+    ...(copper.pads || []).map((e) => ({ ...e, isOpen: false })),
+  ];
+  const padControls = padEntries.length > 0 && h('div', { class: 'panel-form copper-pads' },
+    padEntries.flatMap((entry) => {
+      const hasSaved = Object.prototype.hasOwnProperty.call(savedPads, entry.end);
+      const current = hasSaved ? savedPads[entry.end] : '';
+      const wrong = current && !(entry.choices || []).includes(current);
+      const firstLabel = entry.isOpen
+        ? 'Choose a pad'
+        : (entry.named ? (savedPads[entry.net] ? `As the net (${savedPads[entry.net]})` : 'Automatic') : `Automatic (${entry.pad})`);
+      const sel = h('select', {
+        'aria-label': `${entry.end} pad`,
+        title: `${entry.end} (${entry.net}) pad`,
+        data: { end: entry.end, net: entry.net },
+        onchange: (e) => setCopperPad(entry.end, e.currentTarget.value),
+      },
+      h('option', { value: '', selected: current === '' }, firstLabel),
+      wrong && h('option', { value: current, selected: true }, `${current} (not on this net)`),
+      (entry.choices || []).map((pad) => h('option', { value: pad, selected: current === pad }, pad)));
+      return [h('label', null, `${entry.end} (${entry.net})`), sel];
+    }));
+
+  const nets = copper.nets || [];
+  const visible = copperShowAll ? nets : nets.slice(0, PAGE_ROWS);
+  if (selectedNet && !visible.some((n) => n.net === selectedNet) && nets.some((n) => n.net === selectedNet)) {
+    visible.push(nets.find((n) => n.net === selectedNet));
+  }
+
+  const body = [];
+  for (const net of visible) {
+    const isSel = selectedNet === net.net;
+    body.push(h('tr', {
+      class: ['link', isSel && 'marked'],
+      data: { net: net.net },
+      onclick: () => {
+        selectedNet = isSel ? '' : net.net;
+        if (selectedNet) select({ kind: 'net', net: net.net }, 'link');
+        draw();
+      },
+    },
+    h('td', { class: 'copper-net', title: net.net }, net.net),
+    h('td', { class: 'num' }, fmtFlow(net.loss, 'W', 3)),
+    h('td', { class: 'num' }, fmtFlow(net.drop, 'V', 3)),
+    h('td', { class: 'num' }, typeof net.density === 'number' && Number.isFinite(net.density) ? fmt(net.density, '', 3) : '—'),
+    h('td', { class: 'num' }, net.vias?.length ? fmtFlow(net.via_current, 'A', 3) : '—')));
+    if (isSel) body.push(renderCopperDetails(net));
+  }
+
+  const stateBadge = copper.state && copper.state !== 'settled'
+    ? h('span', { class: ['badge', copper.state === 'too hot' ? 'bad' : 'warn'] }, copper.state)
+    : null;
+
+  return h('div', { class: 'group copper-group' },
+    h('header', null, h('h3', null, 'Copper')),
+    h('div', { class: 'heat-summary copper-summary' },
+      h('strong', null, `Loss: ${fmtFlow(copper.loss, 'W', 3)}`),
+      stateBadge,
+      heat.stale && h('span', { class: 'badge warn' }, 'out of date')),
+    padControls,
+    nets.length
+      ? h('table', { class: 'heat-table copper-table' },
+        h('thead', null, h('tr', null,
+          h('th', null, 'Net'),
+          h('th', { class: 'num' }, 'Loss'),
+          h('th', { class: 'num', title: 'Largest voltage drop' }, 'Drop'),
+          h('th', { class: 'num', title: 'Highest current density' }, 'A/mm²'),
+          h('th', { class: 'num', title: 'Highest current in a via' }, 'Via'))),
+        h('tbody', null, body))
+      : h('p', { class: 'panel-empty' }, 'No solved nets.'),
+    !copperShowAll && nets.length > PAGE_ROWS && h('button', {
+      class: 'btn small heat-show-all copper-show-all',
+      type: 'button',
+      onclick: () => {
+        copperShowAll = true;
+        draw();
+      },
+    }, `Show all ${nets.length}`));
+}
+
 export async function init(root) {
-  const p = panel(root, () => [renderRunGroup(), renderBoardGroup(), renderPartsGroup()]);
+  const p = panel(root, () => [renderRunGroup(), renderBoardGroup(), renderPartsGroup(), renderCopperGroup()]);
   draw = p.draw;
   draw();
   on('heat', p.later);
@@ -343,6 +491,9 @@ export async function init(root) {
   on('select', ({ item }) => {
     if (app.tab === 'heat' && item?.ref) {
       selectedRef = item.ref;
+      p.later();
+    } else if (app.tab === 'heat' && item?.net) {
+      selectedNet = item.net;
       p.later();
     }
   });

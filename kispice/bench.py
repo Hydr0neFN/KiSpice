@@ -71,13 +71,18 @@ def _pairs(value: Any) -> bool:
 
 
 def _check_heat(heat: Dict[str, Any]) -> List[str]:
-    problems = ["heat: unknown key %r" % k for k in heat if k not in HEAT + ("position", "cell", "parts")]
+    problems = ["heat: unknown key %r" % k for k in heat if k not in HEAT + ("position", "cell", "parts", "traces", "pads")]
     problems += ["heat: %s must be a number or an expression" % k for k in HEAT if not _numeric(heat.get(k))]
     if heat.get("position") is not None and not _one_of(heat["position"], ("upright", "flat")):
         problems.append("heat: the position must be upright or flat")
     cell = heat.get("cell")
     if cell not in (None, "auto") and (isinstance(cell, bool) or not isinstance(cell, (int, float)) or not 0.1 <= cell <= 5):
         problems.append("heat: the cell must be auto or 0.1 to 5 mm")
+    if heat.get("traces") is not None and not isinstance(heat["traces"], bool):
+        problems.append("heat: traces must be true or false")
+    pads = heat.get("pads", {})
+    if not isinstance(pads, dict) or not all(isinstance(v, str) for v in pads.values()):
+        problems.append("heat: pads must give a pad such as J1.1 for each bench terminal or net")
     parts = heat.get("parts", {})
     if not isinstance(parts, dict):
         return problems + ["heat: parts must be an object"]

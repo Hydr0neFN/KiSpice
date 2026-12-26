@@ -52,10 +52,35 @@ So a rise of 50 K can be 30 K or 100 K in reality. The largest errors:
 
 The comparison used a prototype of the solver. The solver of KiSpice gives the same temperatures within 1 % on three test boards, and `tests/test_thermal_grid.py` compares it with three of the measured boards.
 
+## Copper currents
+
+KiSpice calculates the Joule loss, the voltage drop and the current density in the copper of each net that carries 50 mA or more. It adds the loss to the thermal grid. The PCB shows the 20 tracks and the 20 vias with the most loss of each net. It also shows the ones with the highest current density.
+
+- **Method.** KiSpice builds a DC resistance network for each net from its tracks, vias and filled zones. It takes RMS current modes from the operating point or the transient. It solves the network, adds the loss to the board heat map, and updates copper resistance with temperature for up to 4 turns.
+- **Bench terminals.** A bench terminal such as `PSU1+` has no pad on the PCB. If the net has one connector pad, KiSpice uses it automatically. Otherwise KiSpice leaves the net out and lists the terminal with its choices. Pick the pad in the **Copper** group on the tab **Heat**, write it in `bench.heat.pads` (`{"PSU1+": "J1.1"}` or `{"GND": "J1.2"}`), or pass `--pad PSU1+=J1.1` on the command line. A pad for a net on the command line replaces the saved pads of the terminals on that net.
+- **Switch.** **Copper currents** runs by default. Turn it off in **Board** on the tab **Heat**, set `traces: false` in `bench.heat`, or pass `--no-traces`.
+- **Time.** The example as shipped has no net to solve: its loads are small. With a 10 ohm load on `+5V` and a pad for each terminal on GND (3 solves), an operating point takes 19 s and a transient takes 45 s. Without the GND plane it takes about 1 s. A net with a large plane can take minutes on a slow or busy computer.
+
+### Limits of copper currents
+
+- It models DC resistance only. It has no skin effect.
+- It gives one potential to each pad and each via.
+- A filled zone has an error of 2.9 % at 1.2 mm zone width.
+- The circuit does not see the copper resistance.
+- Junctions of wide tracks and steps in the width: -21 to +18 %, in rare layouts up to +29 %.
+- A thin track that turns back from the end of a wide one and stops close to it: up to 51 % high.
+- A thin track that starts at or just past the edge of a wide one: 13 to 33 % low.
+- A short 45 degree stub to a pad beside a wide track: up to 35 % low, with a note.
+- A short thin tee on a very wide track, or a thin bridge between two close wide ends: up to 59 % high.
+- Thermal spokes: 9 to 28 % low.
+- A hairpin whose legs overlap reads near 0, with a note.
+- An overlap below 0.05 mm can be missed.
+- A net with a large plane can take minutes on a slow or busy computer.
+
 ## Limits
 
 - Still air only. No fan, no housing, no heatsink on the board. For another cooling, type `h` in W/m²K.
 - No warm-up of the board. The map is the end of a long operation.
-- Tracks do not heat themselves.
+- Copper currents use DC resistance only. See [Copper currents](#copper-currents).
 - A limit without a typed value is typical for the kind of part, not from the data sheet of your part.
 - The temperature does not change every model. The details of a part say why.

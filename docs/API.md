@@ -525,11 +525,12 @@ Compares `bench.readings` with all single faults. `next` tells where to measure 
 ## Temperature
 
 `bench.heat` holds the settings: `ambient` (degC, default: `bench.temperature`), `position` (`upright` or `flat`), `h` (W/m2K for both faces instead of still air), `cell` (`auto` or mm),
-`copper` (um), `thickness` (mm) and `parts`: `{REF: {"power", "ja", "jb", "jc", "limit", "tc", "pairs"}}` in W, K/W, degC, 1/K and pairs of K/W and seconds. All are optional. A change of them does
+`copper` (um), `thickness` (mm), `traces` (`false` turns copper currents off; default on), `pads` (`{"PSU1+": "J1.1"}` for a bench terminal, or `{"GND": "J1.2"}` for a net)
+and `parts`: `{REF: {"power", "ja", "jb", "jc", "limit", "tc", "pairs"}}` in W, K/W, degC, 1/K and pairs of K/W and seconds. All are optional. A change of them does
 not make older runs out of date.
 
 - `POST /api/heat` starts a job of the kind `heat` for `bench.analysis`. Its result has `state`, `notes`, `unknown`, `blind` and `runs`. `unknown` lists the parts without a known power, `blind` the parts that can be too hot while their thermal resistance is not known.
-- `GET /api/heat` returns the last study, or `{"ready": false}`. `stale` is true when the bench or the board changed after it.
+- `GET /api/heat` returns the last study, or `{"ready": false}`. `stale` is true when the bench or the board changed after it. `copper` is `null` or `{loss, state, turns, skipped_small, nets, notes, open, pads}`. Each `open` entry is `{net, end, choices}`; each `pads` entry is `{net, end, pad, choices, named}`.
 - `POST /api/heat/network {"text": "0.5 1m; 2 100m"}` returns `{"pairs": [[0.5, 0.001], [2.0, 0.1]]}`. The text can also be a PLECS XML file.
 
 `state` is `settled`, `too hot`, `runaway` or `not settled`. The `state` of a part is `ok`, `near limit`, `too hot`, `runaway`, `none` (it takes no power) or `no data`. `source` of the power

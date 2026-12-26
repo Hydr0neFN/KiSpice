@@ -327,6 +327,7 @@ export async function init(root) {
   const heatCanvas = document.createElement('canvas');
   const hctx = heatCanvas.getContext('2d');
   let heatCache = { map: null, layer: '', theme: '' };
+  let copperCache = { copper: null, theme: '', stops: null, low: 0, high: 0, tracks: [], vias: [] };
   let heatVersion = 0;
 
   const heatLowEl = h('span', null, '');
@@ -337,6 +338,15 @@ export async function init(root) {
     h('div', { class: 'heat-scale-bar' }),
     heatHighEl,
     heatStaleEl);
+  const copperLowEl = h('span', null, '');
+  const copperHighEl = h('span', null, '');
+  const copperStaleEl = h('span', { class: 'heat-scale-stale', hidden: true }, 'out of date');
+  const copperScaleEl = h('div', { class: 'heat-scale copper-scale', hidden: true },
+    copperLowEl,
+    h('div', { class: 'heat-scale-bar' }),
+    copperHighEl,
+    copperStaleEl);
+  const heatScalesEl = h('div', { class: 'heat-scales' }, heatScaleEl, copperScaleEl);
 
   let layerMode = readStored(STORE_LAYERS, 'both');
   if (!['front', 'back', 'both'].includes(layerMode)) layerMode = 'both';
@@ -406,7 +416,69 @@ export async function init(root) {
       h('button', { type: 'button', class: 'btn small icon-only', title: 'Show all (F)', 'aria-label': 'Show all', onclick: () => fit() }, icon('fit')),
       kicadBtn));
 
-  root.replaceChildren(canvas, emptyEl, voltScale.el, heatScaleEl, controls);
+  root.replaceChildren(canvas, emptyEl, voltScale.el, heatScalesEl, controls);
+
+  const heatStops = () => Array.from({ length: 8 }, (_, i) => cssVar(`--heat-${i}`).match(/[\d.]+/g).slice(0, 3).map(Number));
+
+  const heatRgbAt = (stops, share) => {
+    const clamped = Math.min(1, Math.max(0, share));
+    const at = clamped * (stops.length - 1);
+    const idx = Math.min(Math.floor(at), stops.length - 2);
+    const t = at - idx;
+    const a = stops[idx];
+    const b = stops[idx + 1];
+    return [
+      Math.round(a[0] + (b[0] - a[0]) * t),
+      Math.round(a[1] + (b[1] - a[1]) * t),
+      Math.round(a[2] + (b[2] - a[2]) * t),
+    ];
+  };
+
+  const ensureCopperData = (copper) => {
+    if (copperCache.copper === copper && copperCache.theme === app.theme) return copperCache;
+    const stops = heatStops();
+    const tracks = [];
+    const vias = [];
+    let low = Infinity;
+    let high = -Infinity;
+    for (const net of copper?.nets || []) {
+      for (const t of net.tracks || []) {
+        tracks.push({ ...t, net: net.net });
+        if (t.density < low) low = t.density;
+        if (t.density > high) high = t.density;
+      }
+      for (const v of net.vias || []) {
+        vias.push({ ...v, net: net.net });
+        if (v.density < low) low = v.density;
+        if (v.density > high) high = v.density;
+      }
+    }
+    if (!Number.isFinite(low)) {
+      low = 0;
+      high = 0;
+    }
+    const span = (high - low) || 1;
+    for (const item of tracks) {
+      const [r, g, b] = heatRgbAt(stops, high === low ? (high > 0 ? 1 : 0) : (item.density - low) / span);
+      item.color = `rgb(${r}, ${g}, ${b})`;
+    }
+    for (const item of vias) {
+      const [r, g, b] = heatRgbAt(stops, high === low ? (high > 0 ? 1 : 0) : (item.density - low) / span);
+      item.color = `rgb(${r}, ${g}, ${b})`;
+    }
+    copperCache = { copper, theme: app.theme, stops, low, high, tracks, vias };
+    return copperCache;
+  };
+
+  const copperViaVisible = (v) => layerMode === 'both' || !v.layers?.length || v.layers.some((l) => layerVisible(l));
+
+  const copperViaRadius = (v) => {
+    if (activeBoard?.vias) {
+      const hit = activeBoard.vias.find((bv) => Math.hypot(bv[1] - v.x, bv[2] - v.y) <= 0.05);
+      if (hit) return hit[3] / 2;
+    }
+    return v.drill / 2 + 0.15;
+  };
 
   const heatLayer = () => {
     const layers = app.heat?.map?.layers;
@@ -422,7 +494,7 @@ export async function init(root) {
     heatCache = { map, layer: layer.name, theme: app.theme };
     heatCanvas.width = map.nx;
     heatCanvas.height = map.ny;
-    const stops = Array.from({ length: 8 }, (_, i) => cssVar(`--heat-${i}`).match(/[\d.]+/g).slice(0, 3).map(Number));
+    const stops = heatStops();
     const span = (map.high - map.low) || 1;
     const img = hctx.createImageData(map.nx, map.ny);
     const data = img.data;
@@ -430,16 +502,11 @@ export async function init(root) {
     for (let i = 0; i < map.nx * map.ny; i++) {
       const v = values[i];
       if (v === null || v === undefined) continue;
-      const share = Math.min(1, Math.max(0, (v - map.low) / span));
-      const at = share * (stops.length - 1);
-      const idx = Math.min(Math.floor(at), stops.length - 2);
-      const t = at - idx;
-      const a = stops[idx];
-      const b = stops[idx + 1];
+      const [r, g, b] = heatRgbAt(stops, (v - map.low) / span);
       const o = i * 4;
-      data[o] = Math.round(a[0] + (b[0] - a[0]) * t);
-      data[o + 1] = Math.round(a[1] + (b[1] - a[1]) * t);
-      data[o + 2] = Math.round(a[2] + (b[2] - a[2]) * t);
+      data[o] = r;
+      data[o + 1] = g;
+      data[o + 2] = b;
       data[o + 3] = 255;
     }
     hctx.putImageData(img, 0, 0);
@@ -459,13 +526,47 @@ export async function init(root) {
     return `${v.toFixed(1)} °C, ${layer.name}`;
   };
 
+  const copperTextAt = (lx, ly) => {
+    const copper = app.heat?.copper;
+    if (!app.heatMap || !copper) return '';
+    const info = ensureCopperData(copper);
+    if (!info.tracks.length && !info.vias.length) return '';
+    const [mx, my] = localToMm(lx, ly);
+    const minPxMm = 5 / cam.scale;
+    let best = null;
+    let bestD = Infinity;
+    for (const v of info.vias) {
+      if (!copperViaVisible(v)) continue;
+      const r = Math.max(copperViaRadius(v), minPxMm);
+      const d = Math.hypot(mx - v.x, my - v.y);
+      if (d <= r && d < bestD) {
+        bestD = d;
+        best = v;
+      }
+    }
+    if (!best) {
+      for (const t of info.tracks) {
+        if (!layerVisible(t.layer)) continue;
+        const tol = Math.max(t.width / 2 + 0.15, minPxMm);
+        const d = distToSegment(mx, my, t.ax, t.ay, t.bx, t.by);
+        if (d <= tol && d < bestD) {
+          bestD = d;
+          best = t;
+        }
+      }
+    }
+    if (!best) return '';
+    return `${best.net}: ${fmt(best.current, 'A', 3)}, ${fmt(best.density < 0.001 ? 0 : best.density, '', 3)} A/mm², ${fmt(best.loss, 'W', 3)}`;
+  };
+
   const hideHeatTip = () => {
     heatTipEl.hidden = true;
     document.querySelector('.tip.view-tip:not(.heat-tip) .tip-heat')?.remove();
+    document.querySelector('.tip.view-tip:not(.heat-tip) .tip-copper')?.remove();
   };
 
-  const showHeatTip = (hit, heatText, x, y) => {
-    if (!heatText) {
+  const showHeatTip = (hit, heatText, copperText, x, y) => {
+    if (!heatText && !copperText) {
       hideHeatTip();
       return;
     }
@@ -473,17 +574,23 @@ export async function init(root) {
       heatTipEl.hidden = true;
       const tipEl = document.querySelector('.tip.view-tip:not(.heat-tip)');
       if (tipEl && !tipEl.hidden) {
-        let sub = tipEl.querySelector('.tip-heat');
-        if (!sub) {
-          sub = h('div', { class: 'tip-sub tip-heat' });
-          tipEl.append(sub);
+        for (const [cls, text] of [['tip-heat', heatText], ['tip-copper', copperText]]) {
+          let sub = tipEl.querySelector(`.${cls}`);
+          if (!text) {
+            sub?.remove();
+            continue;
+          }
+          if (!sub) {
+            sub = h('div', { class: `tip-sub ${cls}` });
+            tipEl.append(sub);
+          }
+          sub.textContent = text;
         }
-        sub.textContent = heatText;
       }
       return;
     }
     if (!heatTipEl.isConnected) document.body.append(heatTipEl);
-    heatTipEl.textContent = heatText;
+    heatTipEl.replaceChildren(...[heatText, copperText].filter(Boolean).map((text) => h('div', null, text)));
     heatTipEl.hidden = false;
     const w = heatTipEl.offsetWidth;
     const ht = heatTipEl.offsetHeight;
@@ -500,7 +607,8 @@ export async function init(root) {
     flipBtn.setAttribute('aria-pressed', String(flip));
     kicadBtn.hidden = !(app.link.status === 'on' && app.sel);
     const map = app.heat?.map;
-    heatBtn.hidden = !map;
+    const copper = app.heat?.copper;
+    heatBtn.hidden = !(map || copper);
     heatBtn.setAttribute('aria-pressed', String(Boolean(app.heatMap)));
     const showScale = Boolean(app.heatMap && map && activeBoard);
     heatScaleEl.hidden = !showScale;
@@ -508,6 +616,14 @@ export async function init(root) {
       heatLowEl.textContent = fmt(map.low, 'degC', 3);
       heatHighEl.textContent = fmt(map.high, 'degC', 3);
       heatStaleEl.hidden = !app.heat.stale;
+    }
+    const copperInfo = app.heatMap && copper && activeBoard ? ensureCopperData(copper) : null;
+    const showCopperScale = Boolean(copperInfo && (copperInfo.tracks.length || copperInfo.vias.length));
+    copperScaleEl.hidden = !showCopperScale;
+    if (showCopperScale) {
+      copperLowEl.textContent = `${fmt(copperInfo.low, '', 3)} A/mm²`;
+      copperHighEl.textContent = `${fmt(copperInfo.high, '', 3)} A/mm²`;
+      copperStaleEl.hidden = !app.heat.stale;
     }
     voltScale.update();
   };
@@ -758,6 +874,24 @@ export async function init(root) {
       }
     }
 
+    // 3c. Copper current density tracks on the active layer
+    const copperOverlay = app.heatMap && app.heat?.copper ? ensureCopperData(app.heat.copper) : null;
+    if (copperOverlay && copperOverlay.tracks.length) {
+      sctx.save();
+      sctx.lineCap = 'round';
+      sctx.lineJoin = 'round';
+      const drawn = copperOverlay.tracks.filter((t) => layerVisible(t.layer)).sort((a, b) => order.indexOf(a.layer) - order.indexOf(b.layer));
+      for (const t of drawn) {
+        sctx.strokeStyle = t.color;
+        sctx.lineWidth = Math.max(t.width, 1.5 / cam.scale);
+        sctx.beginPath();
+        sctx.moveTo(t.ax, t.ay);
+        sctx.lineTo(t.bx, t.by);
+        sctx.stroke();
+      }
+      sctx.restore();
+    }
+
     // Selected net halo under pads and vias
     if (dimOther) {
       sctx.fillStyle = marker;
@@ -820,6 +954,23 @@ export async function init(root) {
         sctx.beginPath();
         sctx.arc(v[1], v[2], v[4] / 2, 0, Math.PI * 2);
         sctx.fill();
+      }
+    }
+    if (copperOverlay && copperOverlay.vias.length) {
+      for (const v of copperOverlay.vias) {
+        if (!copperViaVisible(v)) continue;
+        const r = Math.max(copperViaRadius(v), 2.5 / cam.scale);
+        sctx.globalAlpha = 1;
+        sctx.fillStyle = v.color;
+        sctx.beginPath();
+        sctx.arc(v.x, v.y, r, 0, Math.PI * 2);
+        sctx.fill();
+        if (v.drill > 0) {
+          sctx.fillStyle = hole;
+          sctx.beginPath();
+          sctx.arc(v.x, v.y, v.drill / 2, 0, Math.PI * 2);
+          sctx.fill();
+        }
       }
     }
     sctx.globalAlpha = 1;
@@ -1236,6 +1387,7 @@ export async function init(root) {
       controls.hidden = true;
       voltScale.el.hidden = true;
       heatScaleEl.hidden = true;
+      copperScaleEl.hidden = true;
       return;
     }
     emptyEl.hidden = true;
@@ -1335,7 +1487,7 @@ export async function init(root) {
     const hit = hitAt(lx, ly);
     hover(hit);
     tip.show(hit, e.clientX, e.clientY);
-    showHeatTip(hit, heatTextAt(lx, ly), e.clientX, e.clientY);
+    showHeatTip(hit, heatTextAt(lx, ly), copperTextAt(lx, ly), e.clientX, e.clientY);
   });
 
   const endPointer = (e) => {
