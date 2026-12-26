@@ -1,6 +1,7 @@
-"""Magnetic near-field, thin-sheet, and waveform-phasor primitives."""
+"""Magnetic near-field, thin-sheet, waveform-phasor, and hot-loop primitives."""
 
 from .field import MU0, Segment, loop_average, moment, segment_field
+from .loops import Edge, Loop, LoopReport, find_edges, find_loops
 from .sheet import (
     COPPER_RHO,
     PlaneField,
@@ -19,6 +20,9 @@ from .spectrum import Phasors, kirchhoff_error, phasors
 
 __all__ = [
     "COPPER_RHO",
+    "Edge",
+    "Loop",
+    "LoopReport",
     "MU0",
     "Phasors",
     "PlaneField",
@@ -26,6 +30,8 @@ __all__ = [
     "SheetGrid",
     "fft",
     "fft2",
+    "find_edges",
+    "find_loops",
     "ifft",
     "ifft2",
     "kirchhoff_error",
