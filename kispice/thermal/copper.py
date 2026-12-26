@@ -1288,9 +1288,9 @@ def solve_net(
                         if t0 <= tm <= t1:
                             counts.append(part)
                             if (i, j) in direct:  # the copper that a join skips counts here
-                                skips.append(part * (1.0 + gap / ((t1 - t0) * lines.long[i])))
-                    # The current goes through the joined segment, also when the next segments of a wide track cover this place too.
-                    piece_len *= min(skips or counts, default=1.0)
+                                skips.append(gap / ((t1 - t0) * lines.long[i]))
+                    # The widest copper around the place gives the spreading. Only a joined segment tells how much a join skips.
+                    piece_len *= min(counts, default=1.0) * (1.0 + min(skips, default=0.0))
                 own = _own_width(w, shared[i], tm)
                 g = (own * 1e-3 * t_cu[li]) / (rho * piece_len * 1e-3)
                 track_pieces.append((li, pa_x, pa_y, pb_x, pb_y, own, g, na, nb))

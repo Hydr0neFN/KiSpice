@@ -753,6 +753,16 @@ class TestCopperTopology(unittest.TestCase):
                 whole = ohms((), *place)
                 self.assertAlmostEqual(ohms(cuts, *place), whole, delta=0.02 * whole)
 
+    def test_a_thin_track_beside_the_end_of_a_step_in_the_width(self) -> None:
+        def ohms(thin: str, pad: str, end: float) -> float:
+            return self._mohm(_pad_fp("A", "1", 5, 10, 5, 5) + pad + self._track(5, 10, 10, 10, 5) + self._track(10, 10, end, 10, 1) + thin)
+
+        side = ohms(self._track(10.5, 10.3, 10.5, 12.8, 0.25), _pad_fp("B", "1", 10.5, 12.8, 0.25, 0.25), 10.5)
+        self.assertAlmostEqual(side, 1.288, delta=0.18 * 1.288)  # from finite differences with cells of 0.0125 mm
+        pad = _pad_fp("B", "1", 13, 10, 0.25, 0.25)
+        on, past = (ohms(self._track(x, 10, 13, 10, 0.25), pad, 11) for x in (11.0, 11.002))
+        self.assertAlmostEqual(past, on, delta=0.02 * on)
+
     def test_a_third_track_joins_where_two_run_side_by_side(self) -> None:
         body = _pad_fp("A", "1", 5.573, 4.007, 0.6, 0.6) + _pad_fp("B", "1", 11.2, 7.826, 0.6, 0.6)
         body += self._track(5.573, 4.007, 10.34, 5.311, 0.5) + self._track(10.34, 5.311, 7.716, 4.544, 0.8) + self._track(7.716, 4.544, 11.2, 7.826, 0.5)
