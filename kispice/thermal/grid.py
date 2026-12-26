@@ -98,6 +98,36 @@ def _box_cover(
     return cover
 
 
+def stackup(board: Board, settings: Optional[Settings] = None) -> Tuple[List[float], List[float], float, List[str]]:
+    """Return copper thicknesses, dielectric gaps, total board thickness in metres, and notes."""
+    s = settings if settings is not None else Settings()
+    nl = len(board.stack)
+    st = board.stackup
+    copper: List[float] = list(st.get("copper", []))
+    gaps: List[float] = list(st.get("gaps", []))
+    fits = len(copper) == nl and len(gaps) == max(0, nl - 1)
+    if not fits:
+        copper, gaps = [0.035] * nl, [1.0] * max(0, nl - 1)
+    total = s.thickness
+    if total is None:
+        total = sum(copper) + sum(gaps) if fits else 1.6
+    if s.copper is not None:
+        copper = [s.copper] * nl
+    # A typed value changes the total: the gaps keep their ratio and fill the rest.
+    rest, had = max(1e-3 * nl, total - sum(copper)), sum(gaps)
+    gaps = [max(1e-3, g * rest / had) if had > 0.0 else rest / (nl - 1) for g in gaps]
+    notes: List[str] = []
+    assumed = []
+    if not (fits and st.get("read")):
+        if s.copper is None:
+            assumed.append("%.3g um copper" % (copper[0] * 1000.0))
+        if s.thickness is None:
+            assumed.append("%.2f mm board thickness" % total)
+    if assumed:
+        notes.append("No stackup in the file; assumed %s." % " and ".join(assumed))
+    return [c * 1e-3 for c in copper], [g * 1e-3 for g in gaps], total * 1e-3, notes
+
+
 class _Copper:
     """The copper of the board by layer, as shapes in mm."""
 
@@ -313,29 +343,9 @@ class Grid:
 
     def _stackup(self, board: Board, nl: int) -> Tuple[List[float], List[float], float]:
         """Return copper thicknesses, dielectric gaps and total board thickness in metres."""
-        st = board.stackup
-        copper: List[float] = list(st.get("copper", []))
-        gaps: List[float] = list(st.get("gaps", []))
-        fits = len(copper) == nl and len(gaps) == nl - 1
-        if not fits:
-            copper, gaps = [0.035] * nl, [1.0] * (nl - 1)
-        total = self.settings.thickness
-        if total is None:
-            total = sum(copper) + sum(gaps) if fits else 1.6
-        if self.settings.copper is not None:
-            copper = [self.settings.copper] * nl
-        # A typed value changes the total: the gaps keep their ratio and fill the rest.
-        rest, had = max(1e-3 * nl, total - sum(copper)), sum(gaps)
-        gaps = [max(1e-3, g * rest / had) if had > 0.0 else rest / (nl - 1) for g in gaps]
-        assumed = []
-        if not (fits and st.get("read")):
-            if self.settings.copper is None:
-                assumed.append("%.3g um copper" % (copper[0] * 1000.0))
-            if self.settings.thickness is None:
-                assumed.append("%.2f mm board thickness" % total)
-        if assumed:
-            self.notes.append("No stackup in the file; assumed %s." % " and ".join(assumed))
-        return [c * 1e-3 for c in copper], [g * 1e-3 for g in gaps], total * 1e-3
+        t_cu, gaps, total_m, notes = stackup(board, self.settings)
+        self.notes.extend(notes)
+        return t_cu, gaps, total_m
 
     @staticmethod
     def _check_cancel(cancel: Optional[threading.Event]) -> None:

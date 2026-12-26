@@ -140,6 +140,32 @@ def links_dir(ras: Raster, bmask: Raster, scu: float, sfr: float) -> Tuple[List[
     return gx, gy
 
 
+def links_face(ras: Raster, s: float) -> Tuple[List[float], List[float]]:
+    """Links from the open part of the edge between two cells, and not below links_dir. No link where a gap cuts the cells apart.
+
+    For copper alone, without a carrier. links_dir takes too much resistance at an oblique edge.
+    """
+    n, nx, ny = ras.n, ras.nx, ras.ny
+    dx, dy = links_dir(ras, ras, s, 0.0)
+    f = s / (2 * n)
+    gx: List[float] = []
+    gy: List[float] = []
+    for jc in range(ny):
+        acc = [0] * nx
+        for r in ras.rows[jc * n : (jc + 1) * n]:
+            acc = list(map(add, acc, map(add, r[n - 1 :: n], r[n::n] + b"\x00")))
+        acc[-1] = 0
+        gx += [v * f for v in acc]
+    for jc in range(ny - 1):
+        both = list(map(add, ras.rows[(jc + 1) * n - 1], ras.rows[(jc + 1) * n]))
+        acc = both[::n]
+        for k in range(1, n):
+            acc = list(map(add, acc, both[k::n]))
+        gy += [v * f for v in acc]
+    gy += [0.0] * nx
+    return [max(a, b) if b else 0.0 for a, b in zip(gx, dx)], [max(a, b) if b else 0.0 for a, b in zip(gy, dy)]
+
+
 def links_low(ras: Raster, bmask: Raster, scu: float, sfr: float) -> Tuple[List[float], List[float]]:
     """Lower bound: insulated strips from centre to centre, side by side."""
     n, nx, ny, w = ras.n, ras.nx, ras.ny, ras.w
@@ -150,7 +176,13 @@ def links_low(ras: Raster, bmask: Raster, scu: float, sfr: float) -> Tuple[List[
         """Conductance of one strip with c copper and n - c bare sub-cells in series."""
         v = tab.get((c, b))
         if v is None:
-            v = tab[(c, b)] = 1.0 / (c / (scu + sfr) + (n - c) / sfr) if b == n else 0.0
+            if b != n:
+                v = 0.0
+            elif sfr == 0.0:
+                v = scu / n if c == n else 0.0
+            else:
+                v = 1.0 / (c / (scu + sfr) + (n - c) / sfr)
+            tab[(c, b)] = v
         return v
 
     def sums(r: bytearray) -> List[int]:
