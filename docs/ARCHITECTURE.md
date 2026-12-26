@@ -57,6 +57,7 @@ flowchart TD
 | | `checks.py` | problems before a run, limits after it, parts under stress |
 | | `faults.py` | the list for the first power-on, and the fault finder |
 | | `heat.py` | the [temperature](HEAT.md) of each part: power, way of the heat, the loop between circuit and heat |
+| | `cooling.py` | [cooling](HEAT.md#cooling) of the heat study: heatsink, moving air, cold plate, closed box |
 | `kispice.thermal` | `raster.py`, `grid.py` | the copper of the board as a grid of thermal links |
 | | `copper.py` | currents, voltage drop, resistance and Joule loss in the copper of a net |
 | | `plane.py` | the filled copper of a net on one layer as nodes and links |

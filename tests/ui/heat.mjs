@@ -203,7 +203,89 @@ const copper = (theme) => async ({ page, shot, until, click }) => {
   await until(() => !document.querySelector('#tab-heat .copper-group'));
 };
 
+/** The group Cooling and the heatsink of a part: the fields write the bench, the result shows the air of the box and the heat of the heatsink. */
+const cooling = async ({ page, shot, until, click, fill }) => {
+  const set = async (title, text) => {
+    await fill(`#tab-heat input[title="${title}"]`, text);
+    if (!text) await page.keyboard.press('Backspace');
+    await page.keyboard.press('Enter');
+    await page.evaluate(() => document.activeElement?.blur?.());
+    await new Promise((r) => setTimeout(r, 50));
+  };
+  const saved = (key, value) => until((k, v) => import('/js/core.js').then((c) => (c.app.state.bench.heat?.[k] ?? null) === v), key, value);
+  const savedPart = (key, value) => until((k, v) => import('/js/core.js').then((c) => (c.app.state.bench.heat?.parts?.U1?.[k] ?? null) === v), key, value);
+  const side = (name) => page.evaluate((n) => [...document.querySelectorAll('#tab-heat [aria-label="Cold plate side"] button')].find((b) => b.textContent === n).click(), name);
+  const run = async () => {
+    await page.evaluate(() => [...document.querySelectorAll('#tab-heat button')].find((b) => b.textContent === 'Work out temperatures').click());
+    await until(() => import('/js/core.js').then((c) => c.app.heat?.ready === true && !c.app.heat.stale));
+  };
+  const text = () => page.$eval('#tab-heat', (el) => el.textContent);
+
+  await page.evaluate(() => import('/js/core.js').then((c) => c.editBench((b) => { b.heat = { cell: 1 }; })));
+  await click('#for-heat');
+  await until(() => document.querySelector('#tab-heat .cooling-group'));
+  const groups = await page.$$eval('#tab-heat > .group h3', (all) => all.map((e) => e.textContent));
+  assert(groups.indexOf('Cooling') === groups.indexOf('Board') + 1, `Expected the group Cooling after Board, got ${groups}`);
+  const fields = await page.$$eval('#tab-heat .cooling-group input', (all) => all.map((i) => `${i.getAttribute('aria-label')}=${i.value}`));
+  assert(fields.join() === 'Air speed (m/s)=,Cold plate (°C)=,Box surface (m²)=', `Expected three empty fields, got ${fields}`);
+
+  // The side and h of the plate show only with a plate.
+  await set('Cold plate (°C)', '20');
+  await saved('plate', 20);
+  await until(() => document.querySelector('#tab-heat input[title="Plate h (W/m²K)"]'));
+  await side('Top');
+  await saved('plate_side', 'top');
+  await side('Bottom');
+  await saved('plate_side', null);
+  await set('Cold plate (°C)', '');
+  await saved('plate', null);
+  await until(() => !document.querySelector('#tab-heat [aria-label="Cold plate side"]'));
+
+  await set('Air speed (m/s)', '2');
+  await saved('air', 2);
+  await set('Box surface (m²)', '0.06');
+  await saved('box', 0.06);
+  await until(() => document.querySelector('#tab-heat input[title="Box U (W/m²K)"]'));
+  await until(() => document.querySelector('#tab-heat .heat-table tbody tr[data-ref="U1"]'));
+  await page.evaluate(() => document.querySelector('#tab-heat .heat-table tbody tr[data-ref="U1"]').click());
+  await until(() => document.querySelector('#tab-heat input[title="U1 Heatsink (K/W)"]'));
+  await set('U1 power (W)', '1');
+  await savedPart('power', 1);
+  await set('U1 Heatsink (K/W)', '10');
+  await savedPart('sink', 10);
+  await set('U1 RthJC to the top (K/W)', '3');
+  await savedPart('jct', 3);
+
+  await run();
+  await until(() => /Air in the box: [\d.]+.°C \(estimate\)/.test(document.querySelector('#tab-heat').textContent));
+  await until(() => /The heatsink takes [\d.]+.m?W/.test(document.querySelector('#tab-heat .heat-detail')?.textContent || ''));
+  const answer = await page.evaluate(() => import('/js/core.js').then((c) => c.app.heat));
+  const u1 = answer.parts.find((p) => p.ref === 'U1');
+  assert(answer.inside > answer.ambient, `Expected warmer air in the box, got ${answer.inside} at ${answer.ambient}`);
+  assert(u1.sink_power > 0.2 && u1.sink_power < 1, `Expected the heatsink to take a part of 1 W, got ${u1.sink_power}`);
+  assert(/Sealed box of 0\.06 m2/.test(await text()), 'Expected a note about the box');
+
+  await page.evaluate(() => document.documentElement.style.setProperty('--side', '360px'));
+  await new Promise((r) => setTimeout(r, 200));
+  const wide = await page.$eval('#tab-heat', (el) => el.scrollWidth - el.clientWidth);
+  assert(wide <= 1, `Expected no horizontal overflow at 360 px, got ${wide}px`);
+  await page.evaluate(() => document.querySelector('#tab-heat .cooling-group').scrollIntoView());
+  await shot('cooling');
+
+  // Empty fields remove the keys, and the box is gone from the next answer.
+  await set('Air speed (m/s)', '');
+  await saved('air', null);
+  await set('Box surface (m²)', '');
+  await saved('box', null);
+  await set('U1 Heatsink (K/W)', '');
+  await savedPart('sink', null);
+  await run();
+  await until(() => import('/js/core.js').then((c) => c.app.heat.inside === undefined));
+  await until(() => !/Air in the box|The heatsink takes/.test(document.querySelector('#tab-heat').textContent));
+};
+
 await bench('heat light', scenario('light'), { width: 1440, height: 900 });
 await bench('heat dark', scenario('dark'), { theme: 'dark', width: 1440, height: 900 });
 await bench('copper light', copper('light'), { keepBench: true, width: 1440, height: 900 });
 await bench('copper dark', copper('dark'), { keepBench: true, theme: 'dark', width: 1440, height: 900 });
+await bench('cooling', cooling, { width: 1440, height: 900 });
