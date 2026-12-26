@@ -807,10 +807,8 @@ class Session:
 
     def search_models(self, text: str, limit: int = 60) -> List[Dict[str, Any]]:
         """Search the LTspice library of the user."""
-        from .parts.attach import LTSPICE_NOT_FOUND
-
         if LTSPICE.folder is None:
-            raise LookupError(LTSPICE_NOT_FOUND)
+            raise LookupError(LTSPICE.missing())
         return [dict(e._asdict(), file=Path(e.file).name, symbol=bool(e.symbol), problem=LTSPICE.problem(e)) for e in LTSPICE.search(text, limit)]
 
     def model_files(self, ref: str = "") -> List[Dict[str, Any]]:

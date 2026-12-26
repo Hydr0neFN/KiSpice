@@ -431,6 +431,25 @@ class ReachMocked(unittest.TestCase):
         self.assertGreaterEqual(answer["value"], 45.0)
         self.assertTrue(any(t["state"] == "error" for t in answer["trials"]))
         self.assertTrue(any("solver blew up" in n for n in answer["notes"]))
+        self.assertFalse(answer["complete"])
+        self.assertTrue(summary_line(answer).startswith("Not complete: "))
+
+    def test_a_bench_that_cannot_be_studied_is_an_error(self):
+        """The first trial is the bench as it is. When it fails, no temperature limit was looked for."""
+        p = self._project(heat={"ambient": 25.0, "parts": {"U1": {"power": "2*nothing", "ja": 60.0, "limit": 125.0}}})
+        with self.assertRaisesRegex(ValueError, "nothing"):
+            reach(None, p, "ambient")
+        with mock.patch("kispice.sim.heat_reach.work_out", side_effect=ValueError("solver blew up")), self.assertRaisesRegex(ValueError, "blew up"):
+            reach(None, p, "ambient")
+
+    def test_an_ambient_without_a_limit_says_so(self):
+        p = self._project()
+        for start, high in ((25.0, 60.0), (60.0, 60.0)):
+            p.bench["heat"]["ambient"] = start
+            with mock.patch("kispice.sim.heat_reach.work_out", side_effect=lambda _s, clone, _p=None, _c=None: _fake_result(float(clone.bench["heat"]["ambient"]), float(clone.bench["heat"]["ambient"]) + 5.0)):
+                answer = reach(None, p, "ambient", high=high)
+            self.assertEqual((answer["end"], answer["value"], answer["first_bad"]), ("all_good", 60.0, None))
+            self.assertEqual(summary_line(answer), "All parts stay below their limits up to 60 degC ambient, the end of the range. No limit was found.")
 
     def test_b7_single_snapshot_ignores_live_bench_mutation(self):
         p = self._project()

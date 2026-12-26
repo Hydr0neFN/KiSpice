@@ -106,6 +106,10 @@ class PathValidation(unittest.TestCase):
         self.assertEqual(env.get("GIT_OPTIONAL_LOCKS"), "0")
         self.assertEqual(env.get("GIT_TERMINAL_PROMPT"), "0")
 
+        # A git hook sets these. They would point git at the repository of the hook and not at the one of the project.
+        with mock.patch.dict(os.environ, {"GIT_DIR": "x", "GIT_WORK_TREE": "x", "GIT_INDEX_FILE": "x", "GIT_COMMON_DIR": "x", "GIT_OBJECT_DIRECTORY": "x"}):
+            self.assertEqual([k for k, v in _git_env().items() if v == "x"], [])
+
         args = _git_args("git", ["status"])
         self.assertIn("core.fsmonitor=false", args)
         self.assertTrue(any(a.startswith("core.hooksPath=") for a in args))

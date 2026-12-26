@@ -225,8 +225,10 @@ def reach(sim: Simulator, project: Project, what: str, margin: float = 0.0, low:
         except Cancelled:
             raise
         except Exception as exc:
+            if not trials:
+                raise  # the bench as it is now cannot be studied, so this is an error and not a limit
             notes.append("Trial at %s failed: %s" % (_fmt_val(val, unit), exc))
-            trial = _Trial(val, False, "error", None, None, None, False, None, True)
+            trial = _Trial(val, False, "error", None, None, None, False, None, False)
             trials.append(trial)
             seen[key] = trial
             return trial
@@ -254,7 +256,10 @@ def reach(sim: Simulator, project: Project, what: str, margin: float = 0.0, low:
 
     if all_good:
         end = "all_good"
-        notes.append("Both directions stay good inside %s to %s." % (_fmt_val(lo, unit), _fmt_val(hi, unit)))
+        if what == "ambient":
+            notes.append("No limit was found up to %s, the end of the range." % _fmt_val(best_good.value, unit))
+        else:
+            notes.append("Both directions stay good inside %s to %s." % (_fmt_val(lo, unit), _fmt_val(hi, unit)))
     elif stopped:
         end = "stopped"
         if best_good is not None and best_bad is not None:
@@ -282,7 +287,7 @@ def reach(sim: Simulator, project: Project, what: str, margin: float = 0.0, low:
         "what": what,
         "unit": unit,
         "start": start,
-        "value": None if (all_good or best_good is None) else best_good.value,
+        "value": None if best_good is None or (all_good and what != "ambient") else best_good.value,
         "first_bad": None if best_bad is None else best_bad.value,
         "good": start_trial.good,
         "limits_by": limits_by,
@@ -306,7 +311,7 @@ def _search_ambient(run_trial: Callable[[float], Optional[_Trial]], start: float
     if t0.good:
         best_good = t0
         if start >= hi or _same(start, hi):
-            return best_good, None, False, False
+            return best_good, None, True, False
         if t0.clearance is not None and t0.clearance > 0:
             guess = min(hi, max(lo, start + t0.clearance))
             if _same(guess, start):
@@ -345,7 +350,8 @@ def _search_ambient(run_trial: Callable[[float], Optional[_Trial]], start: float
             if _same(next_guess, guess):
                 break
             guess = next_guess
-        return best_good, best_bad, False, stopped
+        no_limit = best_bad is None and (best_good.value >= hi or _same(best_good.value, hi))
+        return best_good, best_bad, no_limit, stopped and not no_limit
 
     best_bad = t0
     notes.append("The bench as it is now is not good. Searched in the good direction.")

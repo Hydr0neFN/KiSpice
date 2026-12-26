@@ -593,10 +593,58 @@ class DatabaseTest(unittest.TestCase):
 
         self.assertIn("LTspiceLib.db", LTSPICE_NOT_FOUND)
         lt = LtspiceLibrary()
-        with mock.patch.object(library, "find_ltspice", return_value=[]):
+        with mock.patch.object(library, "find_ltspice", return_value=[]), mock.patch.object(library, "_last_database", None):
             with self.assertRaises(LookupError) as ctx:
                 lt.find("ANY")
         self.assertEqual(str(ctx.exception), LTSPICE_NOT_FOUND)
+
+    def test_a_database_that_was_busy_is_read_again(self):
+        """LTspice writes its library during the first search. A later search finds it, and the message tells why the first one did not."""
+        db = make_db(self.root / database.DB_NAME)
+        busy = database.DatabaseInfo(db=db, reason="LTspice is writing its library. Try again later.")
+        real, answers = database.unpack_info, [busy]
+
+        def unpack(*args, **kwargs):
+            return answers.pop() if answers else real(*args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"KISPICE_LTSPICE": str(db), "KISPICE_CACHE": str(self.cache)}), \
+                mock.patch.object(database, "unpack_info", side_effect=unpack) as calls:
+            lt = LtspiceLibrary()
+            self.assertIsNone(lt.symbol("any"))
+            with self.assertRaises(LookupError) as ctx:
+                lt.find("ANY")
+            self.assertIn("cannot read the LTspice library. LTspice is writing its library", str(ctx.exception))
+            self.assertEqual(calls.call_count, 1)  # not once for each part of a board
+            lt._retry_at = 0.0  # the wait is over
+            self.assertIsNotNone(lt.folder)
+            self.assertIsNotNone(lt.index())
+            self.assertIsNone(lt.symbol("no such symbol"))
+            self.assertTrue(lt._symbols)  # the empty answer of the first search did not stay
+
+    def test_the_path_does_not_wait_for_an_unpack(self):
+        """state() of a session reads the path while it holds the lock of the project."""
+        lt = LtspiceLibrary()
+        started, done = threading.Event(), threading.Event()
+
+        def slow():
+            started.set()
+            done.wait(10)
+            return []
+
+        with mock.patch.object(library, "find_ltspice", side_effect=slow), mock.patch.object(library, "find_ltspice_path", return_value=self.root):
+            unpack = threading.Thread(target=lambda: lt.folder)
+            unpack.start()
+            self.assertTrue(started.wait(5))
+            got = []
+            reader = threading.Thread(target=lambda: got.append(lt.path))
+            reader.start()
+            reader.join(5)
+            alive = reader.is_alive()
+            done.set()
+            unpack.join(5)
+            reader.join(5)
+        self.assertFalse(alive, "path waited for the unpack")
+        self.assertEqual(got, [self.root])
 
 
 if __name__ == "__main__":

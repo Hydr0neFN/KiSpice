@@ -88,6 +88,8 @@ def summary_line(answer: Dict[str, Any]) -> str:
             head = "Stopped after %d trials. No limit was found %s." % (n_trials, target)
         else:
             head = "All parts stay below their limits across the whole range %s." % target
+    elif answer.get("end") == "all_good":
+        head = "All parts stay below their limits up to %s %s, the end of the range. No limit was found." % (_val_text(val, unit), target)
     elif val is None:
         head = ("Stopped after %d trials. " % n_trials if stopped else "") + ("No good value was found %s." % target)
     elif first_bad is not None:

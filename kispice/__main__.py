@@ -211,10 +211,8 @@ def deck(args: argparse.Namespace) -> int:
 
 
 def search(args: argparse.Namespace) -> int:
-    from .parts.attach import LTSPICE_NOT_FOUND
-
     if LTSPICE.folder is None:
-        raise LookupError(LTSPICE_NOT_FOUND)
+        raise LookupError(LTSPICE.missing())
     rows = LTSPICE.search(args.text, args.limit)
     problems = [LTSPICE.problem(r) for r in rows]
     if args.json:
