@@ -5,6 +5,7 @@ import { line } from './charts.js';
 import { renderShares } from './shares.js';
 import { renderReachGroup } from './heat_reach.js';
 import { initCompare, renderCompareGroup } from './heat_compare.js';
+import { coolingGroup, insideLine, sinkFields, sinkLine } from './cooling.js';
 
 const running = { row: null, error: '' };
 const PAGE_ROWS = 12;
@@ -160,6 +161,7 @@ function renderRunGroup() {
       h('div', { class: 'heat-summary' },
         h('strong', null, resultLine(heat)),
         heat.stale && h('span', { class: 'badge warn' }, 'out of date')),
+      insideLine(heat),
       heat.window && h('p', { class: 'hint heat-window' }, heat.window),
       heat.notes?.length > 0 && h('div', { class: 'heat-notes' },
         heat.notes.map((n) => h('p', { class: 'note' }, n))),
@@ -288,6 +290,7 @@ function renderPartDetails(part) {
     h('td', { colspan: '5' },
       h('div', { class: 'heat-detail' },
         part.basis && h('p', { class: 'hint' }, part.basis),
+        sinkLine(part),
         part.source !== undefined && h('p', { class: 'hint' }, actsText),
         part.notes?.length > 0 && part.notes.map((n) => h('p', { class: 'note' }, n)),
         h('div', { class: 'panel-form' },
@@ -299,6 +302,7 @@ function renderPartDetails(part) {
           numberBox({ value: saved.jc ?? null, title: `${ref} RthJC (K/W)`, empty: 'auto', min: 0, onChange: (v) => setPartKey(ref, 'jc', v) }),
           h('label', null, 'RthJA (K/W)'),
           numberBox({ value: saved.ja ?? null, title: `${ref} RthJA (K/W)`, empty: 'auto', min: 0, onChange: (v) => setPartKey(ref, 'ja', v) }),
+          sinkFields(ref, saved, setPartKey),
           h('label', null, 'Limit (°C)'),
           numberBox({ value: saved.limit ?? null, unit: 'degC', title: `${ref} limit (°C)`, empty: 'auto', onChange: (v) => setPartKey(ref, 'limit', v) }),
           h('label', null, 'Tempco (1/K)'),
@@ -519,7 +523,7 @@ function renderCopperGroup() {
 }
 
 export async function init(root) {
-  const p = panel(root, () => [renderRunGroup(), renderBoardGroup(), renderPartsGroup(), renderCopperGroup(), renderReachGroup(() => draw()), renderCompareGroup()]);
+  const p = panel(root, () => [renderRunGroup(), renderBoardGroup(), coolingGroup(app.state.bench.heat || {}, setBoardKey), renderPartsGroup(), renderCopperGroup(), renderReachGroup(() => draw()), renderCompareGroup()]);
   draw = p.draw;
   draw();
   initCompare(p.later);

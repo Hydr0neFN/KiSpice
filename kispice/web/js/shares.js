@@ -2,7 +2,7 @@
 
 import { h, select } from './core.js';
 
-const NAMES = { self: 'Self', copper: 'Copper', rest: 'Rest' };
+const NAMES = { self: 'Self', copper: 'Copper', plate: 'Cold plate', box: 'Box air', rest: 'Rest' };
 
 const kelvinText = (v) => {
   if (v > 0 && v < 0.005) return '<0.01\u00a0K';
@@ -14,6 +14,7 @@ const pctText = (pct) => (pct > 0 && pct < 0.5 ? '<1%' : `${Math.round(pct)}%`);
 const barColor = (s) => {
   if (s.what === 'self') return 'var(--heat-4)';
   if (s.what === 'copper') return 'var(--copper-f)';
+  if (Number(s.kelvin) < 0) return 'var(--line)';
   return 'var(--ink-2)';
 };
 
@@ -37,11 +38,14 @@ export function renderShares(part) {
   const shares = Array.isArray(part?.shares) ? part.shares : [];
   if (!shares.length) return null;
   const total = shares.reduce((sum, s) => sum + (Number(s.kelvin) || 0), 0);
-  if (!(total > 0)) return null;
+  // A cold plate takes heat away, so its share can be negative. Then a percentage of the rise says nothing.
+  const signed = shares.some((s) => Number(s.kelvin) < 0);
+  if (!(total > 0) && !signed) return null;
+  const most = signed ? Math.max(...shares.map((s) => Math.abs(Number(s.kelvin) || 0))) : total;
 
   const rows = shares.map((s) => {
-    const val = Math.max(0, Number(s.kelvin) || 0);
-    const pct = (100 * val) / total;
+    const val = Number(s.kelvin) || 0;
+    const pct = (100 * Math.abs(val)) / most;
     return h('div', {
       class: 'heat-share-row',
       style: {
@@ -61,7 +65,7 @@ export function renderShares(part) {
       style: { height: '100%', width: `${Math.min(100, pct)}%`, 'border-radius': '3px', background: barColor(s) },
     })),
     h('span', { class: 'num' }, kelvinText(val)),
-    h('span', { class: 'num hint' }, pctText(pct)));
+    h('span', { class: 'num hint' }, signed ? '' : pctText(pct)));
   });
 
   return h('div', { class: 'heat-shares', style: { display: 'flex', 'flex-direction': 'column', gap: '4px', 'margin-top': '4px' } },

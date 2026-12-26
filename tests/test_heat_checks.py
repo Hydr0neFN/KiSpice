@@ -196,6 +196,31 @@ class JudgeHeatRules(unittest.TestCase):
         self.assertIsNone(row["value"])
         self.assertIn("thermal runaway", row["text"])
 
+    def test_a_board_temperature_is_no_pass_when_the_junction_can_be_above_the_max(self) -> None:
+        # The worst package has 500 K/W: 50.8 degC on the board and 0.1 W give up to 100.8 degC. The limit of the part (125) is above that, the max of the check is not.
+        p = _fake_project()
+        part = _part("F1", high=50.8, power=0.1)
+        part.how = "board"
+        res = heatmod.HeatResult("settled", {"F1": part}, ambient=40.0)
+        for top, status in ((70, "unverified"), (100, "unverified"), (101, "pass"), (45, "fail")):
+            row = heat_checks.judge_heat(p, res, {"heat": "F1", "max": top})
+            self.assertEqual(row["status"], status, (top, row))
+        self.assertIn("no thermal resistance", heat_checks.judge_heat(p, res, {"heat": "F1", "max": 70})["text"])
+        part.how = "junction"
+        self.assertEqual(heat_checks.judge_heat(p, res, {"heat": "F1", "max": 70})["status"], "pass")
+        # Without any temperature the same holds from the ambient, in a box from its air: 40 + 50 and 60 + 50.
+        res = heatmod.HeatResult("settled", {"F1": _part("F1", power=0.1), "R1": _part("R1", high=45.0)}, ambient=40.0)
+        self.assertEqual([heat_checks.judge_heat(p, res, {"heat": "*", "max": top})["status"] for top in (80, 100)], ["unverified", "pass"])
+        res.inside = 60.0
+        self.assertEqual(heat_checks.judge_heat(p, res, {"heat": "*", "max": 100})["status"], "unverified")
+
+    def test_doubts_of_the_study_give_unverified(self) -> None:
+        res = heatmod.HeatResult("too hot", {"R1": _part("R1", high=45.0)}, ambient=25.0, doubts=["the copper got too hot, so its loss is higher than here"])
+        row = heat_checks.judge_heat(_fake_project(), res, {"heat": "R1", "max": 100})
+        self.assertEqual((row["status"], "copper got too hot" in row["text"]), ("unverified", True))
+        res.parts["R1"].high = 101.0
+        self.assertEqual(heat_checks.judge_heat(_fake_project(), res, {"heat": "R1", "max": 100})["status"], "fail")
+
     def test_not_settled_unknown_blind_typical_give_unverified(self) -> None:
         p = _fake_project()
         res = heatmod.HeatResult(

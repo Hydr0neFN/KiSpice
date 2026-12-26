@@ -253,7 +253,7 @@ class HeatSharesTests(unittest.TestCase):
         study = HeatStudy(None, p)  # type: ignore[arg-type]
         grid = study._grid()
         assert grid is not None
-        top, bottom = study._faces()
+        top, bottom = study._faces(grid)
         sources = {ref: bool(grid.source(ref, WAY)) if ref in {r for r in p.design.components if r in grid._parts} else False for ref in p.design.components}
         paths = {ref: study._path(ref, on) for ref, on in sources.items()}
         study.on_board = [r for r, on in sources.items() if on and study._in_air(r) != "standing"]

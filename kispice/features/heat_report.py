@@ -16,7 +16,7 @@ from ..values import with_unit
 KNOWN_HEAT_KEYS = ("ambient", "h", "position", "copper", "thickness", "cell", "traces", "pads", "parts", "air", "plate", "plate_side", "plate_h", "box", "box_u")
 KNOWN_PART_KEYS = ("power", "ja", "jb", "jc", "limit")
 _PART_NAMES = {"tc": ("temperature coefficient", "1/K"), "sink": ("heatsink to air", "K/W"), "rcs": ("case to heatsink", "K/W"), "jct": ("junction to top", "K/W")}
-_SHARE_NAMES = {"self": "Self", "copper": "Copper", "rest": "Rest"}
+_SHARE_NAMES = {"self": "Self", "copper": "Copper", "plate": "Cold plate", "box": "Air in the box", "rest": "Rest"}
 
 _STATE_TEXT = {
     "ok": ("ok", "state-ok", ""),
@@ -560,7 +560,7 @@ def _copper_section(answer: Mapping[str, Any]) -> str:
 
 
 def _fmt_kelvin(value: float) -> str:
-    return "<0.01 K" if 0 < value < 0.005 else ("%.1f K" if abs(value) >= 0.1 else "%.2f K") % value
+    return "<0.01 K" if 0 < value < 0.005 else (("%.1f K" if abs(value) >= 0.1 else "%.2f K") % value).replace("-", "−")
 
 
 def _shares_section(answer: Mapping[str, Any]) -> str:
@@ -570,17 +570,18 @@ def _shares_section(answer: Mapping[str, Any]) -> str:
     for p in answer.get("parts") or []:
         shares = [s for s in (p.get("shares") or []) if isinstance(s, Mapping) and _is_num(s.get("kelvin"))]
         total = sum(float(s["kelvin"]) for s in shares)
-        if total <= 0:
+        signed = any(float(s["kelvin"]) < 0 for s in shares)  # a cold plate takes heat away. Then a percentage of the rise says nothing
+        if total <= 0 and not signed:
             continue
         bar, texts = [], []
         for s in shares:
             what = str(s.get("what") or "")
-            part = 100.0 * float(s["kelvin"]) / total
+            part = 0.0 if signed else 100.0 * float(s["kelvin"]) / total
             name = str(s.get("ref") or "") or _SHARE_NAMES.get(what) or what.capitalize() or "Other"
-            bar.append('<span class="share-%s" style="width:%.1f%%"></span>' % (what if what in _SHARE_NAMES else "part", min(100.0, max(0.0, part))))
-            texts.append("%s %s (%s)" % (name, _fmt_kelvin(float(s["kelvin"])), "<1%" if 0 < part < 0.5 else "%.0f%%" % part))
-        rows.append('<tr><td class="mono">%s</td><td class="num">%s</td><td class="wrap"><div class="shares" aria-hidden="true">%s</div>%s</td></tr>'
-                    % (_esc(p.get("ref") or ""), _esc(_fmt_kelvin(total)), "".join(bar), _esc(", ".join(texts))))
+            bar.append('<span class="share-%s" style="width:%.1f%%"></span>' % (what if what in _SHARE_NAMES else "part", part))
+            texts.append("%s %s" % (name, _fmt_kelvin(float(s["kelvin"]))) + ("" if signed else " (%s)" % ("<1%" if 0 < part < 0.5 else "%.0f%%" % part)))
+        rows.append('<tr><td class="mono">%s</td><td class="num">%s</td><td class="wrap">%s%s</td></tr>'
+                    % (_esc(p.get("ref") or ""), _esc(_fmt_kelvin(total)), "" if signed else '<div class="shares" aria-hidden="true">%s</div>' % "".join(bar), _esc(", ".join(texts))))
     if not rows:
         state = str(answer.get("state") or "")
         return head + '<p class="empty">No shares%s.</p>' % (": the result is %s" % _esc(state) if state in ("runaway", "not settled") else " in this result")

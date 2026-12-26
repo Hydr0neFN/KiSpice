@@ -14,7 +14,7 @@ from ..ngspice.engine import Cancelled, EngineError
 from ..project import Project
 from ..thermal.grid import GridError
 from .checks import assumptions, empty_row, influences_of, reasons, run_checks
-from .heat import HeatResult, PartHeat, Progress, work_out
+from .heat import SMALL, WORST, HeatResult, PartHeat, Progress, work_out
 
 if TYPE_CHECKING:
     from .analysis import Result, Simulator
@@ -50,6 +50,13 @@ def _limit_of(part: PartHeat, user_max: Optional[float], margin: float) -> Tuple
     if part.limit is None:
         return None, part.limit_typical
     return part.limit - margin, part.limit_typical
+
+
+def _can_be_hotter(part: PartHeat, limit: Optional[float], air: float) -> bool:
+    """Is the junction not known, and can it be above this limit? The study asks the same for the limit of the part."""
+    if limit is None or (part.power or 0.0) < SMALL or part.high is not None and part.how != "board":
+        return False
+    return (air if part.high is None else part.high) + WORST * (part.power or 0.0) > limit
 
 
 def _dedupe(items: List[Dict[str, str]]) -> List[Dict[str, str]]:
@@ -128,16 +135,19 @@ def judge_heat(project: Project, result: HeatResult, check: Dict[str, Any]) -> D
     unknown_set = set(result.unknown)
     blind_set = set(result.blind)
     dep_refs: Set[str] = set()
+    air = result.ambient if result.inside is None else result.inside
     for part in scope:
-        _, lim_typical = _limit_of(part, user_max, margin)
+        eff, lim_typical = _limit_of(part, user_max, margin)
         if part.source == "unknown" or part.ref in unknown_set:
             guesses.append({"ref": part.ref, "why": "unknown power"})
-        if part.blind or part.ref in blind_set:
+        if part.blind or part.ref in blind_set or _can_be_hotter(part, eff, air):
             guesses.append({"ref": part.ref, "why": "no thermal resistance"})
         if part.typical:
             guesses.append({"ref": part.ref, "why": "typical thermal resistance"})
         if lim_typical:
             guesses.append({"ref": part.ref, "why": "typical limit"})
+        if part.high is not None:
+            guesses += [{"ref": part.ref, "why": why} for why in result.assumed.get("", []) + result.assumed.get(part.ref, [])]
         if part.source == "simulation" and part.ref in project.design.components:
             try:
                 dep_refs |= influences_of(project, "P(%s)" % part.ref)
@@ -148,7 +158,7 @@ def judge_heat(project: Project, result: HeatResult, check: Dict[str, Any]) -> D
             guesses += assumptions(project, dep_refs)
     guesses = _dedupe(guesses)
 
-    doubts: List[str] = []
+    doubts: List[str] = list(result.doubts)
     if result.state == "not settled":
         doubts.append("the heat study did not settle")
     if guesses:

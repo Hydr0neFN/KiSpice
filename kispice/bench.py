@@ -45,8 +45,8 @@ ANALYSES: Dict[str, Dict[str, Any]] = {
     "dc": {"source": "", "start": 0.0, "stop": 5.0, "step": 0.05},
 }
 PRESETS = ("fast", "normal", "precise")
-HEAT = ("ambient", "h", "copper", "thickness")  # numbers of the heat study. Without a value KiSpice takes its own
-PART_HEAT = ("power", "ja", "jb", "jc", "limit", "tc")  # W, K/W, degC and 1/K
+HEAT = ("ambient", "h", "copper", "thickness", "air", "plate", "plate_h", "box", "box_u")  # numbers of the heat study. Without a value KiSpice takes its own
+PART_HEAT = ("power", "ja", "jb", "jc", "limit", "tc", "sink", "rcs", "jct")  # W, K/W, degC and 1/K
 _ID = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}$")
 
 
@@ -71,10 +71,12 @@ def _pairs(value: Any) -> bool:
 
 
 def _check_heat(heat: Dict[str, Any]) -> List[str]:
-    problems = ["heat: unknown key %r" % k for k in heat if k not in HEAT + ("position", "cell", "parts", "traces", "pads")]
+    problems = ["heat: unknown key %r" % k for k in heat if k not in HEAT + ("position", "plate_side", "cell", "parts", "traces", "pads")]
     problems += ["heat: %s must be a number or an expression" % k for k in HEAT if not _numeric(heat.get(k))]
     if heat.get("position") is not None and not _one_of(heat["position"], ("upright", "flat")):
         problems.append("heat: the position must be upright or flat")
+    if heat.get("plate_side") is not None and not _one_of(heat["plate_side"], ("bottom", "top")):
+        problems.append("heat: plate_side must be bottom or top")
     cell = heat.get("cell")
     if cell not in (None, "auto") and (isinstance(cell, bool) or not isinstance(cell, (int, float)) or not 0.1 <= cell <= 5):
         problems.append("heat: the cell must be auto or 0.1 to 5 mm")

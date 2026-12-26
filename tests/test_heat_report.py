@@ -297,6 +297,14 @@ class HeatReportPage(unittest.TestCase):
             self.assertIn(text, part)
         self.assertEqual(part.count("<tr>"), 2)  # the parts without shares have no row
 
+    def test_a_share_of_a_cold_plate_is_negative_and_has_no_percentage(self):
+        answer = _sample_answer()
+        answer["parts"][0]["shares"] = [{"ref": "", "what": "self", "kelvin": 30.0}, {"ref": "", "what": "plate", "kelvin": -34.0}, {"ref": "", "what": "box", "kelvin": 2.0}]
+        doc = page(answer, _make_project(), _sample_bench(), "2026-12-26 12:00")
+        self._assert_valid_offline_html(doc)
+        part = doc.split("<h2>Where the heat comes from</h2>", 1)[1].split("<h2>", 1)[0]
+        self.assertIn('<td class="num">−2.0 K</td><td class="wrap">Self 30.0 K, Cold plate −34.0 K, Air in the box 2.0 K</td>', part)
+
     def test_without_shares_it_says_why(self):
         for state, text in (("settled", "No shares in this result."), ("runaway", "No shares: the result is runaway."), ("not settled", "No shares: the result is not settled.")):
             self.assertIn(text, page(_sample_answer(state=state), _make_project(), _sample_bench(), "2026-12-26 12:00"))
@@ -506,8 +514,12 @@ class HeatReportRoute(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 404)
 
         session.part(Heat)._last = (_sample_answer(stale=False), (1, {}, {}, ""))
+        session.part(Heat).bench = _sample_bench(h=12.5)  # the bench of the study. The user typed another h after it
+        session.project.bench["heat"]["h"] = 99
         with mock.patch.object(Heat, "_mark", return_value=(1, {}, {}, "")):
             resp = heat_feature._heat_report(session, None, {}, None)
+        self.assertIn("12.5 W/m²K", resp.data.decode("utf-8"))
+        self.assertNotIn("99 W/m²K", resp.data.decode("utf-8"))
         self.assertIsInstance(resp, Raw)
         self.assertEqual(resp.kind, "text/html; charset=utf-8")
         self.assertEqual(resp.name, "route-board-heat.html")

@@ -57,6 +57,7 @@ flowchart TD
 | | `checks.py` | problems before a run, limits after it, parts under stress |
 | | `faults.py` | the list for the first power-on, and the fault finder |
 | | `heat.py`, `heat_reach.py` | the [temperature](HEAT.md) of each part: power, way of the heat, the loop between circuit and heat; highest ambient and furthest tunable value |
+| | `cooling.py` | [cooling](HEAT.md#cooling) of the heat study: heatsink, moving air, cold plate, closed box |
 | | `heat_shares.py` | who heats whom: break the rise of the hottest parts into per-part and copper-loss shares |
 | | `heat_checks.py` | temperature limits as checks of the bench, with derating margin |
 | | `heat_compare.py` | compare the temperatures of two boards |

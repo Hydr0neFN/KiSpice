@@ -29,6 +29,7 @@ class Heat:
     def __init__(self, session: Session):
         self.session = session
         self._last: Optional[Tuple[Dict[str, Any], Any]] = None  # the answer and what it is based on
+        self.bench: Dict[str, Any] = {}  # the bench of the answer
 
     def _mark(self) -> Any:
         """Return all that the heat of the board depends on."""
@@ -38,7 +39,7 @@ class Heat:
     def start(self) -> Job:
         """Work out the temperature of the parts for the analysis of the bench."""
         with self.session.project.lock:
-            mark = self._mark()
+            mark, bench = self._mark(), copy.deepcopy(self.session.project.bench)
 
         def work(job: Job) -> Dict[str, Any]:
             def tell(text: str, share: float) -> None:
@@ -49,7 +50,7 @@ class Heat:
             with self.session.project.lock:
                 if job.cancel.is_set() or mark[0] != self.session.circuit:
                     raise Cancelled("a newer bench is in use")
-                self._last = found, mark
+                self._last, self.bench = (found, mark), bench
             job.text = ""
             return {k: found[k] for k in ("state", "notes", "unknown", "blind", "runs")}
 
@@ -81,10 +82,12 @@ def _get_heat(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 
 def _heat_report(s: Session, m: Any, q: Query, b: Any) -> Any:
-    answer = s.part(Heat).answer()
+    heat = s.part(Heat)
+    with s.project.lock:
+        answer, bench = heat.answer(), heat.bench  # the bench of the study, not the one of now
     if not answer["ready"]:
         raise Problem(404, "No heat result yet. Work out the temperatures first.")
-    doc = page(answer, s.project, s.project.bench, datetime.now().astimezone())
+    doc = page(answer, s.project, bench, datetime.now().astimezone())
     return Raw(doc.encode("utf-8"), "text/html; charset=utf-8", "%s-heat.html" % s.project.name)
 
 
@@ -150,7 +153,7 @@ def heat(args: argparse.Namespace) -> int:
     project = open_project(args)
     new = json.loads(json.dumps(project.bench))
     setting, own = new["heat"], new["heat"].setdefault("parts", {})
-    for key in ("ambient", "cell"):
+    for key in ("ambient", "cell", "air", "box", "plate", "plate_side"):
         if getattr(args, key) is not None:
             setting[key] = getattr(args, key)
     if args.flat:
@@ -163,10 +166,11 @@ def heat(args: argparse.Namespace) -> int:
         saved = setting.get("pads") or {}
         # A pad for a net on the command line also replaces the saved pads of the terminals on that net.
         setting["pads"] = {**{end: pad for end, pad in saved.items() if terminals.get(end) not in cli_pads}, **cli_pads}
-    for ref, watts in changes_in(args.power or []).items():
-        if ref not in project.design.components:
-            raise ValueError("no part has the name %r" % ref)
-        own.setdefault(ref, {})["power"] = watts
+    for key, rows in (("power", args.power), ("sink", args.sink)):
+        for ref, value in changes_in(rows or []).items():
+            if ref not in project.design.components:
+                raise ValueError("no part has the name %r" % ref)
+            own.setdefault(ref, {})[key] = value
     new["analysis"] = analysis_in(args) or new["analysis"]
     project.set_bench(new, save=False)
     sim = Simulator()
@@ -205,8 +209,11 @@ def _heat_table(answer: Dict[str, Any], shares: bool = False) -> None:
             continue
         same = r["low"] is None or r["high"] is None or r["high"] - r["low"] < 0.1
         rows.append([r["ref"], "unknown" if r["power"] is None else unit_text(r["power"] if r["power"] >= 1e-9 else 0.0, "W"), degrees(r["board"]), (degrees(r["high"]) if same else "%.1f to %.1f" % (r["low"], r["high"])) + (", peak %.1f" % r["top"] if r["top"] is not None else ""),
-                     degrees(r["limit"]) + (" typical" if r["limit_typical"] else ""), r["state"], r["basis"]])
+                     degrees(r["limit"]) + (" typical" if r["limit_typical"] else ""), r["state"],
+                     r["basis"] + ("" if r.get("sink_power") is None else " takes %s" % unit_text(r["sink_power"] if abs(r["sink_power"]) >= 1e-9 else 0.0, "W"))])
     print("%s at %.1f degC ambient (%s)\n" % ("Not complete" if answer["state"] == "settled" and (answer["blind"] or answer["unknown"]) else answer["state"].capitalize(), answer["ambient"], answer["window"]))
+    if answer.get("inside") is not None:
+        print("Air in the box: %.1f degC (estimate)\n" % answer["inside"])
     table(["Part", "Power", "Board", "Part degC", "Limit", "State", "Based on"], rows)
     copper = answer.get("copper")
     if copper is not None:
@@ -261,6 +268,11 @@ def add_commands(command: Command) -> None:
     p.add_argument("--flat", action="store_true", help="the board lies flat (default: the bench, else upright)")
     p.add_argument("--cell", type=float, metavar="MM", help="size of a cell of the board (default: 0.5, or 1 for a large board)")
     p.add_argument("--power", action="append", metavar="REF=W", help="power of a part, for example U1=0.8")
+    p.add_argument("--air", metavar="M/S", help="speed of moving air, 0.1 to 20 (default: the bench, else still air)")
+    p.add_argument("--box", metavar="M2", help="outer surface of a sealed box around the board (default: the bench, else no box)")
+    p.add_argument("--plate", metavar="DEGC", help="temperature of a cold plate on one face of the board (default: the bench, else none)")
+    p.add_argument("--plate-side", choices=("bottom", "top"), help="face that the cold plate touches (default: the bench, else bottom)")
+    p.add_argument("--sink", action="append", metavar="REF=K/W", help="heatsink on a part, from the heatsink to the air, for example U1=10")
     p.add_argument("--no-traces", action="store_true", help="do not work out currents and loss in the copper")
     p.add_argument("--shares", action="store_true", help="show which parts and copper loss heat the hottest parts")
     p.add_argument("--pad", action="append", metavar="END=PAD", help="pad where a bench terminal or net enters the copper, for example PSU1+=J1.1")
