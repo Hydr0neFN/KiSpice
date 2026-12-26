@@ -72,6 +72,8 @@ def _describe_target(bench: Dict[str, Any], models: Any, what: str, low: Optiona
             raise ValueError("ambient range needs low < high")
         if lo < b_lo or hi > b_hi:
             raise ValueError("ambient range must be between %g and %g degC" % (b_lo, b_hi))
+        if start > hi:
+            raise ValueError("the ambient of the bench (%g degC) is above the range, which ends at %g degC" % (start, hi))
         return start, "degC", False, lo, hi
 
     start = benchmod.get_value(bench, what, models)
@@ -85,6 +87,8 @@ def _describe_target(bench: Dict[str, Any], models: Any, what: str, low: Optiona
     if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi) or (log and lo <= 0):
         raise ValueError("range needs low < high (and low > 0 for a logarithmic value)")
     unit = _unit_of(bench, what, param)
+    if not lo <= start <= hi:
+        raise ValueError("the value of %s now (%s) is outside of the range %s to %s" % (what, _fmt_val(start, unit), _fmt_val(lo, unit), _fmt_val(hi, unit)))
     return start, unit, log, lo, hi
 
 
@@ -169,7 +173,7 @@ def _close_rel(a: float, b: float) -> bool:
 
 
 def _bisect(a: float, b: float, log: bool) -> float:
-    return math.sqrt(a * b) if log and a > 0 and b > 0 else 0.5 * (a + b)
+    return math.sqrt(a) * math.sqrt(b) if log and a > 0 and b > 0 else 0.5 * (a + b)
 
 
 def _key(value: float) -> float:
@@ -411,7 +415,7 @@ def _search_param(run_trial: Callable[[float], Optional[_Trial]], start: float, 
     def step_at(direction: int, power: int) -> float:
         factor = 2 ** power
         if log and start > 0:
-            raw = start * ((1.1 if direction > 0 else 0.9) ** factor)
+            raw = start * ((1.1 if direction > 0 else 0.9) ** min(factor, 1024))  # 1.1 ** 1024 is 2e42: the step after it is the end of the range
         else:
             raw = start + direction * base_step * factor
         return min(hi, max(lo, raw))

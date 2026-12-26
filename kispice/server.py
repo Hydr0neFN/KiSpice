@@ -40,6 +40,12 @@ def _reject_constant(text: str) -> Any:
     raise ValueError("%s is not allowed in JSON" % text)
 
 
+def _finite(text: str) -> float:
+    """Read a number of JSON. 1e309 is correct JSON, but it becomes infinity."""
+    value = float(text)
+    return value if math.isfinite(value) else _reject_constant(text)
+
+
 # ---- answers ---------------------------------------------------------------------------------------------------------------------
 
 def _get_state(s: Session, m: Any, q: Query, b: Any) -> Any:
@@ -400,7 +406,7 @@ class Handler(BaseHTTPRequestHandler):
         if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
             raise Problem(415, "the request must be JSON")
         try:
-            return json.loads(data.decode("utf-8"), parse_constant=_reject_constant)
+            return json.loads(data.decode("utf-8"), parse_constant=_reject_constant, parse_float=_finite)
         except (ValueError, RecursionError):
             raise Problem(400, "the request is not correct JSON") from None
 

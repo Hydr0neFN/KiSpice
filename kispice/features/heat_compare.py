@@ -105,14 +105,14 @@ class HeatCompare:
     def start(self, rev: Optional[str] = None, other: Optional[Path] = None, own_bench: bool = False) -> Job:
         """Compare the current project against a git revision or another KiCad project."""
         with self.session.project.lock:
-            mark = self._mark()
-            target = self.session.project
+            mark, bench = self._mark(), copy.deepcopy(self.session.project.bench)
 
         def work(job: Job) -> Dict[str, Any]:
             def tell(text: str, share: float) -> None:
                 job.text = text
                 job.progress(share, 1.0)
 
+            target = self.session.project.snapshot(bench)
             if rev is not None:
                 with export_revision(target.root, rev, outside=_outside_files(target)) as exported:
                     before = Project(exported.root, info=target.info, use_bench=own_bench)
@@ -151,7 +151,9 @@ def _compare(s: Session, m: Any, q: Query, b: Any) -> Any:
     has_proj = body.get("project") is not None and body.get("project") != ""
     if has_rev == has_proj:
         raise Problem(400, "give either rev or project")
-    own_bench = bool(body.get("own_bench", False))
+    own_bench = body.get("own_bench", False)
+    if not isinstance(own_bench, bool):
+        raise Problem(400, "own_bench must be true or false")
     if has_rev:
         rev = _check_rev_arg(body["rev"])
         return s.part(HeatCompare).start(rev=rev, own_bench=own_bench).view()

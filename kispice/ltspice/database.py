@@ -45,7 +45,7 @@ BUSY_TIMEOUT_MS = 3000
 _REQUIRED_NODES_COLS = frozenset(("id", "parent_id", "name", "is_directory", "size", "bin", "remove", "min_ltspice"))
 _REQUIRED_META_COLS = frozenset(("key", "value"))
 _META_KEYS = ("schema_version", "compression", "build_stamp", "release")
-_RESERVED_WIN = re.compile(r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", re.IGNORECASE)
+_RESERVED_WIN = re.compile(r"^(?:con|prn|aux|nul|com[0-9]|lpt[0-9]) *(?:\.|$)", re.IGNORECASE)
 _BAD_WIN_CHARS = set('<>:"/\\|?*')
 _SAFE_STAMP = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -198,14 +198,15 @@ def _as_int(value: Any, default: int = 0) -> int:
     if value is None:
         return default
     try:
-        return int(value)
+        out = int(value)
     except (TypeError, ValueError, OverflowError):
         return default
+    return out if -2 ** 63 <= out < 2 ** 63 else default  # SQLite takes no other number in a query
 
 
 def _valid_name(name: Any) -> bool:
     """Reject path separators, invalid Windows chars, '..', marker name, control chars and reserved Windows names."""
-    if not isinstance(name, str) or not name or name in (".", ".."):
+    if not isinstance(name, str) or not name or len(name) > 255 or name in (".", ".."):
         return False
     if ".." in name or name.lower() == MARKER_NAME.lower():
         return False
@@ -407,7 +408,7 @@ def _extract_tree(conn: Any, target_root: Path, compression: str) -> Tuple[int, 
                 if not dest_resolved.is_relative_to(root_resolved):
                     skipped += 1
                     continue
-            except OSError:
+            except (OSError, ValueError):  # ValueError: the path is too long for Windows
                 skipped += 1
                 continue
             if is_dir:

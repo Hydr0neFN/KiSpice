@@ -584,6 +584,8 @@ class ServerAndSessionTests(unittest.TestCase):
             (400, "POST", "/api/writeback", {"refs": 5}, b""),
             (400, "POST", "/api/sweep", {"path": "R4", "values": 5}, b""),
             (400, "POST", "/api/run", None, b'{"analysis": NaN}'),
+            (400, "PUT", "/api/bench", None, b'{"bench": {"kispice": 1, "analysis": {"type": "tran", "stop": 1e309}}}'),
+            (400, "POST", "/api/heat/compare", None, b'{"rev": "HEAD", "own_bench": "false"}'),
             (400, "POST", "/api/run", None, b"[" * 100000),
         ]
         psu = {"id": "PSU1", "type": "psu", "plus": "+12V"}
@@ -591,7 +593,7 @@ class ServerAndSessionTests(unittest.TestCase):
                       {"sources": [dict(psu, id=None)]}, {"sources": [dict(psu, type=[])]}, {"sources": [dict(psu, plus=[5])]}, {"sources": [dict(psu, type="generator", points=[5])]},
                       {"sources": [dict(psu, type="generator", file=5)]}, {"sources": [dict(psu, volts=10 ** 400)]}):
             cases.append((422, "PUT", "/api/bench", {"bench": bench, "rev": session.rev}, b""))
-        cases.append((422, "PUT", "/api/bench", None, b'{"bench": {"temperature": 1e999}, "rev": %d}' % session.rev))
+        cases.append((400, "PUT", "/api/bench", None, b'{"bench": {"temperature": 1e999}, "rev": %d}' % session.rev))
         for wanted, method, path, body, raw in cases:
             with self.subTest(path=path, body=str(body)[:80], raw=raw[:80]):
                 status, data = _request(server, method, path, body=body, raw_body=raw)

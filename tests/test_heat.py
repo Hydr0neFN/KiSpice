@@ -11,12 +11,14 @@ import threading
 import unittest
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from tests import ngrun
 from kispice import bench as benchmod
 from kispice import thermal
 from kispice.__main__ import main
+from kispice.features import heat as heat_feature, heat_compare as compare_feature, heat_reach as reach_feature
 from kispice.features.heat import Heat, network
 from kispice.ngspice.engine import Cancelled, EngineError, Worker
 from kispice.project import Project
@@ -368,6 +370,28 @@ class Study(unittest.TestCase):
         self.assertTrue(job.finished.wait(60))
         self.assertEqual(job.status, "failed")
         self.assertIn("h must be between", job.text)
+
+    def ambient_of_a_study(self, module, kind, name):
+        """Start a study whose function name changes the ambient of the bench from 25 to 80. Return the ambient that the study has after it, and whether its answer is stale."""
+        s = Session(self.project({"ambient": 25}), self.sim, watch=False)
+        seen = []
+
+        def study(sim, *args, **more):
+            s.set_bench(dict(s.project.bench, heat={"ambient": 80}))
+            seen.append(args[1 if name == "compare" else 0].bench["heat"]["ambient"])  # the board of now is the second one of a comparison
+            answer = {k: None for k in ("what", "start", "value", "first_bad", "unknown", "blind", "runs", "label_a", "label_b", "state_a", "state_b", "hottest_a", "hottest_b", "copper_loss_a", "copper_loss_b")}
+            answer.update(state="settled", notes=[])
+            return answer if name == "reach" else SimpleNamespace(answer=lambda: answer)
+        with mock.patch.object(module, name, study):
+            job = s.part(kind).start(**({"other": s.project.root} if name == "compare" else {}))
+            self.assertTrue(job.finished.wait(60))
+        self.assertEqual(job.status, "done", job.text)
+        return seen, s.part(kind).answer()["stale"]
+
+    def test_a_change_during_a_study_does_not_reach_it(self):
+        for module, kind, name in ((heat_feature, Heat, "work_out"), (reach_feature, reach_feature.HeatReach, "reach"), (compare_feature, compare_feature.HeatCompare, "compare")):
+            with self.subTest(name):
+                self.assertEqual(self.ambient_of_a_study(module, kind, name), ([25], True))
 
     def test_a_network_from_text_or_from_a_plecs_file(self):
         self.assertEqual(network("0.5 1m; 2 100m"), [[0.5, 0.001], [2.0, 0.1]])

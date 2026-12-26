@@ -326,7 +326,7 @@ def _map_section(answer: Mapping[str, Any], board: Any) -> str:
     x0 = float(m.get("x") or 0.0)
     y0 = float(m.get("y") or 0.0)
     low = float(m.get("low") or 0.0)
-    high = float(m.get("high") or low)
+    high = low if m.get("high") is None else float(m["high"])
     if not layers or nx <= 0 or ny <= 0:
         return '<h2>Temperature map</h2><p class="empty">No temperature map data.</p>'
 

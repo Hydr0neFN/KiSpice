@@ -183,7 +183,7 @@ Use **How far can it go** on the tab **Heat** or `kispice heat-reach` to answer 
 ```
 kispice heat-reach PROJECT                               # highest ambient in -55 to 200 degC
 kispice heat-reach PROJECT --what LOAD1.ohms --margin 5  # furthest load resistance with 5 K margin
-kispice heat-reach PROJECT --what RLOAD --low 10 --high 10k --json
+kispice heat-reach PROJECT --what RLOAD --low 10 --high 10k --json   # the value of now must be in the range
 ```
 
 Each trial runs one complete heat study on a snapshot copy of the bench taken at the start of the search; the saved bench never changes. A trial is good when every part with a known temperature is at or below its limit minus the margin and the state is not `too hot`, `runaway`, `not settled` or `error` (a trial that raises counts as not good with state `error`, its text goes into the notes, and the answer is not complete; when the bench as it is now raises, the search ends with that error). For ambient temperature, KiSpice steps from the bench ambient by the smallest clearance, then brackets and bisects to within 1 K (at most 10 trials). For another number, it probes one step (10 %) up and down to pick the likely direction first, marches in each direction with a doubling step to the first change or to the bound itself (a real trial, compared with a relative tolerance rather than an absolute epsilon), then bisects to within 1 % (at most 16 trials). When the present bench is already not good, it searches in the good direction and says so.

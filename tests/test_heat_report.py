@@ -471,6 +471,13 @@ class HeatReportPage(unittest.TestCase):
         self.assertIn("No board file: no temperature map.", doc)
         self.assertIn("Copper currents were not calculated.", doc)
 
+    def test_the_scale_of_a_board_that_is_at_zero_or_colder(self):
+        layer = {"name": "F.Cu", "values": [-20.0, 0.0]}
+        doc = page(_sample_answer(map={"nx": 2, "ny": 1, "cell": 1.0, "x": 0.0, "y": 0.0, "low": -20.0, "high": 0.0, "layers": [layer]}), _make_project(), _sample_bench(), "2026-12-26 12:00")
+        scale = doc.split('<div class="legend">', 1)[1].split("</div>", 1)[0]
+        self.assertIn("<span>-20.0 °C</span>", scale)
+        self.assertIn("<span>0.0 °C</span>", scale)
+
     def test_map_labels_only_ten_hottest_parts(self):
         parts = []
         fps = []

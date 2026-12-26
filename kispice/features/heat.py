@@ -47,7 +47,7 @@ class Heat:
                 job.text = text
                 job.progress(share, 1.0)
 
-            found = work_out(self.session.sim, self.session.project, tell, job.cancel).answer()
+            found = work_out(self.session.sim, self.session.project.snapshot(bench), tell, job.cancel).answer()
             with self.session.project.lock:
                 if job.cancel.is_set() or mark[0] != self.session.circuit:
                     raise Cancelled("a newer bench is in use")

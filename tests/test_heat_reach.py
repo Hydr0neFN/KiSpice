@@ -18,7 +18,7 @@ from kispice.ngspice.engine import Cancelled
 from kispice.project import Project
 from kispice.sim.analysis import Simulator
 from kispice.sim.heat import HeatResult, PartHeat
-from kispice.sim.heat_reach import reach
+from kispice.sim.heat_reach import _bisect, _search_param, _Trial, reach
 from kispice.terminal import FAIL, PASS, UNVERIFIED
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
@@ -450,6 +450,24 @@ class ReachMocked(unittest.TestCase):
                 answer = reach(None, p, "ambient", high=high)
             self.assertEqual((answer["end"], answer["value"], answer["first_bad"]), ("all_good", 60.0, None))
             self.assertEqual(summary_line(answer), "All parts stay below their limits up to 60 degC ambient, the end of the range. No limit was found.")
+
+    def test_a_start_outside_of_the_range_is_an_error(self):
+        p = self._project()
+        p.bench["heat"]["ambient"] = 100.0
+        with self.assertRaisesRegex(ValueError, "above the range, which ends at 80 degC"):
+            reach(None, p, "ambient", low=20, high=80)
+        with self.assertRaisesRegex(ValueError, "the value of temp now .* is outside of the range"):
+            reach(None, p, "temp", low=200, high=300)
+
+    def test_a_range_with_very_large_numbers_ends(self):
+        self.assertAlmostEqual(_bisect(1e160, 1e200, True) / 1e180, 1.0)
+        tried = []
+
+        def good(value):
+            tried.append(value)
+            return _Trial(value, True, "ok", None, None, None, False, 1.0, True) if len(tried) < 40 else None
+        _search_param(good, 1.0, 1e-300, 1e300, True, [])
+        self.assertEqual((min(tried), max(tried)), (1e-300, 1e300))
 
     def test_b7_single_snapshot_ignores_live_bench_mutation(self):
         p = self._project()

@@ -500,6 +500,18 @@ class DatabaseTest(unittest.TestCase):
         self.assertIsNone(info_err.folder)
         self.assertIn("Cannot read database", info_err.reason)
 
+    def test_a_huge_number_or_a_long_name_does_not_stop_the_start(self):
+        extra = [
+            ("9" * 50, 11, "huge_id.lib", 0, 2, 0, "", qcompress(b"ok"), 0, 0),
+            (301, 11, "n" * 100000, 0, 2, 0, "", qcompress(b"ok"), 0, 0),
+            (302, 11, "CON .lib", 0, 2, 0, "", qcompress(b"ok"), 0, 0),
+        ]
+        schema = SCHEMA.replace("id INTEGER PRIMARY KEY", "id")  # this column takes the text of the first row
+        info = database.unpack_info(make_db(self.root / database.DB_NAME, extra_rows=extra, schema=schema), self.cache)
+        self.assertIsNotNone(info.folder, info.reason)
+        self.assertEqual((info.files, info.skipped), (5, 3))
+        self.assertTrue((info.folder / "sub" / "testamp.lib").is_file())
+
     def test_f5_cleanup_deletes_stale_tmp_folders(self):
         old_tmp = self.cache / (database.TEMP_PREFIX + "old")
         new_tmp = self.cache / (database.TEMP_PREFIX + "new")

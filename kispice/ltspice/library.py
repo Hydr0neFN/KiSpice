@@ -522,7 +522,7 @@ def _numbers(words: Iterable[str]) -> List[int]:
     for word in words:
         try:
             out.append(int(float(word)))
-        except ValueError:
+        except (ValueError, OverflowError):
             break
     return out
 
@@ -774,7 +774,7 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
     """Collect a definition and everything it needs."""
     result = Extract()
     pool: List[LibFile] = list(files)
-    known = {f.path for f in pool}
+    known = {os.path.realpath(f.path) for f in pool}  # two files that include each other through ".." get a longer name each time
     lost: List[str] = []
     done: Dict[str, bool] = {}
 
@@ -784,8 +784,8 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
             lost.extend(expected(target, base, search_dirs))
             if target not in result.missing:
                 result.missing.append(target)
-        elif path not in known:
-            known.add(path)
+        elif os.path.realpath(path) not in known:
+            known.add(os.path.realpath(path))
             lib = load(path)
             if lib.status == "text":
                 pool.append(lib)

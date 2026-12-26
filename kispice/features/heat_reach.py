@@ -33,7 +33,7 @@ class HeatReach:
     def start(self, what: str = "ambient", margin: float = 0.0, low: Optional[float] = None, high: Optional[float] = None) -> Job:
         """Start a background job that searches how far what can move."""
         with self.session.project.lock:
-            mark = self._mark()
+            mark, bench = self._mark(), copy.deepcopy(self.session.project.bench)
         label = "Ambient limit" if what == "ambient" else "Limit for %s" % what
 
         def work(job: Job) -> Dict[str, Any]:
@@ -41,7 +41,7 @@ class HeatReach:
                 job.text = text
                 job.progress(share, 1.0)
 
-            found = reach(self.session.sim, self.session.project, what, margin=margin, low=low, high=high, progress=tell, cancel=job.cancel)
+            found = reach(self.session.sim, self.session.project.snapshot(bench), what, margin=margin, low=low, high=high, progress=tell, cancel=job.cancel)
             found["summary"] = summary_line(found)
             with self.session.project.lock:
                 if job.cancel.is_set() or mark[0] != self.session.circuit:
