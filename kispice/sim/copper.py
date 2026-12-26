@@ -76,6 +76,8 @@ class CopperResult:
     skipped_small: int = 0
     state: str = "settled"  # settled, too hot or not settled
     turns: int = 0
+    open: List[Dict[str, Any]] = field(default_factory=list)
+    pads: List[Dict[str, Any]] = field(default_factory=list)
 
     def answer(self) -> Dict[str, Any]:
         return {
@@ -85,6 +87,8 @@ class CopperResult:
             "skipped_small": self.skipped_small,
             "nets": [n.answer() for n in self.nets],
             "notes": list(self.notes),
+            "open": list(self.open),
+            "pads": list(self.pads),
         }
 
 
@@ -238,44 +242,76 @@ def _closed(modes: Sequence[Dict[str, float]], stray: float = 0.0) -> bool:
     return True
 
 
-def _bench_pad(net: str, end: str, design: Design, board: Board, named: Mapping[str, str]) -> Tuple[Optional[str], str]:
-    """Return the pad where the current of a bench terminal enters the net, or None and the reason.
+def _net_pads(net: str, design: Design, board: Board) -> Tuple[List[str], List[str], List[str]]:
+    """Return (all_choices, connectors, pins) for a net on the board. Connector pads come first."""
+    on_board = {"%s.%s" % (p["ref"], p["num"]) for p in board.pads if 0 <= p["net"] < len(board.nets) and board.nets[p["net"]] == net}
+    pins = sorted({p.id for p in design.nets.get(net, ()) if p.id in on_board})
+    connectors = [p for p in pins if design.components[p.rsplit(".", 1)[0]].prefix in CONNECTORS]
+    others = [p for p in pins if p not in connectors]
+    return connectors + others, connectors, pins
+
+
+def _bench_pad(net: str, end: str, design: Design, board: Board, named: Mapping[str, str]) -> Tuple[Optional[str], str, List[str], bool]:
+    """Return (pad or None, reason, all_choices, is_named) for a bench terminal.
 
     The user names it for the terminal ("PSU1+") or for the net. Without a name it is the connector pad of the net when there is only one.
     """
-    on_board = {"%s.%s" % (p["ref"], p["num"]) for p in board.pads if 0 <= p["net"] < len(board.nets) and board.nets[p["net"]] == net}
-    pins = [p.id for p in design.nets.get(net, ()) if p.id in on_board]
-    choices = sorted(p for p in pins if design.components[p.rsplit(".", 1)[0]].prefix in CONNECTORS)
+    all_choices, choices, pins = _net_pads(net, design, board)
     pick = str(named.get(end) or named.get(net) or "").strip()
     if pick:
-        return (pick, "") if pick in pins else (None, "the pad %s for %s is not on this net" % (pick, end))
+        return (pick, "", all_choices, True) if pick in pins else (None, "the pad %s for %s is not on this net" % (pick, end), all_choices, False)
     if len(choices) == 1:
-        return choices[0], ""
+        return choices[0], "", all_choices, False
     if choices:
-        return None, "%s can be at %s. Name the pad" % (end, ", ".join(choices[:12]))
-    return None, "it has no connector for %s. Name the pad: %s" % (end, ", ".join(sorted(pins)[:12]))
+        return None, "%s can be at %s. Name the pad" % (end, ", ".join(choices[:12])), all_choices, False
+    return None, "it has no connector for %s. Name the pad: %s" % (end, ", ".join(pins[:12])), all_choices, False
 
 
-def _place(net: str, modes: Sequence[Dict[str, float]], ends: Sequence[str], design: Design, board: Board, named: Mapping[str, str], tell: Callable[[str], None]) -> str:
+def _place(
+    net: str,
+    modes: Sequence[Dict[str, float]],
+    ends: Sequence[str],
+    design: Design,
+    board: Board,
+    named: Mapping[str, str],
+    tell: Callable[[str], None],
+    open_out: Optional[List[Dict[str, Any]]] = None,
+    pads_out: Optional[List[Dict[str, Any]]] = None,
+) -> str:
     """Move the current of each bench terminal to its pad. Return the reason when that is not possible."""
     placed: List[Tuple[str, str, List[float]]] = []  # terminal, pad and its current in each mode
     peak = max((_rms(modes, k) for m in modes for k in m), default=0.0)
     last = ""
+    first_why = ""
+    open_rows: List[Dict[str, Any]] = []
+    pad_rows: List[Dict[str, Any]] = []
     for end in sorted(ends, key=lambda k: -_rms(modes, k)):
         amps = _rms(modes, end)
         if amps:
-            pad, why = _bench_pad(net, end, design, board, named)
+            pad, why, all_choices, is_named = _bench_pad(net, end, design, board, named)
             if pad is None and last and amps <= SMALL_PART * peak:  # a signal source on a supply net: its place changes nothing
-                pad = last
+                pad, is_named = last, False
             if pad is None:
-                return why
-            last = last or pad
-            own = [m.get(end, 0.0) for m in modes]
-            placed.append((end, pad, own))
+                first_why = first_why or why
+                if not open_rows or amps > SMALL_PART * peak:  # a small one follows the first terminal with a pad
+                    open_rows.append({"net": net, "end": end, "choices": all_choices})
+            else:
+                last = last or pad
+                pad_rows.append({"net": net, "end": end, "pad": pad, "choices": all_choices, "named": is_named})
+                own = [m.get(end, 0.0) for m in modes]
+                placed.append((end, pad, own))
+                if not first_why:
+                    for m in modes:
+                        m[pad] = m.get(pad, 0.0) + m.get(end, 0.0)
+        if not first_why:
             for m in modes:
-                m[pad] = m.get(pad, 0.0) + m.get(end, 0.0)
-        for m in modes:
-            m.pop(end, None)
+                m.pop(end, None)
+    if open_out is not None:
+        open_out.extend(open_rows)
+    if pads_out is not None:
+        pads_out.extend(pad_rows)
+    if first_why:
+        return first_why
     _tell_meeting(net, placed, named, tell)
     return ""
 
@@ -342,6 +378,8 @@ def solve_copper(
     nets_out: List[NetHeat] = []
     notes: List[str] = []
     seen_notes: Set[str] = set()
+    open_out: List[Dict[str, Any]] = []
+    pads_out: List[Dict[str, Any]] = []
     skipped_small = len(snap.small)
     total_loss = 0.0
 
@@ -376,7 +414,7 @@ def solve_copper(
             why = " (no model for %s)" % ", ".join(unknown[:6]) if unknown else " (the instruments take %.2g A)" % stray if rest <= 1.1 * stray else ""
             add_note("Net %s was left out of the copper heat: its currents do not add up to zero%s." % (net, why))
             continue
-        why = _place(net, modes, snap.ends.get(net, ()), design, board, named, add_note)
+        why = _place(net, modes, snap.ends.get(net, ()), design, board, named, add_note, open_out, pads_out)
         if why:
             add_note("Net %s was left out of the copper heat: %s." % (net, why))
             continue
@@ -439,4 +477,4 @@ def solve_copper(
         notes.append("%d %s left out of the copper heat (below %.0f mA RMS on every pin)." % (skipped_small, word, MIN_CURRENT * 1000.0))
 
     nets_out.sort(key=lambda n: (-n.loss, -n.density, n.net))
-    return CopperResult(loss=total_loss, loss_map=loss_map, nets=nets_out, notes=notes, skipped_small=skipped_small)
+    return CopperResult(loss=total_loss, loss_map=loss_map, nets=nets_out, notes=notes, skipped_small=skipped_small, open=open_out, pads=pads_out)

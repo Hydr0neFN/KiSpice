@@ -209,6 +209,18 @@
 .heat-curve { margin-top: 4px; }
 .heat-curve .hint { margin-bottom: 2px; }
 .heat-show-all { margin-top: 6px; }
+.copper-pads { margin-top: 6px; }
+.copper-pads select { width: 100%; min-width: 0; }
+.copper-table { margin-top: 6px; }
+.copper-table td.copper-net { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.copper-table th:nth-child(1) { width: 22%; }
+.copper-table th:nth-child(2) { width: 18%; }
+.copper-table th:nth-child(3) { width: 20%; }
+.copper-table th:nth-child(4) { width: 20%; }
+.copper-table th:nth-child(5) { width: 20%; }
+.copper-sub-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 11px; }
+.copper-sub-table th, .copper-sub-table td { padding: 2px 3px; border-top: 1px solid var(--line-weak); }
+.copper-sub-table thead th { border-top: 0; color: var(--ink-2); font-weight: 500; }
 
 /* ---- Analyze ---------------------------------------------------------------------------------------------------------------------- */
 

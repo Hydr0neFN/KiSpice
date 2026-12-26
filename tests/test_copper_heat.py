@@ -599,6 +599,160 @@ class CopperPure(unittest.TestCase):
     def test_traces_must_be_true_or_false(self) -> None:
         self.assertEqual([bool(_check_heat({"traces": v})) for v in (True, False, None, 0, 1, "off")], [False, False, False, True, True, True])
 
+    def test_open_and_named_pads(self) -> None:
+        extra = (
+            '  (footprint "Test:Conn2" (layer "F.Cu") (at 5 14)\n'
+            '    (property "Reference" "J2" (at 0 0) (layer "F.SilkS"))\n'
+            '    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "VCC"))\n'
+            '  )\n'
+            '  (segment (start 5 14) (end 5 10) (width 1.0) (layer "F.Cu") (net 1))\n'
+        )
+        board = _strip_board(extra_body=extra)
+        design = _design({
+            "J1": ("J", [("1", "VCC")]),
+            "J2": ("J", [("1", "VCC")]),
+            "R1": ("R", [("1", "VCC")]),
+        })
+        models = _models({"R1"})
+        res = _FakeResult(design, {"R1.1": 1.0}, voltages={"VCC": 5.0}, supplies={"V1": ("v", "VCC", "GND")})
+        snap = copper_sim.snapshot(res)
+
+        skipped = copper_sim.solve_copper(board, design, models, snap, settings=Settings(cell=0.5, copper=0.035)).answer()
+        self.assertEqual(skipped["open"], [{"net": "VCC", "end": "V1+", "choices": ["J1.1", "J2.1", "R1.1"]}])
+        self.assertEqual(skipped["pads"], [])
+
+        solved = copper_sim.solve_copper(board, design, models, snap, settings=Settings(cell=0.5, copper=0.035), pads={"V1+": "J1.1"}).answer()
+        self.assertEqual(solved["open"], [])
+        self.assertEqual(solved["pads"], [{"net": "VCC", "end": "V1+", "pad": "J1.1", "choices": ["J1.1", "J2.1", "R1.1"], "named": True}])
+
+        # Two terminals on one net: naming only one keeps it in "pads" while the other is in "open".
+        res2 = _FakeResult(design, {"R1.1": 0.0}, voltages={"VCC": 5.0}, supplies={"PSU1": ("p", "VCC", "GND"), "LOAD1": ("l", "VCC", "GND")},
+                           loads=("LOAD1",), bench={"PSU1": 1.0, "LOAD1": 1.0})
+        half = copper_sim.solve_copper(board, design, models, copper_sim.snapshot(res2), settings=Settings(cell=0.5, copper=0.035), pads={"PSU1+": "J1.1"}).answer()
+        self.assertEqual(len(half["open"]), 1)
+        self.assertEqual(half["open"][0]["end"], "LOAD1+")
+        self.assertEqual(half["open"][0]["choices"], ["J1.1", "J2.1", "R1.1"])
+        self.assertEqual(half["pads"], [{"net": "VCC", "end": "PSU1+", "pad": "J1.1", "choices": ["J1.1", "J2.1", "R1.1"], "named": True}])
+
+    def test_automatic_pad_in_pads_named_false(self) -> None:
+        board = _strip_board()
+        design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
+        models = _models({"R1"})
+        res = _FakeResult(design, {"R1.1": 1.0}, voltages={"VCC": 5.0}, supplies={"V1": ("v", "VCC", "GND")})
+        solved = copper_sim.solve_copper(board, design, models, copper_sim.snapshot(res), settings=Settings(cell=0.5, copper=0.035)).answer()
+        self.assertEqual(solved["open"], [])
+        self.assertEqual(solved["pads"], [{"net": "VCC", "end": "V1+", "pad": "J1.1", "choices": ["J1.1", "R1.1"], "named": False}])
+
+    def test_traces_off_answer_unchanged(self) -> None:
+        from kispice.sim.heat import HeatResult
+
+        ans = HeatResult(state="settled", parts={}, ambient=27.0, copper=None).answer()
+        self.assertEqual(
+            set(ans.keys()),
+            {"state", "ambient", "notes", "unknown", "blind", "runs", "gain", "window", "parts", "map", "copper"},
+        )
+        self.assertIsNone(ans["copper"])
+
+    def test_cli_no_traces_and_wrong_pad(self) -> None:
+        import io
+        import json
+        from contextlib import redirect_stderr, redirect_stdout
+        from kispice.__main__ import main
+        from kispice.features import heat as heat_feat
+        from kispice.sim.heat import HeatResult
+
+        extra = (
+            '  (footprint "Test:Conn2" (layer "F.Cu") (at 5 14)\n'
+            '    (property "Reference" "J2" (at 0 0) (layer "F.SilkS"))\n'
+            '    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "VCC"))\n'
+            '  )\n'
+        )
+        board = _strip_board(extra_body=extra)
+        design = _design({"J1": ("J", [("1", "VCC")]), "J2": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
+        design.ground = "GND"
+
+        def fake_proj():
+            bench = {
+                "sources": [{"id": "PSU1", "type": "psu", "plus": "VCC", "minus": "", "on": True}],
+                "loads": [],
+                "analysis": {"type": "op"},
+                "heat": {},
+            }
+            proj = SimpleNamespace(design=design, board=lambda: board, bench=bench)
+            proj.set_bench = lambda b, save=False: setattr(proj, "bench", b)
+            return proj
+
+        fake_result = HeatResult(state="settled", parts={}, ambient=27.0, copper=None)
+        p1 = fake_proj()
+        out = io.StringIO()
+        with mock.patch.object(heat_feat, "open_project", return_value=p1), \
+                mock.patch.object(heat_feat, "Simulator", return_value=SimpleNamespace(close=lambda: None)), \
+                mock.patch.object(heat_feat, "work_out", return_value=fake_result), \
+                redirect_stdout(out):
+            code = main(["heat", "x", "--no-traces", "--json"])
+        self.assertEqual(code, 0)
+        self.assertIs(p1.bench["heat"]["traces"], False)
+        self.assertIsNone(json.loads(out.getvalue())["copper"])
+
+        # Wrong pad on a valid terminal -> exit code 2 naming choices.
+        err = io.StringIO()
+        with mock.patch.object(heat_feat, "open_project", return_value=fake_proj()), redirect_stderr(err):
+            code = main(["heat", "x", "--pad", "PSU1+=J99.1"])
+        self.assertEqual(code, 2)
+        for pad in ("J1.1", "J2.1", "R1.1"):
+            self.assertIn(pad, err.getvalue())
+
+        # Wrong terminal/net -> exit code 2 naming terminals.
+        err2 = io.StringIO()
+        with mock.patch.object(heat_feat, "open_project", return_value=fake_proj()), redirect_stderr(err2):
+            code = main(["heat", "x", "--pad", "NOPE+=J1.1"])
+        self.assertEqual(code, 2)
+        self.assertIn("PSU1+", err2.getvalue())
+
+        # Repeat --pad accepted.
+        p2 = fake_proj()
+        with mock.patch.object(heat_feat, "open_project", return_value=p2), \
+                mock.patch.object(heat_feat, "Simulator", return_value=SimpleNamespace(close=lambda: None)), \
+                mock.patch.object(heat_feat, "work_out", return_value=fake_result), \
+                redirect_stdout(io.StringIO()):
+            code = main(["heat", "x", "--pad", "PSU1+=J1.1", "--pad", "VCC=J2.1"])
+        self.assertEqual(code, 0)
+        self.assertEqual(p2.bench["heat"]["pads"], {"PSU1+": "J1.1", "VCC": "J2.1"})
+
+    def test_cli_copper_table_and_open(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from kispice.features.heat import _heat_table
+
+        ans = {
+            "state": "settled",
+            "ambient": 27.0,
+            "window": "at the operating point",
+            "unknown": [],
+            "blind": [],
+            "parts": [],
+            "copper": {
+                "loss": 0.125,
+                "state": "settled",
+                "nets": [{
+                    "net": "VCC",
+                    "loss": 0.125,
+                    "drop": 0.05,
+                    "density": 12.3,
+                    "via_current": 0.5,
+                    "vias": [{"x": 1, "y": 1}],
+                }],
+                "open": [{"net": "GND", "end": "PSU1-", "choices": ["J1.2", "J2.1"]}],
+            },
+        }
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            _heat_table(ans)
+        text = buf.getvalue()
+        self.assertIn("Copper:", text)
+        self.assertIn("VCC", text)
+        self.assertIn("PSU1- (GND): J1.2, J2.1", text)
+
 
 @unittest.skipUnless(KICAD, "KiCad is not installed")
 class CopperIntegration(unittest.TestCase):

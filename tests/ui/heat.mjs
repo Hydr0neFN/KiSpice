@@ -21,6 +21,12 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
   await click('#for-heat');
   await until(() => document.querySelector('#tab-heat .heat-table'));
 
+  // Copper currents switch: Off writes traces: false; On removes the key.
+  await page.evaluate(() => [...document.querySelectorAll('#tab-heat [aria-label="Copper currents"] button')].find((b) => b.textContent === 'Off')?.click());
+  await until(() => import('/js/core.js').then((c) => c.app.state.bench.heat?.traces === false));
+  await page.evaluate(() => [...document.querySelectorAll('#tab-heat [aria-label="Copper currents"] button')].find((b) => b.textContent === 'On')?.click());
+  await until(() => import('/js/core.js').then((c) => !Object.prototype.hasOwnProperty.call(c.app.state.bench.heat || {}, 'traces')));
+
   // Select U1 and set its power to 1 W.
   await page.evaluate(() => [...document.querySelectorAll('#tab-heat .heat-table tbody tr.link')].find((tr) => tr.dataset.ref === 'U1')?.click());
   await until(() => document.querySelector('#tab-heat input[title="U1 power (W)"]'));
@@ -101,5 +107,83 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
   assert(overflow.panel <= 1, `Expected Heat panel to have no horizontal overflow at 360 px, overflow: ${overflow.panel}px`);
 };
 
+/** A load of 10 ohm on the board: the switch, the table, the choice of a pad and the currents on the PCB. */
+const copper = (theme) => async ({ page, shot, until, click }) => {
+  const run = async () => {
+    await page.evaluate(() => [...document.querySelectorAll('#tab-heat button')].find((b) => b.textContent === 'Work out temperatures').click());
+    await until(() => import('/js/core.js').then((c) => c.app.heat?.ready === true && !c.app.heat.stale));
+    await until(() => document.querySelector('#tab-heat .copper-table tbody tr.link'));
+  };
+  const choose = async (end, pad) => {
+    await page.evaluate((e, p) => {
+      const field = document.querySelector(`#tab-heat .copper-pads select[data-end="${e}"]`);
+      field.value = p;
+      field.dispatchEvent(new Event('change', { bubbles: true }));
+    }, end, pad);
+    await until((e, p) => import('/js/core.js').then((c) => (c.app.state.bench.heat?.pads?.[e] ?? '') === p), end, pad);
+  };
+  const answer = () => page.evaluate(() => import('/js/core.js').then((c) => c.app.heat.copper));
+  const first = (end) => page.$eval(`#tab-heat .copper-pads select[data-end="${end}"]`, (s) => s.options[0].textContent);
+
+  await page.evaluate(() => [...document.querySelectorAll('#top .seg button')].find((b) => b.textContent === 'Both')?.click());
+  await until(() => document.querySelector('#board canvas.board-canvas'));
+  await page.evaluate(() => import('/js/core.js').then((c) => c.editBench((b) => {
+    Object.assign(b.sources[0], { volts: 9, limit: 3 });
+    b.loads = [{ id: 'LOAD1', type: 'r', plus: '+5V', minus: 'GND', ohms: 10, on: true }];
+    b.analysis = { type: 'op' };
+    b.heat = { cell: 1 };
+  })));
+  await click('#for-heat');
+  await until(() => document.querySelector('#tab-heat .heat-table'));
+  await run();
+
+  const groups = await page.$$eval('#tab-heat > .group h3', (all) => all.map((e) => e.textContent));
+  assert(groups.indexOf('Copper') > groups.indexOf('Parts'), `Expected the group Copper below Parts, got ${groups}`);
+  assert(await first('LOAD1+') === 'Automatic (J2.1)', `Expected the automatic pad of the load, got ${await first('LOAD1+')}`);
+  assert(await first('PSU1-') === 'Choose a pad', `Expected an open terminal on GND, got ${await first('PSU1-')}`);
+  const atJ2 = (await answer()).nets.find((n) => n.net === '+5V');
+
+  // U2 is closer to the regulator than J2: a new pad makes the answer old, and the next one has a smaller drop on +5V.
+  await choose('LOAD1+', 'U2.8');
+  await until(() => /out of date/.test(document.querySelector('#tab-heat').textContent));
+  await run();
+  const atU2 = (await answer()).nets.find((n) => n.net === '+5V');
+  assert(atU2.drop < atJ2.drop / 2 && atU2.loss < atJ2.loss / 2, `Expected a smaller drop with the load at U2, got ${atJ2.drop} -> ${atU2.drop}`);
+
+  // A click on a net selects it and opens its tracks. The PCB shows the currents with their own scale.
+  await page.evaluate(() => document.querySelector('#tab-heat .copper-table tr[data-net="+5V"]').click());
+  await until(() => document.querySelector('#tab-heat .copper-detail-row .copper-sub-table'));
+  assert(await page.evaluate(() => import('/js/core.js').then((c) => c.app.sel?.kind === 'net' && c.app.sel.net === '+5V')), 'Expected the net +5V to be selected');
+  await until(() => !document.querySelector('#board .heat-toggle').hidden);
+  await click('#board .heat-toggle');
+  await until(() => !document.querySelector('#board .copper-scale').hidden);
+  const legend = await page.$eval('#board .copper-scale', (el) => el.textContent);
+  assert(/A\/mm².*A\/mm²/.test(legend), `Expected a scale in A/mm², got ${legend}`);
+  await shot(`copper-${theme}`);
+  await page.evaluate(() => document.documentElement.style.setProperty('--side', '360px'));
+  await new Promise((r) => setTimeout(r, 200));
+  const wide = await page.$eval('#tab-heat', (el) => el.scrollWidth - el.clientWidth);
+  assert(wide <= 1, `Expected no horizontal overflow at 360 px, got ${wide}px`);
+  await page.evaluate(() => document.querySelector('#tab-heat .copper-group').scrollIntoView());
+  await shot(`copper-narrow-${theme}`);
+  const pixels = () => page.$eval('#board canvas.board-canvas', (c) => c.toDataURL());
+  const withCopper = await pixels();
+  await page.evaluate(() => import('/js/core.js').then((c) => { c.app.heat.copper.nets.forEach((n) => { n.tracks = []; n.vias = []; }); c.app.heat.copper = { ...c.app.heat.copper }; c.emit('heat'); }));
+  await until(() => document.querySelector('#board .copper-scale').hidden);
+  await new Promise((r) => setTimeout(r, 150));
+  assert(await pixels() !== withCopper, 'Expected the tracks with a current on the PCB');
+
+  // The first option gives the pad back to KiSpice. Off removes the group.
+  await choose('LOAD1+', '');
+  assert(await page.evaluate(() => import('/js/core.js').then((c) => !('pads' in c.app.state.bench.heat))), 'Expected no empty pads in the bench');
+  await page.evaluate(() => [...document.querySelectorAll('#tab-heat [aria-label="Copper currents"] button')].find((b) => b.textContent === 'Off').click());
+  await until(() => import('/js/core.js').then((c) => c.app.state.bench.heat?.traces === false));
+  await page.evaluate(() => [...document.querySelectorAll('#tab-heat button')].find((b) => b.textContent === 'Work out temperatures').click());
+  await until(() => import('/js/core.js').then((c) => c.app.heat?.ready === true && !c.app.heat.stale && c.app.heat.copper === null));
+  await until(() => !document.querySelector('#tab-heat .copper-group'));
+};
+
 await bench('heat light', scenario('light'), { width: 1440, height: 900 });
 await bench('heat dark', scenario('dark'), { theme: 'dark', width: 1440, height: 900 });
+await bench('copper light', copper('light'), { keepBench: true, width: 1440, height: 900 });
+await bench('copper dark', copper('dark'), { keepBench: true, theme: 'dark', width: 1440, height: 900 });

@@ -112,11 +112,18 @@
   border: 1px solid var(--line-weak);
 }
 
-.heat-scale {
+.heat-scales {
   position: absolute;
   left: 8px;
   top: 8px;
   z-index: 4;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  pointer-events: none;
+}
+.heat-scale {
   display: flex;
   align-items: center;
   gap: 6px;
