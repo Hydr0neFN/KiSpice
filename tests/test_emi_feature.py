@@ -503,6 +503,13 @@ class TestEmiCommand(unittest.TestCase):
         self.assertIn("change", data)
         self.assertEqual(data["change"]["lines"][0]["harmonic"], 1)
 
+    def test_command_names_the_other_board_file_that_it_cannot_read(self):
+        cut = self.folder / "cut.kicad_pcb"
+        cut.write_text(self.other_path.read_text(encoding="utf-8")[:-40], encoding="utf-8")
+        for path, text in ((self.folder / "none.kicad_pcb", "none.kicad_pcb does not exist"), (cut, "KiSpice cannot read cut.kicad_pcb: .* save it again")):
+            with self.assertRaisesRegex(ValueError, text):
+                self._run_cmd([str(self.folder), "--tran", "10u", "--with", str(path)])
+
     def test_command_exit_3_for_refused_line(self):
         # Line at 1 GHz is above the board-size cap (~1 GHz for 30 mm -> 1e10 Hz is well above)
         code, out, err = self._run_cmd(

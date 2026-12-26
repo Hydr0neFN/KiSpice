@@ -544,6 +544,8 @@ def emi_cmd(args: argparse.Namespace) -> int:
 
     other_board: Optional[Board] = None
     if args.other:
+        if not Path(args.other).is_file():
+            raise ValueError("%s does not exist" % args.other)
         other_board = Board(Path(args.other))
 
     def tell(text: str, share: float) -> None:

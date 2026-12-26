@@ -119,7 +119,7 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
 const copper = (theme) => async ({ page, shot, until, click }) => {
   const run = async () => {
     await page.evaluate(() => [...document.querySelectorAll('#tab-heat button')].find((b) => b.textContent === 'Work out temperatures').click());
-    await until(() => import('/js/core.js').then((c) => c.app.heat?.ready === true && !c.app.heat.stale));
+    await page.waitForFunction(() => import('/js/core.js').then((c) => c.app.heat?.ready === true && !c.app.heat.stale), { timeout: 120000, polling: 50 }); // the GND plane takes long
     await until(() => document.querySelector('#tab-heat .copper-table tbody tr.link'));
   };
   const choose = async (end, pad) => {
@@ -148,7 +148,7 @@ const copper = (theme) => async ({ page, shot, until, click }) => {
   const groups = await page.$$eval('#tab-heat > .group h3', (all) => all.map((e) => e.textContent));
   assert(groups.indexOf('Copper') > groups.indexOf('Parts'), `Expected the group Copper below Parts, got ${groups}`);
   assert(await first('LOAD1+') === 'Automatic (J2.1)', `Expected the automatic pad of the load, got ${await first('LOAD1+')}`);
-  assert(await first('PSU1-') === 'Choose a pad', `Expected an open terminal on GND, got ${await first('PSU1-')}`);
+  assert(await first('PSU1-') === 'Automatic (J1.2)', `Expected the pad beside PSU1+, got ${await first('PSU1-')}`);
   const atJ2 = (await answer()).nets.find((n) => n.net === '+5V');
 
   // U2 is closer to the regulator than J2: a new pad makes the answer old, and the next one has a smaller drop on +5V.
@@ -156,6 +156,7 @@ const copper = (theme) => async ({ page, shot, until, click }) => {
   await until(() => /out of date/.test(document.querySelector('#tab-heat').textContent));
   await run();
   const atU2 = (await answer()).nets.find((n) => n.net === '+5V');
+  assert(await first('LOAD1-') === 'Choose a pad', `Expected an open terminal on GND, got ${await first('LOAD1-')}`); // no connector beside LOAD1+
   assert(atU2.drop < atJ2.drop / 2 && atU2.loss < atJ2.loss / 2, `Expected a smaller drop with the load at U2, got ${atJ2.drop} -> ${atU2.drop}`);
 
   // A click on a net selects it and opens its tracks. The PCB shows the currents with their own scale.

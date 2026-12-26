@@ -129,6 +129,12 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
   assert(emiPressed === 'true', 'Expected EMI map button to be pressed on first result');
   await until(() => !document.querySelector('#board .emi-scale')?.hidden);
   const scaleText = await page.$eval('#board .emi-scale', (el) => el.textContent.trim());
+  const voltages = () => page.evaluate(async () => ({
+    chips: (await import('/js/board.js')).labels().chips.length,
+    scale: !document.querySelector('#board .volt-scale').hidden,
+  }));
+  const underMap = await voltages();
+  assert(underMap.chips === 0 && !underMap.scale, `Expected no voltages on the field map, got ${JSON.stringify(underMap)}`);
   assert(/500\s*kHz/.test(scaleText) && /5\s*mm/.test(scaleText) && /dBµA\/m/.test(scaleText), `Unexpected EMI scale text: ${scaleText}`);
 
   // Clicking a loop row draws its path on the PCB canvas and does not select a net/part.
@@ -202,6 +208,8 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
   await new Promise((r) => setTimeout(r, 150));
   const mapOffPixels = await canvasPixels();
   assert(mapOnPixels !== mapOffPixels, 'Expected toggling EMI map off to change PCB canvas pixels');
+  const withoutMap = await voltages();
+  assert(withoutMap.chips > 0 && withoutMap.scale, `Expected the voltages back without the map, got ${JSON.stringify(withoutMap)}`);
 
   // No horizontal overflow at 360 px side width.
   await page.evaluate(() => document.documentElement.style.setProperty('--side', '360px'));

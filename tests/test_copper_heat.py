@@ -904,13 +904,22 @@ class CopperIntegration(unittest.TestCase):
         p = self.project({"cell": 1.0})
         p.bench["analysis"] = {"type": "op"}
         p.bench["sources"][0].update(volts=9, limit=3)
-        p.bench["loads"] = [{"id": "LOAD1", "type": "r", "plus": "+5V", "minus": "GND", "ohms": 10, "on": True}]
+        load = {"id": "LOAD1", "type": "r", "plus": "+5V", "minus": "GND", "ohms": 10, "on": True}
+        p.bench["loads"] = [load]
         r = HeatStudy(self.sim, p).run()
         assert r.copper is not None
         nets = {n.net: n for n in r.copper.nets}
-        self.assertEqual(set(nets), {"+5V", "+12V", "/VIN", "Net-(D1-A)"})
+        self.assertEqual(set(nets), {"+5V", "+12V", "GND", "/VIN", "Net-(D1-A)"})
         self.assertGreater(nets["+5V"].density, 0.45 / (0.5 * 0.035) * 0.9)  # about 0.5 A in a track of 0.5 mm
-        self.assertTrue(any("GND" in n and "PSU1-" in n and "J1.2" in n for n in r.notes), r.notes)
+        self.assertAlmostEqual(nets["GND"].loss / nets["GND"].drop, 0.5, delta=0.05)  # the same 0.5 A flows back
+        self.assertEqual({q["end"]: q["pad"] for q in r.copper.pads if q["net"] == "GND"}, {"PSU1-": "J1.2", "LOAD1-": "J2.3", "SIG1-": "J2.3"})
+        self.assertFalse(any("PSU1-" in n for n in r.notes), r.notes)
+
+        # +12V has no connector: both ends of LOAD2 stay open, and their nets are left out.
+        p.bench["loads"] = [load, {"id": "LOAD2", "type": "r", "plus": "+12V", "minus": "GND", "ohms": 100, "on": True}]
+        r = HeatStudy(self.sim, p).run()
+        self.assertEqual({n.net for n in r.copper.nets}, {"+5V", "/VIN", "Net-(D1-A)"})
+        self.assertTrue(any("GND" in n and "LOAD2-" in n and "J1.2" in n for n in r.notes), r.notes)
         self.assertEqual(len(r.notes), len(set(r.notes)), r.notes)
         self.assertEqual((r.state, r.copper.state), ("settled", "settled"))
 

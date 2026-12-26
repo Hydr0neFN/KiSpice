@@ -740,6 +740,14 @@ export async function init(root) {
     heatTipEl.style.top = `${top}px`;
   };
 
+  /** With a heat or field map on the board, the voltages stay away: two colour scales in one picture mislead. */
+  const mapShown = () => Boolean((app.heatMap && (app.heat?.map || app.heat?.copper)) || (app.emiMap && activeEmiLine()));
+
+  const updateVoltScale = () => {
+    voltScale.update();
+    if (mapShown() && (app.mode === 'V' || app.mode === 'dV')) voltScale.el.hidden = true;
+  };
+
   const updateControls = () => {
     for (const b of layerButtons) b.setAttribute('aria-pressed', String(b.dataset.layer === layerMode));
     flipBtn.setAttribute('aria-pressed', String(flip));
@@ -785,7 +793,7 @@ export async function init(root) {
       }
       emiStaleEl.hidden = !app.emi.stale;
     }
-    voltScale.update();
+    updateVoltScale();
   };
 
   // ---- visibility and colour helpers ----------------------------------------------------------------------------------------------
@@ -817,7 +825,7 @@ export async function init(root) {
 
   /** Return a function that gives the colour of the copper of a net on a layer. */
   const copperColors = () => {
-    if (app.mode === 'I' || app.mode === 'P') return () => cssVar('--v-none');
+    if (app.mode === 'I' || app.mode === 'P' || mapShown()) return () => cssVar('--v-none');
     const colors = activeBoard.nets.map((net) => {
       const volts = displayVoltage(net);
       return volts === undefined ? '' : netColor(net, volts);
@@ -1204,7 +1212,8 @@ export async function init(root) {
         sctx.fillText(fp.ref, sx, sy);
       }
     }
-    chips = app.mode === 'I' ? [] : place(app.mode === 'P' ? powerChips() : voltageChips());
+    if (app.mode === 'P') chips = place(powerChips());
+    else chips = app.mode === 'I' || mapShown() ? [] : place(voltageChips());
 
     cacheCam = { ...cam };
     cacheKey = currentCacheKey(w, ht, dpr);
@@ -1374,27 +1383,30 @@ export async function init(root) {
     // Pixels of the view for the EMI loop, gap marks, dots and chips
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    // EMI selected loop path: 2 to 5 px line scaled by share, with marker halo
+    // EMI selected loop path: the main way with a marker halo, the spread in a plane or a zone as thin lines
     const loop = app.emi?.ready && app.emiLoop !== null ? app.emi.loops?.[app.emiLoop] : null;
     if (loop?.path?.length) {
       ctx.save();
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
-      for (const seg of loop.path) {
+      for (const seg of [...loop.path].reverse()) { // the largest share on top
         if (!seg || seg.length < 4) continue;
         const [sx1, sy1] = mmToLocal(seg[0], seg[1]);
         const [sx2, sy2] = mmToLocal(seg[2], seg[3]);
         const share = typeof seg[4] === 'number' && Number.isFinite(seg[4]) ? clamp(seg[4], 0, 1) : 0.5;
-        const lw = 2 + 3 * share;
-        ctx.strokeStyle = marker;
-        ctx.globalAlpha = 0.85;
-        ctx.lineWidth = lw + 4;
-        ctx.beginPath();
-        ctx.moveTo(sx1, sy1);
-        ctx.lineTo(sx2, sy2);
-        ctx.stroke();
+        const main = share >= 0.3;
+        const lw = main ? 2 + 3 * share : 1;
+        if (main) {
+          ctx.strokeStyle = marker;
+          ctx.globalAlpha = 0.85;
+          ctx.lineWidth = lw + 4;
+          ctx.beginPath();
+          ctx.moveTo(sx1, sy1);
+          ctx.lineTo(sx2, sy2);
+          ctx.stroke();
+        }
         ctx.strokeStyle = cssVar('--marker-ink');
-        ctx.globalAlpha = 1;
+        ctx.globalAlpha = main ? 1 : clamp(2.5 * share, 0.2, 0.7);
         ctx.lineWidth = lw;
         ctx.beginPath();
         ctx.moveTo(sx1, sy1);
@@ -1817,7 +1829,7 @@ export async function init(root) {
     if (activeBoard && typeof x === 'number' && typeof y === 'number') revealPoint([x, y], true);
   });
   on('op', () => {
-    voltScale.update();
+    updateVoltScale();
     tip.refresh();
     if (activeBoard && !root.hidden) render(true);
   });

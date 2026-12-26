@@ -65,5 +65,6 @@ switching converter was found with its board files, so this case is not checked.
 - No field of the parts themselves (inductor leakage, package leads or core).
 - The circuit has no track inductance, so there is no ringing of the board and high harmonics can be too small or too large.
 - Currents split by resistance only: this is wrong where inductance decides (parallel paths or wide copper at high frequencies).
+- A hot loop can be missing when an inductor of 50 nH or more is in series with a switch: KiSpice can take that inductor for the main inductor of the converter.
 - The reference plane counts as solid and endless. Gaps and board edges are listed, not solved.
 - An ideal bench supply takes high-frequency current that a real cable does not.
