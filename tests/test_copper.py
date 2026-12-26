@@ -613,6 +613,80 @@ class TestCopperTopology(unittest.TestCase):
         middle = [j for (_li, x, _y), j in res.zone.items() if 12 < x < 18]
         self.assertAlmostEqual(max(middle) * 0.25 * 0.035, 1.0, delta=0.1)
 
+    def _ohms(self, body: str, w: float = 40, h: float = 40) -> float:
+        res = solve_net(_wrap_board(body, w=w, h=h), "N1", [{"A.1": 1.0, "B.1": -1.0}], Settings(cell=0.5, copper=0.035))
+        self.assertLess(res.balance.node, 1e-6)
+        self.assertAlmostEqual(sum(res.loss_map.values()), res.loss, delta=1e-9 * res.loss)
+        self.assertAlmostEqual(res.resistance("A.1", "B.1"), res.loss, delta=1e-6 * res.loss)
+        return res.loss
+
+    @staticmethod
+    def _seg(ax: float, ay: float, bx: float, by: float, w: float) -> str:
+        return f'  (segment (start {ax:.4f} {ay:.4f}) (end {bx:.4f} {by:.4f}) (width {w}) (layer "F.Cu") (net 1))\n'
+
+    def test_short_segments_and_arcs_keep_their_length(self) -> None:
+        for step, w, pad in ((0.4, 1.0, 0.2), (0.2, 3.0, 0.2), (0.4, 2.0, 1.0)):
+            count = round(20 / step)
+            body = _pad_fp("A", "1", 5, 10, pad, pad) + _pad_fp("B", "1", 25, 10, pad, pad)
+            body += "".join(self._seg(5 + k * step, 10, 5 + (k + 1) * step, 10, w) for k in range(count))
+            with self.subTest(step=step, w=w):
+                want = RHO_20 * (20 - pad) / (w * 0.035) * 1e3
+                self.assertAlmostEqual(self._ohms(body, h=20), want, delta=0.01 * want)
+        for r, w in ((2.0, 1.0), (5.0, 3.0)):
+            body = _pad_fp("A", "1", 20 - r, 24, 0.2, 0.2) + _pad_fp("B", "1", 20 + r, 24, 0.2, 0.2)
+            body += self._seg(20 - r, 24, 20 - r, 20, w) + self._seg(20 + r, 20, 20 + r, 24, w)
+            body += f'  (arc (start {20 - r} 20) (mid 20 {20 - r}) (end {20 + r} 20) (width {w}) (layer "F.Cu") (net 1))\n'
+            with self.subTest(r=r, w=w):
+                want = RHO_20 * (2 * 3.9 + math.pi * r) / (w * 0.035) * 1e3
+                self.assertAlmostEqual(self._ohms(body), want, delta=0.01 * want)
+
+    def test_tracks_that_touch_only_with_their_width_still_join(self) -> None:
+        body = _pad_fp("A", "1", 5, 10, 0.2, 0.2) + _pad_fp("B", "1", 25, 10.3, 0.2, 0.2)
+        body += self._seg(5, 10, 15, 10, 1.0) + self._seg(15, 10.3, 25, 10.3, 1.0)
+        want = RHO_20 * 19.8 / 0.035 * 1e3
+        self.assertAlmostEqual(self._ohms(body, h=20), want, delta=0.02 * want)
+        # a hairpin whose legs overlap: the ends of the legs are one piece of copper
+        body = _pad_fp("A", "1", 5, 10, 0.2, 0.2) + _pad_fp("B", "1", 5, 10.3, 0.2, 0.2)
+        body += self._seg(5, 10, 25, 10, 1.0) + self._seg(25, 10, 25, 10.3, 1.0) + self._seg(25, 10.3, 5, 10.3, 1.0)
+        self.assertLess(self._ohms(body, h=20), 0.05 * want)
+
+    def test_a_track_over_a_zone_is_the_same_copper_as_a_zone(self) -> None:
+        def box(x0: float, y0: float, x1: float, y1: float) -> str:
+            return _zone_poly("F.Cu", [(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+
+        wide = _pad_fp("A", "1", 6, 10, 1, 1) + _pad_fp("B", "1", 34, 10, 1, 1)
+        slant = _zone_poly("F.Cu", [(5, 5), (15, 5), (25, 15), (5, 15)]) + _zone_poly("F.Cu", [(15.2, 5), (35, 5), (35, 15), (25.2, 15)])
+        corner = _pad_fp("A", "1", 6, 7, 1, 1) + _pad_fp("B", "1", 34, 13, 1, 1)
+        cases = {
+            "across a gap at 45 degrees": (wide + slant, (17, 10, 23, 10, 4.0), box(17, 8, 23, 12)),
+            "along a gap": (corner + box(5, 5, 35, 10) + box(5, 10.2, 35, 15), (10, 10.1, 30, 10.1, 1.0), box(10, 9.6, 30, 10.6)),
+            "into a zone": (_pad_fp("A", "1", 10, 10, 0.6, 4) + _pad_fp("B", "1", 34, 10, 1, 4) + box(20, 5, 35, 15), (10, 10, 20.1, 10, 4.0), box(10, 8, 20.1, 12)),
+        }
+        for name, (body, track, same) in cases.items():
+            with self.subTest(name):
+                want = self._ohms(body + same, h=20)
+                self.assertAlmostEqual(self._ohms(body + self._seg(*track), h=20), want, delta=0.04 * want)
+
+    def test_a_thin_track_reaches_a_zone(self) -> None:
+        zone = _zone_poly("F.Cu", [(20, 5), (35, 5), (35, 15), (20, 15)]) + _pad_fp("B", "1", 34, 10, 1, 4)
+        for w in (0.03, 0.1):
+            for end in (10.0, 13.33):
+                with self.subTest(w=w, end=end):
+                    body = _pad_fp("A", "1", 10, 10, 0.2, 0.2) + zone + self._seg(10, 10, 20.3, end, w)
+                    long = math.hypot(10.3, end - 10) * 10 / 10.3 - 0.1
+                    want = RHO_20 * long / (w * 0.035) * 1e3
+                    self.assertAlmostEqual(self._ohms(body, h=20), want, delta=0.06 * want)
+
+    def test_the_density_beside_a_slit(self) -> None:
+        for y0 in (5.0, 5.04, 5.11):
+            m = y0 + 0.5
+            slit = [(20, y0), (20, m - 0.05), (18, m - 0.05), (18, m + 0.05), (22, m + 0.05), (22, m - 0.05), (20, m - 0.05), (20, y0)]
+            body = _zone_poly("F.Cu", [(5, y0)] + slit + [(35, y0), (35, y0 + 1), (5, y0 + 1)])
+            body += _pad_fp("A", "1", 5.5, m, 1, 1) + _pad_fp("B", "1", 34.5, m, 1, 1)
+            res = solve_net(_wrap_board(body, w=40, h=20), "N1", [{"A.1": 1.0, "B.1": -1.0}], Settings(cell=0.5, copper=0.035))
+            with self.subTest(y0=y0):
+                self.assertAlmostEqual(max(j for (_l, x, _y), j in res.zone.items() if 16 < x < 24), 1 / (0.9 * 0.035), delta=0.15 / (0.9 * 0.035))
+
     def test_an_unknown_net_with_currents_is_refused(self) -> None:
         with self.assertRaises(CopperError):
             solve_net(_wrap_board(_pad_fp("A", "1", 5, 5, 1, 1), w=10, h=10), "N9", [{"A.1": 1.0}])

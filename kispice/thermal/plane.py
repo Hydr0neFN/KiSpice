@@ -7,7 +7,7 @@ narrower than a cell still keeps the two sides apart.
 from __future__ import annotations
 
 from operator import add, and_
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from kispice.thermal.raster import Raster, links_face
 
@@ -41,6 +41,8 @@ class Plane:
         self.ras = ras
         n, nx, ny = ras.n, ras.nx, ras.ny
         self.cells = nx * ny
+        self._area: Optional[Dict[int, int]] = None  # for each node the first node of its piece of copper
+        self._seen: Set[int] = set()
         self.split: Dict[int, bytes] = {}  # the cells with two pieces or more
         rows = ras.rows
         known: Dict[bytes, Pieces] = {}
@@ -113,6 +115,27 @@ class Plane:
         ras = self.ras
         sc, sr = int((x - ras.x0) // ras.d), int((y - ras.y0) // ras.d)
         return self.sample(sr, sc) if 0 <= sc < ras.w and 0 <= sr < ras.h else None
+
+    def joined(self, some: Iterable[int], others: Iterable[int]) -> bool:
+        """Tell whether a node of the one group and a node of the other are in one piece of copper."""
+        if self._area is None:
+            self._area = area = {k: k for k in self.near}
+            for start in self.near:
+                if area[start] != start or start in self._seen:
+                    continue
+                todo = [start]
+                self._seen.add(start)
+                while todo:
+                    k = todo.pop()
+                    area[k] = start
+                    for link in self.near[k]:
+                        a, b, _w = self.links[link]
+                        other = b if a == k else a
+                        if other not in self._seen:
+                            self._seen.add(other)
+                            todo.append(other)
+        area = self._area
+        return not {area.get(k) for k in some}.isdisjoint({area.get(k, -1) for k in others})
 
     def middle(self, node: int) -> Tuple[float, float]:
         ras, k = self.ras, node % self.cells

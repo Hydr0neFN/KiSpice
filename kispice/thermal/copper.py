@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import heapq
 import math
 import threading
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -19,7 +21,7 @@ ALPHA = 0.00393    # 1/K
 RES_TOL = 1e-9
 FINE = 0.25  # mm, the cell of the filled copper
 SUB = 0.05  # mm, the samples in a cell
-ACROSS = tuple((k + 0.5) / 10 - 0.5 for k in range(10))  # places across a track, as a part of its width
+NEAR = 2.5  # two tracks that touch with their width need no join when their centre lines meet within this many half widths
 MOST_CELLS = 3000000  # of a net. A larger one gets a cell of twice the size, and a note
 
 Point = Tuple[float, float]
@@ -510,6 +512,116 @@ class _DSU:
 # Sparse island solver: exact deg 1/2 elimination + Cholesky or MG-PCG
 # ---------------------------------------------------------------------------
 
+class _Lines:
+    """The centre lines of the tracks of one layer, and the places where they are joined to something."""
+
+    def __init__(self, dsu: _DSU, segs: Sequence[Sequence[float]], node_at: Callable[[float, float], int]) -> None:
+        self.dsu, self.segs, self.node_at = dsu, segs, node_at
+        self.long = [math.hypot(s[2] - s[0], s[3] - s[1]) for s in segs]
+        self.splits: List[List[float]] = [[] for _ in segs]
+        self.spots: Dict[int, List[Tuple[int, float]]] = {}  # for each joined node: its places as (segment, t)
+        for i in range(len(segs)):
+            self.add(i, 0.0)
+            self.add(i, 1.0)
+
+    def point(self, i: int, t: float) -> Point:
+        ax, ay, bx, by = self.segs[i][:4]
+        return ax + t * (bx - ax), ay + t * (by - ay)
+
+    def add(self, i: int, t: float) -> int:
+        """Return the node of a place on a segment. The segment is split there."""
+        node = self.node_at(*self.point(i, t))
+        at = bisect_left(self.splits[i], t)
+        if at == len(self.splits[i]) or self.splits[i][at] != t:
+            self.splits[i].insert(at, t)
+            self.spots.setdefault(self.dsu.find(node), []).append((i, t))
+        return node
+
+    def join(self, a: int, b: int) -> None:
+        ra, rb = self.dsu.find(a), self.dsu.find(b)
+        if ra != rb:
+            both = self.spots.pop(ra, []) + self.spots.pop(rb, [])
+            self.spots[self.dsu.union(ra, rb)] = both
+
+    def near(self, node: int, i: int, t: float, most: float) -> bool:
+        """Tell whether the way along the centre lines from a node to a place on segment i is not longer than most."""
+        start = self.dsu.find(node)
+        best = {start: 0.0}
+        todo = [(0.0, start)]
+        while todo:
+            way, root = heapq.heappop(todo)
+            if way > best[root]:
+                continue
+            for j, u in self.spots.get(root, ()):
+                if j == i and way + abs(t - u) * self.long[j] <= most:
+                    return True
+                cuts = self.splits[j]
+                for at in (bisect_left(cuts, u) - 1, bisect_right(cuts, u)):
+                    if 0 <= at < len(cuts):
+                        far = way + abs(cuts[at] - u) * self.long[j]
+                        other = self.dsu.find(self.node_at(*self.point(j, cuts[at])))
+                        if far <= most and far < best.get(other, math.inf):
+                            best[other] = far
+                            heapq.heappush(todo, (far, other))
+        return False
+
+
+def _over(ras: Raster, seg: Sequence[float]) -> List[Tuple[float, float]]:
+    """The parts (t0, t1) of a track that touch the copper of a raster, each a little longer than the contact.
+
+    There the current spreads over the width, so the track is a part of the plane.
+    """
+    ax, ay, bx, by, w = seg[:5]
+    long = math.hypot(bx - ax, by - ay)
+    ex, ey, r = (bx - ax) / long, (by - ay) / long, 0.5 * w
+    if max(ax, bx) + r < ras.x0 or min(ax, bx) - r > ras.x0 + ras.w * ras.d or max(ay, by) + r < ras.y0 or min(ay, by) - r > ras.y0 + ras.h * ras.d:
+        return []
+    more = r + ras.cell
+    n = max(1, math.ceil((long + w) / ras.d))
+    m = max(2, math.ceil(w / ras.d))
+    parts: List[List[float]] = []
+    for q in range(n + 1):
+        s = -r + (long + w) * q / n
+        out = max(0.0, -s, s - long)
+        half = math.sqrt(max(0.0, r * r - out * out)) * 0.999
+        for k in range(m + 1):
+            o = half * (2.0 * k / m - 1.0)
+            sc = int((ax + ex * s - ey * o - ras.x0) // ras.d)
+            sr = int((ay + ey * s + ex * o - ras.y0) // ras.d)
+            if 0 <= sc < ras.w and 0 <= sr < ras.h and ras.rows[sr][sc]:
+                a, b = max(0.0, s - more), min(long, s + more)
+                a, b = 0.0 if a < ras.cell else a, long if b > long - ras.cell else b
+                if parts and a <= parts[-1][1] + ras.cell:
+                    parts[-1][1] = max(b, parts[-1][1])
+                else:
+                    parts.append([a, b])
+                break
+    return [(a / long, b / long) for a, b in parts]
+
+
+def _fill_track(ras: Raster, seg: Sequence[float], t0: float, t1: float) -> None:
+    """Add a part of a track to the copper. An end of the track is round."""
+    ax, ay, bx, by, w = seg[:5]
+    turn = math.atan2(by - ay, bx - ax)
+    poly: List[Point] = []
+    for t, side in ((t0, 1), (t1, -1)):
+        x, y = ax + t * (bx - ax), ay + t * (by - ay)
+        steps = range(17) if t in (0.0, 1.0) else (0, 16)
+        poly += [(x + 0.5 * w * math.cos(turn + side * math.pi / 2 + k * math.pi / 16), y + 0.5 * w * math.sin(turn + side * math.pi / 2 + k * math.pi / 16)) for k in steps]
+    ras.edges([poly])
+    if w < 2.0 * ras.d:  # the samples can miss a thin track, so its centre line is always copper
+        n = max(1, math.ceil((t1 - t0) * math.hypot(bx - ax, by - ay) / ras.d * 2))
+        last: Optional[Tuple[int, int]] = None
+        for k in range(n + 1):
+            t = t0 + (t1 - t0) * k / n
+            sr, sc = int((ay + t * (by - ay) - ras.y0) // ras.d), int((ax + t * (bx - ax) - ras.x0) // ras.d)
+            if 0 <= sc < ras.w and 0 <= sr < ras.h:
+                ras.rows[sr][sc] = 1
+                if last is not None:
+                    ras.rows[last[0]][sc] = 1
+                last = sr, sc
+
+
 def _pads_touch(p: Mapping[str, Any], q: Mapping[str, Any]) -> bool:
     """Tell whether the copper of two pads overlaps."""
     a, b = _pad_bbox(p), _pad_bbox(q)
@@ -655,7 +767,7 @@ def solve_net(
         notes.append("The board has too much zone copper to read all of it. The resistance can be too high.")
 
     # 2. Build the filled copper of this net.
-    zone_ras: List[Optional[Raster]] = [None] * nl
+    in_plane: List[List[List[Tuple[float, float]]]] = [[[] for _ in segs] for segs in raw_segs]  # the parts of each track that belong to the plane
     planes: List[Optional[Plane]] = [None] * nl
     zone_g: List[List[float]] = [[] for _ in range(nl)]  # the conductance of each link of the plane
     zone_nx = 0
@@ -674,6 +786,10 @@ def solve_net(
             px0, py0, px1, py1 = _pad_bbox(p)
             xs.extend((px0, px1))
             ys.extend((py0, py1))
+        # A track that leaves the zone is a part of the plane for a short way.
+        more = max((s[4] for polys, segs in zip(zone_polys, raw_segs) if polys for s in segs), default=0.0) + 2.0 * cell
+        xs += [min(xs) - more, max(xs) + more]
+        ys += [min(ys) - more, max(ys) + more]
         while (max(xs) - min(xs)) * (max(ys) - min(ys)) / cell**2 * sum(map(bool, zone_polys)) > MOST_CELLS:
             cell *= 2.0
         if cell > min(FINE, float(cfg.cell)):
@@ -693,6 +809,10 @@ def solve_net(
             ras = Raster(zx0, zy0, zone_nx, zone_ny, cell, sub_n)
             for poly in zone_polys[li]:  # one by one: in one call, two areas that overlap make a hole
                 ras.edges([poly])
+            in_plane[li] = [_over(ras, seg) for seg in raw_segs[li]]
+            for seg, parts in zip(raw_segs[li], in_plane[li]):
+                for t0, t1 in parts:
+                    _fill_track(ras, seg, t0, t1)
             _fill_pads(ras, li, net_pads, net_vias)
             plane = Plane(ras)
             if temperature is None:
@@ -702,7 +822,6 @@ def solve_net(
                 for a, b, w in plane.links:
                     (x1, y1), (x2, y2) = plane.middle(a), plane.middle(b)
                     zone_g[li].append(w * t_cu[li] / _rho(temp_at(li, 0.5 * (x1 + x2), 0.5 * (y1 + y2))))
-            zone_ras[li] = ras
             planes[li] = plane
 
     # 3. Allocate raw nodes in DSU.
@@ -725,11 +844,11 @@ def solve_net(
 
     zone_node: List[Dict[int, int]] = [{} if plane is None else {k: dsu.add() for k in plane.near} for plane in planes]
 
-    def attach(li: int, node: int, box: Tuple[float, float, float, float], inside: Callable[[float, float], bool]) -> None:
+    def attach(li: int, node: int, box: Tuple[float, float, float, float], inside: Callable[[float, float], bool]) -> Set[int]:
         """Join a pad to the zone cells under it. The links around it get the distance from its edge, not from the middle of a cell."""
         plane, zn, g = planes[li], zone_node[li], zone_g[li]
         if plane is None:
-            return
+            return set()
         ras = plane.ras
         count: Dict[int, List[int]] = {}
         for sr in range(max(0, int((box[1] - zy0) / cell)) * sub_n, min(zone_ny, int((box[3] - zy0) / cell) + 1) * sub_n):
@@ -756,11 +875,14 @@ def solve_net(
                 other = b if a == k else a
                 if other not in held:
                     g[link] /= max(0.1, 1.5 - part[k] - part.get(other, 0.0))
+        return held
 
-    for (p, valid), pr in zip(net_pads, pad_raw):
+    pad_cells: Dict[Tuple[int, int], Set[int]] = {}  # (layer, pad, or number of pads + via): its nodes in the plane
+
+    for p_idx, ((p, valid), pr) in enumerate(zip(net_pads, pad_raw)):
         to_local = _pad_to_local(p)
         for li in valid:
-            attach(li, pr, _pad_bbox(p), lambda x, y: _point_in_pad_local(p, *to_local(x, y), tol=0.0))
+            pad_cells[(li, p_idx)] = attach(li, pr, _pad_bbox(p), lambda x, y: _point_in_pad_local(p, *to_local(x, y), tol=0.0))
 
     # Vias: a node on each of their layers.
     via_nodes: List[Dict[int, int]] = []
@@ -768,7 +890,7 @@ def solve_net(
         vn: Dict[int, int] = {li: dsu.add() for li in range(va, vz + 1)}
         r_via = size * 0.5
         for li, node in vn.items():
-            attach(li, node, (vx - r_via, vy - r_via, vx + r_via, vy + r_via), lambda x, y: math.hypot(x - vx, y - vy) <= r_via)
+            pad_cells[(li, len(net_pads) + len(via_nodes))] = attach(li, node, (vx - r_via, vy - r_via, vx + r_via, vy + r_via), lambda x, y: math.hypot(x - vx, y - vy) <= r_via)
         via_nodes.append(vn)
 
     # Pads that overlap, and vias at one place, are one piece of copper.
@@ -814,16 +936,19 @@ def solve_net(
         if not segs:
             continue
         ns = len(segs)
-        splits: List[List[float]] = [[0.0, 1.0] for _ in range(ns)]
         bboxes = [
             (min(s[0], s[2]), min(s[1], s[3]), max(s[0], s[2]), max(s[1], s[3]))
             for s in segs
         ]
-
+        lines = _Lines(dsu, segs, lambda x, y: get_track_node(li, x, y))
+        plane = planes[li]
+        zn = zone_node[li]
+        parts = in_plane[li]
         group = _DSU()  # the segments, pads and vias that are joined on this layer
         for _k in range(ns + len(net_pads) + len(net_vias)):
             group.add()
-        close: List[Tuple[int, int]] = []
+        # Copper that touches only with its width: (distance, always, segment, t, other segment, its t, pad or via, its node)
+        close: List[Tuple[float, bool, int, float, int, float, int, int]] = []
 
         # Track-track intersections and endpoint-on-segment touches (x-sorted sweep).
         order = sorted(range(ns), key=lambda idx: bboxes[idx][0] - segs[idx][4] * 0.5)
@@ -845,33 +970,24 @@ def solve_net(
                 if hit is not None:
                     ti, tj = hit
                     group.union(i, j)
-                    splits[i].append(ti)
-                    splits[j].append(tj)
-                    dsu.union(
-                        get_track_node(li, ax + ti * (bx - ax), ay + ti * (by - ay)),
-                        get_track_node(li, cx + tj * (dx - cx), cy + tj * (dy - cy)),
-                    )
-                else:
-                    # T-junction check: endpoint of j near segment i, or vice versa.
-                    close.append((i, j))
-                    for ex, ey in ((cx, cy), (dx, dy)):
-                        ti, dist = _closest_point_t(ax, ay, bx, by, ex, ey)
-                        if dist <= pad1:
-                            group.union(i, j)
-                            splits[i].append(ti)
-                            dsu.union(
-                                get_track_node(li, ax + ti * (bx - ax), ay + ti * (by - ay)),
-                                get_track_node(li, ex, ey),
-                            )
-                    for ex, ey in ((ax, ay), (bx, by)):
-                        tj, dist = _closest_point_t(cx, cy, dx, dy, ex, ey)
-                        if dist <= pad2:
-                            group.union(i, j)
-                            splits[j].append(tj)
-                            dsu.union(
-                                get_track_node(li, cx + tj * (dx - cx), cy + tj * (dy - cy)),
-                                get_track_node(li, ex, ey),
-                            )
+                    lines.join(lines.add(i, ti), lines.add(j, tj))
+                    continue
+                ways = []
+                for tj, ex, ey in ((0.0, cx, cy), (1.0, dx, dy)):
+                    ti, dist = _closest_point_t(ax, ay, bx, by, ex, ey)
+                    ways.append((dist, ti, tj, pad1))
+                for ti, ex, ey in ((0.0, ax, ay), (1.0, bx, by)):
+                    tj, dist = _closest_point_t(cx, cy, dx, dy, ex, ey)
+                    ways.append((dist, ti, tj, pad2))
+                for dist, ti, tj, reach in ways:
+                    if dist <= 1e-3:  # the end of one lies on the centre line of the other
+                        group.union(i, j)
+                        lines.join(lines.add(i, ti), lines.add(j, tj))
+                    elif dist <= reach:
+                        close.append((dist, True, i, ti, j, tj, -1, -1))
+                dist, ti, tj, _reach = min(ways)
+                if pad1 < dist and pad2 < dist < pad1 + pad2 - 1e-3:
+                    close.append((dist, False, i, ti, j, tj, -1, -1))
 
         # Vias touching tracks on this layer.
         for v_idx, (vx, vy, size, _drill, va, vz) in enumerate(net_vias):
@@ -885,13 +1001,11 @@ def solve_net(
                 if vx < bx0 - reach or vx > bx1 + reach or vy < by0 - reach or vy > by1 + reach:
                     continue
                 ti, dist = _closest_point_t(ax, ay, bx, by, vx, vy)
-                if dist < reach - 1e-3:
+                if dist <= vr:
                     group.union(i, ns + len(net_pads) + v_idx)
-                    splits[i].append(ti)
-                    dsu.union(
-                        get_track_node(li, ax + ti * (bx - ax), ay + ti * (by - ay)),
-                        vnode,
-                    )
+                    lines.join(lines.add(i, ti), vnode)
+                elif dist < reach - 1e-3:
+                    close.append((dist - vr, True, i, ti, -1, 0.0, len(net_pads) + v_idx, vnode))
 
         # Pads touching tracks on this layer. The metal of a pad has one potential, so the track starts at its edge.
         spans: List[List[Tuple[float, float, int]]] = [[] for _ in range(ns)]
@@ -918,79 +1032,80 @@ def solve_net(
                 te = next((t for t, uv in zip(spots, local) if _point_in_pad_local(p, *uv)), None)
                 if te is not None:
                     t0, t1 = _pad_span(p, to_local, segs[i], te)
-                    splits[i] += [t0, te, t1]
                     spans[i].append((t0, t1, pr))
-                else:
-                    # The centre line stays outside, but the copper of the track can touch the pad.
-                    te = next((t for t, uv in zip(spots, local) if _point_in_pad_local(p, *uv, tol=reach - 1e-3)), None)
-                    if te is None:
-                        continue
-                    splits[i].append(te)
-                group.union(i, ns + p_idx)
-                dsu.union(get_track_node(li, ax + te * (bx - ax), ay + te * (by - ay)), pr)
+                    group.union(i, ns + p_idx)
+                    for t in (t0, te, t1):
+                        lines.join(lines.add(i, t), pr)
+                    continue
+                # The centre line stays outside, but the copper of the track can touch the pad.
+                for part in (0.25, 0.5, 0.75, 1.0):
+                    te = next((t for t, uv in zip(spots, local) if _point_in_pad_local(p, *uv, tol=part * reach - 1e-3)), None)
+                    if te is not None:
+                        close.append((part * reach, True, i, te, -1, 0.0, p_idx, pr))
+                        break
 
-        # Two tracks that touch only with their width. Join them when nothing else on the layer does.
-        for i, j in close:
-            if group.find(i) == group.find(j):
-                continue
-            ax, ay, bx, by, w1, _f1 = segs[i]
-            cx, cy, dx, dy, w2, _f2 = segs[j]
-            ways = []
-            for tj, ex, ey in ((0.0, cx, cy), (1.0, dx, dy)):
-                ti, dist = _closest_point_t(ax, ay, bx, by, ex, ey)
-                ways.append((dist, ti, tj))
-            for ti, ex, ey in ((0.0, ax, ay), (1.0, bx, by)):
-                tj, dist = _closest_point_t(cx, cy, dx, dy, ex, ey)
-                ways.append((dist, ti, tj))
-            dist, ti, tj = min(ways)
-            if dist < 0.5 * (w1 + w2) - 1e-3:
-                group.union(i, j)
-                splits[i].append(ti)
-                splits[j].append(tj)
-                dsu.union(
-                    get_track_node(li, ax + ti * (bx - ax), ay + ti * (by - ay)),
-                    get_track_node(li, cx + tj * (dx - cx), cy + tj * (dy - cy)),
-                )
+        def in_part(i: int, t: float) -> bool:
+            return any(t0 - 1e-9 <= t <= t1 + 1e-9 for t0, t1 in parts[i])
 
-        # Subdivide tracks inside a filled zone at cell spacing and link to zone cells.
-        plane = planes[li]
-        zn = zone_node[li]
-        t_m = t_cu[li]
-
-        def touch(x: float, y: float, ux: float, uy: float, out: float) -> Optional[int]:
-            """The zone node below a track at (x, y). (ux, uy) is its width across, out is 1 or -1 at an end with a round cap."""
+        def below(i: int, t: float) -> Set[int]:
             assert plane is not None
-            k = plane.node(x, y)
-            if k in zn:
-                return k
-            spots = [(o, 0.0) for o in sorted(ACROSS, key=abs)]
-            if out:
-                spots += [(0.48 * math.sin(q * math.pi / 8), 0.48 * math.cos(q * math.pi / 8)) for q in (0, 1, -1, 2, -2, 3, -3)]
-            for across, along in spots:
-                k = plane.node(x + ux * across + uy * along * out, y + uy * across - ux * along * out)
+            k = plane.node(*lines.point(i, t))
+            return {k} if k in zn else set()
+
+        # Copper that touches only with its width gets a join when the centre lines do not meet close to it, the nearest first.
+        # A short segment in a chain also lies within the width of the segment after the next, and a join there skips the copper between them.
+        for dist, always, i, ti, j, tj, other, node in sorted(close):
+            mate = j if j >= 0 else ns + other
+            if not always and group.find(i) == group.find(mate):
+                continue
+            wide = segs[i][4] if j < 0 else max(segs[i][4], segs[j][4])
+            if j >= 0:
+                node = lines.add(j, tj)
+            if group.find(i) == group.find(mate) and lines.near(node, i, ti, NEAR * 0.5 * wide):
+                continue
+            if plane is not None and in_part(i, ti) and (j < 0 or in_part(j, tj)):
+                there = below(j, tj) if j >= 0 else pad_cells.get((li, other), set())
+                if plane.joined(below(i, ti), there):  # the plane has this contact with its true width
+                    group.union(i, mate)
+                    continue
+            group.union(i, mate)
+            lines.join(lines.add(i, ti), node)
+
+        def under(i: int, t: float, inward: float) -> None:
+            """Join the end of a free part of a track to the plane below it, over its whole width."""
+            assert plane is not None
+            ax, ay, bx, by, w, _f = segs[i]
+            x, y = lines.point(i, t)
+            ex, ey = (bx - ax) / lines.long[i], (by - ay) / lines.long[i]
+            x, y = x + ex * inward, y + ey * inward
+            if plane.node(x, y) not in zn:
+                return
+            node = get_track_node(li, *lines.point(i, t))
+            m = max(2, math.ceil(w / SUB))
+            for q in range(m):
+                o = w * ((q + 0.5) / m - 0.5)
+                k = plane.node(x - ey * o, y + ex * o)
                 if k in zn:
-                    return k
-            return None
+                    dsu.union(node, zn[k])
 
         for i, (ax, ay, bx, by, w, fac) in enumerate(segs):
-            seg_len = math.hypot(bx - ax, by - ay)
-            ux, uy = -(by - ay) / seg_len * w, (bx - ax) / seg_len * w
-            if plane is not None and zn:
-                n_steps = max(1, math.ceil(seg_len / cell))
-                for st in range(n_steps + 1):
-                    ts = st / n_steps
-                    sx = ax + ts * (bx - ax)
-                    sy = ay + ts * (by - ay)
-                    if touch(sx, sy, ux, uy, 0.0) is not None:
-                        splits[i].append(ts)
-            ts_sorted = sorted(splits[i])
-            dedup: List[float] = [ts_sorted[0]]
-            for t in ts_sorted[1:]:
+            for t0, t1 in parts[i]:
+                lines.add(i, t0)
+                lines.add(i, t1)
+            dedup: List[float] = [0.0]
+            for t in lines.splits[i][1:]:
                 if t - dedup[-1] > 1e-6:
                     dedup.append(t)
+                else:
+                    dsu.union(get_track_node(li, *lines.point(i, t)), get_track_node(li, *lines.point(i, dedup[-1])))
+            if plane is not None:
+                for t in dedup:  # a place inside the plane part takes the potential of the copper there
+                    if in_part(i, t) and not any(t0 - 1e-9 <= t <= t1 + 1e-9 for t0, t1, _pr in spans[i]):
+                        for k in below(i, t):
+                            dsu.union(get_track_node(li, *lines.point(i, t)), zn[k])
             for ta, tb in zip(dedup, dedup[1:]):
-                pa_x, pa_y = ax + ta * (bx - ax), ay + ta * (by - ay)
-                pb_x, pb_y = ax + tb * (bx - ax), ay + tb * (by - ay)
+                pa_x, pa_y = lines.point(i, ta)
+                pb_x, pb_y = lines.point(i, tb)
                 piece_len = math.hypot(pb_x - pa_x, pb_y - pa_y) * fac
                 if piece_len <= 1e-9:
                     continue
@@ -1002,30 +1117,15 @@ def solve_net(
                     dsu.union(na, owner)
                     dsu.union(nb, owner)
                     continue
-                mx, my = (pa_x + pb_x) * 0.5, (pa_y + pb_y) * 0.5
-                free = w
-                if plane is not None and zn:
-                    za = touch(pa_x, pa_y, ux, uy, -1.0 if ta == 0.0 else 0.0)
-                    zb = touch(pb_x, pb_y, ux, uy, 1.0 if tb == 1.0 else 0.0)
-                    if za is not None:
-                        dsu.union(na, zn[za])
-                    if zb is not None:
-                        dsu.union(nb, zn[zb])
-                    if za is not None and zb is not None:
-                        # A track in a zone is the same copper, so it counts only where the zone does not cover it.
-                        n_cut = max(1, math.ceil(piece_len / SUB))
-                        cover = []
-                        for q in range(n_cut):
-                            f = (q + 0.5) / n_cut
-                            x, y = pa_x + f * (pb_x - pa_x), pa_y + f * (pb_y - pa_y)
-                            cover.append(sum(plane.node(x + ux * o, y + uy * o) is not None for o in ACROSS) / len(ACROSS))
-                        if min(cover) == 1.0:
-                            continue
-                        if min(cover) > 0.0:  # else the track is the only copper over a gap
-                            free = w * (1.0 - sum(cover) / n_cut)
-                rho = _rho(temp_at(li, mx, my))
-                g = (free * 1e-3 * t_m) / (rho * piece_len * 1e-3)
-                track_pieces.append((li, pa_x, pa_y, pb_x, pb_y, free, g, na, nb))
+                if in_part(i, tm):  # the plane has this copper
+                    continue
+                if plane is not None:
+                    step = min(SUB, 0.5 * piece_len / fac)
+                    under(i, ta, -step if ta > 0.0 and in_part(i, ta) else 0.0)
+                    under(i, tb, step if tb < 1.0 and in_part(i, tb) else 0.0)
+                rho = _rho(temp_at(li, (pa_x + pb_x) * 0.5, (pa_y + pb_y) * 0.5))
+                g = (w * 1e-3 * t_cu[li]) / (rho * piece_len * 1e-3)
+                track_pieces.append((li, pa_x, pa_y, pb_x, pb_y, w, g, na, nb))
 
     # Two segments of one track can lie on each other. The copper counts once, with the larger width.
     single: Dict[Tuple[int, int, int], List[int]] = {}
@@ -1246,8 +1346,7 @@ def solve_net(
                 i_ref = abs(cur)
 
         # Accumulate zone cell link currents for density and loss map.
-        cell_ix: Dict[Tuple[int, int], float] = {}
-        cell_iy: Dict[Tuple[int, int], float] = {}
+        faces: Dict[Tuple[int, int, int], List[float]] = {}  # (layer, node, side): current and open width. A side can have two links
         for li, k1, k2, g, na, nb, w in zone_cell_links:
             ca, cb = dsu.find(na), dsu.find(nb)
             if ca == cb:
@@ -1267,19 +1366,21 @@ def solve_net(
             x2, y2 = plane.middle(k2)
             _add_loss(zone_loss_map, li, x1, y1, 0.5 * p)
             _add_loss(zone_loss_map, li, x2, y2, 0.5 * p)
-            half = 0.5 * cur / w  # the density comes from the open width between the two cells
-            into = cell_ix if y1 == y2 else cell_iy
-            into[(li, k1)] = into.get((li, k1), 0.0) + half
-            into[(li, k2)] = into.get((li, k2), 0.0) + half
+            along = 0 if y1 == y2 else 2
+            for key in ((li, k1, along + 1), (li, k2, along)):
+                face = faces.setdefault(key, [0.0, 0.0])
+                face[0] += cur
+                face[1] += w
 
-        for key, ix in cell_ix.items():
-            area_mm2 = cell * (t_cu[key[0]] * 1e3)
-            j = ix / area_mm2
-            zone_jx2[key] = zone_jx2.get(key, 0.0) + j * j
-        for key, iy in cell_iy.items():
-            area_mm2 = cell * (t_cu[key[0]] * 1e3)
-            j = iy / area_mm2
-            zone_jy2[key] = zone_jy2.get(key, 0.0) + j * j
+        # The density comes from the open width of each side. The cell gets the mean of its two sides.
+        dens2: Tuple[Dict[Tuple[int, int], float], Dict[Tuple[int, int], float]] = ({}, {})
+        for (li, k, side), (cur, w) in faces.items():
+            into = dens2[side // 2]
+            into[(li, k)] = into.get((li, k), 0.0) + 0.5 * cur / w
+        for into, square in zip(dens2, (zone_jx2, zone_jy2)):
+            for spot_, i_w in into.items():
+                j = i_w / (cell * (t_cu[spot_[0]] * 1e3))
+                square[spot_] = square.get(spot_, 0.0) + j * j
 
         total_loss += mode_loss
         if i_ref > i_ref_global:
