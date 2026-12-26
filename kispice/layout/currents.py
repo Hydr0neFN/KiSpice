@@ -361,7 +361,7 @@ def board_segments(
                     seg = Segment(over_pt, pad_pt, cur, r0=DEFAULT_R0, width=0.0)
                     parts[k].append(seg)
                     lines[k].append(seg)
-        if src.bench and has_current:
+        if src.bench and has_current and src.name not in bench_names:
             bench_names.append(src.name)
     if bench_names:
         notes.append(

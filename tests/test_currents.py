@@ -506,7 +506,7 @@ class TestBoardCurrents(unittest.TestCase):
         self.assertIn(expected_note, res.notes)
 
         # Two bench items share one note.
-        two = [sources[0], Source("LOAD1", sources[1].terminals, bench=True)]
+        two = [sources[0], Source("LOAD1", sources[1].terminals, bench=True), sources[0], Source("R1", sources[1].terminals)]
         notes = [n for n in board_segments(board, two, settings=Settings(cell=0.5, copper=0.035)).notes if "Bench" in n]
         self.assertEqual(len(notes), 1, notes)
         self.assertIn("(V1, LOAD1)", notes[0])
