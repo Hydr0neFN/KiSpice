@@ -32,6 +32,7 @@ flowchart TD
 | | `session.py`, `report.py`, `server.py`, `web/` | an open project with its jobs and results; the problem report; the [HTTP API](API.md); the [page](PAGE.md) |
 | `kispice.features` | `studies.py`, `faults.py`, `heat.py`, `heat_reach.py`, `heat_compare.py`, `heat_report.py`, `report.py` | one module for each feature: its part of the HTTP API, its commands and what it keeps for a session |
 | | `spectrum.py`, `noise.py`, `loop.py`, `balance.py` | spectrum, noise, loop gain and power balance routes and commands |
+| | `emi.py` | magnetic near-field routes, session state and command |
 | `kispice.kicad` | `cli.py` | find KiCad, run kicad-cli, keep its exports |
 | | `network.py` | refuse a project that leads kicad-cli to a file on another computer (Windows) |
 | | `sexpr.py`, `design.py`, `schematic.py`, `board.py` | the KiCad files: parts and nets, click targets, copper |
@@ -62,8 +63,10 @@ flowchart TD
 | | `heat_shares.py` | who heats whom: break the rise of the hottest parts into per-part and copper-loss shares |
 | | `heat_checks.py` | temperature limits as checks of the bench, with derating margin |
 | | `heat_compare.py` | compare the temperatures of two boards |
-| `kispice.emi` | `field.py`, `sheet.py`, `spectrum.py`, `loops.py` | Biot-Savart near field, thin conductive sheet FFT solver, exact piecewise-linear phasors, hot switching loops |
-| `kispice.layout` | `gaps.py` | places where a track crosses a gap in its reference plane |
+| | `emi.py` | magnetic field map of the board from simulated currents |
+| | `emi_compare.py` | compare two magnetic field maps and convert A/m to dBuA/m |
+| `kispice.emi` | `field.py`, `sheet.py`, `area.py`, `spectrum.py`, `loops.py` | Biot-Savart near field, thin conductive sheet FFT solver, FFT field map, exact piecewise-linear phasors, hot switching loops |
+| `kispice.layout` | `gaps.py`, `currents.py`, `planes.py` | places where a track crosses a gap in its reference plane; signed currents and closed 3D segments for the magnetic field; copper reference plane coverage and board outline area |
 | `kispice.thermal` | `raster.py`, `grid.py` | the copper of the board as a grid of thermal links |
 | | `copper.py` | currents, voltage drop, resistance and Joule loss in the copper of a net |
 | | `plane.py` | the filled copper of a net on one layer as nodes and links |
@@ -84,11 +87,11 @@ A module imports only from its own layer and the layers above it in this table, 
 | numbers and text | `kispice`, `values`, `safety`, `expr`, `log`, `emi`, `emi.*` |
 | files | `kicad`, `kicad.cli`, `kicad.sexpr`, `kicad.design`, `kicad.schematic`, `kicad.board`, `kicad.link`, `kicad.network`, `kicad.revision`, `ltspice`, `ltspice.database`, `ltspice.library`, `ltspice.schematic` |
 | models | `ltspice.translate`, `kicad.spicefile`, `parts`, `parts.*` |
-| engines | `bench`, `ngspice`, `ngspice.*`, `thermal`, `thermal.*`, `layout`, `layout.*` |
+| engines | `bench`, `ngspice`, `ngspice.*`, `thermal`, `thermal.*`, `layout`, `layout.*`, `layout.planes` |
 | project | `project` |
-| work on a project | `sim`, `sim.*`, `sim.heat_reach`, `kicad.writeback`, `ltspice.symgen` |
+| work on a project | `sim`, `sim.*`, `sim.heat_reach`, `sim.emi`, `sim.emi_compare`, `kicad.writeback`, `ltspice.symgen` |
 | open project | `session`, `report` |
-| features | `api`, `terminal`, `features`, `features.*`, `features.heat_reach`, `features.heat_report` |
+| features | `api`, `terminal`, `features`, `features.*`, `features.heat_reach`, `features.heat_report`, `features.emi` |
 | server | `server` |
 | command line | `__main__` |
 

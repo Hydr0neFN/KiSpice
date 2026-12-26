@@ -797,6 +797,20 @@ class CopperPure(unittest.TestCase):
         pad, why, _choices, is_named = _bench_pad("VCC", "PSU1+", design, _strip_board(), {"PSU1+": "  ", "VCC": "R1.1"})
         self.assertEqual((pad, why, is_named), ("R1.1", "", True))
 
+    def test_other_terminal_goes_to_the_same_connector(self) -> None:
+        from kispice.sim.copper import _bench_pad
+        from tests.test_currents import _pad_fp, _wrap_board
+
+        body = "".join(_pad_fp(ref, num, x, y, 1.0, 1.0, net=net) for ref, num, x, y, net in (
+            ("J1", "1", 5.0, 5.0, '1 "VCC"'), ("J1", "2", 5.0, 15.0, '2 "GND"'), ("J2", "1", 25.0, 5.0, '3 "OUT"'), ("J2", "2", 25.0, 15.0, '2 "GND"'), ("J2", "3", 25.0, 18.0, '2 "GND"')))
+        board = _wrap_board(body, w=30.0, h=20.0, nets='  (net 0 "")\n  (net 1 "VCC")\n  (net 2 "GND")\n  (net 3 "OUT")\n')
+        design = _design({"J1": ("J", [("1", "VCC"), ("2", "GND")]), "J2": ("J", [("1", "OUT"), ("2", "GND"), ("3", "GND")])})
+        nets = {"PSU1+": "VCC", "PSU1-": "GND", "LOAD1+": "OUT", "LOAD1-": "GND"}
+        self.assertEqual(_bench_pad("GND", "PSU1-", design, board, {}, nets)[0], "J1.2")
+        self.assertEqual(_bench_pad("GND", "PSU1-", design, board, {})[0], None)
+        self.assertEqual(_bench_pad("GND", "LOAD1-", design, board, {}, nets)[0], None)  # J2 has two pads on GND
+        self.assertEqual(_bench_pad("GND", "PSU1-", design, board, {"PSU1-": "J2.3"}, nets)[0], "J2.3")
+
     def test_top_list_keeps_the_densest_track(self) -> None:
         from kispice.sim.copper import TOP_MOST, _most
 
@@ -890,13 +904,22 @@ class CopperIntegration(unittest.TestCase):
         p = self.project({"cell": 1.0})
         p.bench["analysis"] = {"type": "op"}
         p.bench["sources"][0].update(volts=9, limit=3)
-        p.bench["loads"] = [{"id": "LOAD1", "type": "r", "plus": "+5V", "minus": "GND", "ohms": 10, "on": True}]
+        load = {"id": "LOAD1", "type": "r", "plus": "+5V", "minus": "GND", "ohms": 10, "on": True}
+        p.bench["loads"] = [load]
         r = HeatStudy(self.sim, p).run()
         assert r.copper is not None
         nets = {n.net: n for n in r.copper.nets}
-        self.assertEqual(set(nets), {"+5V", "+12V", "/VIN", "Net-(D1-A)"})
+        self.assertEqual(set(nets), {"+5V", "+12V", "GND", "/VIN", "Net-(D1-A)"})
         self.assertGreater(nets["+5V"].density, 0.45 / (0.5 * 0.035) * 0.9)  # about 0.5 A in a track of 0.5 mm
-        self.assertTrue(any("GND" in n and "PSU1-" in n and "J1.2" in n for n in r.notes), r.notes)
+        self.assertAlmostEqual(nets["GND"].loss / nets["GND"].drop, 0.5, delta=0.05)  # the same 0.5 A flows back
+        self.assertEqual({q["end"]: q["pad"] for q in r.copper.pads if q["net"] == "GND"}, {"PSU1-": "J1.2", "LOAD1-": "J2.3", "SIG1-": "J2.3"})
+        self.assertFalse(any("PSU1-" in n for n in r.notes), r.notes)
+
+        # +12V has no connector: both ends of LOAD2 stay open, and their nets are left out.
+        p.bench["loads"] = [load, {"id": "LOAD2", "type": "r", "plus": "+12V", "minus": "GND", "ohms": 100, "on": True}]
+        r = HeatStudy(self.sim, p).run()
+        self.assertEqual({n.net for n in r.copper.nets}, {"+5V", "/VIN", "Net-(D1-A)"})
+        self.assertTrue(any("GND" in n and "LOAD2-" in n and "J1.2" in n for n in r.notes), r.notes)
         self.assertEqual(len(r.notes), len(set(r.notes)), r.notes)
         self.assertEqual((r.state, r.copper.state), ("settled", "settled"))
 

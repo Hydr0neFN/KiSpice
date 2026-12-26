@@ -10,6 +10,7 @@ API. All samples come from the example project in `examples/sensor-board`. `"...
 | [Simulate](#simulate) | `POST` op, run, sweep, montecarlo, sensitivity, solve, checks, noise, loop |
 | [Debug a board](#debug-a-board) | `GET` debug/bringup; `POST` debug/find |
 | [Temperature](#temperature) | `GET`, `POST` heat, heat/reach; `GET` heat/report; `POST` heat/network; `GET`, `POST` heat/compare; `GET` heat/revisions |
+| [Magnetic field](#magnetic-field) | `GET`, `POST` emi; `POST` emi/reference; `GET` emi/csv |
 | [Jobs and runs](#jobs-and-runs) | `GET`, `DELETE` jobs/ID; `POST`, `DELETE` runs/ID |
 | [Model files](#model-files) | `GET` models/search, models/files; `POST` upload, models/symbol |
 | [KiCad](#kicad) | `GET`, `POST` writeback; `POST` kicad/select |
@@ -559,6 +560,29 @@ is `simulation`, `typed`, `unknown` or `none`. `low` and `high` differ when the 
     "... 31 more"
   ],
   "map": {"x": 100.0, "y": 100.0, "nx": 60, "ny": 40, "cell": 1.0, "low": 40.4, "high": 74.1, "layers": [{"name": "F.Cu", "values": [null, 43.8, "..."]}]}
+}
+```
+
+## Magnetic field
+
+The magnetic near-field map compares two layouts of the same circuit from a finished transient run. It is not an EMC test. All `h`, `hz` and `peak` values are peak A/m; a spectrum-analyzer level in dBuA/m is `20 log10(H / sqrt(2) / 1e-6)`.
+
+- `POST /api/emi {"run": 1, "frequency": null, "lines": null, "plane": "auto", "side": "front", "height": 5}` starts a job of the kind `emi` (`"Magnetic field"`). Only `run` is required; the other fields use those defaults. `plane` is `"auto"`, `"none"` or a copper layer name. `side` is `"front"` or `"back"`. `height` is 1 to 50 mm. Returns 400 for wrong types, wrong values or a project without a board file, 404 for an unknown run, and 409 for a run that is not a finished transient or is out of date. When a reference is kept, `height`, `side` and the map area come from the reference (and `lines` too when omitted); another `side` or `height` returns 409.
+- `GET /api/emi` returns `{"ready": false}`, or the last answer with `ready`, `stale` (true when the circuit, the board or one of `pads`, `copper` and `thickness` in `bench.heat` changed), `run`, `board` (file name), `reference` (`null` or `{"board", "time", "frequency"}`) and `change` (`null`, the comparison dict `{"lines", "loops", "left", "notes"}`, or `{"refused": "..."}`).
+- `POST /api/emi/reference {"keep": true}` keeps the present answer as the reference (404 without an answer). `{"keep": false}` removes it. Returns the same object as `GET /api/emi`.
+- `GET /api/emi/csv?line=HARMONIC` returns one map line as CSV (`x_mm,y_mm,h_a_per_m,hz_a_per_m,level_dbua_per_m`), 404 without an answer or harmonic, or 409 when that line was refused.
+
+```json
+{
+  "ready": true, "stale": false, "run": 1, "board": "board.kicad_pcb",
+  "frequency": 500000.0, "periods": 10, "drift": 0.002, "side": "front", "height": 5.0, "cap": 300000000.0,
+  "plane": {"layer": "In1.Cu", "net": "GND", "share": 0.92, "gap": 0.21},
+  "grid": {"nx": 128, "ny": 96, "x0": -5.0, "y0": -5.0, "dx": 0.315, "dy": 0.315},
+  "lines": [{"harmonic": 1, "freq": 500000.0, "refused": "", "h": "...", "hz": "...", "peak": 1.25, "at": [12.3, 8.4], "rest": 0.004}],
+  "loops": [{"parts": ["C1", "Q1", "D1"], "step": 2.4, "rise": 1.2e-8, "area": 18.5, "peak": 0.95, "at": [12.0, 8.0], "path": "...", "refused": ""}],
+  "gaps": [{"kind": "gap", "net": "SW", "layer": "F.Cu", "plane": "In1.Cu", "x": 15.2, "y": 9.1, "length": 3.4, "detour": 8.0, "path": "...", "current": 0.8}],
+  "bare": [], "open": [], "pads": [], "notes": [],
+  "reference": null, "change": null
 }
 ```
 

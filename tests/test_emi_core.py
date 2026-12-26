@@ -790,6 +790,26 @@ class TestPlaneField(unittest.TestCase):
         dt = time.process_time() - t0
         self.assertLess(dt, 30.0, msg=f"P6 took {dt:.3f} s (limit 30 s)")
 
+    def test_a_wide_track_over_the_sheet_at_low_frequency(self):
+        # At 100 kHz the field goes through the sheet, so the rest part counts. It must see the width of the track:
+        # with a line in the middle instead of a strip of 4 mm this case is 1 % of the peak off.
+        rs = sheet_resistance(35e-6, COPPER_RHO)
+        h, z, width, n = 0.0002, 0.0012, 0.004, 32
+        pg = SheetGrid(nx=16, ny=16, dx=0.001, dy=0.001, x0=-0.0075, y0=-0.0075)
+        strip = Segment((-0.012, 0.0, h), (0.012, 0.0, h), 1.0, width=width)
+        lines = [Segment((-0.012, ((i + 0.5) / n - 0.5) * width, h), (0.012, ((i + 0.5) / n - 0.5) * width, h), 1.0 / n) for i in range(n)]
+        grid = SheetGrid(nx=256, ny=256, dx=0.0004, dy=0.0004, x0=-0.0515, y0=-0.0515)
+        got = plane_field([strip], rs, 1e5, pg, z)
+        ref = plane_field(lines, rs, 1e5, pg, z)
+        kx, ky = sheet_current([strip], rs, 1e5, grid)
+        kx2, ky2 = sheet_current(lines, rs, 1e5, grid)
+        peak = max(abs(v) for row in ref.hy for v in row)
+        for j in range(pg.ny):
+            for i in range(pg.nx):
+                self.assertLess(self._vec_mag(got.hx[j][i] - ref.hx[j][i], got.hy[j][i] - ref.hy[j][i], got.hz[j][i] - ref.hz[j][i]) / peak, 0.005)
+        top = max(abs(v) for row in kx2 for v in row)
+        self.assertLess(max(abs(a - b) for r, s in zip(kx, kx2) for a, b in zip(r, s)) / top, 0.002)
+
     def test_a_track_below_the_sheet(self):
         """The sheet is between the track and the probe. Its current is the same as for a track at the same distance above."""
         rs = sheet_resistance(35e-6, COPPER_RHO)

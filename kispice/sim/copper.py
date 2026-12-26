@@ -251,10 +251,13 @@ def _net_pads(net: str, design: Design, board: Board) -> Tuple[List[str], List[s
     return connectors + others, connectors, pins
 
 
-def _bench_pad(net: str, end: str, design: Design, board: Board, named: Mapping[str, str]) -> Tuple[Optional[str], str, List[str], bool]:
+def _bench_pad(
+    net: str, end: str, design: Design, board: Board, named: Mapping[str, str], nets: Optional[Mapping[str, str]] = None
+) -> Tuple[Optional[str], str, List[str], bool]:
     """Return (pad or None, reason, all_choices, is_named) for a bench terminal.
 
     The user names it for the terminal ("PSU1+") or for the net. Without a name it is the connector pad of the net when there is only one.
+    nets gives the net of each terminal. With it, PSU1- goes to the connector of PSU1+ when that connector has one pad on the net.
     """
     all_choices, choices, pins = _net_pads(net, design, board)
     pick = str(named.get(end) or "").strip() or str(named.get(net) or "").strip()
@@ -262,6 +265,12 @@ def _bench_pad(net: str, end: str, design: Design, board: Board, named: Mapping[
         return (pick, "", all_choices, True) if pick in pins else (None, "the pad %s for %s is not on this net" % (pick, end), all_choices, False)
     if len(choices) == 1:
         return choices[0], "", all_choices, False
+    other = end[:-1] + ("-" if end.endswith("+") else "+")
+    if choices and nets and other in nets:
+        beside = _bench_pad(nets[other], other, design, board, named)[0]
+        same = [p for p in choices if beside and p.rsplit(".", 1)[0] == beside.rsplit(".", 1)[0]]
+        if len(same) == 1:
+            return same[0], "", all_choices, False
     if choices:
         return None, "%s can be at %s. Name the pad" % (end, ", ".join(choices[:12])), all_choices, False
     return None, "it has no connector for %s. Name the pad: %s" % (end, ", ".join(pins[:12])), all_choices, False
@@ -277,6 +286,7 @@ def _place(
     tell: Callable[[str], None],
     open_out: Optional[List[Dict[str, Any]]] = None,
     pads_out: Optional[List[Dict[str, Any]]] = None,
+    nets: Optional[Mapping[str, str]] = None,
 ) -> str:
     """Move the current of each bench terminal to its pad. Return the reason when that is not possible."""
     placed: List[Tuple[str, str, List[float]]] = []  # terminal, pad and its current in each mode
@@ -289,7 +299,7 @@ def _place(
     for end in sorted(ends, key=lambda k: -_rms(modes, k)):
         amps = _rms(modes, end)
         if amps:
-            pad, why, all_choices, is_named = _bench_pad(net, end, design, board, named)
+            pad, why, all_choices, is_named = _bench_pad(net, end, design, board, named, nets)
             if pad is None and last and amps <= SMALL_PART * peak:  # a signal source on a supply net: its place changes nothing
                 if named.get(end) or named.get(net):
                     small.append("Net %s: %s. Its current is small, so KiSpice uses %s." % (net, why, last))
@@ -404,7 +414,8 @@ def solve_copper(
             seen_notes.add(text)
             notes.append(text)
 
-    terminals = sorted({end for ends in snap.ends.values() for end in ends})
+    end_nets = {end: net for net, ends in snap.ends.items() for end in ends}
+    terminals = sorted(end_nets)
     for key in sorted(named):
         if key not in terminals and key not in design.nets:
             add_note("The pad for %s has no effect: no active bench terminal or net has this name. Terminals: %s." % (key, ", ".join(terminals[:12]) or "none"))
@@ -431,7 +442,7 @@ def solve_copper(
             add_note("Net %s was left out of the copper heat: its currents do not add up to zero%s." % (net, why))
             continue
         place_notes: List[str] = []
-        why = _place(net, modes, snap.ends.get(net, ()), design, board, named, place_notes.append, open_out, pads_out)
+        why = _place(net, modes, snap.ends.get(net, ()), design, board, named, place_notes.append, open_out, pads_out, end_nets)
         if why:
             add_note("Net %s was left out of the copper heat: %s." % (net, why))
             continue

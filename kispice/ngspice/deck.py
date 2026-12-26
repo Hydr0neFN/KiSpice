@@ -139,6 +139,7 @@ class Deck:
     currents: Dict[str, Tuple[str, float]] = field(default_factory=dict)
     supplies: Dict[str, Tuple[str, str, str]] = field(default_factory=dict)
     loads: List[str] = field(default_factory=list)  # the names in supplies that are loads of the bench
+    generators: List[str] = field(default_factory=list)  # the names in supplies that are signal generators
     instruments: Dict[str, Tuple[str, str, float, float]] = field(default_factory=dict)  # the two nets, ohms and farads
     first: Dict[str, str] = field(default_factory=dict)
     meters: Dict[str, Tuple[str, str]] = field(default_factory=dict)  # for a pin or a bench device: the two nodes of the 0 V source that measures its current
@@ -415,6 +416,7 @@ class Builder:
         meter = out, p
         rout = max(self.number(item["rout"], name + " rout"), 1e-6)
         if item["type"] == "generator":
+            deck.generators.append(name)
             dc, wave = self._wave(item, self.number(analysis.get("stop") or 0.0, "analysis stop") if analysis["type"] == "tran" else 0.0)
             wave = wave or (rise(num(dc)) if self.startup else "")
             deck.lines.append("V_%s %s %s DC %s%s%s" % (level, level, m, num(dc), ac, " " + wave if wave else ""))

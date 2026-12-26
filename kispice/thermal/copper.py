@@ -27,7 +27,19 @@ MOST_CELLS = 3000000  # of a net. A larger one gets a cell of twice the size, an
 BESIDE = "Tracks lie partly on each other, side by side. Their copper counts once, but the resistance there is less exact."
 
 Point = Tuple[float, float]
+Place = Tuple[float, float, int]  # x mm, y mm, layer index
 TempFunc = Callable[[int, float, float], float]
+
+
+@dataclass(frozen=True)
+class Flow:
+    """Signed current of one straight piece of copper in one mode. Positive from a to b."""
+
+    kind: str       # "track", "via", "zone" or "join"
+    a: Place
+    b: Place
+    current: float  # A
+    width: float    # mm; 0 for a via or a join
 
 
 class CopperError(Exception):
@@ -93,6 +105,8 @@ class NetCurrents:
     joined: List[str] = field(default_factory=list)
     drop_rms: float = 0.0  # V. The largest RMS drop between two pins, over all modes
     _resist: Optional[Callable[[str, str], float]] = field(default=None, repr=False, compare=False)
+    flows: List[List[Flow]] = field(default_factory=list)
+    places: Dict[str, Place] = field(default_factory=dict)
 
     def resistance(self, a: str, b: str) -> float:
         """Return the resistance in ohms between two pins of this net."""
@@ -755,7 +769,8 @@ def _fill_pads(ras: Raster, li: int, pads: Sequence[Tuple[Dict[str, Any], List[i
             rows[sr][sc] = 1
 
 
-def _empty_result(net: str, layers: List[str], notes: List[str], joined: List[str]) -> NetCurrents:
+def _empty_result(net: str, layers: List[str], notes: List[str], joined: List[str], n_flows: int = 0) -> NetCurrents:
+    """Return a result without copper. n_flows is the number of modes when the caller asked for flows."""
     return NetCurrents(
         net=net,
         layers=layers,
@@ -768,6 +783,7 @@ def _empty_result(net: str, layers: List[str], notes: List[str], joined: List[st
         balance=Balance(node=0.0, power=0.0),
         notes=notes,
         joined=joined,
+        flows=[[] for _ in range(n_flows)],
     )
 
 
@@ -778,6 +794,64 @@ def _add_loss(loss_map: Dict[Tuple[int, float, float], float], layer: int, x: fl
     loss_map[key] = loss_map.get(key, 0.0) + watts
 
 
+def _r6(v: float) -> float:
+    r = round(float(v), 6)
+    return 0.0 if r == 0.0 else r
+
+
+def _place(x: float, y: float, layer: int) -> Place:
+    return (_r6(x), _r6(y), int(layer))
+
+
+def _block_place(x: float, y: float, layer: int, block: float) -> Place:
+    bx = math.floor(x / block)
+    by = math.floor(y / block)
+    return _place((bx + 0.5) * block, (by + 0.5) * block, layer)
+
+
+def _add_term(terms: Dict[int, Dict[Place, float]], cn: int, p: Place, cur: float) -> None:
+    if cur == 0.0:
+        return
+    bucket = terms.get(cn)
+    if bucket is None:
+        terms[cn] = {p: cur}
+    else:
+        bucket[p] = bucket.get(p, 0.0) + cur
+
+
+def _close_node_joins(
+    out: List[Flow],
+    terms: Dict[Place, float],
+    anchor_xy: Optional[Tuple[float, float]],
+    cutoff: float,
+) -> None:
+    """Close one canonical node with horizontal and vertical join Flows."""
+    if len(terms) <= 1:
+        return
+    if anchor_xy is None:
+        best_p = max(sorted(terms), key=lambda p: abs(terms[p]))
+        ax, ay = best_p[0], best_p[1]
+    else:
+        ax, ay = anchor_xy
+    layer_sum: Dict[int, float] = {}
+    for p, cur in terms.items():
+        if cur == 0.0:
+            continue
+        li = p[2]
+        layer_sum[li] = layer_sum.get(li, 0.0) + cur
+        if p[0] != ax or p[1] != ay:
+            if abs(cur) >= cutoff:
+                out.append(Flow("join", (ax, ay, li), p, cur, 0.0))
+    if len(layer_sum) > 1:
+        layers_sorted = sorted(layer_sum)
+        carry = 0.0
+        for la, lb in zip(layers_sorted, layers_sorted[1:]):
+            carry += layer_sum[la]
+            cur = -carry
+            if abs(cur) >= cutoff:
+                out.append(Flow("join", (ax, ay, la), (ax, ay, lb), cur, 0.0))
+
+
 def solve_net(
     board: Board,
     net: str,
@@ -786,13 +860,17 @@ def solve_net(
     temperature: Optional[TempFunc] = None,
     cancel: Optional[threading.Event] = None,
     mean: Optional[Mapping[str, float]] = None,
+    flow: Optional[float] = None,
 ) -> NetCurrents:
     """Solve currents, voltage drops, resistance and Joule loss for one net.
 
     modes is a list of dicts {REF.NUMBER: A} (positive = into the copper).
     temperature, when given, is called as temperature(layer_index, x_mm, y_mm) -> degC.
+    flow, when given, is the zone block size in mm (>= cell) for signed Flow output.
     """
     _check_cancel(cancel)
+    if flow is not None and flow <= 0.0:
+        raise ValueError("flow must be positive.")
     cfg = settings if settings is not None else Settings()
     cell = min(FINE, float(cfg.cell))
     layers = list(board.stack)
@@ -805,7 +883,7 @@ def solve_net(
         if any(v for m in modes for v in m.values()):
             raise CopperError("Net %s is not in the board." % net)
         notes.append("Net %s is not in the board." % net)
-        return _empty_result(net, layers, notes, [])
+        return _empty_result(net, layers, notes, [], len(modes) if flow is not None else 0)
     net_id = board.nets.index(net)
 
     def temp_at(layer: int, x_mm: float, y_mm: float) -> float:
@@ -850,7 +928,7 @@ def solve_net(
 
     if not any(raw_segs) and not any(zone_polys) and not net_vias and not net_pads:
         notes.append("Net %s has no copper." % net)
-        return _empty_result(net, layers, notes, [])
+        return _empty_result(net, layers, notes, [], len(modes) if flow is not None else 0)
 
     if board.unfilled:
         notes.append("%d copper zones are unfilled; press B in the PCB editor to fill." % board.unfilled)
@@ -1459,6 +1537,34 @@ def solve_net(
         return volts, inj
 
     # 10. Solve all modes and accumulate RMS currents, losses, and balance.
+    block = max(float(flow), cell) if flow is not None else 0.0
+    places_out: Dict[str, Place] = {}
+    node_anchor: Dict[int, Tuple[float, float]] = {}
+    if flow is not None:
+        pin_best: Dict[str, float] = {}
+        node_pad_best: Dict[int, float] = {}
+        for p_idx, ((p, valid), pr) in enumerate(zip(net_pads, pad_raw)):
+            area = float(p["w"]) * float(p["h"])
+            xy = (_r6(p["x"]), _r6(p["y"]))
+            ref = p.get("ref", "")
+            num = p.get("num", "")
+            if ref and num:
+                pname = "%s.%s" % (ref, num)
+                if pname not in pin_best or area > pin_best[pname]:
+                    pin_best[pname] = area
+                    places_out[pname] = (xy[0], xy[1], int(valid[0]))
+            cn = dsu.find(pr)
+            if cn not in node_pad_best or area > node_pad_best[cn]:
+                node_pad_best[cn] = area
+                node_anchor[cn] = xy
+        for v_idx, (vx, vy, _size, _drill, _va, _vz) in enumerate(net_vias):
+            xy = (_r6(vx), _r6(vy))
+            for vn in via_nodes[v_idx].values():
+                cn = dsu.find(vn)
+                if cn not in node_anchor:
+                    node_anchor[cn] = xy
+
+    flows_out: List[List[Flow]] = []
     track_i2 = [0.0] * len(track_pieces)
     track_loss = [0.0] * len(track_pieces)
     via_i2 = [0.0] * len(via_edges)
@@ -1481,6 +1587,8 @@ def solve_net(
         last_mode_volts = volts
         last_mode_cur = mode
         if not inj:
+            if flow is not None:
+                flows_out.append([])
             continue
         p_in = sum(val * volts.get(cn, 0.0) for cn, val in inj.items())
         total_p_in += p_in
@@ -1488,7 +1596,17 @@ def solve_net(
         node_res: Dict[int, float] = {cn: -val for cn, val in inj.items()}
         i_ref = max((abs(val) for val in inj.values()), default=0.0)
 
-        for idx, (_li, _ax, _ay, _bx, _by, _w, g, na, nb) in enumerate(track_pieces):
+        mode_flows: Optional[List[Flow]] = [] if flow is not None else None
+        node_terms: Optional[Dict[int, Dict[Place, float]]] = {} if flow is not None else None
+        zone_flows: Optional[Dict[Tuple[Place, Place], float]] = {} if flow is not None else None
+        i_pin_max = max((abs(val) for val in mode.values()), default=0.0) if flow is not None else 0.0
+        flow_cut = 1e-12 * i_pin_max
+        if node_terms is not None:
+            for p_name, val in mode.items():
+                if val != 0.0 and p_name in pin_canon:
+                    _add_term(node_terms, pin_canon[p_name], places_out[p_name], -val)
+
+        for idx, (li, ax, ay, bx, by, w, g, na, nb) in enumerate(track_pieces):
             ca, cb = dsu.find(na), dsu.find(nb)
             if ca == cb:
                 continue
@@ -1501,8 +1619,15 @@ def solve_net(
             node_res[cb] = node_res.get(cb, 0.0) - cur
             if abs(cur) > i_ref:
                 i_ref = abs(cur)
+            if mode_flows is not None and node_terms is not None:
+                pa = _place(ax, ay, li)
+                pb = _place(bx, by, li)
+                _add_term(node_terms, ca, pa, cur)
+                _add_term(node_terms, cb, pb, -cur)
+                if pa != pb and abs(cur) >= flow_cut:
+                    mode_flows.append(Flow("track", pa, pb, cur, w))
 
-        for idx, (_vi, _la, _lb, g, na, nb) in enumerate(via_edges):
+        for idx, (vi, la, lb, g, na, nb) in enumerate(via_edges):
             ca, cb = dsu.find(na), dsu.find(nb)
             if ca == cb:
                 continue
@@ -1515,6 +1640,14 @@ def solve_net(
             node_res[cb] = node_res.get(cb, 0.0) - cur
             if abs(cur) > i_ref:
                 i_ref = abs(cur)
+            if mode_flows is not None and node_terms is not None:
+                vx, vy = net_vias[vi][0], net_vias[vi][1]
+                pa = _place(vx, vy, la)
+                pb = _place(vx, vy, lb)
+                _add_term(node_terms, ca, pa, cur)
+                _add_term(node_terms, cb, pb, -cur)
+                if pa != pb and abs(cur) >= flow_cut:
+                    mode_flows.append(Flow("via", pa, pb, cur, 0.0))
 
         # Accumulate zone cell link currents for density and loss map.
         faces: Dict[Tuple[int, int, int], List[float]] = {}  # (layer, node, side): current and open width. A side can have two links
@@ -1542,6 +1675,26 @@ def solve_net(
                 face = faces.setdefault(key, [0.0, 0.0])
                 face[0] += cur
                 face[1] += w
+            if node_terms is not None and zone_flows is not None:
+                p1 = _block_place(x1, y1, li, block)
+                p2 = _block_place(x2, y2, li, block)
+                _add_term(node_terms, ca, p1, cur)
+                _add_term(node_terms, cb, p2, -cur)
+                if p1 != p2:
+                    if p1 < p2:
+                        zkey = (p1, p2)
+                        zone_flows[zkey] = zone_flows.get(zkey, 0.0) + cur
+                    else:
+                        zkey = (p2, p1)
+                        zone_flows[zkey] = zone_flows.get(zkey, 0.0) - cur
+
+        if mode_flows is not None and node_terms is not None and zone_flows is not None:
+            for (pa, pb), cur in zone_flows.items():
+                if abs(cur) >= flow_cut:
+                    mode_flows.append(Flow("zone", pa, pb, cur, block))
+            for cn, terms in node_terms.items():
+                _close_node_joins(mode_flows, terms, node_anchor.get(cn), flow_cut)
+            flows_out.append(mode_flows)
 
         # The density comes from the open width of each side. The cell gets the mean of its two sides.
         dens2: Tuple[Dict[Tuple[int, int], float], Dict[Tuple[int, int], float]] = ({}, {})
@@ -1680,4 +1833,6 @@ def solve_net(
         joined=joined,
         drop_rms=math.sqrt(worst),
         _resist=resistance,
+        flows=flows_out,
+        places=places_out,
     )
