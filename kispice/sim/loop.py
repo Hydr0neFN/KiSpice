@@ -96,9 +96,11 @@ def margins(freqs: Sequence[float], db: Sequence[float], phase: Sequence[float])
     notes = []
     around = sum(1 if rises else -1 for _, m, rises in half if m > 0.0)  # how often T goes around -1 (Nyquist)
     # The count is complete when the band shows the whole curve: it starts at low gain or near the DC phase, and it ends at low gain.
-    begins = bool(phase) and (db[0] <= 0.0 or -100.0 < _turn(phase[0]) < 10.0)
+    # A phase lead of 10 to 45 deg at the start can also come from a late start: then the count can add a note, but it cannot remove the note of a negative margin.
+    begins = bool(phase) and (db[0] <= 0.0 or -100.0 < _turn(phase[0]) < 45.0)
     whole = begins and db[-1] <= 0.0
-    if any(c["margin"] < 0.0 for c in unity) and (around or not whole):
+    sure = whole and (db[0] <= 0.0 or _turn(phase[0]) < 10.0)
+    if any(c["margin"] < 0.0 for c in unity) and (around or not sure):
         notes.append("The phase margin is negative: the closed loop is probably not stable.")
     elif around and whole:
         notes.append("The loop gain goes around the point -1: the closed loop is probably not stable.")

@@ -405,24 +405,33 @@ function renderCopperGroup() {
     ...(copper.open || []).map((e) => ({ ...e, isOpen: true })),
     ...(copper.pads || []).map((e) => ({ ...e, isOpen: false })),
   ];
+  // The solver ignores spaces around a saved pad, so the page does too.
+  const savedPad = (key) => (Object.prototype.hasOwnProperty.call(savedPads, key) ? String(savedPads[key] ?? '').trim() : '');
+  const padRow = (key, label, choices, firstLabel, data) => {
+    const current = savedPad(key);
+    const wrong = current && !choices.includes(current);
+    return [h('label', null, label), h('select', {
+      'aria-label': `${key} pad`,
+      title: `${label} pad`,
+      data,
+      onchange: (e) => setCopperPad(key, e.currentTarget.value),
+    },
+    h('option', { value: '', selected: current === '' }, firstLabel),
+    wrong && h('option', { value: current, selected: true }, `${current} (not on this net)`),
+    choices.map((pad) => h('option', { value: pad, selected: current === pad }, pad)))];
+  };
+  const netRows = new Set();
   const padControls = padEntries.length > 0 && h('div', { class: 'panel-form copper-pads' },
     padEntries.flatMap((entry) => {
-      const hasSaved = Object.prototype.hasOwnProperty.call(savedPads, entry.end);
-      const current = hasSaved ? savedPads[entry.end] : '';
-      const wrong = current && !(entry.choices || []).includes(current);
+      const choices = entry.choices || [];
+      const netPad = savedPad(entry.net);
       const firstLabel = entry.isOpen
         ? 'Choose a pad'
-        : (entry.named ? (savedPads[entry.net] ? `As the net (${savedPads[entry.net]})` : 'Automatic') : `Automatic (${entry.pad})`);
-      const sel = h('select', {
-        'aria-label': `${entry.end} pad`,
-        title: `${entry.end} (${entry.net}) pad`,
-        data: { end: entry.end, net: entry.net },
-        onchange: (e) => setCopperPad(entry.end, e.currentTarget.value),
-      },
-      h('option', { value: '', selected: current === '' }, firstLabel),
-      wrong && h('option', { value: current, selected: true }, `${current} (not on this net)`),
-      (entry.choices || []).map((pad) => h('option', { value: pad, selected: current === pad }, pad)));
-      return [h('label', null, `${entry.end} (${entry.net})`), sel];
+        : (entry.named ? (choices.includes(netPad) ? `As the net (${netPad})` : 'Automatic') : `Automatic (${entry.pad})`);
+      const rows = padRow(entry.end, `${entry.end} (${entry.net})`, choices, firstLabel, { end: entry.end, net: entry.net });
+      if (!netPad || netRows.has(entry.net)) return rows;
+      netRows.add(entry.net); // a pad of the whole net comes from the bench file: show it, so that the user can change or remove it
+      return [...padRow(entry.net, `All of ${entry.net}`, choices, 'No pad for the net', { netPad: entry.net }), ...rows];
     }));
 
   const nets = copper.nets || [];

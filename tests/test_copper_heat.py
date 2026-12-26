@@ -750,6 +750,16 @@ class CopperPure(unittest.TestCase):
             self.assertEqual(len(told), count, told)
         self.assertEqual(told, [])
 
+    def test_no_note_about_a_small_terminal_when_the_net_is_left_out(self) -> None:
+        from kispice.sim.copper import _place
+
+        design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
+        told, rows, named = [], [], {"PSU1+": "J1.1", "L+": "Q9.9", "E2-": "Z9.9"}
+        why = _place("VCC", [{"PSU1+": 1.0, "L+": 0.9, "E2-": 0.001}], ["PSU1+", "L+", "E2-"], design, _strip_board(), named, told.append, rows)
+        self.assertIn("Q9.9 for L+", why)
+        self.assertEqual([r["end"] for r in rows], ["L+"])
+        self.assertEqual(told, [])
+
     def test_top_list_keeps_the_densest_track(self) -> None:
         from kispice.sim.copper import TOP_MOST, _most
 

@@ -285,13 +285,14 @@ def _place(
     first_why = ""
     open_rows: List[Dict[str, Any]] = []
     pad_rows: List[Dict[str, Any]] = []
+    small: List[str] = []
     for end in sorted(ends, key=lambda k: -_rms(modes, k)):
         amps = _rms(modes, end)
         if amps:
             pad, why, all_choices, is_named = _bench_pad(net, end, design, board, named)
             if pad is None and last and amps <= SMALL_PART * peak:  # a signal source on a supply net: its place changes nothing
                 if named.get(end) or named.get(net):
-                    tell("Net %s: %s. Its current is small, so KiSpice uses %s." % (net, why, last))
+                    small.append("Net %s: %s. Its current is small, so KiSpice uses %s." % (net, why, last))
                 pad, is_named = last, False
             if pad is None:
                 first_why = first_why or why
@@ -313,7 +314,9 @@ def _place(
     if pads_out is not None:
         pads_out.extend(pad_rows)
     if first_why:
-        return first_why
+        return first_why  # the net is left out, so a note about the pad of a small terminal would be wrong
+    for note in small:
+        tell(note)
     _tell_meeting(net, placed, named, tell)
     return ""
 
