@@ -91,6 +91,7 @@ class NetCurrents:
     balance: Balance
     notes: List[str] = field(default_factory=list)
     joined: List[str] = field(default_factory=list)
+    drop_rms: float = 0.0  # V. The largest RMS drop between two pins, over all modes
     _resist: Optional[Callable[[str, str], float]] = field(default=None, repr=False, compare=False)
 
     def resistance(self, a: str, b: str) -> float:
@@ -1471,10 +1472,12 @@ def solve_net(
     i_ref_global = 0.0
     last_mode_volts: Dict[int, float] = {}
     last_mode_cur: Optional[Mapping[str, float]] = None
+    pin_volts: List[Dict[int, float]] = []  # for each mode: the voltage of the nodes with a pin
 
     for mode in modes:
         _check_cancel(cancel)
         volts, inj = solve_vector(mode)
+        pin_volts.append({cn: volts.get(cn, 0.0) for cn in pin_canon.values()})
         last_mode_volts = volts
         last_mode_cur = mode
         if not inj:
@@ -1634,6 +1637,14 @@ def solve_net(
                 if cn in drop_volts:
                     drop[p] = drop_volts[cn] - ref_v
 
+    worst = 0.0
+    for pins in island_pins:
+        spots = [[v[cn] for v in pin_volts] for cn in sorted({pin_canon[p] for p in pins})]
+        for i, a_volts in enumerate(spots):
+            _check_cancel(cancel)
+            for b_volts in spots[:i]:
+                worst = max(worst, sum((a - b) ** 2 for a, b in zip(a_volts, b_volts)))
+
     # 13. Pin-to-pin resistance helper reusing the solvers.
     def resistance(a: str, b: str) -> float:
         if a not in pin_canon:
@@ -1667,5 +1678,6 @@ def solve_net(
         balance=Balance(node=bal_node, power=bal_power),
         notes=notes,
         joined=joined,
+        drop_rms=math.sqrt(worst),
         _resist=resistance,
     )

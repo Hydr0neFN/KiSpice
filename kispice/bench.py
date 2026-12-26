@@ -78,7 +78,7 @@ def _check_heat(heat: Dict[str, Any]) -> List[str]:
     cell = heat.get("cell")
     if cell not in (None, "auto") and (isinstance(cell, bool) or not isinstance(cell, (int, float)) or not 0.1 <= cell <= 5):
         problems.append("heat: the cell must be auto or 0.1 to 5 mm")
-    if heat.get("traces") not in (None, True, False):
+    if heat.get("traces") is not None and not isinstance(heat["traces"], bool):
         problems.append("heat: traces must be true or false")
     pads = heat.get("pads", {})
     if not isinstance(pads, dict) or not all(isinstance(v, str) for v in pads.values()):

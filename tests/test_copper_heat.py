@@ -21,8 +21,9 @@ from kispice.parts.model import Model
 from kispice.project import Project
 from kispice.sim import copper as copper_sim
 from kispice.sim.analysis import Simulator, operating_point
-from kispice.sim.heat import CEILING, COPPER_TURNS, HeatStudy
-from kispice.thermal.copper import ALPHA, RHO_20, Balance, CopperError, NetCurrents, TrackCurrent, ViaCurrent
+from kispice.bench import _check_heat
+from kispice.sim.heat import CEILING, COPPER_TURNS, HeatStudy, Loop
+from kispice.thermal.copper import ALPHA, RHO_20, Balance, CopperError, NetCurrents, TrackCurrent, ViaCurrent, solve_net
 from kispice.thermal.grid import Grid, Settings
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
@@ -99,12 +100,12 @@ def _models(modeled_refs):
 class _FakeResult:
     """Minimal stand-in for Result supporting net_modes() and snapshot()."""
 
-    def __init__(self, design, currents, kind="op", voltages=None, supplies=None, unsure=None, lost=None, loads=(), bench=None):
+    def __init__(self, design, currents, kind="op", voltages=None, supplies=None, unsure=None, lost=None, loads=(), bench=None, instruments=None):
         self.design = design
         self.kind = kind
         self._currents = dict(currents)  # positive INTO the part (same as deck.currents)
         self._voltages = dict(voltages or {})
-        self.deck = SimpleNamespace(currents={k: (k, 1.0) for k in currents}, supplies=dict(supplies or {}), loads=list(loads))
+        self.deck = SimpleNamespace(currents={k: (k, 1.0) for k in currents}, supplies=dict(supplies or {}), loads=list(loads), instruments=dict(instruments or {}))
         for name, (_vector, plus, _minus) in self.deck.supplies.items():  # one supply gives what the parts on its net take
             if bench is None:
                 taken = [self._currents[p.id] for p in design.nets.get(plus, ()) if p.id in currents]
@@ -198,7 +199,7 @@ class CopperPure(unittest.TestCase):
         modes = copper_sim.net_modes(res, start=0.5)
         snap = copper_sim.snapshot(res, start=0.5)
         self.assertAlmostEqual(abs(modes["N1"][0]["R1.1"]), 1.0, places=6)
-        self.assertAlmostEqual(snap.mean["N1"]["R1.1"], -1.0, places=6)
+        self.assertAlmostEqual(snap.modes["N1"][0]["R1.1"] ** 2, 1.0, places=6)
 
     def test_two_connector_pads_left_out_then_named_pad_solved(self) -> None:
         extra = (
@@ -273,7 +274,7 @@ class CopperPure(unittest.TestCase):
     def test_unmodeled_part_in_net_is_left_out(self) -> None:
         board = _strip_board()
         design = _design({
-            "U1": ("U", [("1", "VCC")]),  # no model -> missing current
+            "U1": ("U", [("1", "VCC"), ("2", "GND")]),  # no model -> missing current
             "R1": ("R", [("1", "VCC")]),
         })
         models = _models({"R1"})
@@ -364,7 +365,8 @@ class CopperPure(unittest.TestCase):
             tracks=tracks,
             vias=vias,
             zone={(0, 10.0, 10.0): 5.0},
-            drop={"J1.1": 0.0, "R1.1": -0.2},  # 4 % of 5 V
+            drop={},
+            drop_rms=0.2,  # 4 % of 5 V
             balance=Balance(0.0, 0.0),
             notes=["J1.1 has 2 pads."],
         )
@@ -379,6 +381,83 @@ class CopperPure(unittest.TestCase):
         self.assertAlmostEqual(net["via_current"], 2.9, places=6)
         self.assertIn("J1.1 has 2 pads.", ans["notes"])
         self.assertTrue(any("does not see the resistance of the copper" in n for n in ans["notes"]), ans["notes"])
+
+    def test_a_supply_and_a_load_at_one_pad_get_a_note(self) -> None:
+        design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
+        res = _FakeResult(design, {"R1.1": 0.1}, voltages={"VCC": 5.0}, supplies={"PSU1": ("p", "VCC", "GND"), "LOAD1": ("l", "VCC", "GND")},
+                          loads=("LOAD1",), bench={"PSU1": 1.1, "LOAD1": 1.0})
+        snap = copper_sim.snapshot(res)
+        for pads, told in (({}, True), ({"VCC": "J1.1"}, True), ({"PSU1+": "J1.1", "LOAD1+": "J1.1"}, False), ({"LOAD1+": "R1.1"}, False)):
+            cop = copper_sim.solve_copper(_strip_board(), design, _models({"R1"}), snap, settings=Settings(cell=0.5), pads=pads)
+            with self.subTest(pads=pads):
+                self.assertEqual(len(cop.nets), 1)
+                self.assertEqual(any("PSU1+" in n and "LOAD1+" in n and "J1.1" in n for n in cop.notes), told, cop.notes)
+
+    def test_a_net_that_the_board_does_not_have_gets_a_note(self) -> None:
+        design = _design({"J1": ("J", [("1", "VCC_NEW")]), "R1": ("R", [("1", "VCC_NEW")])})
+        res = _FakeResult(design, {"R1.1": 1.0}, voltages={"VCC_NEW": 5.0}, supplies={"V1": ("v", "VCC_NEW", "GND")})
+        cop = copper_sim.solve_copper(_strip_board(), design, _models({"R1"}), copper_sim.snapshot(res), settings=Settings(cell=0.5))
+        self.assertTrue(any("VCC_NEW" in n and "no net of this name" in n for n in cop.notes), cop.notes)
+
+    def test_a_net_without_a_defined_current_gets_a_note(self) -> None:
+        design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
+        res = _FakeResult(design, {"R1.1": 1.0}, unsure={"R1.1"})
+        cop = copper_sim.solve_copper(_strip_board(), design, _models({"R1"}), copper_sim.snapshot(res), settings=Settings(cell=0.5))
+        self.assertTrue(any("VCC" in n and "no defined value" in n for n in cop.notes), cop.notes)
+
+    def test_a_pad_for_an_unknown_name_gets_a_note(self) -> None:
+        design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
+        res = _FakeResult(design, {"R1.1": 1.0}, voltages={"VCC": 5.0}, supplies={"V1": ("v", "VCC", "GND")})
+        for key, told in (("V1", True), ("V1+", False), ("VCC", False)):
+            cop = copper_sim.solve_copper(_strip_board(), design, _models({"R1"}), copper_sim.snapshot(res), settings=Settings(cell=0.5), pads={key: "J1.1"})
+            with self.subTest(key=key):
+                self.assertEqual(any("The pad for %s has no effect" % key in n and "V1+" in n for n in cop.notes), told, cop.notes)
+
+    def test_an_instrument_does_not_leave_out_the_net(self) -> None:
+        # The supply also gives the current of the instrument, which has no pin.
+        design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")]), "TP1": ("TP", [("1", "VCC")])})
+        models = _models({"R1"})
+        x = [0.0, 0.5, 1.0]
+        for amps, solved in ((5e-6, 1), (0.05, 0)):
+            meter = {"SC1": ("VCC", "GND", 5.0 / amps, 0.0)}
+            for kind in ("op", "tran"):
+                wave = (lambda v: Wave(x, [v] * 3, "time")) if kind == "tran" else (lambda v: v)
+                res = _FakeResult(design, {"R1.1": wave(0.5)}, kind=kind, voltages={"VCC": wave(5.0)}, supplies={"V1": ("v", "VCC", "GND")},
+                                  bench={"V1": wave(0.5 + amps)}, instruments=meter)
+                cop = copper_sim.solve_copper(_strip_board(), design, models, copper_sim.snapshot(res), settings=Settings(cell=0.5))
+                with self.subTest(amps=amps, kind=kind):
+                    self.assertEqual(len(cop.nets), solved, cop.notes)
+                    self.assertFalse(any("TP1" in n for n in cop.notes), cop.notes)
+                    self.assertEqual(any("instruments" in n for n in cop.notes), not solved, cop.notes)
+
+    def test_the_current_of_a_probe_at_an_edge(self) -> None:
+        # 100 pF, 1 V in 10 ns = 10 mA for 10 ns of 1 us, plus 1 V at 1 Mohm.
+        got = copper_sim._instrument_rms([0.0, 0.5e-6, 0.51e-6, 1e-6], [0.0, 0.0, 1.0, 1.0], 1e6, 100e-12, None)
+        self.assertAlmostEqual(got, 1e-3, delta=1e-5)
+
+    def test_the_drop_is_rms_for_one_and_for_several_modes(self) -> None:
+        board = _strip_board(width_mm=1.0, length_mm=20.0)
+        r = RHO_20 * 20e-3 / (1.0e-3 * 0.035e-3)
+        one = solve_net(board, "VCC", [{"J1.1": 1.0, "R1.1": -1.0}], settings=Settings(cell=0.5, copper=0.035), temperature=lambda _l, _x, _y: 20.0)
+        two = solve_net(board, "VCC", [{"J1.1": 0.6, "R1.1": -0.6}, {"J1.1": 0.8, "R1.1": -0.8}], settings=Settings(cell=0.5, copper=0.035), temperature=lambda _l, _x, _y: 20.0)
+        self.assertAlmostEqual(one.drop_rms, r, delta=0.06 * r)
+        self.assertAlmostEqual(one.drop_rms, max(one.drop.values()) - min(one.drop.values()), places=12)
+        self.assertAlmostEqual(two.drop_rms, one.drop_rms, places=9)
+
+    def test_small_nets_of_a_transient_need_no_modes(self) -> None:
+        design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
+        res = _FakeResult(design, {"R1.1": Wave([0.0, 1.0], [0.0, 0.049], "time")}, kind="tran", supplies={"V1": ("v", "VCC", "GND")})
+        with mock.patch.object(copper_sim, "pin_modes", side_effect=AssertionError("not needed")):
+            snap = copper_sim.snapshot(res)
+        cop = copper_sim.solve_copper(_strip_board(), design, _models({"R1"}), snap, settings=Settings(cell=0.5))
+        self.assertEqual(cop.skipped_small, 1)
+
+    def test_cancel_stops_the_snapshot(self) -> None:
+        design = _design({"R1": ("R", [("1", "VCC")])})
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(Cancelled):
+            copper_sim.snapshot(_FakeResult(design, {"R1.1": 1.0}), None, stop)
 
     def test_cancel_during_copper_solve(self) -> None:
         board = _strip_board()
@@ -450,6 +529,25 @@ class CopperPure(unittest.TestCase):
         self.assertEqual(idx[0], COPPER_TURNS + 1)  # 1 ambient + COPPER_TURNS updates
         self.assertTrue(any("copper loss still moved" in n.lower() for n in r2.notes), r2.notes)
 
+        # Case 3: the loop of the parts fails, so the copper loss is not worked out again.
+        for failed, copper_rise, want in (("too hot", 20.0, "too hot"), ("runaway", 20.0, "runaway"), ("runaway", CEILING + 10.0, "runaway")):
+            study3 = HeatStudy(None, fake_proj)  # type: ignore[arg-type]
+            study3.copper_snap = snap
+            study3._circuit = lambda t: {"R1": 0.0}  # type: ignore[assignment]
+            field = thermal.Field(rise=[[copper_rise] * 800, [copper_rise] * 800], outer=1, iterations=1, power=1.0, loss=1.0, balance=0.0, settled=True)
+            turn = lambda power, *_a, _f=field, _s=failed: (_f, Loop(_s, [300.0], [0.0], 0.0, 1), power, ["R1"])  # noqa: E731
+            with mock.patch.object(copper_sim, "solve_copper", side_effect=fake_copper), mock.patch.object(thermal, "solve", return_value=field), \
+                    mock.patch.object(study3, "_study_turn", side_effect=turn):
+                r3 = study3.run()
+            with self.subTest(failed=failed, rise=copper_rise):
+                self.assertEqual(r3.state, want)
+                self.assertNotEqual(r3.copper.state, "settled")
+                if copper_rise < CEILING:
+                    self.assertTrue(any("real loss is higher" in n for n in r3.notes), r3.notes)
+
+    def test_traces_must_be_true_or_false(self) -> None:
+        self.assertEqual([bool(_check_heat({"traces": v})) for v in (True, False, None, 0, 1, "off")], [False, False, False, True, True, True])
+
 
 @unittest.skipUnless(KICAD, "KiCad is not installed")
 class CopperIntegration(unittest.TestCase):
@@ -517,9 +615,49 @@ class CopperIntegration(unittest.TestCase):
         self.assertEqual(r_off.state, "settled")
         self.assertAlmostEqual(r_off.parts["U1"].high, r_off.parts["U1"].board + 10.0, places=9)
 
-        # Verify bit-for-bit equality when running a second time without copper hooks.
-        r_ref = HeatStudy(self.sim, p).run()
+        self.assertFalse(any("copper heat" in n for n in r_off.notes), r_off.notes)
+
+        # Only the power of the parts goes into the board.
+        seen = []
+        real = Grid.problem
+
+        def spy(grid, watts, way="pads", extra=None):
+            seen.append(extra)
+            return real(grid, watts, way, extra=extra)
+
+        with mock.patch.object(Grid, "problem", spy):
+            r_ref = HeatStudy(self.sim, p).run()
+        self.assertTrue(seen)
+        self.assertEqual([e for e in seen if e], [])
         self.assertEqual(r_off.answer(), r_ref.answer())
+
+    def test_a_probe_on_the_example_changes_nothing(self) -> None:
+        nets = []
+        for probe in (False, True):
+            p = self.project({"cell": 1.0})
+            p.bench["analysis"] = {"type": "op"}
+            p.bench["sources"][0].update(volts=9, limit=3)
+            p.bench["loads"] = [{"id": "LOAD1", "type": "r", "plus": "+5V", "minus": "GND", "ohms": 10, "on": True}]
+            p.bench["instruments"] = [{"id": "SC1", "type": "scope1", "plus": "+5V", "minus": "GND", "on": True}] if probe else []
+            r = HeatStudy(self.sim, p).run()
+            nets.append({n.net: n.loss for n in r.copper.nets})
+        self.assertEqual(set(nets[0]), set(nets[1]))
+        for net, loss in nets[0].items():
+            self.assertAlmostEqual(nets[1][net], loss, delta=1e-3 * loss)
+
+    def test_the_note_of_a_moved_power_stays(self) -> None:
+        # The second turn of the copper starts with the warm power. The note compares with the cold power.
+        def study(traces):
+            p = self.project({"cell": 1.0, "traces": traces, "parts": {"U1": {"power": 2, "jb": 1}, "R1": {"jb": 20000, "tc": 0.005}}})
+            p.bench["analysis"] = {"type": "tran", "stop": "20m"}
+            p.bench["sources"][0].update(volts=9, limit=3)
+            p.bench["loads"] = [{"id": "LOAD1", "type": "r", "plus": "+5V", "minus": "GND", "ohms": 10, "on": True}]
+            return HeatStudy(self.sim, p).run()
+
+        off, on = study(False), study(True)
+        self.assertTrue(any("moved by more than 10 %" in n for n in off.notes), off.notes)
+        self.assertGreater(on.copper.turns, 1)
+        self.assertTrue(any("moved by more than 10 %" in n for n in on.notes), on.notes)
 
     def test_others_and_second_grid_include_copper_loss(self) -> None:
         p = self.project({"cell": 1.0, "ambient": 25.0, "parts": {"U1": {"power": 0.5, "ja": 100.0, "limit": 200.0}}})

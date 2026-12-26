@@ -139,6 +139,7 @@ class Deck:
     currents: Dict[str, Tuple[str, float]] = field(default_factory=dict)
     supplies: Dict[str, Tuple[str, str, str]] = field(default_factory=dict)
     loads: List[str] = field(default_factory=list)  # the names in supplies that are loads of the bench
+    instruments: Dict[str, Tuple[str, str, float, float]] = field(default_factory=dict)  # the two nets, ohms and farads
     first: Dict[str, str] = field(default_factory=dict)
     meters: Dict[str, Tuple[str, str]] = field(default_factory=dict)  # for a pin or a bench device: the two nodes of the 0 V source that measures its current
     tags: Dict[str, str] = field(default_factory=dict)
@@ -478,6 +479,7 @@ class Builder:
             return
         tag = self.tags[item["id"]]
         _, ohms, farads = benchmod.INSTRUMENTS[item["type"]]
+        self.deck.instruments[item["id"]] = (ends[0], ends[1], ohms, farads)
         self.deck.lines.append("R_%s %s %s %s" % (tag, ends[2], ends[3], num(ohms)))
         if farads:
             self.deck.lines.append("C_%s %s %s %s" % (tag, ends[2], ends[3], num(farads)))

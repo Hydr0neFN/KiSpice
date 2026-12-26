@@ -217,6 +217,8 @@ class HeatStudy:
         self.copper_snap: Optional[copper_heat.NetSnapshot] = None
         self.copper_loss: Optional[Dict[Tuple[int, float, float], float]] = None
         self.copper_result: Optional[copper_heat.CopperResult] = None
+        self.solved_loss: Optional[Dict[Tuple[int, float, float], float]] = None  # the copper loss in the last field of the board
+        self.cold: Dict[str, float] = {}  # the power at the first run of the circuit
 
     def _number(self, value: Any, default: float) -> float:
         return default if value is None or value == "" else _number(value, self.values)
@@ -240,7 +242,7 @@ class HeatStudy:
             out = {ref: None if ref in point.unsure else watts for ref, watts in point.powers.items()}
             self.window = "at the operating point"
             if self.traces:
-                self.copper_snap = copper_heat.snapshot(point.result)
+                self.copper_snap = copper_heat.snapshot(point.result, cancel=self.cancel)
         else:
             refs = [r for r, m in self.models.items() if m.write is not None]
             result = self.sim.run(self.project, analysis, ["P(%s)" % r for r in refs], cancel=self.cancel, heat=heat)
@@ -260,7 +262,7 @@ class HeatStudy:
                     except ExprError:
                         out[ref] = None
                 if self.traces:
-                    self.copper_snap = copper_heat.snapshot(result, start)
+                    self.copper_snap = copper_heat.snapshot(result, start, self.cancel)
             finally:
                 result.run.close()
         return {ref: None if w is None else max(0.0, w) for ref, w in out.items()}
@@ -394,6 +396,7 @@ class HeatStudy:
         acting: List[str] = []
         moved = 0.0
         told = len(self.notes)
+        self.cold = dict(power)
         for cturn in range(turns):
             del self.notes[told:]  # each turn tells its own notes again
             base, loop, power, acting = self._study_turn(power, paths, grid, base, top, bottom)
@@ -408,6 +411,8 @@ class HeatStudy:
                 break
             if loop.state in ("runaway", "too hot"):
                 self.copper_result.turns = cturn + 1
+                self.copper_result.state = "not settled"
+                self.notes.append("The copper loss is the one before the parts got too hot. The real loss is higher.")
                 break
             prev_loss = self.copper_result.loss
             self.copper_result = copper_heat.solve_copper(
@@ -462,7 +467,7 @@ class HeatStudy:
     def _again(self, acting: Sequence[str], power: Dict[str, float], paths: Mapping[str, Tuple[str, Optional[Range], str]], grid: Optional[Grid], base: Optional[thermal.Field],
                top: thermal.HFunc, bottom: thermal.HFunc, hot: Dict[str, Optional[float]]) -> Tuple[Loop, Dict[str, float], Optional[thermal.Field]]:
         """Run the transient again with the new temperatures until they stay."""
-        cold, step, state = power, 0.0, "not settled"
+        cold, step, state = self.cold, 0.0, "not settled"
         for turn in range(TURNS):
             self.tell("Transient with the new temperatures, run %d" % (turn + 2), 0.6)
             power = self._power(self._circuit(_known(hot, self.ambient)))
@@ -488,7 +493,7 @@ class HeatStudy:
         if grid is None:
             return None
         watts = {r: power[r] for r in self.on_board if power.get(r)}
-        extra = self.copper_loss if self.traces else None
+        extra = self.solved_loss = self.copper_loss if self.traces else None
         base = thermal.solve(grid.problem(watts, WAY, extra=extra), top, bottom, start=last.rise if last else None,
                              progress=lambda x: self.tell("Heat in the board", 0.15 + 0.3 * x), cancel=self.cancel)
         self.others = {}
@@ -633,7 +638,7 @@ class HeatStudy:
                 self.notes.append("The heat of the board did not settle. Do not use these numbers.")
             self._second(grid, base, power, top, bottom)
         cop_state = self.copper_result.state if self.copper_result is not None else "settled"
-        if cop_state == "too hot":
+        if cop_state == "too hot" and loop.state != "runaway":
             state = "too hot"
         elif failed:
             state = loop.state
@@ -658,8 +663,7 @@ class HeatStudy:
         s = self.settings
         other = Grid(self.board, Settings(cell=2 * s.cell, copper=s.copper, thickness=s.thickness), cancel=self.cancel)
         watts = {r: power[r] for r in self.on_board if power.get(r)}
-        extra = self.copper_loss if self.traces else None
-        coarse = thermal.solve(other.problem(watts, WAY, extra=extra), top, bottom, cancel=self.cancel)
+        coarse = thermal.solve(other.problem(watts, WAY, extra=self.solved_loss), top, bottom, cancel=self.cancel)
         bad = []
         for ref in watts:
             a, b = grid.under(ref, base), other.under(ref, coarse)

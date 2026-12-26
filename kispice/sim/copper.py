@@ -32,9 +32,11 @@ class NetSnapshot:
     """Pin current modes, mean currents, voltages and bench nets from one circuit run."""
 
     modes: Dict[str, List[Dict[str, float]]]
-    mean: Dict[str, Dict[str, float]]
     voltages: Dict[str, Optional[float]]
     ends: Dict[str, List[str]] = field(default_factory=dict)  # the bench terminals on each net, for example "PSU1+". They have a current but no pad
+    small: Set[str] = field(default_factory=set)  # nets of a transient that stay below MIN_CURRENT at all times
+    unsure: Set[str] = field(default_factory=set)  # nets without any defined current
+    stray: Dict[str, float] = field(default_factory=dict)  # A RMS that the instruments of the bench take from or give to each net
 
 
 @dataclass
@@ -43,7 +45,7 @@ class NetHeat:
 
     net: str
     loss: float
-    drop: float  # largest drop between two pins in V
+    drop: float  # largest RMS drop between two pins in V
     density: float  # hottest current density in A/mm2
     via_current: float  # highest via RMS current in A
     tracks: List[Dict[str, Any]] = field(default_factory=list)
@@ -112,15 +114,17 @@ def _bench_ends(result: Any) -> Dict[str, List[Tuple[str, str, float]]]:
     return out
 
 
-def _extract(result: Any, start: Optional[float] = None) -> Tuple[Dict[str, List[Dict[str, float]]], Dict[str, Dict[str, float]]]:
-    """Return (modes, mean) for each net: the current of each pin and bench terminal, positive into the copper.
+def _extract(result: Any, start: Optional[float] = None, cancel: Optional[threading.Event] = None) -> Tuple[Dict[str, List[Dict[str, float]]], Set[str], Set[str]]:
+    """Return for each net the current modes of its pins and bench terminals, positive into the copper. Then the small nets and the nets without a defined current.
 
     deck.currents is positive into the part, so a pin has the other sign here.
     """
     modes_by_net: Dict[str, List[Dict[str, float]]] = {}
-    mean_by_net: Dict[str, Dict[str, float]] = {}
+    small: Set[str] = set()
+    unsure: Set[str] = set()
     ends = _bench_ends(result)
     for net, pins in result.design.nets.items():
+        _stop(cancel)
         sources = [(pin.id, pin.id, -1.0) for pin in pins if pin.id in result.deck.currents] + ends.get(net, [])
         if result.kind != "tran":
             now: Dict[str, float] = {}
@@ -132,7 +136,8 @@ def _extract(result: Any, start: Optional[float] = None) -> Tuple[Dict[str, List
                 except ExprError:
                     continue
             modes_by_net[net] = [now] if now else []
-            mean_by_net[net] = dict(now)
+            if sources and not now:
+                unsure.add(net)
             continue
         waves: Dict[str, Wave] = {}
         for key, name, way in sources:
@@ -141,9 +146,45 @@ def _extract(result: Any, start: Optional[float] = None) -> Tuple[Dict[str, List
             except ExprError:
                 continue
             waves[key] = Wave(w.x, [way * float(y) for y in w.y], w.axis)
+        if waves and max((abs(y) for w in waves.values() for y in w.y), default=0.0) < MIN_CURRENT:  # the modes of a large net take seconds
+            small.add(net)
+            modes_by_net[net] = []
+            continue
         modes_by_net[net] = pin_modes(waves, start=start) if waves else []
-        mean_by_net[net] = {key: _mean_wave(w, start) for key, w in waves.items()}
-    return modes_by_net, mean_by_net
+        if sources and not waves:
+            unsure.add(net)
+    return modes_by_net, small, unsure
+
+
+def _strays(result: Any, start: Optional[float]) -> Dict[str, float]:
+    """Return the RMS current of the bench instruments on each net. They have no pin, so this current is missing in the sum of the net."""
+    out: Dict[str, float] = {}
+    for plus, minus, ohms, farads in result.deck.instruments.values():
+        try:
+            a, b = result.node_voltage(plus), result.node_voltage(minus)
+        except ExprError:
+            continue
+        if isinstance(a, Wave) or isinstance(b, Wave):
+            x = a.x if isinstance(a, Wave) else b.x
+            high, low = (v.y if isinstance(v, Wave) else [float(v)] * len(x) for v in (a, b))
+            amps = _instrument_rms(x, [float(p) - float(q) for p, q in zip(high, low)], ohms, farads, start)
+        else:
+            amps = abs(float(a) - float(b)) / ohms
+        for net in (plus, minus):
+            out[net] = out.get(net, 0.0) + amps
+    return out
+
+
+def _instrument_rms(x: Sequence[float], volts: Sequence[float], ohms: float, farads: float, start: Optional[float]) -> float:
+    area = span = 0.0
+    for x0, x1, v0, v1 in zip(x, x[1:], volts, volts[1:]):
+        if x1 <= x0 or start is not None and x1 <= start:
+            continue
+        edge = farads * (v1 - v0) / (x1 - x0)
+        i0, i1 = v0 / ohms + edge, v1 / ohms + edge
+        area += (x1 - x0) * (i0 * i0 + i0 * i1 + i1 * i1) / 3.0
+        span += x1 - x0
+    return math.sqrt(area / span) if span > 0.0 else 0.0
 
 
 def net_modes(result: Any, start: Optional[float] = None) -> Dict[str, List[Dict[str, float]]]:
@@ -154,9 +195,9 @@ def net_modes(result: Any, start: Optional[float] = None) -> Dict[str, List[Dict
     return _extract(result, start)[0]
 
 
-def snapshot(result: Any, start: Optional[float] = None) -> NetSnapshot:
-    """Capture net current modes, means, voltages and bench nets before result closes."""
-    modes, means = _extract(result, start)
+def snapshot(result: Any, start: Optional[float] = None, cancel: Optional[threading.Event] = None) -> NetSnapshot:
+    """Capture net current modes, voltages and bench nets before result closes."""
+    modes, small, unsure = _extract(result, start, cancel)
     voltages: Dict[str, Optional[float]] = {}
     for net in result.design.nets:
         if result.kind != "tran":
@@ -174,19 +215,23 @@ def snapshot(result: Any, start: Optional[float] = None) -> NetSnapshot:
             except ExprError:
                 voltages[net] = None
     ends = {net: [key for key, _name, _way in found] for net, found in _bench_ends(result).items()}
-    return NetSnapshot(modes=modes, mean=means, voltages=voltages, ends=ends)
+    return NetSnapshot(modes=modes, voltages=voltages, ends=ends, small=small, unsure=unsure, stray=_strays(result, start))
 
 
 def _rms(modes: Sequence[Mapping[str, float]], pin: str) -> float:
     return math.sqrt(math.fsum(m.get(pin, 0.0) ** 2 for m in modes))
 
 
-def _closed(modes: Sequence[Dict[str, float]]) -> bool:
-    """Tell whether the currents of each mode add up to zero. A small rest from the rounding goes to the largest current of the mode."""
+def _closed(modes: Sequence[Dict[str, float]], stray: float = 0.0) -> bool:
+    """Tell whether the currents of each mode add up to zero. A small rest from the rounding goes to the largest current of the mode.
+
+    stray is the current of the instruments. Below SMALL_PART of the largest current it can be missing too.
+    """
     most = max((abs(v) for m in modes for v in m.values()), default=0.0)
+    allowed = BAL_TOL * most + (1.1 * stray if stray <= SMALL_PART * most else 0.0)
     for m in modes:
         rest = math.fsum(m.values())
-        if abs(rest) > BAL_TOL * most:
+        if abs(rest) > allowed:
             return False
         if m and rest:
             m[max(m, key=lambda k: abs(m[k]))] -= rest
@@ -211,8 +256,9 @@ def _bench_pad(net: str, end: str, design: Design, board: Board, named: Mapping[
     return None, "it has no connector for %s. Name the pad: %s" % (end, ", ".join(sorted(pins)[:12]))
 
 
-def _place(net: str, modes: Sequence[Dict[str, float]], mean: Dict[str, float], ends: Sequence[str], design: Design, board: Board, named: Mapping[str, str]) -> str:
+def _place(net: str, modes: Sequence[Dict[str, float]], ends: Sequence[str], design: Design, board: Board, named: Mapping[str, str], tell: Callable[[str], None]) -> str:
     """Move the current of each bench terminal to its pad. Return the reason when that is not possible."""
+    placed: List[Tuple[str, str, List[float]]] = []  # terminal, pad and its current in each mode
     peak = max((_rms(modes, k) for m in modes for k in m), default=0.0)
     last = ""
     for end in sorted(ends, key=lambda k: -_rms(modes, k)):
@@ -224,9 +270,15 @@ def _place(net: str, modes: Sequence[Dict[str, float]], mean: Dict[str, float], 
             if pad is None:
                 return why
             last = last or pad
-            for m in [*modes, mean]:
+            own = [m.get(end, 0.0) for m in modes]
+            for other, spot, theirs in placed if amps >= MIN_CURRENT else ():
+                if spot == pad and math.fsum(a * b for a, b in zip(own, theirs)) < 0 and not (named.get(end) and named.get(other)):
+                    tell("Net %s: the currents of %s and %s meet at the pad %s, so the copper does not see them. If one of them is at another place, name its pad." % (net, other, end, pad))
+            if amps >= MIN_CURRENT:
+                placed.append((end, pad, own))
+            for m in modes:
                 m[pad] = m.get(pad, 0.0) + m.get(end, 0.0)
-        for m in [*modes, mean]:
+        for m in modes:
             m.pop(end, None)
     return ""
 
@@ -279,7 +331,7 @@ def solve_copper(
     nets_out: List[NetHeat] = []
     notes: List[str] = []
     seen_notes: Set[str] = set()
-    skipped_small = 0
+    skipped_small = len(snap.small)
     total_loss = 0.0
 
     def add_note(text: str) -> None:
@@ -287,24 +339,32 @@ def solve_copper(
             seen_notes.add(text)
             notes.append(text)
 
+    terminals = sorted({end for ends in snap.ends.values() for end in ends})
+    for key in sorted(named):
+        if key not in terminals and key not in design.nets:
+            add_note("The pad for %s has no effect: no active bench terminal or net has this name. Terminals: %s." % (key, ", ".join(terminals[:12]) or "none"))
+
     for net in sorted(snap.modes):
         _stop(cancel)
         raw_modes = snap.modes[net]
         if not raw_modes:
+            if net in snap.unsure and net in board.nets:
+                add_note("Net %s was left out of the copper heat: its currents have no defined value." % net)
             continue
         if max(_rms(raw_modes, k) for m in raw_modes for k in m) < MIN_CURRENT:
             skipped_small += 1
             continue
         if net not in board.nets:
+            add_note("Net %s was left out of the copper heat: the board has no net of this name. Update the PCB from the schematic." % net)
             continue
-        modes, mean = [dict(m) for m in raw_modes], dict(snap.mean.get(net) or {})
-        if not _closed([*modes, mean]):
+        modes, stray = [dict(m) for m in raw_modes], snap.stray.get(net, 0.0)
+        if not _closed(modes, stray):
             unknown = sorted({p.ref for p in design.nets.get(net, ())
-                              if (models.get(p.ref) is None or models[p.ref].write is None) and design.components[p.ref].prefix not in CONNECTORS})
-            why = " (no model for %s)" % ", ".join(unknown[:6]) if unknown else ""
+                              if (models.get(p.ref) is None or models[p.ref].write is None) and design.components[p.ref].prefix not in CONNECTORS and len(design.components[p.ref].pins) > 1})
+            why = " (no model for %s)" % ", ".join(unknown[:6]) if unknown else " (the instruments take %.2g A)" % stray if stray else ""
             add_note("Net %s was left out of the copper heat: its currents do not add up to zero%s." % (net, why))
             continue
-        why = _place(net, modes, mean, snap.ends.get(net, ()), design, board, named)
+        why = _place(net, modes, snap.ends.get(net, ()), design, board, named, add_note)
         if why:
             add_note("Net %s was left out of the copper heat: %s." % (net, why))
             continue
@@ -316,7 +376,6 @@ def solve_copper(
                 settings=settings,
                 temperature=temperature,
                 cancel=cancel,
-                mean=mean if len(modes) > 1 else None,
             )
         except ThermalCancelled as exc:
             raise Cancelled("cancelled") from exc
@@ -330,7 +389,7 @@ def solve_copper(
         for key, watts in res.loss_map.items():
             loss_map[key] = loss_map.get(key, 0.0) + watts
 
-        max_drop = (max(res.drop.values()) - min(res.drop.values())) if len(res.drop) >= 2 else 0.0
+        max_drop = res.drop_rms
         hot_density = max(
             [t.density for t in res.tracks] + [v.density for v in res.vias] + list(res.zone.values()),
             default=0.0,
