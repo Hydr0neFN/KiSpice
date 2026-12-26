@@ -576,6 +576,22 @@ class ServerAndSessionTests(unittest.TestCase):
                 status, data = _request(server, method, path, body=body, raw_body=raw)
                 self.assertEqual((status, bool(data.get("error"))), (wanted, True))
 
+    def test_download_of_a_project_with_a_chinese_name(self) -> None:
+        folder = Path(tempfile.mkdtemp(prefix="kispice-name-"))
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        for f in EXAMPLE.glob("*.kicad_*"):
+            shutil.copy(str(f), str(folder / f.name.replace("sensor-board", "測試板")))
+        session = Session(Project(folder), watch=False)
+        self.addCleanup(session.close)
+        server = self._start_server(session)
+        conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/api/deck", headers={"Host": "127.0.0.1:%d" % server.port, "X-KiSpice-Token": server.token})
+        answer = conn.getresponse()
+        self.assertEqual(answer.status, 200)
+        self.assertEqual(answer.getheader("Content-Disposition"), "attachment; filename=\"_.cir\"; filename*=UTF-8''%E6%B8%AC%E8%A9%A6%E6%9D%BF.cir")
+        self.assertIn(b".end", answer.read().lower())
+
 
 if __name__ == "__main__":
     unittest.main()

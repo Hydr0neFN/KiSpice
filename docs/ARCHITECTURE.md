@@ -30,7 +30,7 @@ flowchart TD
 | | `safety.py` | the gate for each line, command and file that ngspice gets |
 | | `api.py`, `terminal.py` | what the features share: reading a request; arguments, tables and exit codes of the commands |
 | | `session.py`, `report.py`, `server.py`, `web/` | an open project with its jobs and results; the problem report; the [HTTP API](API.md); the [page](PAGE.md) |
-| `kispice.features` | `studies.py`, `faults.py`, `heat.py`, `report.py` | one module for each feature: its part of the HTTP API, its commands and what it keeps for a session |
+| `kispice.features` | `studies.py`, `faults.py`, `heat.py`, `heat_report.py`, `report.py` | one module for each feature: its part of the HTTP API, its commands and what it keeps for a session |
 | | `spectrum.py`, `noise.py`, `loop.py`, `balance.py` | spectrum, noise, loop gain and power balance routes and commands |
 | `kispice.kicad` | `cli.py` | find KiCad, run kicad-cli, keep its exports |
 | | `sexpr.py`, `design.py`, `schematic.py`, `board.py` | the KiCad files: parts and nets, click targets, copper |
@@ -81,7 +81,7 @@ A module imports only from its own layer and the layers above it in this table, 
 | project | `project` |
 | work on a project | `sim`, `sim.*`, `kicad.writeback`, `ltspice.symgen` |
 | open project | `session`, `report` |
-| features | `api`, `terminal`, `features`, `features.*` |
+| features | `api`, `terminal`, `features`, `features.heat_report`, `features.*` |
 | server | `server` |
 | command line | `__main__` |
 

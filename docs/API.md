@@ -9,7 +9,7 @@ API. All samples come from the example project in `examples/sensor-board`. `"...
 | [Change the bench](#change-the-bench) | `PUT` bench; `POST` set, part, supplies, undo, redo |
 | [Simulate](#simulate) | `POST` op, run, sweep, montecarlo, sensitivity, solve, checks, noise, loop |
 | [Debug a board](#debug-a-board) | `GET` debug/bringup; `POST` debug/find |
-| [Temperature](#temperature) | `GET`, `POST` heat; `POST` heat/network |
+| [Temperature](#temperature) | `GET`, `POST` heat; `GET` heat/report; `POST` heat/network |
 | [Jobs and runs](#jobs-and-runs) | `GET`, `DELETE` jobs/ID; `POST`, `DELETE` runs/ID |
 | [Model files](#model-files) | `GET` models/search, models/files; `POST` upload, models/symbol |
 | [KiCad](#kicad) | `GET`, `POST` writeback; `POST` kicad/select |
@@ -531,6 +531,7 @@ not make older runs out of date.
 
 - `POST /api/heat` starts a job of the kind `heat` for `bench.analysis`. Its result has `state`, `notes`, `unknown`, `blind` and `runs`. `unknown` lists the parts without a known power, `blind` the parts that can be too hot while their thermal resistance is not known.
 - `GET /api/heat` returns the last study, or `{"ready": false}`. `stale` is true when the bench or the board changed after it. `copper` is `null` or `{loss, state, turns, skipped_small, nets, notes, open, pads}`. Each `open` entry is `{net, end, choices}`; each `pads` entry is `{net, end, pad, choices, named}`.
+- `GET /api/heat/report` returns the last heat study as one standalone HTML5 file (`text/html; charset=utf-8`, download `NAME-heat.html`), or 404 when there is no result yet. If the result is out of date, the report warns at the top.
 - `POST /api/heat/network {"text": "0.5 1m; 2 100m"}` returns `{"pairs": [[0.5, 0.001], [2.0, 0.1]]}`. The text can also be a PLECS XML file.
 
 `state` is `settled`, `too hot`, `runaway` or `not settled`. The `state` of a part is `ok`, `near limit`, `too hot`, `runaway`, `none` (it takes no power) or `no data`. `source` of the power

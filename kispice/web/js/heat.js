@@ -1,6 +1,6 @@
 // Heat tab: board and part temperature study.
 
-import { api, app, editBench, editText, fmt, fmtFlow, h, numberBox, on, panel, readHeat, report, runStudy, select } from './core.js';
+import { api, app, editBench, editText, fmt, fmtFlow, h, NO_ANSWER, numberBox, on, panel, readHeat, report, runStudy, select } from './core.js';
 import { line } from './charts.js';
 
 const running = { row: null, error: '' };
@@ -120,6 +120,23 @@ async function runHeat() {
   }
 }
 
+async function saveReport() {
+  const answer = await fetch('/api/heat/report').catch(() => { throw new Error(NO_ANSWER); });
+  if (!answer.ok) {
+    const isJson = (answer.headers.get('Content-Type') || '').includes('json');
+    const data = isJson ? await answer.json() : null;
+    throw new Error((data && data.error) || answer.statusText || 'Could not save the report.');
+  }
+  const blob = await answer.blob();
+  const url = URL.createObjectURL(blob);
+  const name = `${app.state?.name || 'board'}-heat.html`;
+  const link = h('a', { href: url, download: name });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
 function renderRunGroup() {
   const heat = app.heat || { ready: false };
   const btn = h('button', {
@@ -128,6 +145,12 @@ function renderRunGroup() {
     disabled: Boolean(running.row),
     onclick: runHeat,
   }, 'Work out temperatures');
+  const reportBtn = h('button', {
+    class: 'btn',
+    type: 'button',
+    disabled: !heat.ready,
+    onclick: () => saveReport().catch(report),
+  }, 'Save report');
 
   const summary = heat.ready
     ? [
@@ -142,7 +165,7 @@ function renderRunGroup() {
 
   return h('div', { class: 'group' },
     h('header', null, h('h3', null, 'Heat')),
-    btn,
+    h('div', { class: 'row' }, btn, reportBtn),
     h('p', { class: 'hint' }, 'Use it to compare layouts. A single temperature can be wrong by 40 % of the rise, or more.'),
     running.row,
     running.error && h('p', { class: 'error-inline' }, running.error),
