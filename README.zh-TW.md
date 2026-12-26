@@ -85,6 +85,7 @@ python3 -m kispice open examples/sensor-board
 | 其他 IC | 當成開路。KiSpice 會標示出來，不會自己編一個模型 |
 
 LTspice 26 的元件庫有 9,967 個模型，KiSpice 可以用其中 5,702 個。其餘的幾乎都是編譯過或加密的，例如 LT1013。這些模型只有 LTspice 自己能跑，KiSpice 也不會去解密。
+在 Windows 版 LTspice 26.2 上，KiSpice 會直接讀取 `LTspiceLib.db`，並把你電腦上的 `lib` 內容解開到本機快取（不會上傳或公開）；有需要也可以把 `KISPICE_LTSPICE` 設成 `lib` 資料夾或 `LTspiceLib.db` 的路徑。
 LTspice 的電路圖（`.asc`）也能跑：[先匯入 KiCad](docs/LTSPICE.md#an-ltspice-schematic)，KiSpice 會直接沿用原本的訊號源和分析設定。
 
 ## 結果準不準

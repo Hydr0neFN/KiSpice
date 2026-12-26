@@ -85,7 +85,7 @@ Leave KiSpice open while you work in KiCad. When you save the schematic, the PCB
 | All other ICs | open. KiSpice says so and does not invent a model |
 
 KiSpice can use 5,702 of the 9,967 models in the library of LTspice 26. Nearly all others are compiled or encrypted (LT1013 is one of them): only LTspice can run them, and KiSpice does
-not decrypt them. An LTspice schematic (`.asc`) runs too: [import it in KiCad](docs/LTSPICE.md#an-ltspice-schematic), and KiSpice takes its sources and its analysis.
+not decrypt them. On LTspice 26.2 for Windows, KiSpice reads `LTspiceLib.db` directly and unpacks your own `lib` tree into the local cache on your computer (it never sends or publishes it). Set `KISPICE_LTSPICE` to a `lib` folder or to `LTspiceLib.db` if needed. An LTspice schematic (`.asc`) runs too: [import it in KiCad](docs/LTSPICE.md#an-ltspice-schematic), and KiSpice takes its sources and its analysis.
 
 ## How good are the results
 
