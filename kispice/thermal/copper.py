@@ -1283,11 +1283,14 @@ def solve_net(
                     under(i, tb, SUB if after else 0.0, after * lines.long[i])
                 rho = _rho(temp_at(li, (pa_x + pb_x) * 0.5, (pa_y + pb_y) * 0.5))
                 if not any(lap[0] <= tm <= lap[1] for lap in shared[i]):  # beside another track the joins do this
-                    counts = []
+                    counts, skips = [], []
                     for t0, t1, part, gap, j in necks[i]:
-                        if t0 <= tm <= t1:  # the copper that a join skips counts here
-                            counts.append(part * (1.0 + gap / ((t1 - t0) * lines.long[i])) if (i, j) in direct else part)
-                    piece_len *= min(counts, default=1.0)
+                        if t0 <= tm <= t1:
+                            counts.append(part)
+                            if (i, j) in direct:  # the copper that a join skips counts here
+                                skips.append(part * (1.0 + gap / ((t1 - t0) * lines.long[i])))
+                    # The current goes through the joined segment, also when the next segments of a wide track cover this place too.
+                    piece_len *= min(skips or counts, default=1.0)
                 own = _own_width(w, shared[i], tm)
                 g = (own * 1e-3 * t_cu[li]) / (rho * piece_len * 1e-3)
                 track_pieces.append((li, pa_x, pa_y, pb_x, pb_y, own, g, na, nb))

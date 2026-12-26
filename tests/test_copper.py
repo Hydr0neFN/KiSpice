@@ -740,6 +740,19 @@ class TestCopperTopology(unittest.TestCase):
             with self.subTest(wide=wide, thin=thin):
                 self.assertAlmostEqual(self._mohm(body), mohm, delta=0.02 * mohm)
 
+    def test_a_split_in_the_wide_track_changes_nothing_for_a_thin_one(self) -> None:
+        def ohms(cuts: tuple, end: float, thin: str, pad: str) -> float:
+            xs = (5.0, *cuts, end)
+            wide = "".join(self._track(a, 10, b, 10, 5) for a, b in zip(xs, xs[1:]))
+            return self._mohm(_pad_fp("A", "1", 5, 10, 5, 5) + pad + wide + thin)
+
+        off_end = (10.0, self._track(12.2, 10, 13, 10, 0.25), _pad_fp("B", "1", 13, 10, 0.25, 0.25))
+        side = (15.0, self._track(10, 12.2, 10, 14, 0.25), _pad_fp("B", "1", 10, 14, 0.25, 0.25))
+        for name, place, cuts in (("end", off_end, (9.9,)), ("end", off_end, (8.0, 9.0, 9.5)), ("side", side, (10.0,)), ("side", side, (9.9, 10.1))):
+            with self.subTest(name=name, cuts=cuts):
+                whole = ohms((), *place)
+                self.assertAlmostEqual(ohms(cuts, *place), whole, delta=0.02 * whole)
+
     def test_a_third_track_joins_where_two_run_side_by_side(self) -> None:
         body = _pad_fp("A", "1", 5.573, 4.007, 0.6, 0.6) + _pad_fp("B", "1", 11.2, 7.826, 0.6, 0.6)
         body += self._track(5.573, 4.007, 10.34, 5.311, 0.5) + self._track(10.34, 5.311, 7.716, 4.544, 0.8) + self._track(7.716, 4.544, 11.2, 7.826, 0.5)
