@@ -7,7 +7,7 @@ import math
 import re
 from array import array
 from dataclasses import dataclass
-from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Collection, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 _NAT_RE = re.compile(r"(\d+)")
 _MAX_LOOPS_PER_EDGE = 20
@@ -28,10 +28,16 @@ _LEAST_POINTS = 16  # shortest part of the run
 _TOUCH = 0.1  # of the length of a slow edge: a fast edge that is nearer shows that the slow one is only the ramp between two edges
 _FASTER = 0.2  # of the length of a slow edge: length of a fast edge
 _SNAP = 0.8  # of the step of a slow edge: a fast edge right after it that is smaller belongs to it
+_NO_STEP = 0.1  # of the largest step of an edge: when an inductor has a larger one, the levels before and after the edge are wrong
+_THROUGH = 0.5  # of the step of a steep part: when more of it goes through an inductor, it is a ramp
+_SLOW = 1.2  # times as long as the fastest current at its nets: an inductor needs this time for a move. A faster one is the wiring of a hot loop
+_ABOVE_RAMP = 1.5  # of the slope of an inductor: the edge ends where the current is slower
+_RETURN = 0.25  # of a move after the edge: with a smaller move back it is no ringing but a ramp that ends, as in a diode that stops to conduct
 _RING = 0.1  # of the step: a smaller move after the edge is no ringing
 _LOOK = 3.0  # lengths of the edge, before and after it, for the levels. More would take in an edge that was not found
 _MOST_SAMPLES = 1500000  # samples of all currents together. A longer run is searched only at its end
 _RINGING_NOTE = "The current rings after the edges, so the steps and the rise times are less exact: a step can be wrong by 40 %, and the order of the loops can be wrong."
+_FAST_CHOKE_NOTE = "The current of %s changes nearly as fast as the edges, so it counts as the wiring of a loop. If it is the inductor of a converter, the order of the loops can be wrong."
 _KCL_MISSING_NOTE = "the currents do not add up at %d edges: a part has pins without a current"
 
 
@@ -172,13 +178,89 @@ def _half_time(times: Sequence[float], vals: Sequence[float], sign: float, first
     return best
 
 
-def _steep_parts(times: Sequence[float], vals: Sequence[float], start: int, floor: float, tiny: float) -> List[_Steep]:
+class _Circuit(NamedTuple):
+    """How the pins are connected."""
+
+    nets: Mapping[str, str]
+    parts: Mapping[str, str]
+    pins_by_net: Mapping[str, List[str]]
+    pins_by_part: Mapping[str, List[str]]
+    chokes: Collection[str]  # parts
+
+
+class _Ramps:
+    """The inductors of the circuit. The current of an inductor has no step, so a move that goes through one is a ramp."""
+
+    def __init__(self, times: Sequence[float], currents: Mapping[str, Sequence[float]], circuit: _Circuit):
+        self.times, self.currents, self.circuit = times, currents, circuit
+        self.waves: Dict[str, Sequence[float]] = {}  # of the inductors, by part
+        self._through: Dict[Tuple[int, int], Dict[str, float]] = {}
+        halves: Dict[str, float] = {}
+
+        def half_time(pin: str) -> float:
+            if pin not in halves:
+                vals = currents[pin]
+                least = 0.5 * _spread(vals)
+                turns = _turns(vals, range(len(vals)), 0.4 * least)
+                halves[pin] = min((
+                    _half_time(times, vals, 1.0 if vals[b] > vals[a] else -1.0, a, b)
+                    for a, b in zip(turns, turns[1:]) if abs(vals[b] - vals[a]) >= least > 0.0), default=math.inf)
+            return halves[pin]
+
+        for part in circuit.chokes:
+            pins = circuit.pins_by_part.get(part, [])
+            if len(pins) == 2:
+                near = [pin for own in pins for pin in circuit.pins_by_net[circuit.nets[own]] if circuit.parts[pin] != part]
+                if half_time(pins[0]) >= _SLOW * min(map(half_time, near), default=math.inf):
+                    self.waves[part] = currents[pins[0]]
+
+    def slope(self, first: int, last: int, least: float) -> float:
+        """Return the slope of the fastest inductor that moves by `least` or more."""
+        best = 0.0
+        for vals in self.waves.values():
+            move = vals[last] - vals[first]
+            if abs(move) >= least:
+                half = _half_time(self.times, vals, 1.0 if move > 0.0 else -1.0, first, last)
+                if half > 0.0:
+                    best = max(best, 0.5 * abs(move) / half)
+        return best
+
+    def carry(self, pin: str, first: int, last: int) -> bool:
+        """Return True when the move of the pin goes through an inductor."""
+        most = _THROUGH * abs(self.currents[pin][last] - self.currents[pin][first])
+        if sum(abs(vals[last] - vals[first]) for vals in self.waves.values()) < most:
+            return False
+        return abs(self.through(first, last)[pin]) >= most
+
+    def through(self, first: int, last: int) -> Dict[str, float]:
+        """Return the part of the move of each pin that goes through an inductor."""
+        out = self._through.get((first, last))
+        if out is None:
+            c = self.circuit
+            flow = {p: self.currents[p][last] - self.currents[p][first] for p in c.parts}
+            top = max(map(abs, flow.values()))
+            _balance_kcl(flow, c.pins_by_net, c.pins_by_part, top)
+            out = self._through[first, last] = dict.fromkeys(flow, 0.0)
+            for parts, pins, _, step in _decompose_edge(flow, c.nets, c.parts, c.pins_by_net, c.pins_by_part, top, 0.01):
+                if not self.waves.keys().isdisjoint(parts):
+                    for enters, leaves in pins:
+                        out[enters] += step
+                        out[leaves] -= step
+        return out
+
+    def steps(self, first: int, last: int) -> Dict[str, float]:
+        """Return the move of each pin without the part that goes through an inductor."""
+        ramp = self.through(first, last)
+        return {p: self.currents[p][last] - self.currents[p][first] - ramp[p] for p in ramp}
+
+
+def _steep_parts(times: Sequence[float], vals: Sequence[float], start: int, floor: float, tiny: float, pin: str = "", ramps: Optional[_Ramps] = None) -> List[_Steep]:
     """Find the edges of one current after the sample start.
 
     The current is cut into swings from one extreme to the next. An edge is a part of a swing that is much steeper than
     the mean slope of this swing and the two beside it. So each edge has its own time scale: a short pulse, a slow edge
     and two converters with different periods need no common window. Ringing hides an edge, because the swings beside it are
-    as steep. So the search runs again with larger swings only.
+    as steep. So the search runs again with larger swings only. A short pulse has a steep ramp too: `ramps` tells it from an edge.
     """
     span = _spread(vals[start:]) if start else _spread(vals)
     floor = max(floor, _STEP_FLOOR * span)
@@ -203,7 +285,10 @@ def _steep_parts(times: Sequence[float], vals: Sequence[float], start: int, floo
                 step = sign * (vals[b] - vals[a])
                 if step < floor:
                     continue
-                flank = _FLANK * 0.5 * step / (_half_time(times, vals, sign, a, b) + tiny)
+                slope = 0.5 * step / (_half_time(times, vals, sign, a, b) + tiny)
+                flank = _FLANK * slope
+                if ramps:
+                    flank = max(flank, min(0.6 * slope, _ABOVE_RAMP * ramps.slope(a, b, 0.2 * step)))
                 if flank > _GROW * mean:
                     a, b = _steepest(times, vals, sign, a, b, flank)
                     step = sign * (vals[b] - vals[a])
@@ -225,6 +310,8 @@ def _steep_parts(times: Sequence[float], vals: Sequence[float], start: int, floo
                     continue  # the current comes back from a fast move without a pause: ringing or a spike
                 if any(old.first == b or old.last == a for old in here):
                     continue  # the slower end of an edge, or the ramp beside it
+                if ramps and ramps.carry(pin, a, b):
+                    continue
                 here.append(_Steep(a, b, step, step * slope))
             for part in here:
                 out[part.first, part.last] = part
@@ -342,12 +429,14 @@ def _after(times: Sequence[float], vals: Sequence[float], edge: _Event, end: int
     length = times[edge.last] - times[edge.first]
     turns = _turns(vals, range(edge.last, end + 1), _RING * abs(step))
     calm, swings = edge.last, 0
-    for i in turns[1:-1]:
+    for i, after in zip(turns[1:], turns[2:]):
         if i < end and calm == edge.last and times[i] - times[calm] <= 2.0 * length and abs(vals[i] - vals[calm]) < _RING * abs(step):
             calm = i  # the slow end of the edge
             continue
         if i >= end or abs(vals[i] - vals[calm]) < _RING * abs(step):
             break  # a ramp starts here
+        if abs(vals[after] - vals[i]) < _RETURN * abs(vals[i] - vals[calm]):
+            break
         calm, swings = i, swings + 1
     sign = -1.0 if vals[end] < vals[calm] else 1.0
     if step:
@@ -378,7 +467,7 @@ class _Found(NamedTuple):
     rings: bool
 
 
-def _measure(times: Sequence[float], currents: Mapping[str, Sequence[float]], events: Sequence[_Event], limit: int) -> Tuple[List[Edge], int]:
+def _measure(times: Sequence[float], currents: Mapping[str, Sequence[float]], events: Sequence[_Event], limit: int, ramps: Optional[_Ramps]) -> Tuple[List[Edge], int]:
     """Measure the last whole edges, at most `limit`. Return them and the number of edges with ringing."""
 
     def largest(e: _Event) -> str:
@@ -426,6 +515,16 @@ def _measure(times: Sequence[float], currents: Mapping[str, Sequence[float]], ev
                 break
             rise = ends[1] - ends[0]
             t = 0.5 * (ends[0] + ends[1])
+        if ramps:
+            calm_edge = not clear and not rests[k].swings and not (k and rests[k - 1].swings)
+            if calm_edge or max(abs(steps[ramps.circuit.pins_by_part[part][0]]) for part in ramps.waves) > _NO_STEP * max(map(abs, steps.values())):
+                # The lines do not fit: an inductor has no step.
+                steps = ramps.steps(e.first, e.last)
+                top = max(steps, key=lambda p: (abs(steps[p]), _natural_key(p)))
+                vals = currents[top]
+                ends = _crossings(times, vals, e.first, e.last, vals[e.first], vals[e.last] - vals[e.first]) if vals[e.last] != vals[e.first] else None
+                if ends:
+                    rise, t = ends[1] - ends[0], 0.5 * (ends[0] + ends[1])
         pin = largest(e)
         if abs(steps[pin]) < 0.3 * abs(currents[pin][e.last] - currents[pin][e.first]):
             clear = False  # a pulse that is too short: the current is back at the level before it
@@ -438,6 +537,7 @@ def _find_edges_with_total(
     currents: Mapping[str, Sequence[float]],
     least: float = _DEFAULT_EDGE_LEAST,
     limit: int = _DEFAULT_EDGE_LIMIT,
+    circuit: Optional[_Circuit] = None,
 ) -> _Found:
     """Detect switching edges and also return the total count before applying limit."""
     nothing = _Found([], 0, None, False)
@@ -461,26 +561,30 @@ def _find_edges_with_total(
         t, since = t[first:], t[first]
         cur = {pin: vals[first:] for pin, vals in cur.items()}
     most = max(_spread(cur[pin]) for pin in different.values())
-    if most <= 0.0:
+    if most <= 0.0:  # the end of a long run
         return _Found([], 0, since, False)
     tiny = max(1e-12 * (t[-1] - t[0]), 4e-16 * max(abs(t[0]), abs(t[-1])))  # s, the length of an ideal step
+    ramps = _Ramps(t, cur, circuit) if circuit and circuit.chokes else None
+    if ramps and not ramps.waves:
+        ramps = None
     parts: List[_Steep] = []
     for pin in different.values():
         vals = cur[pin]
-        start, span = 0, _spread(vals)
+        span = _spread(vals)
         if span <= 0.5 * _STEP_FLOOR * most:
             continue
-        parts += _steep_parts(t, vals, 0, _LEAST_FLOOR * most, tiny)
+        parts += _steep_parts(t, vals, 0, _LEAST_FLOOR * most, tiny, pin, ramps)
         size = len(t) // _NEXT_PART
         while size >= _LEAST_POINTS:
             start = len(t) - size
             part = _spread(vals[start:])
             if part < 0.5 * span:
                 span = part
-                parts += _steep_parts(t, vals, start, _LEAST_FLOOR * most, tiny)
+                parts += _steep_parts(t, vals, start, _LEAST_FLOOR * most, tiny, pin, ramps)
             size //= _NEXT_PART
     events = _events(t, [cur[pin] for pin in different.values()], parts, least, _LEAST_FLOOR * most, limit)
-    edges, ringing = _measure(t, cur, events, limit)
+    edges, ringing = _measure(t, cur, events, limit, ramps)
+    edges = [e for e in edges if max(map(abs, e.steps.values())) >= _LEAST_FLOOR * most]  # a slow part of a current can have no step at all
     return _Found(edges, sum(e.whole for e in events), since, ringing > 0.2 * len(edges))
 
 
@@ -652,12 +756,17 @@ def find_loops(
     nets: Mapping[str, str],
     parts: Mapping[str, str],
     least: float = 0.1,
+    chokes: Collection[str] = (),
 ) -> LoopReport:
     """Find the hot loops of a switching circuit from simulated pin currents.
 
-    An edge can take up to 8 % of the period, and the pulse and the pause up to a third of their own length. The steps are
-    right within 10 % then. A slower edge can be missed, and a note names a pulse that is too short. Ringing after the edges
-    gets a note too: a step can be wrong by 40 % then.
+    chokes: the parts that are inductors, without transformers and coupled inductors. Their current has no step. Without
+    them, the ramp of a short pulse can look like an edge.
+
+    An edge can take up to 8 % of the period. The pulse and the pause must be 5 times as long as an edge, and also the time
+    in which an inductor gets empty. The steps are right within 10 % then, and within 20 % when that time is 3 edges. A slower
+    edge or a shorter pulse can be missed. A converter with less than a fifth of the largest step is left out. Ringing after
+    the edges gets a note: a step can be wrong by 40 % then.
     """
     notes: List[str] = []
     if len(times) < 2 or not currents or not nets or not parts:
@@ -691,8 +800,15 @@ def find_loops(
     if not active_pins:
         return LoopReport(loops=[], edges=[], notes=notes)
 
+    pins_by_net: Dict[str, List[str]] = {}
+    pins_by_part: Dict[str, List[str]] = {}
+    for p in active_pins:
+        pins_by_net.setdefault(nets[p], []).append(p)
+        pins_by_part.setdefault(parts[p], []).append(p)
+
+    circuit = _Circuit({p: nets[p] for p in active_pins}, {p: parts[p] for p in active_pins}, pins_by_net, pins_by_part, chokes)
     active_currents = {p: currents[p] for p in active_pins}
-    edges, total_edges, since, rings = _find_edges_with_total(times, active_currents, least=_DEFAULT_EDGE_LEAST, limit=_DEFAULT_EDGE_LIMIT)
+    edges, total_edges, since, rings = _find_edges_with_total(times, active_currents, _DEFAULT_EDGE_LEAST, _DEFAULT_EDGE_LIMIT, circuit)
     if total_edges > _DEFAULT_EDGE_LIMIT:
         notes.append("Found %d switching edges; kept the last %d (limit %d)." % (total_edges, len(edges), _DEFAULT_EDGE_LIMIT))
     if since is not None:
@@ -705,12 +821,6 @@ def find_loops(
         notes.append(_RINGING_NOTE)
     elif unclear:
         notes.append("%d of %d edges are too near to the next edge for a clear step: their steps are less exact." % (unclear, len(edges)))
-
-    pins_by_net: Dict[str, List[str]] = {}
-    pins_by_part: Dict[str, List[str]] = {}
-    for p in active_pins:
-        pins_by_net.setdefault(nets[p], []).append(p)
-        pins_by_part.setdefault(parts[p], []).append(p)
 
     # Group loops across edges by (set of parts, set of nets).
     grouped: Dict[Tuple[frozenset[str], frozenset[str]], Dict[str, object]] = {}
@@ -774,6 +884,9 @@ def find_loops(
         )
         for rec in grouped.values()
     ]
+    fast = sorted({p for lp in loops for p in lp.parts if p in chokes}, key=_natural_key)
+    if fast:
+        notes.append(_FAST_CHOKE_NOTE % ", ".join(fast))
     loops.sort(
         key=lambda lp: (
             -(lp.step / lp.rise if lp.rise > 0.0 else math.inf),
