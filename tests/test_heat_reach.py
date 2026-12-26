@@ -301,6 +301,155 @@ class ReachMocked(unittest.TestCase):
         })
         self.assertEqual(line, "All parts stay below their limits up to 63 degC ambient. Q1 is the first at its limit (150 degC typical).")
 
+    def test_b1_direction_from_first_bad(self):
+        amb_line = summary_line({
+            "what": "ambient",
+            "unit": "degC",
+            "start": 110.0,
+            "value": 95.0,
+            "first_bad": 96.0,
+            "good": False,
+            "limits_by": {"ref": "U1", "temperature": 126.0, "limit": 125.0, "typical": False},
+        })
+        self.assertIn("up to 95 degC ambient", amb_line)
+        self.assertNotIn("down to", amb_line)
+
+        param_line = summary_line({
+            "what": "LOAD1.ohms",
+            "unit": "ohm",
+            "start": 10.0,
+            "value": 40.1,
+            "first_bad": 39.7,
+            "good": False,
+            "limits_by": {"ref": "U1", "temperature": 126.0, "limit": 125.0, "typical": False},
+        })
+        self.assertIn("down to 40.1", param_line)
+        self.assertNotIn("up to", param_line)
+
+    def test_b2_small_values_use_relative_tolerance(self):
+        loads = [{"id": "LOAD1", "type": "r", "plus": "+5V", "minus": "", "ohms": 1e-10, "on": True}]
+        p = self._project(loads=loads)
+
+        def small_work_out(_sim, clone, _progress=None, _cancel=None):
+            val = float(clone.bench["loads"][0]["ohms"])
+            temp = 130.0 if val < 1.33e-11 else 50.0
+            return _fake_result(25.0, temp, limit=125.0)
+
+        with mock.patch("kispice.sim.heat_reach.work_out", side_effect=small_work_out):
+            answer = reach(None, p, "LOAD1.ohms", low=1e-12, high=1e-8)
+
+        self.assertNotEqual(answer["end"], "all_good")
+        self.assertIsNotNone(answer["value"])
+        self.assertIsNotNone(answer["first_bad"])
+        self.assertGreaterEqual(answer["value"], 1.33e-11)
+        self.assertLess(answer["first_bad"], 1.33e-11)
+        self.assertTrue(any(t["value"] < 9e-11 for t in answer["trials"]))
+
+    def test_b3_all_good_and_stopped_are_distinct(self):
+        loads_zero = [{"id": "LOAD1", "type": "r", "plus": "+5V", "minus": "", "ohms": 0.0, "on": True}]
+        p_zero = self._project(loads=loads_zero)
+
+        with mock.patch("kispice.sim.heat_reach.work_out", side_effect=lambda _s, c, _p=None, _c=None: _fake_result(25.0, 34.0, limit=125.0)):
+            all_good = reach(None, p_zero, "LOAD1.ohms", low=0.0, high=1.0)
+
+        self.assertEqual(all_good["end"], "all_good")
+        self.assertFalse(all_good["stopped"])
+        self.assertIsNone(all_good["value"])
+        self.assertIsNone(all_good["first_bad"])
+        self.assertIn("across the whole range", summary_line(all_good))
+
+        loads_neg = [{"id": "LOAD1", "type": "r", "plus": "+5V", "minus": "", "ohms": -0.001, "on": True}]
+        p_neg = self._project(loads=loads_neg)
+
+        def linear_border(_sim, clone, _progress=None, _cancel=None):
+            val = float(clone.bench["loads"][0]["ohms"])
+            temp = 40.0 + 10.0 * val  # crosses 115 degC at val = 7.5
+            return _fake_result(25.0, temp, limit=115.0)
+
+        with mock.patch("kispice.sim.heat_reach.work_out", side_effect=linear_border):
+            stopped = reach(None, p_neg, "LOAD1.ohms", low=-10.0, high=10.0)
+
+        self.assertEqual(stopped["end"], "stopped")
+        self.assertTrue(stopped["stopped"])
+        self.assertIsNone(stopped["first_bad"])
+        self.assertGreater(stopped["value"], 0.5)
+        self.assertIn("Stopped", summary_line(stopped))
+        self.assertTrue(any("Stopped" in n for n in stopped["notes"]))
+
+    def test_b4_incomplete_sentence_and_notes_name_parts(self):
+        p = self._project()
+
+        def blind_work_out(_sim, clone, _progress=None, _cancel=None):
+            amb = float(clone.bench["heat"]["ambient"])
+            return _fake_result(amb, amb + 30.0, limit=125.0, blind=["Q1"])
+
+        with mock.patch("kispice.sim.heat_reach.work_out", side_effect=blind_work_out):
+            answer = reach(None, p, "ambient")
+
+        self.assertFalse(answer["complete"])
+        line = summary_line(answer)
+        self.assertTrue(line.startswith("Not complete:"))
+        self.assertTrue(any("Q1" in n for n in answer["notes"]))
+
+    def test_b5_typical_limit_returns_unverified_when_nothing_limits(self):
+        _, dst = _make_bare_project(self.addCleanup, {
+            "ambient": 25.0,
+            "parts": {"U1": {"power": 0.5, "ja": 60.0}},
+        })
+
+        def typical_all_good(_sim, clone, _progress=None, _cancel=None):
+            amb = float(clone.bench["heat"]["ambient"])
+            return _fake_result(amb, 40.0, limit=125.0, typical=True)
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch("kispice.sim.heat_reach.work_out", side_effect=typical_all_good), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["heat-reach", str(dst), "--json"])
+        data = json.loads(out.getvalue())
+        self.assertIsNone(data["limits_by"])
+        self.assertTrue(all(t["typical"] for t in data["trials"]))
+        self.assertEqual(code, UNVERIFIED)
+
+    def test_b6_raising_trial_records_error_and_continues(self):
+        p = self._project()
+
+        def fail_above_60(_sim, clone, _progress=None, _cancel=None):
+            amb = float(clone.bench["heat"]["ambient"])
+            if amb > 60.0:
+                raise ValueError("solver blew up")
+            # Low temp at start makes the first ambient jump land at 67.5 > 60.
+            temp = 10.0 if amb == 25.0 else amb + 6.5
+            return _fake_result(amb, temp, limit=52.5)
+
+        with mock.patch("kispice.sim.heat_reach.work_out", side_effect=fail_above_60):
+            answer = reach(None, p, "ambient")
+
+        self.assertTrue(answer["good"])
+        self.assertIsNotNone(answer["value"])
+        self.assertLessEqual(answer["value"], 46.5)
+        self.assertGreaterEqual(answer["value"], 45.0)
+        self.assertTrue(any(t["state"] == "error" for t in answer["trials"]))
+        self.assertTrue(any("solver blew up" in n for n in answer["notes"]))
+
+    def test_b7_single_snapshot_ignores_live_bench_mutation(self):
+        p = self._project()
+        seen_powers = []
+
+        def mutate_after_first(_sim, clone, _progress=None, _cancel=None):
+            amb = float(clone.bench["heat"]["ambient"])
+            power = float(clone.bench["heat"]["parts"]["U1"]["power"])
+            seen_powers.append(power)
+            if len(seen_powers) == 1:
+                p.bench["heat"]["parts"]["U1"]["power"] = 1.0
+            return _fake_result(amb, amb + power * 60.0, limit=125.0)
+
+        with mock.patch("kispice.sim.heat_reach.work_out", side_effect=mutate_after_first):
+            reach(None, p, "ambient")
+
+        self.assertGreater(len(seen_powers), 1)
+        self.assertEqual(set(seen_powers), {0.5})
+
 
 if __name__ == "__main__":
     unittest.main()

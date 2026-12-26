@@ -17,6 +17,7 @@ let everywhere = false;
 let ltspiceQuery = '';
 let ltspiceRows = null; // null: no answer yet
 let ltspiceTimer = null;
+let ltspiceRead = false;
 let searches = 0; // the number of the newest search: the answer of an older one does not count
 let searching = false;
 let paintModels = () => {}; // draws the list of the models that the search found
@@ -274,13 +275,14 @@ async function searchLtspice() {
   }
   if (mine !== searches) return;
   searching = false;
+  ltspiceRead = true;
   ltspiceRows = rows;
   paintModels();
 }
 
 /** What the list of the LTspice models shows. */
 function ltspiceItems(part) {
-  if (ltspiceRows === null) return [h('p', { class: 'hint' }, 'Searching...')];
+  if (ltspiceRows === null) return [h('p', { class: 'hint' }, ltspiceRead ? 'Searching...' : 'Reading the LTspice library, only the first time.')];
   if (ltspiceRows instanceof Error) return [h('p', { class: 'error-inline' }, ltspiceRows.message)];
   if (!ltspiceRows.length) return [h('p', { class: 'hint' }, 'No model has this name.')];
   return ltspiceRows.slice(0, 60).map((m) => {

@@ -25,6 +25,7 @@ from . import __version__, kicad, log
 from .kicad import sexpr
 from .ngspice.deck import Deck
 from .ngspice.engine import GET_CODE_MODELS
+from .parts.attach import LTSPICE_SET_HINT
 from .project import LTSPICE, Project
 from .session import USER_ERRORS, Session, _text
 from .sim.analysis import Simulator, operating_point
@@ -68,7 +69,7 @@ def doctor_rows() -> List[Tuple[Optional[bool], str, str]]:
     except USER_ERRORS as exc:
         rows.append((False, "simulation", _text(exc)))
     folder = LTSPICE.folder
-    rows.append((True if folder else None, "LTspice library", str(folder) if folder else "not found (optional). Set KISPICE_LTSPICE to its lib folder."))
+    rows.append((True if folder else None, "LTspice library", str(folder) if folder else "not found (optional). %s" % LTSPICE_SET_HINT))
     rows.append((True if installed() else None, "PCB editor link", "kicad-python is installed" if installed() else NO_MODULE))
     rows.append((None, "cache", str(kicad.cache_dir())))
     return rows

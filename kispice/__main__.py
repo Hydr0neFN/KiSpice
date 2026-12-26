@@ -211,8 +211,10 @@ def deck(args: argparse.Namespace) -> int:
 
 
 def search(args: argparse.Namespace) -> int:
+    from .parts.attach import LTSPICE_NOT_FOUND
+
     if LTSPICE.folder is None:
-        raise LookupError("LTspice was not found on this computer. Set KISPICE_LTSPICE to its lib folder or LTspiceLib.db.")
+        raise LookupError(LTSPICE_NOT_FOUND)
     rows = LTSPICE.search(args.text, args.limit)
     problems = [LTSPICE.problem(r) for r in rows]
     if args.json:
@@ -251,8 +253,6 @@ def _ltspice_doctor_row(ok: Optional[bool], text: str):
                 detail += " - " + info.reason
             return (True, detail)
         return (False, "%s: %s" % (info.db, info.reason or "cannot read database"))
-    if ok is None and "Set KISPICE_LTSPICE to its lib folder." in text:
-        return (ok, text.replace("its lib folder.", "its lib folder or LTspiceLib.db."))
     return (ok, text)
 
 

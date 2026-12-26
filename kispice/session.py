@@ -704,7 +704,7 @@ class Session:
             d = p.design
             return {
                 "rev": self.rev, "circuit": self.circuit, "name": p.name, "file": str(p.root), "folder": str(p.folder), "bench_file": p.bench_path.name,
-                "kicad": p.info.version, "ltspice": str(LTSPICE.folder) if LTSPICE.folder else None, "link": self.link.view() if self.link else {"status": "off", "text": ""},
+                "kicad": p.info.version, "ltspice": str(LTSPICE.path) if LTSPICE.path else None, "link": self.link.view() if self.link else {"status": "off", "text": ""},
                 "pages": [{"index": i, "name": g.name, "path": g.path, "number": g.number, "file": Path(g.file).name, "parts": len({s.ref for s in g.symbols if not s.power})}
                           for i, g in enumerate(p.schematic.pages)],
                 "board": p.board_path.exists(), "ground": d.ground, "grounds": d.grounds(), "bench": p.bench, "new": p.bench_is_new, "vars": _safe_values(p.bench),
@@ -807,8 +807,10 @@ class Session:
 
     def search_models(self, text: str, limit: int = 60) -> List[Dict[str, Any]]:
         """Search the LTspice library of the user."""
+        from .parts.attach import LTSPICE_NOT_FOUND
+
         if LTSPICE.folder is None:
-            raise LookupError("LTspice was not found on this computer. Install LTspice, or set KISPICE_LTSPICE to its lib folder.")
+            raise LookupError(LTSPICE_NOT_FOUND)
         return [dict(e._asdict(), file=Path(e.file).name, symbol=bool(e.symbol), problem=LTSPICE.problem(e)) for e in LTSPICE.search(text, limit)]
 
     def model_files(self, ref: str = "") -> List[Dict[str, Any]]:
