@@ -24,7 +24,6 @@ AMBIENT_TOL = 1.0  # K
 MAX_AMBIENT_TRIALS = 10
 PARAM_TOL = 0.01  # 1 %
 MAX_PARAM_TRIALS = 16
-EPS = 1e-9
 
 ASSUMPTION = "Assumption: more is always worse in one direction."
 _UNITS = {
@@ -32,7 +31,6 @@ _UNITS = {
     "phase": "deg", "duty": "", "edge": "s", "delay": "s", "ohms": "ohm", "amps": "A", "low": "A", "high": "A",
     "width": "s", "period": "s",
 }
-_MAIN = {"psu": "volts", "battery": "volts", "generator": "amplitude", "r": "ohms", "cc": "amps", "step": "high"}
 
 
 @dataclass
@@ -54,42 +52,40 @@ class _Trial:
             "worst": self.worst,
             "temperature": self.temperature,
             "limit": self.limit,
+            "typical": self.limit_typical,
         }
 
 
-def _describe_target(project: Project, what: str, low: Optional[float], high: Optional[float]) -> Tuple[float, str, bool, float, float]:
+def _describe_target(bench: Dict[str, Any], models: Any, what: str, low: Optional[float], high: Optional[float]) -> Tuple[float, str, bool, float, float]:
     """Return (start, unit, log, low, high) for ambient or a tunable path matching bench.get_value."""
-    with project.lock:
-        bench = project.bench
-        models = project.models
-        if what == "ambient":
-            known = benchmod.values(bench)
-            setting = bench.get("heat") or {}
-            raw = setting.get("ambient")
-            if raw in (None, ""):
-                raw = bench["temperature"]
-            start = number(raw, known)
-            lo = AMBIENT_LOW if low is None else float(low)
-            hi = AMBIENT_HIGH if high is None else float(high)
-            b_lo, b_hi = BOUNDS["ambient"]
-            if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
-                raise ValueError("ambient range needs low < high")
-            if lo < b_lo or hi > b_hi:
-                raise ValueError("ambient range must be between %g and %g degC" % (b_lo, b_hi))
-            return start, "degC", False, lo, hi
+    if what == "ambient":
+        known = benchmod.values(bench)
+        setting = bench.get("heat") or {}
+        raw = setting.get("ambient")
+        if raw in (None, ""):
+            raw = bench["temperature"]
+        start = number(raw, known)
+        lo = AMBIENT_LOW if low is None else float(low)
+        hi = AMBIENT_HIGH if high is None else float(high)
+        b_lo, b_hi = BOUNDS["ambient"]
+        if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+            raise ValueError("ambient range needs low < high")
+        if lo < b_lo or hi > b_hi:
+            raise ValueError("ambient range must be between %g and %g degC" % (b_lo, b_hi))
+        return start, "degC", False, lo, hi
 
-        start = benchmod.get_value(bench, what, models)
-        ref = what if what in models else what.rpartition(".")[0]
-        model = models.get(ref)
-        param_name = what[len(ref) + 1:] if ref != what else (next(iter(model.params), "") if model else "")
-        param = model.params.get(param_name) if model else None
-        log = bool(param.log) if param else start > 0
-        lo = (start / 100.0 if log else (param.low if param and param.low is not None else min(0.0, 2.0 * start))) if low is None else float(low)
-        hi = (start * 100.0 if log else (param.high if param and param.high is not None else max(2.0 * start, 1.0))) if high is None else float(high)
-        if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi) or (log and lo <= 0):
-            raise ValueError("range needs low < high (and low > 0 for a logarithmic value)")
-        unit = _unit_of(bench, what, param)
-        return start, unit, log, lo, hi
+    start = benchmod.get_value(bench, what, models)
+    ref = what if what in models else what.rpartition(".")[0]
+    model = models.get(ref)
+    param_name = what[len(ref) + 1:] if ref != what else (next(iter(model.params), "") if model else "")
+    param = model.params.get(param_name) if model else None
+    log = bool(param.log) if param else start > 0
+    lo = (start / 100.0 if log else (param.low if param and param.low is not None else min(0.0, 2.0 * start))) if low is None else float(low)
+    hi = (start * 100.0 if log else (param.high if param and param.high is not None else max(2.0 * start, 1.0))) if high is None else float(high)
+    if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi) or (log and lo <= 0):
+        raise ValueError("range needs low < high (and low > 0 for a logarithmic value)")
+    unit = _unit_of(bench, what, param)
+    return start, unit, log, lo, hi
 
 
 def _unit_of(bench: Dict[str, Any], path: str, param: Any) -> str:
@@ -104,26 +100,24 @@ def _unit_of(bench: Dict[str, Any], path: str, param: Any) -> str:
     for group in ("sources", "loads"):
         for item in bench.get(group) or []:
             if item.get("id") == name:
-                return _UNITS.get(key or _MAIN.get(item.get("type", ""), ""), "")
+                return _UNITS.get(key or benchmod._MAIN.get(item.get("type", ""), ""), "")
     return ""
 
 
-def _project_at(project: Project, what: str, value: float) -> Project:
-    """Return a shallow copy of project with one value changed, leaving the saved bench untouched."""
-    with project.lock:
-        bench = copy.deepcopy(project.bench)
-        if what == "ambient":
-            bench.setdefault("heat", {})["ambient"] = float(value)
-            models = project.models
-        else:
-            benchmod.set_value(bench, what, float(value), project.models)
-            models = project.choose_models(bench)
-        board = project.board()
+def _project_at(project: Project, base_bench: Dict[str, Any], base_models: Any, base_board: Any, what: str, value: float) -> Project:
+    """Return a shallow copy of project with one value changed, starting from base_bench."""
+    bench = copy.deepcopy(base_bench)
+    if what == "ambient":
+        bench.setdefault("heat", {})["ambient"] = float(value)
+        models = base_models
+    else:
+        benchmod.set_value(bench, what, float(value), base_models)
+        models = project.choose_models(bench)
     clone = copy.copy(project)
     clone.lock = threading.RLock()
     clone.bench = bench
     clone.models = models
-    clone._board = board
+    clone._board = base_board
     return clone
 
 
@@ -153,7 +147,7 @@ def _evaluate(value: float, result: HeatResult, margin: float) -> _Trial:
         worst_ref, worst_limit, worst_typical = runaway_ref
         worst_temp = None
 
-    within_margin = all(r[0] >= -EPS for r in rows)
+    within_margin = all(r[0] >= -1e-9 * max(1.0, abs(r[3])) for r in rows)
     good = result.state not in ("runaway", "too hot", "not settled") and within_margin
     if result.state in ("runaway", "too hot", "not settled"):
         state = result.state
@@ -196,11 +190,18 @@ def reach(sim: Simulator, project: Project, what: str, margin: float = 0.0, low:
     if not math.isfinite(margin) or margin < 0:
         raise ValueError("margin must be a non-negative finite number")
 
-    start, unit, log, lo, hi = _describe_target(project, what, low, high)
+    with project.lock:
+        base_bench = copy.deepcopy(project.bench)
+        base_models = project.models
+        base_board = project.board()
+
+    start, unit, log, lo, hi = _describe_target(base_bench, base_models, what, low, high)
     max_trials = MAX_AMBIENT_TRIALS if what == "ambient" else MAX_PARAM_TRIALS
     trials: List[_Trial] = []
     seen: Dict[float, _Trial] = {}
     notes: List[str] = [ASSUMPTION]
+    unknown_parts: Set[str] = set()
+    blind_parts: Set[str] = set()
 
     def run_trial(value: float) -> Optional[_Trial]:
         val = float(value)
@@ -218,17 +219,28 @@ def reach(sim: Simulator, project: Project, what: str, margin: float = 0.0, low:
         if progress is not None:
             def sub_progress(text: str, share: float, _i: int = idx) -> None:
                 progress("%s (%s)" % (text, _fmt_val(val, unit)), (_i + share) / max_trials)
-        clone = _project_at(project, what, val)
-        result = work_out(sim, clone, sub_progress, cancel)
+        clone = _project_at(project, base_bench, base_models, base_board, what, val)
+        try:
+            result = work_out(sim, clone, sub_progress, cancel)
+        except Cancelled:
+            raise
+        except Exception as exc:
+            notes.append("Trial at %s failed: %s" % (_fmt_val(val, unit), exc))
+            trial = _Trial(val, False, "error", None, None, None, False, None, True)
+            trials.append(trial)
+            seen[key] = trial
+            return trial
+        unknown_parts.update(result.unknown)
+        blind_parts.update(result.blind)
         trial = _evaluate(val, result, margin)
         trials.append(trial)
         seen[key] = trial
         return trial
 
     if what == "ambient":
-        best_good, best_bad, both_good = _search_ambient(run_trial, start, lo, hi, notes)
+        best_good, best_bad, all_good, stopped = _search_ambient(run_trial, start, lo, hi, notes)
     else:
-        best_good, best_bad, both_good = _search_param(run_trial, start, lo, hi, log, notes)
+        best_good, best_bad, all_good, stopped = _search_param(run_trial, start, lo, hi, log, notes)
 
     start_trial = seen[_key(float(start))]
     limits_by = None
@@ -240,15 +252,27 @@ def reach(sim: Simulator, project: Project, what: str, margin: float = 0.0, low:
             "typical": best_bad.limit_typical,
         }
 
-    if both_good:
+    if all_good:
+        end = "all_good"
         notes.append("Both directions stay good inside %s to %s." % (_fmt_val(lo, unit), _fmt_val(hi, unit)))
+    elif stopped:
+        end = "stopped"
+        if best_good is not None and best_bad is not None:
+            notes.append("Stopped after %d trials. The border is known between %s and %s." % (len(trials), _fmt_val(best_good.value, unit), _fmt_val(best_bad.value, unit)))
+        elif best_good is not None:
+            notes.append("Stopped after %d trials. Furthest good value reached was %s." % (len(trials), _fmt_val(best_good.value, unit)))
+        else:
+            notes.append("Stopped after %d trials. No good value was found inside %s to %s." % (len(trials), _fmt_val(lo, unit), _fmt_val(hi, unit)))
     elif best_good is None:
+        end = "border"
         notes.append("No good value was found inside %s to %s." % (_fmt_val(lo, unit), _fmt_val(hi, unit)))
-    elif best_bad is not None:
-        if what == "ambient" and abs(best_bad.value - best_good.value) > AMBIENT_TOL:
-            notes.append("Stopped after %d trials. The border is known between %s and %s." % (len(trials), _fmt_val(best_good.value, unit), _fmt_val(best_bad.value, unit)))
-        elif what != "ambient" and not _close_rel(best_good.value, best_bad.value):
-            notes.append("Stopped after %d trials. The border is known between %s and %s." % (len(trials), _fmt_val(best_good.value, unit), _fmt_val(best_bad.value, unit)))
+    else:
+        end = "border"
+
+    if unknown_parts:
+        notes.append("Not complete: unknown parts: %s." % ", ".join(sorted(unknown_parts)))
+    if blind_parts:
+        notes.append("Not complete: blind parts: %s." % ", ".join(sorted(blind_parts)))
 
     if progress is not None:
         progress("Done", 1.0)
@@ -258,28 +282,31 @@ def reach(sim: Simulator, project: Project, what: str, margin: float = 0.0, low:
         "what": what,
         "unit": unit,
         "start": start,
-        "value": None if (both_good or best_good is None) else best_good.value,
+        "value": None if (all_good or best_good is None) else best_good.value,
         "first_bad": None if best_bad is None else best_bad.value,
         "good": start_trial.good,
         "limits_by": limits_by,
         "trials": [t.row() for t in ordered],
         "complete": all(t.complete for t in trials),
+        "end": end,
+        "stopped": stopped,
         "notes": notes,
     }
 
 
 def _search_ambient(run_trial: Callable[[float], Optional[_Trial]], start: float, lo: float, hi: float,
-                    notes: List[str]) -> Tuple[Optional[_Trial], Optional[_Trial], bool]:
+                    notes: List[str]) -> Tuple[Optional[_Trial], Optional[_Trial], bool, bool]:
     t0 = run_trial(start)
     assert t0 is not None
     best_good: Optional[_Trial] = None
     best_bad: Optional[_Trial] = None
     step = AMBIENT_TOL
+    stopped = False
 
     if t0.good:
         best_good = t0
-        if start >= hi - EPS:
-            return best_good, None, False
+        if start >= hi or _same(start, hi):
+            return best_good, None, False, False
         if t0.clearance is not None and t0.clearance > 0:
             guess = min(hi, max(lo, start + t0.clearance))
             if _same(guess, start):
@@ -290,10 +317,11 @@ def _search_ambient(run_trial: Callable[[float], Optional[_Trial]], start: float
         while True:
             if best_bad is not None and best_bad.value - best_good.value <= AMBIENT_TOL:
                 break
-            if best_bad is None and best_good.value >= hi - EPS:
+            if best_bad is None and (best_good.value >= hi or _same(best_good.value, hi)):
                 break
             t = run_trial(guess)
             if t is None:
+                stopped = True
                 break
             if t.good:
                 if t.value > best_good.value:
@@ -306,26 +334,26 @@ def _search_ambient(run_trial: Callable[[float], Optional[_Trial]], start: float
                     break
                 next_guess = 0.5 * (best_good.value + best_bad.value)
             else:
-                if best_good.value >= hi - EPS:
+                if best_good.value >= hi or _same(best_good.value, hi):
                     break
                 if t.clearance is not None and t.clearance > AMBIENT_TOL:
                     cand = min(hi, t.value + t.clearance)
-                    next_guess = cand if cand > best_good.value + EPS else min(hi, best_good.value + step)
+                    next_guess = cand if cand > best_good.value and not _same(cand, best_good.value) else min(hi, best_good.value + step)
                 else:
                     next_guess = min(hi, best_good.value + step)
                     step *= 2.0
             if _same(next_guess, guess):
                 break
             guess = next_guess
-        return best_good, best_bad, False
+        return best_good, best_bad, False, stopped
 
     best_bad = t0
     notes.append("The bench as it is now is not good. Searched in the good direction.")
-    if start <= lo + EPS:
-        return None, best_bad, False
+    if start <= lo or _same(start, lo):
+        return None, best_bad, False, False
     if t0.clearance is not None and t0.clearance < 0 and t0.state not in ("runaway", "not settled"):
         guess = max(lo, start + t0.clearance)
-        if guess >= start - EPS:
+        if guess >= start or _same(guess, start):
             guess = max(lo, start - AMBIENT_TOL)
     else:
         guess = lo
@@ -333,10 +361,11 @@ def _search_ambient(run_trial: Callable[[float], Optional[_Trial]], start: float
     while True:
         if best_good is not None and best_bad.value - best_good.value <= AMBIENT_TOL:
             break
-        if best_good is None and best_bad.value <= lo + EPS:
+        if best_good is None and (best_bad.value <= lo or _same(best_bad.value, lo)):
             break
         t = run_trial(guess)
         if t is None:
+            stopped = True
             break
         if t.good:
             if best_good is None or t.value > best_good.value:
@@ -352,21 +381,22 @@ def _search_ambient(run_trial: Callable[[float], Optional[_Trial]], start: float
             else:
                 next_guess = 0.5 * (best_good.value + best_bad.value)
         else:
-            if best_bad.value <= lo + EPS:
+            if best_bad.value <= lo or _same(best_bad.value, lo):
                 break
             if t.clearance is not None and t.clearance < -AMBIENT_TOL and t.state not in ("runaway", "not settled"):
                 cand = max(lo, t.value + t.clearance)
-                next_guess = cand if cand < best_bad.value - EPS else lo
+                next_guess = cand if cand < best_bad.value and not _same(cand, best_bad.value) else lo
             else:
                 next_guess = lo
         if _same(next_guess, guess):
             break
         guess = next_guess
-    return best_good, best_bad, False
+    return best_good, best_bad, False, stopped
 
 
 def _search_param(run_trial: Callable[[float], Optional[_Trial]], start: float, lo: float, hi: float, log: bool,
-                  notes: List[str]) -> Tuple[Optional[_Trial], Optional[_Trial], bool]:
+                  notes: List[str]) -> Tuple[Optional[_Trial], Optional[_Trial], bool, bool]:
+    """Return (best_good, best_bad, all_good, stopped)."""
     base_step = 0.1 * abs(start) if start != 0.0 else 0.1 * max(abs(hi - lo), 1.0)
 
     def step_at(direction: int, power: int) -> float:
@@ -377,132 +407,87 @@ def _search_param(run_trial: Callable[[float], Optional[_Trial]], start: float, 
             raw = start + direction * base_step * factor
         return min(hi, max(lo, raw))
 
-    def bisect_between(good_t: _Trial, bad_t: _Trial) -> Tuple[_Trial, _Trial]:
+    def bisect_between(good_t: _Trial, bad_t: _Trial) -> Tuple[_Trial, _Trial, bool]:
         while not _close_rel(good_t.value, bad_t.value):
             mid = _bisect(good_t.value, bad_t.value, log)
             if _key(mid) in (_key(good_t.value), _key(bad_t.value)):
                 break
             t = run_trial(mid)
             if t is None:
-                break
+                return good_t, bad_t, True
             if t.good:
                 good_t = t
             else:
                 bad_t = t
-        return good_t, bad_t
+        return good_t, bad_t, False
 
-    def march(direction: int, seek_good: bool, last: _Trial) -> Tuple[Optional[_Trial], _Trial, bool]:
-        """Step away from start by doubling. Return (hit, last_before_hit, reached_bound)."""
+    t0 = run_trial(start)
+    assert t0 is not None
+    seek_good = not t0.good
+    if seek_good:
+        notes.append("The bench as it is now is not good. Searched in the good direction.")
+
+    first_for: Dict[int, Optional[_Trial]] = {}
+    for direction in (1, -1):
+        val = step_at(direction, 0)
+        first_for[direction] = None if _same(val, start) else run_trial(val)
+
+    crossed = [t for t in first_for.values() if t is not None and t.good == seek_good]
+    if crossed:
+        if len(crossed) == 2 and not seek_good:
+            notes.append("Both directions fail within 10 % of the start value.")
+            chosen = min(crossed, key=lambda t: t.clearance if t.clearance is not None else -math.inf)
+        elif len(crossed) == 2:
+            chosen = max(crossed, key=lambda t: t.clearance if t.clearance is not None else -math.inf)
+        else:
+            chosen = crossed[0]
+        g, b, cut = bisect_between(chosen, t0) if seek_good else bisect_between(t0, chosen)
+        return g, b, False, cut
+
+    order = _direction_order(first_for[1], first_for[-1], worse=not seek_good)
+    reached: Set[int] = {d for d in (1, -1) if first_for[d] is None}
+    furthest = t0
+    stopped = False
+
+    for direction in order:
+        last = first_for[direction]
+        if last is None:
+            reached.add(direction)
+            continue
+        if not seek_good and abs(last.value - start) > abs(furthest.value - start):
+            furthest = last
         bound = hi if direction > 0 else lo
         power = 1
+        hit: Optional[_Trial] = None
         while True:
-            if (direction > 0 and last.value >= bound - EPS) or (direction < 0 and last.value <= bound + EPS):
-                return None, last, True
+            if _same(last.value, bound):
+                reached.add(direction)
+                break
             nxt = step_at(direction, power)
             if _same(nxt, last.value):
                 nxt = bound
             t = run_trial(nxt)
             if t is None:
-                return None, last, False
+                stopped = True
+                break
             if t.good == seek_good:
-                return t, last, False
+                hit = t
+                break
             last = t
+            if not seek_good and abs(last.value - start) > abs(furthest.value - start):
+                furthest = last
             power += 1
-
-    t0 = run_trial(start)
-    assert t0 is not None
-    up_val = step_at(1, 0)
-    down_val = step_at(-1, 0)
-    t_up = run_trial(up_val) if not _same(up_val, start) else None
-    t_down = run_trial(down_val) if not _same(down_val, start) else None
-
-    if t0.good:
-        if t_up is not None and not t_up.good and (t_down is None or t_down.good):
-            g, b = bisect_between(t0, t_up)
-            return g, b, False
-        if t_down is not None and not t_down.good and (t_up is None or t_up.good):
-            g, b = bisect_between(t0, t_down)
-            return g, b, False
-        if t_up is not None and t_down is not None and not t_up.good and not t_down.good:
-            notes.append("Both directions fail within 10 % of the start value.")
-            bad_t = min((t_up, t_down), key=lambda t: t.clearance if t.clearance is not None else -math.inf)
-            g, b = bisect_between(t0, bad_t)
-            return g, b, False
-
-        order = _direction_order(t_up, t_down, worse=True)
-        reached: Set[int] = set()
-        for idx, direction in enumerate(order):
-            first = t_up if direction > 0 else t_down
-            if first is None:
-                reached.add(direction)
-                continue
-            hit, last, at_bound = march(direction, seek_good=False, last=first)
-            if hit is not None:
-                g, b = bisect_between(last, hit)
-                return g, b, False
-            if not at_bound:
-                break
-            reached.add(direction)
-            if idx == 0 and len(order) > 1:
-                other = -direction
-                other_bound = hi if other > 0 else lo
-                other_first = t_up if other > 0 else t_down
-                if other_first is None or _same(other_bound, other_first.value):
-                    reached.add(other)
-                    continue
-                probe = run_trial(other_bound)
-                if probe is None:
-                    break
-                if not probe.good:
-                    hit2, last2, _ = march(other, seek_good=False, last=other_first)
-                    if hit2 is not None:
-                        g, b = bisect_between(last2, hit2)
-                    else:
-                        g, b = bisect_between(last2, probe)
-                    return g, b, False
-                reached.add(other)
-                break
-        return t0, None, {1, -1} <= reached
-
-    notes.append("The bench as it is now is not good. Searched in the good direction.")
-    if t_up is not None and t_up.good and (t_down is None or not t_down.good):
-        g, b = bisect_between(t_up, t0)
-        return g, b, False
-    if t_down is not None and t_down.good and (t_up is None or not t_up.good):
-        g, b = bisect_between(t_down, t0)
-        return g, b, False
-    if t_up is not None and t_down is not None and t_up.good and t_down.good:
-        good_t = max((t_up, t_down), key=lambda t: t.clearance if t.clearance is not None else -math.inf)
-        g, b = bisect_between(good_t, t0)
-        return g, b, False
-
-    order = _direction_order(t_up, t_down, worse=False)
-    for idx, direction in enumerate(order):
-        first = t_up if direction > 0 else t_down
-        if first is None:
-            continue
-        hit, last, at_bound = march(direction, seek_good=True, last=first)
         if hit is not None:
-            g, b = bisect_between(hit, last)
-            return g, b, False
-        if not at_bound:
+            g, b, cut = bisect_between(hit, last) if seek_good else bisect_between(last, hit)
+            return g, b, False, cut
+        if stopped:
             break
-        if idx == 0 and len(order) > 1:
-            other = -direction
-            other_bound = hi if other > 0 else lo
-            other_first = t_up if other > 0 else t_down
-            if other_first is not None and not _same(other_bound, other_first.value):
-                probe = run_trial(other_bound)
-                if probe is None:
-                    break
-                if probe.good:
-                    hit2, last2, _ = march(other, seek_good=True, last=other_first)
-                    if hit2 is not None:
-                        g, b = bisect_between(hit2, last2)
-                    else:
-                        g, b = bisect_between(probe, last2)
-                    return g, b, False
-    return None, t0, False
+
+    if seek_good:
+        return None, t0, False, stopped
+    if {1, -1} <= reached:
+        return t0, None, True, False
+    return furthest, None, False, True
 
 
 def _direction_order(t_up: Optional[_Trial], t_down: Optional[_Trial], worse: bool) -> List[int]:
@@ -515,6 +500,6 @@ def _direction_order(t_up: Optional[_Trial], t_down: Optional[_Trial], worse: bo
     cu, cd = t_up.clearance, t_down.clearance
     if cu is not None and cd is not None:
         if worse:
-            return [1, -1] if cu <= cd + EPS else [-1, 1]
-        return [1, -1] if cu >= cd - EPS else [-1, 1]
+            return [1, -1] if cu <= cd else [-1, 1]
+        return [1, -1] if cu >= cd else [-1, 1]
     return [1, -1]
