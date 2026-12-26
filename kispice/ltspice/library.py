@@ -391,45 +391,7 @@ def database_info():
     return _last_database
 
 
-def find_ltspice() -> List[Path]:
-    """Return the LTspice lib folders on this machine, unpacking LTspiceLib.db if needed."""
-    global _last_database
-    _last_database = None
-    override = os.environ.get("KISPICE_LTSPICE")
-    if override:
-        from . import database
-        from ..kicad.cli import cache_dir
-
-        out: List[Path] = []
-        failed = None
-        for raw in override.split(os.pathsep):
-            if not raw:
-                continue
-            p = Path(raw)
-            if p.is_file():
-                info = database.unpack_info(p, cache_dir())
-                if info.folder is not None:
-                    _last_database = info
-                    out.append(info.folder)
-                elif failed is None:
-                    failed = info
-            elif p.is_dir():
-                if (p / "lib" / "sub").is_dir():
-                    out.append(p / "lib")
-                elif (p / "sub").is_dir() or (p / "cmp").is_dir():
-                    out.append(p)
-                elif (p / database.DB_NAME).is_file():
-                    info = database.unpack_info(p / database.DB_NAME, cache_dir())
-                    if info.folder is not None:
-                        _last_database = info
-                        out.append(info.folder)
-                    elif failed is None:
-                        failed = info
-                else:
-                    out.append(p)
-        if not out and failed is not None:
-            _last_database = failed
-        return out
+def _lib_roots() -> List[Path]:
     home = Path.home()
     roots: List[Path] = []
     if sys.platform == "darwin":
@@ -451,9 +413,83 @@ def find_ltspice() -> List[Path]:
         for pattern in ("users/*/AppData/Local/LTspice/lib", "users/*/Documents/LTspiceXVII/lib",
                         "users/*/My Documents/LTspiceXVII/lib", "Program Files*/LTC/*/lib", "Program Files/ADI/LTspice/lib"):
             roots.extend(sorted((prefix / "drive_c").glob(pattern)))
-    folders = [p for p in roots if (p / "sub").is_dir() or (p / "cmp").is_dir()]
+    return [p for p in roots if (p / "sub").is_dir() or (p / "cmp").is_dir()]
+
+
+def find_ltspice_path() -> Optional[Path]:
+    """Return the path of the LTspice lib folder or LTspiceLib.db without unpacking."""
+    from . import database
+
+    override = os.environ.get("KISPICE_LTSPICE")
+    if override:
+        for raw in override.split(os.pathsep):
+            if not raw:
+                continue
+            p = Path(raw)
+            if p.is_file():
+                return p
+            if p.is_dir():
+                if (p / "lib" / "sub").is_dir():
+                    return p / "lib"
+                if (p / "sub").is_dir() or (p / "cmp").is_dir():
+                    return p
+                if (p / database.DB_NAME).is_file():
+                    return p / database.DB_NAME
+                return p
+        return None
+    folders = _lib_roots()
+    if folders:
+        return folders[0]
+    dbs = database.find_databases()
+    return dbs[0] if dbs else None
+
+
+def find_ltspice() -> List[Path]:
+    """Return the LTspice lib folders on this machine, unpacking LTspiceLib.db if needed."""
+    global _last_database
+    _last_database = None
+    override = os.environ.get("KISPICE_LTSPICE")
+    if override:
+        from dataclasses import replace as _replace
+        from . import database
+        from ..kicad.cli import cache_dir
+
+        out: List[Path] = []
+        failed = None
+        for raw in override.split(os.pathsep):
+            if not raw:
+                continue
+            p = Path(raw)
+            if p.is_file():
+                info = database.unpack_info(p, cache_dir())
+                if info.folder is not None and info.files > 0:
+                    _last_database = info
+                    out.append(info.folder)
+                elif failed is None:
+                    reason = info.reason or "Database contains no usable library files."
+                    failed = _replace(info, folder=None, reason=reason)
+            elif p.is_dir():
+                if (p / "lib" / "sub").is_dir():
+                    out.append(p / "lib")
+                elif (p / "sub").is_dir() or (p / "cmp").is_dir():
+                    out.append(p)
+                elif (p / database.DB_NAME).is_file():
+                    info = database.unpack_info(p / database.DB_NAME, cache_dir())
+                    if info.folder is not None and info.files > 0:
+                        _last_database = info
+                        out.append(info.folder)
+                    elif failed is None:
+                        reason = info.reason or "Database contains no usable library files."
+                        failed = _replace(info, folder=None, reason=reason)
+                else:
+                    out.append(p)
+        if not out and failed is not None:
+            _last_database = failed
+        return out
+    folders = _lib_roots()
     if folders:
         return folders
+    from dataclasses import replace as _replace
     from . import database
 
     dbs = database.find_databases()
@@ -463,11 +499,12 @@ def find_ltspice() -> List[Path]:
         cache = cache_dir()
         for db in dbs:
             info = database.unpack_info(db, cache)
-            if info.folder is not None:
+            if info.folder is not None and info.files > 0:
                 _last_database = info
                 return [info.folder]
             if _last_database is None:
-                _last_database = info
+                reason = info.reason or "Database contains no usable library files."
+                _last_database = _replace(info, folder=None, reason=reason)
     return []
 
 

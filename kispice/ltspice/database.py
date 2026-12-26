@@ -35,14 +35,23 @@ SCHEMA_FORMAT = 1
 
 MAX_FILE = 64 * 1024 * 1024
 MAX_TOTAL = 1024 * 1024 * 1024
+MAX_FILE_ROWS = 200_000
+MAX_DIR_ROWS = 50_000
+MAX_META_VALUE = 1000
+CACHE_MAX_AGE = 14 * 86400
+TEMP_MAX_AGE = 86400
+BUSY_TIMEOUT_MS = 3000
 
 _REQUIRED_NODES_COLS = frozenset(("id", "parent_id", "name", "is_directory", "size", "bin", "remove", "min_ltspice"))
 _REQUIRED_META_COLS = frozenset(("key", "value"))
+_META_KEYS = ("schema_version", "compression", "build_stamp", "release")
 _RESERVED_WIN = re.compile(r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", re.IGNORECASE)
+_BAD_WIN_CHARS = set('<>:"/\\|?*')
 _SAFE_STAMP = re.compile(r"[^A-Za-z0-9._-]+")
 
 _state_lock = threading.Lock()
 _last_by_db: Dict[str, "DatabaseInfo"] = {}
+_active_folders: Set[str] = set()
 
 
 @dataclass(frozen=True)
@@ -105,14 +114,28 @@ def _import_sqlite() -> Any:
     return sqlite3
 
 
+def _has_sidecar_with_content(path: Path) -> bool:
+    """Return True if a non-empty SQLite rollback journal or WAL file sits next to path."""
+    for suffix in ("-journal", "-wal"):
+        side = Path(str(path) + suffix)
+        try:
+            if side.is_file() and side.stat().st_size > 0:
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def _connect_readonly(sqlite3: Any, path: Path) -> Any:
-    """Open path read-only using a properly escaped file URI, falling back to immutable=1."""
+    """Open path read-only with a 3 s busy timeout; use immutable=1 only if not locked and no journal/WAL exists."""
     uri = path.resolve().as_uri()
     first_error: Optional[Exception] = None
-    for suffix in ("?mode=ro", "?mode=ro&immutable=1"):
+    for idx, suffix in enumerate(("?mode=ro", "?mode=ro&immutable=1")):
         conn = None
         try:
-            conn = sqlite3.connect(uri + suffix, uri=True)
+            conn = sqlite3.connect(uri + suffix, uri=True, timeout=BUSY_TIMEOUT_MS / 1000.0)
+            conn.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
+            conn.text_factory = lambda raw: raw.decode("utf-8", "replace")  # one damaged name must not stop the other rows
             conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
             return conn
         except sqlite3.OperationalError as exc:
@@ -121,7 +144,10 @@ def _connect_readonly(sqlite3: Any, path: Path) -> Any:
                     conn.close()
                 except sqlite3.Error:
                     pass
-            if first_error is None:
+            if idx == 0:
+                msg = str(exc).lower()
+                if "locked" in msg or "busy" in msg or _has_sidecar_with_content(path):
+                    raise RuntimeError("LTspice is writing its library, try again later.") from exc
                 first_error = exc
         except Exception:
             if conn is not None:
@@ -160,7 +186,9 @@ def _check_schema(conn: Any) -> Optional[str]:
 
 def _read_meta(conn: Any) -> Dict[str, str]:
     out: Dict[str, str] = {}
-    for key, value in conn.execute("SELECT key, value FROM meta").fetchall():
+    placeholders = ",".join("?" for _ in _META_KEYS)
+    sql = "SELECT key, value FROM meta WHERE key IN (%s) AND (value IS NULL OR length(value) < ?)" % placeholders
+    for key, value in conn.execute(sql, (*_META_KEYS, MAX_META_VALUE)).fetchall():
         if key is not None:
             out[str(key)] = "" if value is None else str(value)
     return out
@@ -171,17 +199,17 @@ def _as_int(value: Any, default: int = 0) -> int:
         return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def _valid_name(name: Any) -> bool:
-    """Reject path separators, colons, '..', control characters and reserved Windows names."""
+    """Reject path separators, invalid Windows chars, '..', marker name, control chars and reserved Windows names."""
     if not isinstance(name, str) or not name or name in (".", ".."):
         return False
-    if "/" in name or "\\" in name or ":" in name or ".." in name:
+    if ".." in name or name.lower() == MARKER_NAME.lower():
         return False
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+    if any(ch in _BAD_WIN_CHARS or ord(ch) < 32 or ord(ch) == 127 for ch in name):
         return False
     if name[-1] in (" ", "."):
         return False
@@ -201,7 +229,7 @@ def _decompress_qcompress(blob: Any, size_col: Any, remaining: int) -> Optional[
     if size_col is not None:
         try:
             declared = int(size_col)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         if declared != expected:
             return None
@@ -255,41 +283,103 @@ def _read_marker(folder: Path, db: Path, build_stamp: str, release: str, size: i
         return None
 
 
+def _touch_marker(folder: Path) -> None:
+    try:
+        os.utime(folder / MARKER_NAME, None)
+    except OSError:
+        pass
+
+
+def _register_active(folder: Path) -> None:
+    with _state_lock:
+        _active_folders.add(_norm_key(folder))
+
+
 def _cleanup_old_folders(cache_root: Path, keep_name: str) -> None:
+    """Delete ltspice-lib-* untouched for 14 days and ltspice-lib.tmp-* older than 1 day."""
     try:
         entries = list(cache_root.iterdir())
     except OSError:
         return
+    now = time.time()
+    with _state_lock:
+        active = set(_active_folders)
     for entry in entries:
-        if entry.name == keep_name or not entry.name.startswith(CACHE_PREFIX):
+        if entry.name == keep_name or not entry.is_dir() or entry.is_symlink():
             continue
-        if entry.is_dir() and not entry.is_symlink():
-            shutil.rmtree(entry, ignore_errors=True)
+        if _norm_key(entry) in active:
+            continue
+        if entry.name.startswith(TEMP_PREFIX):
+            try:
+                if now - entry.stat().st_mtime >= TEMP_MAX_AGE:
+                    shutil.rmtree(entry, ignore_errors=True)
+            except OSError:
+                pass
+        elif entry.name.startswith(CACHE_PREFIX):
+            marker = entry / MARKER_NAME
+            try:
+                if marker.is_file() and now - marker.stat().st_mtime >= CACHE_MAX_AGE:
+                    shutil.rmtree(entry, ignore_errors=True)
+            except OSError:
+                pass
 
 
-def _select_children(conn: Any) -> Dict[Optional[int], List[Tuple[int, str, bool, Any, bool, int]]]:
-    """Load node metadata and keep only the highest min_ltspice row per (parent_id, lower(name))."""
+def _select_children(conn: Any) -> Tuple[Dict[Optional[int], List[Tuple[int, str, bool, Any, bool, int]]], int]:
+    """Load node metadata and keep only the highest min_ltspice row per (parent_id, lower(name)).
+
+    Returns (by_parent, skipped_over_limit).
+    """
     chosen: Dict[Tuple[Optional[int], str], Tuple[int, str, bool, Any, bool, int]] = {}
+    file_rows = 0
+    dir_rows = 0
+    skipped = 0
     sql = "SELECT id, parent_id, name, is_directory, size, Remove, min_ltspice FROM nodes"
-    for row_id, parent_id, name, is_dir, size, remove, min_lt in conn.execute(sql).fetchall():
+    for row_id, parent_id, name, is_dir, size, remove, min_lt in conn.execute(sql):
+        is_dir_bool = bool(_as_int(is_dir, 0))
+        if is_dir_bool:
+            if dir_rows >= MAX_DIR_ROWS:
+                skipped += 1
+                continue
+            dir_rows += 1
+        else:
+            if file_rows >= MAX_FILE_ROWS:
+                skipped += 1
+                continue
+            file_rows += 1
         rid = _as_int(row_id, -1)
         pid = None if parent_id is None else _as_int(parent_id, -1)
         min_ver = _as_int(min_lt, 0)
         name_text = name if isinstance(name, str) else ""
         key = (pid, name_text.lower())
-        candidate = (rid, name_text, bool(_as_int(is_dir, 0)), size, bool(_as_int(remove, 0)), min_ver)
+        candidate = (rid, name_text, is_dir_bool, size, bool(_as_int(remove, 0)), min_ver)
         old = chosen.get(key)
         if old is None or (min_ver, rid) > (old[5], old[0]):
             chosen[key] = candidate
     by_parent: Dict[Optional[int], List[Tuple[int, str, bool, Any, bool, int]]] = {}
     for (pid, _), item in chosen.items():
         by_parent.setdefault(pid, []).append(item)
-    return by_parent
+    return by_parent, skipped
+
+
+def _blob_size_ok(blob_len: Any, size_col: Any, remaining: int) -> bool:
+    if not isinstance(blob_len, int) or blob_len < 4:
+        return False
+    if size_col is not None:
+        try:
+            declared = int(size_col)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if declared < 0 or declared > MAX_FILE or declared > remaining:
+            return False
+        max_blob = declared + (declared // 50) + 1024
+    else:
+        max_blob = MAX_FILE + (MAX_FILE // 50) + 1024
+    return blob_len <= max_blob
 
 
 def _extract_tree(conn: Any, target_root: Path, compression: str) -> Tuple[int, int, int]:
     """Write the tree under the 'lib' root node into target_root. Return (files, skipped, removed)."""
-    by_parent = _select_children(conn)
+    by_parent, skipped = _select_children(conn)
     lib_row = next((item for item in by_parent.get(None, []) if item[1].lower() == "lib"), None)
     if lib_row is None or lib_row[4] or not lib_row[2]:
         raise LookupError("Unknown schema: database has no 'lib' root folder.")
@@ -297,7 +387,6 @@ def _extract_tree(conn: Any, target_root: Path, compression: str) -> Tuple[int, 
     root_resolved = target_root.resolve()
     known_compression = compression in ("", "qCompress")
     files = 0
-    skipped = 0
     removed = 0
     total_bytes = 0
     visited: Set[int] = {lib_row[0]}
@@ -326,10 +415,19 @@ def _extract_tree(conn: Any, target_root: Path, compression: str) -> Tuple[int, 
                     skipped += 1
                     continue
                 visited.add(rid)
-                dest.mkdir(parents=True, exist_ok=True)
+                try:
+                    dest.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    skipped += 1
+                    continue
                 stack.append((rid, dest))
                 continue
             if not known_compression:
+                skipped += 1
+                continue
+            len_row = conn.execute("SELECT length(bin) FROM nodes WHERE id = ?", (rid,)).fetchone()
+            blob_len = len_row[0] if len_row is not None else None
+            if not _blob_size_ok(blob_len, size, MAX_TOTAL - total_bytes):
                 skipped += 1
                 continue
             blob_row = conn.execute("SELECT bin FROM nodes WHERE id = ?", (rid,)).fetchone()
@@ -338,8 +436,12 @@ def _extract_tree(conn: Any, target_root: Path, compression: str) -> Tuple[int, 
             if data is None:
                 skipped += 1
                 continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+            except OSError:
+                skipped += 1
+                continue
             files += 1
             total_bytes += len(data)
 
@@ -366,12 +468,17 @@ def unpack_info(db: Union[str, Path], cache_root: Optional[Union[str, Path]] = N
     try:
         try:
             conn = _connect_readonly(sqlite3, db_path)
+        except RuntimeError as exc:
+            return _record(DatabaseInfo(db=db_path, reason=str(exc)))
         except sqlite3.Error as exc:
             return _record(DatabaseInfo(db=db_path, reason="Cannot open database: %s" % exc))
-        schema_error = _check_schema(conn)
-        if schema_error:
-            return _record(DatabaseInfo(db=db_path, reason=schema_error))
-        meta = _read_meta(conn)
+        try:
+            schema_error = _check_schema(conn)
+            if schema_error:
+                return _record(DatabaseInfo(db=db_path, reason=schema_error))
+            meta = _read_meta(conn)
+        except sqlite3.Error as exc:
+            return _record(DatabaseInfo(db=db_path, reason="Cannot read database: %s" % exc))
         build_stamp = meta.get("build_stamp", "")
         release = meta.get("release", "")
         compression = meta.get("compression", "qCompress")
@@ -385,6 +492,8 @@ def unpack_info(db: Union[str, Path], cache_root: Optional[Union[str, Path]] = N
         if target.is_dir():
             cached = _read_marker(target, db_path, build_stamp, release, stat.st_size, stat.st_mtime_ns)
             if cached is not None:
+                _touch_marker(target)
+                _register_active(target)
                 return _record(cached)
 
         tmp = Path(tempfile.mkdtemp(prefix=TEMP_PREFIX, dir=str(root)))
@@ -420,11 +529,14 @@ def unpack_info(db: Union[str, Path], cache_root: Optional[Union[str, Path]] = N
                     if target.is_dir():
                         cached = _read_marker(target, db_path, build_stamp, release, stat.st_size, stat.st_mtime_ns)
                         if cached is not None:  # another process was faster
+                            _touch_marker(target)
+                            _register_active(target)
                             return _record(cached)
                         shutil.rmtree(target, ignore_errors=True)  # its marker is missing, damaged or of another version
                     if wait is None:
                         raise
                     time.sleep(wait)  # a virus scanner can hold new files for a moment
+            _register_active(target)
             _cleanup_old_folders(root, target.name)
             return _record(DatabaseInfo(
                 db=db_path,

@@ -28,13 +28,15 @@ KiSpice contains no LTspice model: without LTspice, use the files of the part ma
 ### LTspice 26.2 database (`LTspiceLib.db`)
 
 LTspice 26.2 for Windows stores its library inside one SQLite file (`LTspiceLib.db`) instead of a `lib` folder.
-When KiSpice finds `LTspiceLib.db`, it opens the file read-only (falling back to `immutable=1` if a journal file blocks read-only access) and unpacks only the `lib` tree (`cmp`, `sub`, `sym`; not `examples` or `reference`) into a folder inside KiSpice's local cache on the same computer (`kispice doctor` shows the cache path).
+When KiSpice finds `LTspiceLib.db`, it opens the file read-only with a 3 s busy timeout (falling back to `immutable=1` only when the error is not "locked" and no non-empty `-journal` or `-wal` file sits next to it; otherwise it reports that LTspice is writing its library) and unpacks only the `lib` tree (`cmp`, `sub`, `sym`; not `examples` or `reference`) into a folder inside KiSpice's local cache on the same computer (`kispice doctor` shows the cache path).
 KiSpice never sends or publishes that copy.
 
-- When LTspice updates `LTspiceLib.db` (new `build_stamp`, file size or modification time), KiSpice unpacks into a new cache folder and removes the older one after success.
-- It writes to a temporary folder first and renames it at the end, so a stopped run leaves no half library and two processes can run at the same time.
+- `Session.state()` reports the path of `LTspiceLib.db` without unpacking. KiSpice unpacks at the first search, model lookup or index. A project that already uses an LTspice model needs the library at once: KiSpice then unpacks while it opens the project, before the page shows.
+- Each time KiSpice uses a cached folder, it touches its marker file. Cleanup deletes only `ltspice-lib-*` folders whose marker has not been touched for 14 days and `ltspice-lib.tmp-*` folders older than 1 day, and never deletes a folder returned by the current process. If a held folder disappears, KiSpice unpacks it again without a restart.
+- It writes to a temporary folder first and renames it at the end, so a stopped run leaves no half library and two processes can use different databases at the same time.
 - For rows with the same parent and name, KiSpice picks the row with the highest `min_ltspice` (it does not check `min_ltspice` against the installed LTspice version). Deleted rows (`Remove = 1`) are skipped.
-- Unsafe names, bad lengths, corrupt zlib data, unknown compression and files above 64 MB (1 GB total) are skipped and counted without crashing. Cycles in `parent_id` do not hang.
+- Unsafe names (including invalid Windows characters and the marker name), OS errors per row, bad lengths, overflow or damaged values, corrupt zlib data, unknown compression, and files above 64 MB (1 GB total) are skipped and counted or reported without crashing. SQL checks `length(bin)` and `length(value)` before reading and limits rows to 200,000 files and 50,000 folders. Cycles in `parent_id` do not hang.
+- If a database yields 0 usable files (for example because of an unknown compression), KiSpice treats it as failed with a reason and tries the next database or copy.
 - Reading `LTspiceLib.db` requires Python's `sqlite3` module (loaded only when needed). An unknown schema or missing `sqlite3` is reported by `kispice doctor`.
 
 ### The library of LTspice 26
