@@ -458,6 +458,31 @@ class TestBoardCurrents(unittest.TestCase):
         self.assertEqual(r1.left_out, {})
         self.assertLess(r1.rest[0], 0.02)
 
+    def test_line_with_only_rounding_noise_has_no_current(self) -> None:
+        # The even harmonic of a 50 % square wave is about 1e-17 A at each pin and does not balance.
+        board = self._loop_board()
+        sources = [
+            Source("R1", (Terminal("N1", "R1.1", (0.637, 6.9e-17, 0.212)), Terminal("N2", "R1.2", (-0.637, 2.1e-17, -0.212)))),
+            Source("R2", (Terminal("N1", "R2.1", (-0.637, -2.1e-17, -0.212)), Terminal("N2", "R2.2", (0.637, -6.9e-17, 0.212)))),
+        ]
+        res = board_segments(board, sources, settings=Settings(cell=0.5, copper=0.035))
+        self.assertEqual(res.left_out, {})
+        self.assertTrue(res.lines[0] and res.parts[0])
+        self.assertEqual((res.lines[1], res.parts[1], res.rest[1]), ([], [], 0.0))
+        self.assertTrue(res.lines[2])
+
+        # A net with noise on that line and little current on the others is still small.
+        tiny = [Source(s.name, tuple(
+            Terminal(t.net, t.pad, tuple(c * 1e-4 if t.net == "N2" and k != 1 else c for k, c in enumerate(t.currents)))
+            for t in s.terminals)) for s in sources]
+        self.assertEqual(board_segments(board, tiny, settings=Settings(cell=0.5, copper=0.035)).left_out, {"N2": "small"})
+
+    def test_net_without_copper_gives_no_segments(self) -> None:
+        board = _wrap_board("", nets='  (net 0 "")\n  (net 1 "N1")\n')
+        res = solve_net(board, "N1", [{}, {}], Settings(cell=0.5), flow=1.0)
+        self.assertEqual(res.flows, [[], []])
+        self.assertEqual(solve_net(board, "N1", [{}, {}], Settings(cell=0.5)).flows, [])
+
     def test_c5_bench_source_closed_with_note(self) -> None:
         # C5: bench source V1 with plus on J1 and minus on TP1: closed, with exact note.
         body = (
@@ -477,8 +502,14 @@ class TestBoardCurrents(unittest.TestCase):
         self.assertEqual(res.left_out, {})
         self.assertLess(res.rest[0], 1e-6)
         self.assertTrue(res.parts[0])
-        expected_note = "The bench source V1 is an ideal supply right at its pads. Its cables are not in the field."
+        expected_note = "Bench equipment (V1): the current goes in and out right at the pads. The cables are not in the field."
         self.assertIn(expected_note, res.notes)
+
+        # Two bench items share one note.
+        two = [sources[0], Source("LOAD1", sources[1].terminals, bench=True)]
+        notes = [n for n in board_segments(board, two, settings=Settings(cell=0.5, copper=0.035)).notes if "Bench" in n]
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("(V1, LOAD1)", notes[0])
 
     def test_c6_open_net_left_out_other_net_kept(self) -> None:
         # C6: N1 missing track (open), N2 intact: N1 left out with CopperError text, N2 still gives segments.
