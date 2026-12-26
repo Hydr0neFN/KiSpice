@@ -6,9 +6,10 @@ import math
 import random
 import time
 import unittest
+import unittest.mock
 from typing import List, Sequence, Tuple
 
-from kispice.emi import FieldMap, Segment, SheetGrid, plane_field, segment_field, sheet_resistance
+from kispice.emi import area, FieldMap, Segment, SheetGrid, plane_field, segment_field, sheet_resistance
 from kispice.emi.sheet import COPPER_RHO, PlaneField
 
 VEC_LIMIT = 0.003  # 0.3 % of peak |Href|
@@ -311,6 +312,26 @@ class TestFieldMap(unittest.TestCase):
         got_reused = fm.field(other, freq=5e6)
         got_fresh = FieldMap(self.grid_a1, self.z_a1, rs=self.rs).field(other, freq=5e6)
         self.assertEqual((got_reused.hx, got_reused.hy, got_reused.hz), (got_fresh.hx, got_fresh.hy, got_fresh.hz))
+
+    def test_memory_limit_builds_kernels_again(self) -> None:
+        want = FieldMap(self.grid_a1, self.z_a1, rs=self.rs)
+        ref = want.field(self.circuits, freq=5e6)
+        sizes = [area._entry_bytes(k, e) for c in (want._h_cache, want._v_cache) for k, e in c.items()]
+        self.assertGreater(len(sizes), 2)
+        for limit in (0, max(sizes)):
+            with self.subTest(limit=limit), unittest.mock.patch.object(area, "_KERNEL_BYTES", limit):
+                fm = FieldMap(self.grid_a1, self.z_a1, rs=self.rs)
+                for _ in range(2):
+                    got = fm.field(self.circuits, freq=5e6)
+                    self.assertEqual((got.hx, got.hy, got.hz), (ref.hx, ref.hy, ref.hz))
+                self.assertLessEqual(fm._kernel_bytes(), limit)
+                self.assertEqual(limit > 0, fm._kernel_bytes() > 0)
+
+    def test_low_frequency_note(self) -> None:
+        fm = FieldMap(self.grid_a1, self.z_a1, rs=self.rs)
+        for freq, low in ((0.0, True), (1e3, True), (1e6, False)):
+            with self.subTest(freq=freq):
+                self.assertEqual(low, "Low frequency" in fm.field(self.circuits, freq=freq).note)
 
     def test_a9_speed_5000_segments(self) -> None:
         grid = SheetGrid(nx=128, ny=128, dx=0.1 / 128.0, dy=0.08 / 128.0, x0=-0.05, y0=-0.04)

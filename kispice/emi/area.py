@@ -21,6 +21,8 @@ _INV_4PI = 1.0 / (4.0 * math.pi)
 _MAX_KERNEL_GROUPS = 24
 CELLS_PER_GAP = 0.2  # largest cell as a part of the distance between the copper and the map
 _HEIGHT_ROUND = 12
+_KERNEL_BYTES = 800e6  # memory for kept kernels; the kernels that do not fit are built again for each line
+_CELL_BYTES = 40  # one complex number in a list
 
 
 def _divisor_for_cell(d_pt: float, cell_max: float) -> int:
@@ -203,6 +205,11 @@ def _vertical_kernel_ffts(
     return _unpack_real_pair_fft(fft2(kxy_grid), nx, ny)
 
 
+def _entry_bytes(key: tuple, entry: tuple) -> int:
+    """Return the memory of one kept kernel: its key starts with nx, ny and its arrays follow four limits."""
+    return key[0] * key[1] * _CELL_BYTES * (len(entry) - 4)
+
+
 class FieldMap:
     """The field at the height z over a rectangle of points. Keeps its kernels, so the next spectrum line is faster."""
 
@@ -222,6 +229,20 @@ class FieldMap:
             Tuple[int, int, float, float, bool, float, float],
             Tuple[int, int, int, int, List[List[complex]], List[List[complex]]],
         ] = {}
+
+    def _keep(self, cache: dict, key: tuple, entry: tuple) -> None:
+        """Keep a kernel when it fits in the memory limit. Kernels of another grid make room first."""
+        cache.pop(key, None)
+        if self._kernel_bytes() + _entry_bytes(key, entry) > _KERNEL_BYTES:
+            for old in (self._h_cache, self._v_cache):
+                for k in [k for k in old if k[:4] != key[:4]]:
+                    del old[k]
+            if self._kernel_bytes() + _entry_bytes(key, entry) > _KERNEL_BYTES:
+                return
+        cache[key] = entry
+
+    def _kernel_bytes(self) -> int:
+        return sum(_entry_bytes(k, e) for cache in (self._h_cache, self._v_cache) for k, e in cache.items())
 
     def _get_h_kernels(
         self,
@@ -245,7 +266,7 @@ class FieldMap:
         fk_x, fk_y, fk_z = _horizontal_kernel_ffts(
             nx, ny, dx, dy, kx_min, kx_max, ky_min, ky_max, self.z, h, with_sheet
         )
-        self._h_cache[key] = (kx_min, kx_max, ky_min, ky_max, fk_x, fk_y, fk_z)
+        self._keep(self._h_cache, key, (kx_min, kx_max, ky_min, ky_max, fk_x, fk_y, fk_z))
         return fk_x, fk_y, fk_z
 
     def _get_v_kernels(
@@ -271,7 +292,7 @@ class FieldMap:
         fk_x, fk_y = _vertical_kernel_ffts(
             nx, ny, dx, dy, kx_min, kx_max, ky_min, ky_max, self.z, z1, z2, with_sheet
         )
-        self._v_cache[key] = (kx_min, kx_max, ky_min, ky_max, fk_x, fk_y)
+        self._keep(self._v_cache, key, (kx_min, kx_max, ky_min, ky_max, fk_x, fk_y))
         return fk_x, fk_y
 
     def field(self, segments: Sequence[Segment], freq: float = 0.0) -> PlaneField:
