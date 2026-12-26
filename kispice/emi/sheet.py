@@ -7,10 +7,11 @@ import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from .field import MU0, Segment
+from .field import MU0, Segment, segment_field
 
 COPPER_RHO = 1.72e-8  # ohm m at 20 degC
 MAX_GRID_SIZE = 1024
+REST_SKIP_THRESHOLD = 0.002
 
 _BITREV_CACHE: Dict[int, List[int]] = {}
 _TWIDDLE_CACHE: Dict[Tuple[int, bool], List[List[complex]]] = {}
@@ -389,3 +390,388 @@ def sheet_field(
             out_z[i] = 1j * atten * (kx * sky - ky * skx) / k_mag
 
     return ifft2(hx_f), ifft2(hy_f), ifft2(hz_f)
+
+
+@dataclass(frozen=True)
+class PlaneField:
+    """Sheet magnetic field (Hx, Hy, Hz) in A/m on points_grid at height z > 0.
+
+    Unpacks as (hx, hy, hz) while exposing rest_skipped and note.
+    """
+
+    hx: List[List[complex]]
+    hy: List[List[complex]]
+    hz: List[List[complex]]
+    rest_skipped: bool
+    note: str = ""
+
+    def __iter__(self):
+        yield self.hx
+        yield self.hy
+        yield self.hz
+
+
+def _group_horizontal_by_height(
+    segments: Sequence[Segment],
+    cell: float,
+) -> Dict[float, List[Tuple[float, float, float, float, complex]]]:
+    """Group non-zero horizontal segments by constant height |z| (m).
+
+    Horizontal segments with z1 != z2 are split into midpoint-height pieces so
+    each piece has constant height within about 0.25 cell.
+    """
+    groups: Dict[float, List[Tuple[float, float, float, float, complex]]] = {}
+    max_dz = max(0.25 * cell, 1e-12)
+    for seg in segments:
+        cur = complex(seg.current)
+        if cur == 0.0:
+            continue
+        x1, y1, z1 = seg.start
+        x2, y2, z2 = seg.end
+        lx = x2 - x1
+        ly = y2 - y1
+        if lx == 0.0 and ly == 0.0:
+            continue
+        az1 = abs(z1)
+        az2 = abs(z2)
+        if az1 == az2:
+            h_key = round(az1, 12)
+            groups.setdefault(h_key, []).append((x1, y1, lx, ly, cur))
+        else:
+            n = max(2, int(math.ceil(abs(az2 - az1) / max_dz)))
+            dlx = lx / n
+            dly = ly / n
+            dz = (az2 - az1) / n
+            for p in range(n):
+                h_key = round(az1 + (p + 0.5) * dz, 12)
+                groups.setdefault(h_key, []).append((x1 + p * dlx, y1 + p * dly, dlx, dly, cur))
+    return groups
+
+
+def _gridded_source_spectrum(
+    segments: Sequence[Segment],
+    grid: SheetGrid,
+) -> Tuple[List[List[complex]], List[List[complex]]]:
+    """Compute horizontal source spectrum (Sx, Sy) including exp(-|k| h) via Gaussian gridding.
+
+    Samples each segment with spacing <= 0.5 cell, spreads each sample with a separable
+    Gaussian (sigma = 1 cell, +-5 cells) per height group, runs one 2D FFT per height
+    and component, then divides by the Gaussian spectrum 2 pi exp(-0.5 |k * d|^2).
+    """
+    nx = grid.nx
+    ny = grid.ny
+    dx = grid.dx
+    dy = grid.dy
+    x0 = grid.x0
+    y0 = grid.y0
+    inv_dx = 1.0 / dx
+    inv_dy = 1.0 / dy
+    half_cell = 0.5 * min(dx, dy)
+    groups = _group_horizontal_by_height(segments, min(dx, dy))
+    if not groups:
+        return [[0j] * nx for _ in range(ny)], [[0j] * nx for _ in range(ny)]
+
+    kxs = _wavenumbers(nx, dx)
+    kys = _wavenumbers(ny, dy)
+    kxs_sq = [kx * kx for kx in kxs]
+    half_gx2 = [0.5 * (kx * dx) ** 2 for kx in kxs]
+    inv_2pi = 1.0 / (2.0 * math.pi)
+    exp = math.exp
+    floor = math.floor
+
+    sx_tot: Optional[List[List[complex]]] = None
+    sy_tot: Optional[List[List[complex]]] = None
+    offsets = (-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5)
+
+    for h, seg_list in groups.items():
+        gx: List[List[complex]] = [[0j] * nx for _ in range(ny)]
+        gy: List[List[complex]] = [[0j] * nx for _ in range(ny)]
+        for x1, y1, lx, ly, cur in seg_list:
+            length = math.hypot(lx, ly)
+            m = max(1, int(math.ceil(length / half_cell)))
+            inv_m = 1.0 / m
+            wx = cur * (lx * inv_m)
+            wy = cur * (ly * inv_m)
+            du_step = lx * inv_m * inv_dx
+            dv_step = ly * inv_m * inv_dy
+            u = (x1 - x0) * inv_dx + 0.5 * du_step
+            v = (y1 - y0) * inv_dy + 0.5 * dv_step
+            has_x = wx != 0.0
+            has_y = wy != 0.0
+            for _ in range(m):
+                ic = floor(u + 0.5)
+                jc = floor(v + 0.5)
+                du = ic - u
+                dv = jc - v
+                x_idx = [(ic + k) % nx for k in offsets]
+                x_w = [exp(-0.5 * (du + k) ** 2) for k in offsets]
+                y_idx = [(jc + k) % ny for k in offsets]
+                y_w = [exp(-0.5 * (dv + k) ** 2) for k in offsets]
+                if has_x and has_y:
+                    for j_idx, wy_g in zip(y_idx, y_w):
+                        row_x = gx[j_idx]
+                        row_y = gy[j_idx]
+                        cx = wx * wy_g
+                        cy = wy * wy_g
+                        for i_idx, wx_g in zip(x_idx, x_w):
+                            row_x[i_idx] += cx * wx_g
+                            row_y[i_idx] += cy * wx_g
+                elif has_x:
+                    for j_idx, wy_g in zip(y_idx, y_w):
+                        row_x = gx[j_idx]
+                        cx = wx * wy_g
+                        for i_idx, wx_g in zip(x_idx, x_w):
+                            row_x[i_idx] += cx * wx_g
+                else:
+                    for j_idx, wy_g in zip(y_idx, y_w):
+                        row_y = gy[j_idx]
+                        cy = wy * wy_g
+                        for i_idx, wx_g in zip(x_idx, x_w):
+                            row_y[i_idx] += cy * wx_g
+                u += du_step
+                v += dv_step
+
+        spec_x = fft2(gx)
+        spec_y = fft2(gy)
+        if sx_tot is None or sy_tot is None:
+            sx_tot = spec_x
+            sy_tot = spec_y
+            for j, ky in enumerate(kys):
+                ky_sq = ky * ky
+                half_gy2 = 0.5 * (ky * dy) ** 2
+                rx = sx_tot[j]
+                ry = sy_tot[j]
+                for i in range(nx):
+                    k_mag = math.sqrt(kxs_sq[i] + ky_sq)
+                    factor = inv_2pi * exp(half_gx2[i] + half_gy2 - k_mag * h)
+                    rx[i] *= factor
+                    ry[i] *= factor
+        else:
+            for j, ky in enumerate(kys):
+                ky_sq = ky * ky
+                half_gy2 = 0.5 * (ky * dy) ** 2
+                ox = spec_x[j]
+                oy = spec_y[j]
+                rx = sx_tot[j]
+                ry = sy_tot[j]
+                for i in range(nx):
+                    k_mag = math.sqrt(kxs_sq[i] + ky_sq)
+                    factor = inv_2pi * exp(half_gx2[i] + half_gy2 - k_mag * h)
+                    rx[i] += ox[i] * factor
+                    ry[i] += oy[i] * factor
+
+    assert sx_tot is not None and sy_tot is not None
+    return sx_tot, sy_tot
+
+
+def _plane_rest_field(
+    segments: Sequence[Segment],
+    rs: float,
+    freq: float,
+    grid: SheetGrid,
+    z: float,
+) -> Tuple[List[List[complex]], List[List[complex]], List[List[complex]]]:
+    """Compute the FFT rest magnetic field (Hx, Hy, Hz) on grid at height z > 0."""
+    sx_f, sy_f = _gridded_source_spectrum(segments, grid)
+    nx = grid.nx
+    ny = grid.ny
+    kxs = _wavenumbers(nx, grid.dx)
+    kys = _wavenumbers(ny, grid.dy)
+    hx_f: List[List[complex]] = [[0j] * nx for _ in range(ny)]
+    hy_f: List[List[complex]] = [[0j] * nx for _ in range(ny)]
+    hz_f: List[List[complex]] = [[0j] * nx for _ in range(ny)]
+
+    jw = 1j * (2.0 * math.pi * freq)
+    two_rs_over_mu0 = 2.0 * rs / MU0
+    inv_cell_area = 1.0 / (grid.dx * grid.dy)
+    exp = math.exp
+
+    for j, ky in enumerate(kys):
+        in_x = sx_f[j]
+        in_y = sy_f[j]
+        out_x = hx_f[j]
+        out_y = hy_f[j]
+        out_z = hz_f[j]
+        for i, kx in enumerate(kxs):
+            k_sq = kx * kx + ky * ky
+            if k_sq == 0.0:
+                continue
+            k_mag = math.sqrt(k_sq)
+            a = two_rs_over_mu0 * k_mag
+            one_plus_t = a / (jw + a)
+            sx = in_x[i]
+            sy = in_y[i]
+            kdot_s = (kx * sx + ky * sy) / k_sq
+            scale = one_plus_t * inv_cell_area
+            kx_r = (sx - kdot_s * kx) * scale
+            ky_r = (sy - kdot_s * ky) * scale
+            atten = 0.5 * exp(-k_mag * z)
+            out_x[i] = atten * ky_r
+            out_y[i] = -atten * kx_r
+            out_z[i] = 1j * atten * (kx * ky_r - ky * kx_r) / k_mag
+
+    return ifft2(hx_f), ifft2(hy_f), ifft2(hz_f)
+
+
+def _catmull_rom_axis(u: float, n: int) -> Tuple[Tuple[int, ...], Tuple[float, ...]]:
+    i0 = math.floor(u)
+    t = u - i0
+    if abs(t) < 1e-12:
+        return (i0 % n,), (1.0,)
+    t2 = t * t
+    t3 = t2 * t
+    w0 = 0.5 * (-t + 2.0 * t2 - t3)
+    w1 = 0.5 * (2.0 - 5.0 * t2 + 3.0 * t3)
+    w2 = 0.5 * (t + 4.0 * t2 - 3.0 * t3)
+    w3 = 0.5 * (-t2 + t3)
+    return ((i0 - 1) % n, i0 % n, (i0 + 1) % n, (i0 + 2) % n), (w0, w1, w2, w3)
+
+
+def _interpolate_bicubic(
+    data: Sequence[Sequence[complex]],
+    src_grid: SheetGrid,
+    dst_grid: SheetGrid,
+) -> List[List[complex]]:
+    """Interpolate a periodic 2D complex grid onto dst_grid using Catmull-Rom bicubic weights."""
+    x_weights = [_catmull_rom_axis((x - src_grid.x0) / src_grid.dx, src_grid.nx) for x in dst_grid.x_coords()]
+    y_weights = [_catmull_rom_axis((y - src_grid.y0) / src_grid.dy, src_grid.ny) for y in dst_grid.y_coords()]
+
+    row_cache: Dict[int, List[complex]] = {}
+    out: List[List[complex]] = []
+    nx_dst = dst_grid.nx
+
+    for y_idx, y_w in y_weights:
+        for rj in y_idx:
+            if rj not in row_cache:
+                src_row = data[rj]
+                interp_row: List[complex] = []
+                for x_idx, x_w in x_weights:
+                    if len(x_idx) == 1:
+                        interp_row.append(src_row[x_idx[0]])
+                    else:
+                        i0, i1, i2, i3 = x_idx
+                        w0, w1, w2, w3 = x_w
+                        interp_row.append(w0 * src_row[i0] + w1 * src_row[i1] + w2 * src_row[i2] + w3 * src_row[i3])
+                row_cache[rj] = interp_row
+        if len(y_idx) == 1:
+            out.append(list(row_cache[y_idx[0]]))
+        else:
+            r0 = row_cache[y_idx[0]]
+            r1 = row_cache[y_idx[1]]
+            r2 = row_cache[y_idx[2]]
+            r3 = row_cache[y_idx[3]]
+            w0, w1, w2, w3 = y_w
+            out.append([w0 * r0[i] + w1 * r1[i] + w2 * r2[i] + w3 * r3[i] for i in range(nx_dst)])
+    return out
+
+
+def plane_field(
+    segments: Sequence[Segment],
+    rs: float,
+    freq: float,
+    points_grid: SheetGrid,
+    z: float,
+) -> PlaneField:
+    """Return sheet-only magnetic field (Hx, Hy, Hz) in A/m on points_grid at height z > 0.
+
+    Splits the sheet response into:
+    - Exact image part: segment_field of mirrored segments ((x, y, -z), current -I),
+      keeping width and r0. This includes the current brought into the sheet by vias.
+    - Rest part (FFT): horizontal currents only, with transverse factor
+      1 + T = (2 Rs |k| / mu0) / (j w + 2 Rs |k| / mu0).
+
+    Total field is segment_field(points, segments) + plane_field(...).
+    At freq = 0, 1 + T = 1 and the rest part cancels the transverse image while
+    keeping the via spreading flow. Below about 10 kHz the FFT rest part is less
+    exact because of its long range.
+    """
+    if rs < 0.0:
+        raise ValueError("Sheet resistance must be non-negative.")
+    if freq < 0.0:
+        raise ValueError("Frequency must be non-negative.")
+    if z <= 0.0:
+        raise ValueError("Probe height z must be positive.")
+
+    xs = points_grid.x_coords()
+    ys = points_grid.y_coords()
+    nx_p = points_grid.nx
+    ny_p = points_grid.ny
+    pts = [(x, y, z) for y in ys for x in xs]
+
+    images = [
+        Segment(
+            start=(seg.start[0], seg.start[1], -seg.start[2]),
+            end=(seg.end[0], seg.end[1], -seg.end[2]),
+            current=-seg.current,
+            r0=seg.r0,
+            width=seg.width,
+        )
+        for seg in segments
+    ]
+    img_vals = segment_field(pts, images)
+    hx: List[List[complex]] = [[0j] * nx_p for _ in range(ny_p)]
+    hy: List[List[complex]] = [[0j] * nx_p for _ in range(ny_p)]
+    hz: List[List[complex]] = [[0j] * nx_p for _ in range(ny_p)]
+    idx = 0
+    for j in range(ny_p):
+        rx = hx[j]
+        ry = hy[j]
+        rz = hz[j]
+        for i in range(nx_p):
+            vx, vy, vz = img_vals[idx]
+            rx[i] = vx
+            ry[i] = vy
+            rz[i] = vz
+            idx += 1
+
+    horiz_segs = [
+        seg
+        for seg in segments
+        if seg.current != 0.0 and (seg.end[0] != seg.start[0] or seg.end[1] != seg.start[1])
+    ]
+    if not horiz_segs:
+        return PlaneField(hx=hx, hy=hy, hz=hz, rest_skipped=True, note="Rest part skipped: no horizontal segments.")
+
+    h_min = min(min(abs(seg.start[2]), abs(seg.end[2])) for seg in horiz_segs)
+    k_ref = 3.0 / (h_min + z)
+    a_ref = (2.0 * rs / MU0) * k_ref
+    omega = 2.0 * math.pi * freq
+    one_plus_t_mag = 0.0 if (omega == 0.0 and a_ref == 0.0) else a_ref / math.hypot(omega, a_ref)
+    if one_plus_t_mag < REST_SKIP_THRESHOLD:
+        return PlaneField(
+            hx=hx,
+            hy=hy,
+            hz=hz,
+            rest_skipped=True,
+            note="Rest part skipped: |1 + T| = %.4g < %.3g at k = %.4g 1/m." % (one_plus_t_mag, REST_SKIP_THRESHOLD, k_ref),
+        )
+
+    px_min = points_grid.x0
+    px_max = points_grid.x0 + (nx_p - 1) * points_grid.dx
+    py_min = points_grid.y0
+    py_max = points_grid.y0 + (ny_p - 1) * points_grid.dy
+    rest_grid = make_grid(segments, (px_min, px_max, py_min, py_max), height=h_min + z)
+    rest_x, rest_y, rest_z = _plane_rest_field(horiz_segs, rs, freq, rest_grid, z)
+
+    ix = _interpolate_bicubic(rest_x, rest_grid, points_grid)
+    iy = _interpolate_bicubic(rest_y, rest_grid, points_grid)
+    iz = _interpolate_bicubic(rest_z, rest_grid, points_grid)
+    for j in range(ny_p):
+        rx = hx[j]
+        ry = hy[j]
+        rz = hz[j]
+        ax = ix[j]
+        ay = iy[j]
+        az = iz[j]
+        for i in range(nx_p):
+            rx[i] += ax[i]
+            ry[i] += ay[i]
+            rz[i] += az[i]
+
+    return PlaneField(
+        hx=hx,
+        hy=hy,
+        hz=hz,
+        rest_skipped=False,
+        note="Rest grid %d x %d, cell %.4g m." % (rest_grid.nx, rest_grid.ny, rest_grid.dx),
+    )

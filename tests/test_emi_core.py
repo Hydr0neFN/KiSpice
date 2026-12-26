@@ -12,11 +12,15 @@ from kispice.emi.field import MU0, Segment, loop_average, moment, segment_field
 from kispice.emi.sheet import (
     COPPER_RHO,
     SheetGrid,
+    _gridded_source_spectrum,
+    _plane_rest_field,
+    _wavenumbers,
     fft,
     fft2,
     ifft,
     ifft2,
     make_grid,
+    plane_field,
     sheet_current,
     sheet_field,
     sheet_resistance,
@@ -99,6 +103,67 @@ def _exact_line_sheet_1d(xs, h, rs, freq, z_probe=None):
             hx.append(s_hx * (dk / (2.0 * math.pi)))
             hz.append(s_hz * (dk / (2.0 * math.pi)))
     return ky, hx, hz
+
+
+def _inf_line_field(x, z, x_src, z_src, current):
+    """Exact magnetic field (Hx, Hz) of an infinite line carrying current along +y at (x_src, z_src)."""
+    dx = x - x_src
+    dz = z - z_src
+    scale = current / (2.0 * math.pi * (dx * dx + dz * dz))
+    return scale * dz, -scale * dx
+
+
+def _periodic_line_image_field(x, h, z, lx, n_periods=1500):
+    """Symmetric periodic sum of the image lines for +1 at n*Lx and -0.5 at (n +/- 0.5)*Lx."""
+    hx = 0.0
+    hz = 0.0
+    for n in range(-n_periods, n_periods + 1):
+        base = n * lx
+        a, b = _inf_line_field(x, z, base, -h, -1.0)
+        hx += a
+        hz += b
+        a, b = _inf_line_field(x, z, base + 0.5 * lx, -h, 0.5)
+        hx += a
+        hz += b
+        a, b = _inf_line_field(x, z, base - 0.5 * lx, -h, 0.5)
+        hx += a
+        hz += b
+    return hx, hz
+
+
+def _exact_line_rest_1d(xs, h, rs, freq, z_probe):
+    """Exact 1D rest sheet field (Hx, Hz) from (1 + T) * exp(-k * (h + z_probe))."""
+    omega = 2.0 * math.pi * freq
+    jw = 1j * omega
+    two_rs_mu0 = 2.0 * rs / MU0
+    k_max = 35.0 / (h + z_probe)
+    n_int = 2000
+    dk = k_max / n_int
+    ks = [(i + 0.5) * dk for i in range(n_int)]
+    kk = [(two_rs_mu0 * k / (jw + two_rs_mu0 * k)) * math.exp(-k * (h + z_probe)) for k in ks]
+    scale = dk / (2.0 * math.pi)
+    hx = []
+    hz = []
+    for x in xs:
+        sx = 0j
+        sz = 0j
+        for k, kv in zip(ks, kk):
+            sx += kv * math.cos(k * x)
+            sz += -kv * math.sin(k * x)
+        hx.append(sx * scale)
+        hz.append(sz * scale)
+    return hx, hz
+
+
+def _exact_line_total_1d(xs, h, rs, freq, z_probe):
+    """Exact total 1D field (Hx, Hz) of an infinite line at height h over a thin sheet."""
+    rest_x, rest_z = _exact_line_rest_1d(xs, h, rs, freq, z_probe)
+    out = []
+    for x, rx, rz in zip(xs, rest_x, rest_z):
+        hlx, hlz = _inf_line_field(x, z_probe, 0.0, h, 1.0)
+        hix, hiz = _inf_line_field(x, z_probe, 0.0, -h, -1.0)
+        out.append((hlx + hix + rx, hlz + hiz + rz))
+    return out
 
 
 def _db_diff(a, b):
@@ -287,25 +352,24 @@ class TestSheetV2AndVia(unittest.TestCase):
                         max_j_err = max(max_j_err, err)
                 self.assertLess(max_j_err, 0.02, msg=f"h={h}: max J err={max_j_err:.4%}")
 
-                # Compare |H| at z = h + 2 mm against line + image down to peak - 20 dB
-                # (within |x| < 10 h when the 1024-cell periodic grid width is small relative to z_probe).
+                # Compare |H| at z = h + 2 mm down to peak - 20 dB (no x_limit).
+                # The FFT repeats the line (+1 at n*Lx) and the far return line (-0.5 at (n +/- 0.5)*Lx),
+                # so the sheet reference is the symmetric periodic sum of the opposite image lines.
                 image = [Segment((0.0, line[0].start[1], -h), (0.0, line[0].end[1], -h), -1.0)]
                 pts = [(x, 0.0, z_probe) for x in xs]
                 h_line = segment_field(pts, line)
                 h_img = segment_field(pts, image)
-                ref_mags = [math.sqrt(abs(a[0] + b[0]) ** 2 + abs(a[2] + b[2]) ** 2) for a, b in zip(h_line, h_img)]
+                ref_mags = [math.hypot(abs(a[0] + b[0]), abs(a[2] + b[2])) for a, b in zip(h_line, h_img)]
                 peak = max(ref_mags)
                 floor = peak * 0.1  # -20 dB
-                x_limit = 10.0 * h if grid.lx < 0.2 else 0.25 * grid.lx
                 max_db = 0.0
-                for i, (x, hl, ref_m) in enumerate(zip(xs, h_line, ref_mags)):
-                    if ref_m < floor or abs(x) >= x_limit:
+                for i in range(0, len(xs), 4):
+                    if ref_mags[i] < floor:
                         continue
-                    tot_x = hl[0] + hx_s[i]
-                    tot_z = hl[2] + hz_s[i]
-                    tot_m = math.hypot(abs(tot_x), abs(tot_z))
-                    db = abs(_db_diff(tot_m, ref_m))
-                    max_db = max(max_db, db)
+                    ix, iz = _periodic_line_image_field(xs[i], h, z_probe, grid.lx, n_periods=1500)
+                    ref_m = math.hypot(abs(h_line[i][0] + ix), abs(h_line[i][2] + iz))
+                    tot_m = math.hypot(abs(h_line[i][0] + hx_s[i]), abs(h_line[i][2] + hz_s[i]))
+                    max_db = max(max_db, abs(_db_diff(tot_m, ref_m)))
                 self.assertLess(max_db, 0.5, msg=f"h={h}: max |H| diff={max_db:.4f} dB")
 
     def test_v2_finite_frequency_exact_wavenumber(self):
@@ -315,22 +379,48 @@ class TestSheetV2AndVia(unittest.TestCase):
             for mult in (1.0, 10.0):
                 freq = mult * f_h
                 with self.subTest(h=h, mult=mult):
-                    xs, ky_row, hx_s, hz_s, line, z_probe, _ = self._run_line_case(h, rs, freq)
+                    xs, ky_row, hx_s, hz_s, line, z_probe, grid = self._run_line_case(h, rs, freq)
                     sel_idx = [i for i, x in enumerate(xs) if abs(x) < 10.0 * h]
                     sel_x = [xs[i] for i in sel_idx]
-                    ex_ky, ex_hx, ex_hz = _exact_line_sheet_1d(sel_x, h, rs, freq, z_probe=z_probe)
-                    # Find J(0) from exact solution at x = 0.
+                    ex_ky, _, _ = _exact_line_sheet_1d(sel_x, h, rs, freq)
                     j0_exact = abs(_exact_line_sheet_1d([0.0], h, rs, freq)[0][0])
                     max_j_err = max(abs(ky_row[i] - ek) / j0_exact for i, ek in zip(sel_idx, ex_ky))
                     self.assertLess(max_j_err, 0.02, msg=f"h={h}, mult={mult}: max J err={max_j_err:.4%}")
 
-                    # Compare total |H| at z = h + 2 mm against line + exact 1D sheet field.
-                    pts = [(x, 0.0, z_probe) for x in sel_x]
+                    # Compare total |H| at z = h + 2 mm down to peak - 20 dB (no x_limit).
+                    # Use exact image + rest integral to determine the -20 dB mask without aliasing,
+                    # and sum the periodic line + return-line sheet field when 10 h < -20 dB extent.
+                    ex_tot = _exact_line_total_1d(xs, h, rs, freq, z_probe)
+                    single_mags = [math.hypot(abs(ax), abs(az)) for ax, az in ex_tot]
+                    peak = max(single_mags)
+                    floor = peak * 0.1  # -20 dB
+                    mask_idx = [i for i, m in enumerate(single_mags) if m >= floor]
+                    max_x_20 = max(abs(xs[i]) for i in mask_idx)
+                    use_periodic = max_x_20 > 10.0 * h or grid.lx < 0.2
+                    step = 4 if use_periodic else 1
+                    pts = [(xs[i], 0.0, z_probe) for i in mask_idx[::step]]
                     h_line = segment_field(pts, line)
                     max_db = 0.0
-                    for i, hl, ehx, ehz in zip(sel_idx, h_line, ex_hx, ex_hz):
-                        ref_m = math.hypot(abs(hl[0] + ehx), abs(hl[2] + ehz))
-                        tot_m = math.hypot(abs(hl[0] + hx_s[i]), abs(hl[2] + hz_s[i]))
+                    for idx, hl in zip(mask_idx[::step], h_line):
+                        x = xs[idx]
+                        if use_periodic:
+                            ix, iz = _periodic_line_image_field(x, h, z_probe, grid.lx, n_periods=1500)
+                            # Symmetric sum of rest field converges as O(1/n^4) across periods.
+                            offsets = []
+                            weights = []
+                            for n in range(-2, 3):
+                                base = n * grid.lx
+                                offsets.extend((x - base, x - (base + 0.5 * grid.lx), x - (base - 0.5 * grid.lx)))
+                                weights.extend((1.0, -0.5, -0.5))
+                            rx_list, rz_list = _exact_line_rest_1d(offsets, h, rs, freq, z_probe)
+                            rx = sum(w * v for w, v in zip(weights, rx_list))
+                            rz = sum(w * v for w, v in zip(weights, rz_list))
+                            ref_m = math.hypot(abs(hl[0] + ix + rx), abs(hl[2] + iz + rz))
+                        else:
+                            ex_hx, ex_hz = ex_tot[idx]
+                            hlx, hlz = _inf_line_field(x, z_probe, 0.0, h, 1.0)
+                            ref_m = math.hypot(abs(hl[0] + ex_hx - hlx), abs(hl[2] + ex_hz - hlz))
+                        tot_m = math.hypot(abs(hl[0] + hx_s[idx]), abs(hl[2] + hz_s[idx]))
                         max_db = max(max_db, abs(_db_diff(tot_m, ref_m)))
                     self.assertLess(max_db, 0.5, msg=f"h={h}, mult={mult}: max |H| diff={max_db:.4f} dB")
 
@@ -497,6 +587,252 @@ class TestSpectrum(unittest.TestCase):
         self.assertEqual(kirchhoff_error([0j, 0j]), 0.0)
         self.assertAlmostEqual(kirchhoff_error([1.0, -1.0]), 0.0, places=15)
         self.assertAlmostEqual(kirchhoff_error([2.0, -1.5, -0.4]), 0.1 / 2.0, places=15)
+
+
+class TestPlaneField(unittest.TestCase):
+    def _via_circuit(self, h=0.0015, current=1.0):
+        a = (-0.008, -0.003)
+        b = (0.007, 0.004)
+        return [
+            Segment((a[0], a[1], 0.0), (a[0], a[1], h), current),
+            Segment((a[0], a[1], h), (b[0], b[1], h), current),
+            Segment((b[0], b[1], h), (b[0], b[1], 0.0), current),
+        ]
+
+    def _slanted_loop(self, h=0.0015, current=1.0):
+        return [
+            Segment((-0.007, -0.004, h), (0.008, -0.002, h), current),
+            Segment((0.008, -0.002, h), (0.005, 0.007, h), current),
+            Segment((0.005, 0.007, h), (-0.006, 0.005, h), current),
+            Segment((-0.006, 0.005, h), (-0.007, -0.004, h), current),
+        ]
+
+    def _vec_mag(self, hx, hy, hz):
+        return math.sqrt(abs(hx) ** 2 + abs(hy) ** 2 + abs(hz) ** 2)
+
+    def test_p1_via_circuit_pec_limit(self):
+        rs = sheet_resistance(35e-6, COPPER_RHO)
+        h = 0.0015
+        z = 0.0035
+        segs = self._via_circuit(h=h, current=1.0)
+        imgs = [
+            Segment((s.start[0], s.start[1], -s.start[2]), (s.end[0], s.end[1], -s.end[2]), -s.current, s.r0, s.width)
+            for s in segs
+        ]
+        pg = SheetGrid(nx=16, ny=16, dx=0.002, dy=0.002, x0=-0.015, y0=-0.015)
+        res = plane_field(segs, rs, 1e13, pg, z)
+        self.assertTrue(res.rest_skipped)
+        pts = [(x, y, z) for y in pg.y_coords() for x in pg.x_coords()]
+        hf = segment_field(pts, segs)
+        hi = segment_field(pts, imgs)
+        max_db = 0.0
+        for j in range(pg.ny):
+            for i in range(pg.nx):
+                k = j * pg.nx + i
+                tot = self._vec_mag(hf[k][0] + res.hx[j][i], hf[k][1] + res.hy[j][i], hf[k][2] + res.hz[j][i])
+                ref = self._vec_mag(hf[k][0] + hi[k][0], hf[k][1] + hi[k][1], hf[k][2] + hi[k][2])
+                max_db = max(max_db, abs(_db_diff(tot, ref)))
+        self.assertLess(max_db, 0.01, msg=f"P1 max diff={max_db:.6f} dB")
+
+    def test_p2_against_sheet_current_and_sheet_field(self):
+        # The reference has 512 x 512 cells of 0.5 mm. With 1024 x 1024 this test takes 70 s, and the largest difference is 0.15 dB, not 0.19 dB.
+        # Note: the Gaussian filter on the via part in sheet_current is an error of the reference (~0.7 % of peak).
+        rs = sheet_resistance(35e-6, COPPER_RHO)
+        h = 0.0015
+        z = 0.0035
+        f_h = rs / (math.pi * MU0 * h)
+        ref_grid = SheetGrid(nx=512, ny=512, dx=0.0005, dy=0.0005, x0=-0.128, y0=-0.128)
+        sub_grid = SheetGrid(nx=64, ny=64, dx=0.0005, dy=0.0005, x0=-0.016, y0=-0.016)
+        i_off, j_off = (ref_grid.nx - sub_grid.nx) // 2, (ref_grid.ny - sub_grid.ny) // 2
+        pts = [(x, y, z) for y in sub_grid.y_coords() for x in sub_grid.x_coords()]
+
+        for name, segs in (("via_circuit", self._via_circuit(h)), ("slanted_loop", self._slanted_loop(h))):
+            hf = segment_field(pts, segs)
+            for mult in (1.0, 10.0):
+                freq = mult * f_h
+                with self.subTest(case=name, mult=mult):
+                    kxy = sheet_current(segs, rs, freq, ref_grid)
+                    rhx, rhy, rhz = sheet_field(kxy, ref_grid, z)
+                    pf = plane_field(segs, rs, freq, sub_grid, z)
+                    refs = []
+                    tots = []
+                    for j in range(sub_grid.ny):
+                        for i in range(sub_grid.nx):
+                            k = j * sub_grid.nx + i
+                            refs.append(
+                                self._vec_mag(
+                                    hf[k][0] + rhx[j + j_off][i + i_off],
+                                    hf[k][1] + rhy[j + j_off][i + i_off],
+                                    hf[k][2] + rhz[j + j_off][i + i_off],
+                                )
+                            )
+                            tots.append(
+                                self._vec_mag(
+                                    hf[k][0] + pf.hx[j][i],
+                                    hf[k][1] + pf.hy[j][i],
+                                    hf[k][2] + pf.hz[j][i],
+                                )
+                            )
+                    floor = max(refs) * 0.1  # -20 dB
+                    max_db = max(abs(_db_diff(t, r)) for t, r in zip(tots, refs) if r >= floor)
+                    self.assertLess(max_db, 0.5, msg=f"P2 {name} {mult}*f_h: max diff={max_db:.4f} dB")
+
+    def test_p3_v2_line_with_vias(self):
+        rs = sheet_resistance(35e-6, COPPER_RHO)
+        half_len = 0.06  # end effect at y = 0 is < 0.4 % for z <= 3.5 mm
+        pg = SheetGrid(nx=64, ny=1, dx=0.0003, dy=0.001, x0=-0.00945, y0=0.0)
+        xs = pg.x_coords()
+        for h in (0.0002, 0.0015):
+            z = h + 0.002
+            f_h = rs / (math.pi * MU0 * h)
+            segs = [
+                Segment((0.0, -half_len, 0.0), (0.0, -half_len, h), 1.0),
+                Segment((0.0, -half_len, h), (0.0, half_len, h), 1.0),
+                Segment((0.0, half_len, h), (0.0, half_len, 0.0), 1.0),
+            ]
+            pts = [(x, 0.0, z) for x in xs]
+            hf = segment_field(pts, segs)
+            for label, freq in (("f_h", f_h), ("10 f_h", 10.0 * f_h), ("10 GHz", 10e9)):
+                with self.subTest(h=h, freq=label):
+                    pf = plane_field(segs, rs, freq, pg, z)
+                    ex_tot = _exact_line_total_1d(xs, h, rs, freq, z)
+                    ref_mags = [math.hypot(abs(a), abs(b)) for a, b in ex_tot]
+                    floor = max(ref_mags) * 0.1  # -20 dB
+                    max_db = 0.0
+                    for i, rm in enumerate(ref_mags):
+                        if rm < floor:
+                            continue
+                        tot = self._vec_mag(hf[i][0] + pf.hx[0][i], hf[i][1] + pf.hy[0][i], hf[i][2] + pf.hz[0][i])
+                        max_db = max(max_db, abs(_db_diff(tot, rm)))
+                    self.assertLess(max_db, 0.5, msg=f"P3 h={h} {label}: max diff={max_db:.4f} dB")
+
+    def test_p4_large_board_low_track_allowed(self):
+        rs = sheet_resistance(35e-6, COPPER_RHO)
+        segs = [Segment((-0.05, -0.04, 0.0002), (0.05, 0.04, 0.0002), 1.0)]
+        pg = SheetGrid(nx=16, ny=16, dx=0.006, dy=0.005, x0=-0.045, y0=-0.0375)
+        res = plane_field(segs, rs, 500e3, pg, 0.003)
+        self.assertFalse(res.rest_skipped)
+        self.assertEqual(len(res.hx), pg.ny)
+        self.assertEqual(len(res.hx[0]), pg.nx)
+
+    def test_p5_gridding_matches_direct_spectrum(self):
+        rs = sheet_resistance(35e-6, COPPER_RHO)
+        rng = random.Random(99)
+        grid = SheetGrid(nx=64, ny=64, dx=0.001, dy=0.001, x0=-0.032, y0=-0.032)
+        segs = []
+        for _ in range(20):
+            hh = rng.choice((0.0015, 0.0025))
+            x1 = rng.uniform(-0.015, 0.015)
+            y1 = rng.uniform(-0.015, 0.015)
+            x2 = rng.uniform(-0.015, 0.015)
+            y2 = rng.uniform(-0.015, 0.015)
+            segs.append(Segment((x1, y1, hh), (x2, y2, hh), complex(rng.uniform(-1, 1), rng.uniform(-1, 1))))
+        freq = 1e6
+        z = 0.003
+        kxy_direct = sheet_current(segs, rs, freq, grid)
+        hxd, hyd, hzd = sheet_field(kxy_direct, grid, z)
+
+        sx_f, sy_f = _gridded_source_spectrum(segs, grid)
+        kxs = _wavenumbers(grid.nx, grid.dx)
+        kys = _wavenumbers(grid.ny, grid.dy)
+        jw = 1j * (2.0 * math.pi * freq)
+        two_rs_mu0 = 2.0 * rs / MU0
+        inv_area = 1.0 / (grid.dx * grid.dy)
+        hxf = [[0j] * grid.nx for _ in range(grid.ny)]
+        hyf = [[0j] * grid.nx for _ in range(grid.ny)]
+        hzf = [[0j] * grid.nx for _ in range(grid.ny)]
+        for j, ky in enumerate(kys):
+            for i, kx in enumerate(kxs):
+                k2 = kx * kx + ky * ky
+                if k2 == 0.0:
+                    continue
+                km = math.sqrt(k2)
+                t_fac = -jw / (jw + two_rs_mu0 * km)
+                sx = sx_f[j][i]
+                sy = sy_f[j][i]
+                kdot_s = (kx * sx + ky * sy) / k2
+                kxr = t_fac * (sx - kdot_s * kx) * inv_area
+                kyr = t_fac * (sy - kdot_s * ky) * inv_area
+                atten = 0.5 * math.exp(-km * z)
+                hxf[j][i] = atten * kyr
+                hyf[j][i] = -atten * kxr
+                hzf[j][i] = 1j * atten * (kx * kyr - ky * kxr) / km
+        hxg, hyg, hzg = ifft2(hxf), ifft2(hyf), ifft2(hzf)
+
+        peak = max(self._vec_mag(hxd[j][i], hyd[j][i], hzd[j][i]) for j in range(grid.ny) for i in range(grid.nx))
+        max_err = max(
+            self._vec_mag(hxg[j][i] - hxd[j][i], hyg[j][i] - hyd[j][i], hzg[j][i] - hzd[j][i])
+            for j in range(grid.ny)
+            for i in range(grid.nx)
+        )
+        self.assertLess(max_err / peak, 0.002, msg=f"P5 gridding err={max_err / peak:.4%}")
+
+    def test_p6_gridding_speed_1000_segments(self):
+        rs = sheet_resistance(35e-6, COPPER_RHO)
+        rng = random.Random(123)
+        grid = SheetGrid(nx=256, ny=256, dx=0.001, dy=0.001, x0=-0.128, y0=-0.128)
+        segs = []
+        for _ in range(1000):
+            hh = 0.0015 if rng.random() < 0.5 else 0.003
+            x1 = rng.uniform(-0.06, 0.06)
+            y1 = rng.uniform(-0.06, 0.06)
+            ang = rng.uniform(0.0, 2.0 * math.pi)
+            ln = rng.uniform(0.002, 0.015)
+            segs.append(
+                Segment(
+                    (x1, y1, hh),
+                    (x1 + ln * math.cos(ang), y1 + ln * math.sin(ang), hh),
+                    complex(rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0)),
+                )
+            )
+        t0 = time.perf_counter()
+        _plane_rest_field(segs, rs, 1e6, grid, 0.003)
+        dt = time.perf_counter() - t0
+        self.assertLess(dt, 15.0, msg=f"P6 took {dt:.3f} s (limit 15 s)")
+
+    def test_skip_rule_and_dc_and_validation(self):
+        rs = sheet_resistance(35e-6, COPPER_RHO)
+        h = 0.0015
+        z = 0.0035
+        segs = self._via_circuit(h=h, current=1.0)
+        pg = SheetGrid(nx=16, ny=16, dx=0.002, dy=0.002, x0=-0.015, y0=-0.015)
+        k_ref = 3.0 / (h + z)
+        a_ref = (2.0 * rs / MU0) * k_ref
+        f_crit = a_ref * math.sqrt(1.0 / (0.002 * 0.002) - 1.0) / (2.0 * math.pi)
+
+        pf_with = plane_field(segs, rs, f_crit * 0.99, pg, z)
+        pf_without = plane_field(segs, rs, f_crit * 1.01, pg, z)
+        self.assertFalse(pf_with.rest_skipped)
+        self.assertTrue(pf_without.rest_skipped)
+        pts = [(x, y, z) for y in pg.y_coords() for x in pg.x_coords()]
+        hf = segment_field(pts, segs)
+        m_with = [
+            self._vec_mag(hf[j * pg.nx + i][0] + pf_with.hx[j][i], hf[j * pg.nx + i][1] + pf_with.hy[j][i], hf[j * pg.nx + i][2] + pf_with.hz[j][i])
+            for j in range(pg.ny)
+            for i in range(pg.nx)
+        ]
+        m_wo = [
+            self._vec_mag(hf[j * pg.nx + i][0] + pf_without.hx[j][i], hf[j * pg.nx + i][1] + pf_without.hy[j][i], hf[j * pg.nx + i][2] + pf_without.hz[j][i])
+            for j in range(pg.ny)
+            for i in range(pg.nx)
+        ]
+        floor = max(m_wo) * 0.1
+        max_db = max(abs(_db_diff(a, b)) for a, b in zip(m_with, m_wo) if b >= floor)
+        self.assertLess(max_db, 0.05, msg=f"Skip rule diff={max_db:.5f} dB")
+
+        # DC (freq = 0) horizontal loop produces nearly zero sheet field.
+        loop = self._slanted_loop(h=h, current=1.0)
+        pf0 = plane_field(loop, rs, 0.0, pg, z)
+        self.assertFalse(pf0.rest_skipped)
+        hf_loop = segment_field(pts, loop)
+        peak_loop = max(self._vec_mag(*v) for v in hf_loop)
+        max_sheet0 = max(self._vec_mag(pf0.hx[j][i], pf0.hy[j][i], pf0.hz[j][i]) for j in range(pg.ny) for i in range(pg.nx))
+        self.assertLess(max_sheet0 / peak_loop, 0.01)
+
+        with self.assertRaises(ValueError):
+            plane_field(loop, rs, 1e6, pg, 0.0)
+        with self.assertRaises(ValueError):
+            plane_field([Segment((-0.5, -0.5, 0.0001), (0.5, 0.5, 0.0001), 1.0)], rs, 1e3, SheetGrid(nx=8, ny=8, dx=0.1, dy=0.1, x0=-0.4, y0=-0.4), 0.0001)
 
 
 if __name__ == "__main__":
