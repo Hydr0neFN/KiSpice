@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import cmath
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .field import MU0, Segment, segment_field
@@ -240,6 +240,20 @@ def _segment_exp_integral(z1: float, z2: float, k_mag: float, kdotl: float) -> c
     return start * (1.0 - cmath.exp(-b)) / b
 
 
+def _split_at_sheet(segments: Sequence[Segment]) -> List[Segment]:
+    """Cut each segment that goes through z = 0 into the part above and the part below."""
+    out: List[Segment] = []
+    for seg in segments:
+        z1, z2 = seg.start[2], seg.end[2]
+        if min(z1, z2) < 0.0 < max(z1, z2):
+            part = z1 / (z1 - z2)
+            middle = (seg.start[0] + part * (seg.end[0] - seg.start[0]), seg.start[1] + part * (seg.end[1] - seg.start[1]), 0.0)
+            out += [replace(seg, end=middle), replace(seg, start=middle)]
+        else:
+            out.append(seg)
+    return out
+
+
 def sheet_current(
     segments: Sequence[Segment],
     rs: float,
@@ -255,6 +269,7 @@ def sheet_current(
         K_T(k) = -j w A_ext,T(k) / (Rs + j w mu0 / (2 |k|))
     Longitudinal part (from vertical segments / vias ending on z = 0):
         j k . K_L(k) = J_inj(k), with K_L parallel to k.
+    A segment that goes through the sheet brings no current into it: its part above and its part below cancel.
 
     The k = 0 term is set to 0 because the infinite sheet inductive impedance
     j w mu0 / (2 |k|) diverges at k = 0 (a uniform current spreads over infinite area
@@ -269,7 +284,7 @@ def sheet_current(
 
     horiz: List[Tuple[float, float, float, float, float, float, float, float, complex]] = []
     vias: List[Tuple[float, float, complex]] = []
-    for seg in segments:
+    for seg in _split_at_sheet(segments):
         x1, y1, z1 = seg.start
         x2, y2, z2 = seg.end
         cur = complex(seg.current)
@@ -675,8 +690,11 @@ def plane_field(
     """Return sheet-only magnetic field (Hx, Hy, Hz) in A/m on points_grid at height z > 0.
 
     Splits the sheet response into:
-    - Exact image part: segment_field of mirrored segments ((x, y, -z), current -I),
+    - Exact image part: segment_field of image segments ((x, y, -|z|), current -I),
       keeping width and r0. This includes the current brought into the sheet by vias.
+      A segment above the sheet gives its mirror image. A segment below gives itself with
+      the opposite current: a perfect sheet lets no field through. A segment that goes
+      through the sheet is cut there.
     - Rest part (FFT): horizontal currents only, with transverse factor
       1 + T = (2 Rs |k| / mu0) / (j w + 2 Rs |k| / mu0).
 
@@ -698,10 +716,11 @@ def plane_field(
     ny_p = points_grid.ny
     pts = [(x, y, z) for y in ys for x in xs]
 
+    segments = _split_at_sheet(segments)
     images = [
         Segment(
-            start=(seg.start[0], seg.start[1], -seg.start[2]),
-            end=(seg.end[0], seg.end[1], -seg.end[2]),
+            start=(seg.start[0], seg.start[1], -abs(seg.start[2])),
+            end=(seg.end[0], seg.end[1], -abs(seg.end[2])),
             current=-seg.current,
             r0=seg.r0,
             width=seg.width,
