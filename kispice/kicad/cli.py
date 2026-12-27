@@ -124,8 +124,9 @@ class KiCad:
             finally:
                 shutil.rmtree(own, ignore_errors=True)
         if done.returncode != 0:
-            found = [[ln.strip() for ln in out.decode("utf-8", "replace").splitlines() if ln.strip() and "ontconfig" not in ln] for out in (done.stderr, done.stdout)]
-            lines = list(dict.fromkeys(found[0] or found[1]))
+            told = [[ln.strip() for ln in out.decode("utf-8", "replace").splitlines() if ln.strip()] for out in (done.stderr, done.stdout)]
+            found = [[ln for ln in lines if "ontconfig" not in ln] for lines in told]
+            lines = list(dict.fromkeys(found[0] or found[1] or told[0] + told[1]))
             if len(lines) > 6:  # the first lines tell the reason, the last ones what came of it
                 lines[4:-2] = ["..."]
             raise KiCadError("kicad-cli %s failed (exit %d): %s" % (" ".join(args[:4]), done.returncode, " | ".join(lines)))
