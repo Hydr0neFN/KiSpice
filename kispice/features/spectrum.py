@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..api import Query, Raw, Route, as_object, integer, need, real
@@ -12,7 +11,7 @@ from ..expr import ExprError, number, unit_of
 from ..session import Session
 from ..sim.analysis import Simulator, failure
 from ..sim.spectrum import WINDOWS, spectrum, spectrum_csv
-from ..terminal import PASS, Command, add_analysis, open_project, show, table, unit_text
+from ..terminal import PASS, Command, add_analysis, open_project, show, table, unit_text, write_text_out
 
 
 def _compute(s: Session, run_id: int, expr: str, low: Optional[float], high: Optional[float],
@@ -119,9 +118,12 @@ def spectrum_cmd(args: argparse.Namespace) -> int:
         "peaks": res.peaks,
     }
     if args.csv:
-        Path(args.csv).write_text(spectrum_csv([{"label": args.expr, "x": res.frequencies, "y": res.magnitudes}]), encoding="utf-8")
+        write_text_out(args.csv, spectrum_csv([{"label": args.expr, "x": res.frequencies, "y": res.magnitudes}]))
     if args.json:
         show(out)
+    elif args.csv == "-":
+        for note in res.notes:
+            print("note: %s" % note, file=sys.stderr)
     else:
         print("Spectrum of %s (%s window, bin %s, top %s)\n" % (args.expr, res.window, unit_text(res.resolution, "Hz"), unit_text(res.top, "Hz")))
         table(["Frequency", "Amplitude"], [[unit_text(p["f"], "Hz"), unit_text(p["value"], unit)] for p in res.peaks])
@@ -137,5 +139,5 @@ def add_commands(command: Command) -> None:
     p.add_argument("--from", dest="low", default=None, metavar="T", help="start of the time window")
     p.add_argument("--to", dest="high", default=None, metavar="T", help="end of the time window")
     p.add_argument("--window", default="hann", choices=WINDOWS, help="window function (default: hann)")
-    p.add_argument("--csv", default="", metavar="FILE", help="write the spectrum to a CSV file")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--csv", default="", metavar="FILE", help="write the spectrum to a CSV file, or - for the terminal")
+    p.add_argument("--json", action="store_true", help="print the result as JSON")

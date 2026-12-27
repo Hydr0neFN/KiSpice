@@ -282,4 +282,4 @@ def add_commands(command: Command) -> None:
     p.add_argument("--own-bench", action="store_true", help="the other board uses its own bench file, and the options here change only PROJECT (default: both use the bench of PROJECT with these options)")
     add_heat_options(p)
     p.add_argument("--png", metavar="FILE", help="write a picture of both boards with one shared colour scale")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--json", action="store_true", help="print the result as JSON")

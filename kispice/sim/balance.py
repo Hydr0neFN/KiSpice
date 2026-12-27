@@ -186,7 +186,7 @@ def power_balance(result: Result, load_refs: Iterable[str] = (),
     for ref in sorted(load_set - {p["ref"] for p in parts}):
         notes.append("%s is no part with a known power, so it does not count as a load." % ref)
     if not marked:
-        notes.append("No load is known, so there is no efficiency. Tick the parts that count as loads.")
+        notes.append("No load is known, so there is no efficiency. Tick the parts that count as loads. On the command line, use --load REF.")
     parts.sort(key=lambda r: -r["watts"])
     unknown.sort()
     losses = input_power - load_power

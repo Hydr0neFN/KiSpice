@@ -134,6 +134,7 @@ class SpectrumTest(unittest.TestCase):
         self.assertAlmostEqual(res.top, 0.5 / ((times[-1] - times[0]) / 1024), delta=1e-6)
         text = spectrum_csv([{"label": "V(out)", "x": res.frequencies[:4], "y": res.magnitudes[:4]}])
         self.assertIn("frequency,V(out)", text)
+        self.assertNotIn("\r", text)
         self.assertEqual(WINDOWS, ("rect", "hann", "blackman", "flattop"))
         args = parser().parse_args(["spectrum", "proj", "V(/OUT)", "--tran", "10m", "--from", "1m", "--to", "9m", "--window", "flattop", "--csv", "out.csv", "--json"])
         self.assertEqual((args.work.__module__, args.expr, args.tran, args.low, args.high, args.window, args.csv, args.json),

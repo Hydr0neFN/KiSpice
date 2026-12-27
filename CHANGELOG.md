@@ -9,6 +9,9 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 
 - AC sweeps use 50 points per decade by default (a saved bench keeps its own number); `kispice run --ac` accepts `--points N` (1 to 1000).
 - The Monte Carlo hint says that each value is random inside its tolerance and equally likely.
+- `run`, `noise`, `loop`, `spectrum` and `emi` accept `--csv -` and write only the CSV to stdout (notes, warnings and `run --measure` rows go to stderr); `--csv -` with `--json`, and `-` for `--junit`, `--png`, `--html` or `report --out`, exit with code 2 before any work.
+- `kispice run` prints expression errors as `error: EXPR: MESSAGE` on stderr (also with `--json`), and `kispice op --json` prints error-level warnings on stderr.
+- `--json`, `search` arguments, `emi` exit codes and `--csv -` now have help texts, and the power balance note names `--load REF`.
 
 ### Repaired
 
@@ -32,6 +35,9 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - In **First power-on**, the difference column is wider so values such as "+120 mV" are no longer cut off.
 - In **Debug**, the fault finder lists each reading that is off, unsure or an error, shows which readings a partial fault group does not explain, and says "None of the readings counts." when no reading can be used.
 - In **Heat**, the table lists all fitted parts before the first calculation.
+- `kispice run --measure EXPR --csv FILE` without `--trace` writes the probes of the bench, as its help says. It wrote the measured number as a constant column.
+- On Windows, the CSV files of `noise`, `loop` and `spectrum` have no empty line after each row any more.
+- `docs/LTSPICE.md` no longer says that KiSpice has no noise analysis.
 
 ## 0.4.0 beta 1 (2026-12-27, test version)
 

@@ -133,13 +133,14 @@ A project can also name a file on another computer, such as `//server/share/mode
 
 ## Command line
 
-`PROJECT` is a project folder or a `.kicad_pro` file.
+`PROJECT` is a project folder or a `.kicad_pro`, `.kicad_sch` or `.kicad_pcb` file (default: this folder).
 
 ```
 kispice check PROJECT                                    # test the limits of the bench: exit code for CI, --junit FILE for a report
 kispice op PROJECT                                       # print the operating point
 kispice run PROJECT --ac 10 10k --measure "bw(V(/OUT))"
 kispice run PROJECT --set R4=47k --measure "pp(V(/OUT))"
+kispice spectrum PROJECT "V(/OUT)" --tran 50m            # peaks of a signal; --csv FILE writes them
 kispice noise PROJECT OUT --source SIG1 --band 10 100k   # noise at a net, and the parts that make most of it
 kispice loop PROJECT U2.1 --band 10 10M                  # loop gain with phase and gain margin
 kispice power PROJECT                                    # power of each part, and the efficiency
@@ -149,6 +150,8 @@ kispice heat PROJECT --shares --html report.html         # where the heat comes 
 kispice heat-reach PROJECT                               # how warm the air may get (--what LOAD1.ohms: how far a value may move)
 kispice heat-compare PROJECT --rev HEAD~1                # temperatures before and now (--with OTHER.kicad_pro, --png FILE)
 kispice emi PROJECT --tran 20u --with old.kicad_pcb      # magnetic near field and layout change (--png FILE, --csv FILE)
+kispice parts PROJECT                                    # parts and their models
+kispice deck PROJECT                                     # the circuit for ngspice
 kispice search ADP7102                                   # search the LTspice library
 kispice import model.lib PROJECT                         # make a KiCad symbol from a model
 kispice import bead.s2p PROJECT --ref FB                 # make the symbol of a bead from its S-parameters

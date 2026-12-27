@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 from typing import Any, List
 
 from ..api import Query, Route, integer, need, real
 from ..session import Job, Session
 from ..sim.analysis import Simulator
 from ..sim.loop import loop_csv, loop_gain
-from ..terminal import PASS, Command, open_project, show, unit_text
+from ..terminal import PASS, Command, open_project, show, unit_text, write_text_out
 
 
 def start_loop(s: Session, pin: str, start: float, stop: float, points: int = 40) -> Job:
@@ -49,9 +48,12 @@ def loop_cmd(args: argparse.Namespace) -> int:
     finally:
         sim.close()
     if args.csv:
-        Path(args.csv).write_text(loop_csv(answer), encoding="utf-8")
+        write_text_out(args.csv, loop_csv(answer))
     if args.json:
         show(answer)
+    elif args.csv == "-":
+        for note in answer["notes"]:
+            print("note: %s" % note, file=sys.stderr)
     else:
         print("Loop gain at %s (%s to %s)" % (answer["pin"], args.band[0], args.band[1]))
         print("Crossover:    %s" % unit_text(answer["crossover"], "Hz"))
@@ -67,5 +69,5 @@ def add_commands(command: Command) -> None:
     p.add_argument("pin", metavar="PIN", help="pin where the loop is broken for AC, e.g. U1.6 or R1.1")
     p.add_argument("--band", required=True, nargs=2, metavar=("START", "STOP"), help="frequency band, e.g. --band 10 10M")
     p.add_argument("--points", type=int, default=40, metavar="N", help="points per decade (default: 40)")
-    p.add_argument("--csv", default="", metavar="FILE", help="write magnitude and phase to a CSV file")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--csv", default="", metavar="FILE", help="write magnitude and phase to a CSV file, or - for the terminal")
+    p.add_argument("--json", action="store_true", help="print the result as JSON")

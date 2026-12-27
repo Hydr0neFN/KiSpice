@@ -242,7 +242,7 @@ def spectrum(wave: Wave, low: Optional[float] = None, high: Optional[float] = No
 def spectrum_csv(traces: Sequence[Dict[str, Any]]) -> str:
     """Format one or more spectrum traces as CSV text."""
     buf = io.StringIO()
-    writer = csv.writer(buf)
+    writer = csv.writer(buf, lineterminator="\n")
     head = ["frequency"]
     for i, tr in enumerate(traces):
         name = tr.get("label") or ("step%d" % (i + 1) if len(traces) > 1 else "magnitude")

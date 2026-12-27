@@ -199,4 +199,4 @@ def add_commands(command: Command) -> None:
     p.add_argument("--margin", default="0", metavar="K", help="keep this margin below each limit in K (default: 0)")
     p.add_argument("--low", default=None, metavar="X", help="lowest value to search")
     p.add_argument("--high", default=None, metavar="Y", help="highest value to search")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--json", action="store_true", help="print the result as JSON")

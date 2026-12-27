@@ -15,7 +15,7 @@ from kispice.kicad.spicefile import KicadNetlist
 from kispice.ngspice.deck import DeckError
 from kispice.parts.model import Block, Model, Param
 from kispice.sim.analysis import Simulator, build_deck
-from kispice.sim.noise import noise
+from kispice.sim.noise import noise, noise_csv
 from tests import ngrun
 
 K_B = 1.380649e-23
@@ -176,6 +176,19 @@ class NoiseTest(unittest.TestCase):
         args = parser().parse_args(["noise", "proj", "/OUT", "--source", "SIG1", "--band", "10", "100k", "--points", "30", "--csv", "n.csv", "--json"])
         self.assertEqual((args.work.__module__, args.output, args.source, args.band, args.points, args.csv, args.json),
                          ("kispice.features.noise", "/OUT", "SIG1", ["10", "100k"], 30, "n.csv", True))
+
+
+class NoiseCsvTest(unittest.TestCase):
+    def test_noise_csv_uses_lf_line_endings(self) -> None:
+        text = noise_csv({
+            "frequency": [10.0, 100.0],
+            "onoise": [1e-9, 2e-9],
+            "inoise": [3e-9, 4e-9],
+            "output_unit": "V/sqrt(Hz)",
+            "input_unit": "V/sqrt(Hz)",
+        })
+        self.assertNotIn("\r", text)
+        self.assertTrue(text.startswith("frequency,onoise_V/sqrt(Hz),inoise_V/sqrt(Hz)\n"))
 
 
 if __name__ == "__main__":

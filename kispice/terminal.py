@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any, Callable, Collection, Dict, Optional, Sequence
 
@@ -52,6 +53,23 @@ def open_project(args: argparse.Namespace) -> Project:
 
 def show(data: Any) -> None:
     print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def write_text_out(path: str, text: str) -> None:
+    """Write text to a file, or to stdout when path is '-'."""
+    if path == "-":
+        sys.stdout.write(text)
+    else:
+        Path(path).write_text(text, encoding="utf-8")
+
+
+def check_file_options(args: argparse.Namespace) -> None:
+    """Refuse output options that would write something unsuitable to the terminal."""
+    if getattr(args, "csv", None) == "-" and getattr(args, "json", False):
+        raise ValueError("--csv - and --json both write to the terminal. Give --csv a file name.")
+    for name in ("junit", "png", "html", "out"):
+        if getattr(args, name, None) == "-":
+            raise ValueError("--%s needs a file name, not -" % name)
 
 
 def table(head: Sequence[str], rows: Sequence[Sequence[str]]) -> None:

@@ -133,13 +133,14 @@ SPICE 檔裡可能夾帶指令，讓 ngspice 執行你電腦上的程式。KiSpi
 
 ## 命令列
 
-`PROJECT` 可以是專案資料夾或 `.kicad_pro` 檔。
+`PROJECT` 可以是專案資料夾，也可以是 `.kicad_pro`、`.kicad_sch` 或 `.kicad_pcb` 檔。沒寫的話就用目前的資料夾。
 
 ```
 kispice check PROJECT                                    # 檢查工作台上設的上下限。CI 可以直接看 exit code，加 --junit FILE 會輸出報告
 kispice op PROJECT                                       # 印出工作點
 kispice run PROJECT --ac 10 10k --measure "bw(V(/OUT))"
 kispice run PROJECT --set R4=47k --measure "pp(V(/OUT))"
+kispice spectrum PROJECT "V(/OUT)" --tran 50m            # 列出訊號頻譜的峰值（加 --csv FILE 會存成檔案）
 kispice noise PROJECT OUT --source SIG1 --band 10 100k   # 算出某條 net 上的雜訊，並列出影響最大的元件
 kispice loop PROJECT U2.1 --band 10 10M                  # 迴路增益、相位裕度和增益裕度
 kispice power PROJECT                                    # 每顆元件的功耗和整體效率
@@ -149,6 +150,8 @@ kispice heat PROJECT --shares --html report.html         # 列出熱是哪些元
 kispice heat-reach PROJECT                               # 環境溫度最高可以到幾度（--what LOAD1.ohms：指定的數值最多可以調到多少）
 kispice heat-compare PROJECT --rev HEAD~1                # 改板前後的溫度差多少（--with OTHER.kicad_pro、--png FILE）
 kispice emi PROJECT --tran 20u --with old.kicad_pcb      # 電路板附近的磁場，改 layout 前後差多少（--png FILE、--csv FILE）
+kispice parts PROJECT                                    # 列出每顆元件和它用的模型
+kispice deck PROJECT                                     # 印出交給 ngspice 的電路
 kispice search ADP7102                                   # 搜尋 LTspice 元件庫
 kispice import model.lib PROJECT                         # 用模型產生 KiCad 符號
 kispice import bead.s2p PROJECT --ref FB                 # 用 S 參數檔產生磁珠的符號

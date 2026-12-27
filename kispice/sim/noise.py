@@ -266,7 +266,7 @@ def noise(sim: Simulator, project: Project, output: str, source: str, start: Any
 def noise_csv(result: Dict[str, Any]) -> str:
     """Format noise spectral densities as CSV text."""
     buf = io.StringIO()
-    writer = csv.writer(buf)
+    writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(["frequency", "onoise_" + result["output_unit"], "inoise_" + result["input_unit"]])
     for f, o, i in zip(result["frequency"], result["onoise"], result["inoise"]):
         writer.writerow(["%.12g" % f, "%.12g" % o, "%.12g" % i])
