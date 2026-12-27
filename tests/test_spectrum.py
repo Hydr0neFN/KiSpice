@@ -164,6 +164,11 @@ class SpectrumTest(unittest.TestCase):
         self.assertAlmostEqual(res.peaks[0]["value"], 4.0 / math.pi, delta=0.005)
         self.assertLess(abs(res.peaks[0]["f"] - 10.5) / res.resolution, 0.05)
 
+        # Two lines of 1 V, 2 points apart: the peak between them is no line of 1.18 V.
+        two = [math.sin(2.0 * math.pi * 10 * t) + math.sin(2.0 * math.pi * 12 * t) for t in times]
+        res = spectrum(Wave(times, two, "time"), window="hann", points=n)
+        self.assertLess(max(p["value"] for p in res.peaks), 1.01)
+
         # Out-of-range ratios clamp to 0 and 0.5
         self.assertEqual(_estimate_shift(_WINDOW_COEFFS["hann"], 0.1), 0.0)
         self.assertEqual(_estimate_shift(_WINDOW_COEFFS["hann"], 1.5), 0.5)

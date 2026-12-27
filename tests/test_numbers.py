@@ -266,6 +266,16 @@ class ExprEdgesAndCyclesTest(unittest.TestCase):
             qw = Wave(st, [1.0 if math.sin(2.0 * math.pi * 1000.0 * t + phase) >= 0 else 0.0 for t in st], "time")
             self.assertAlmostEqual(_eval("period(x)", {"x": qw}), 1e-3, delta=1e-6)
 
+        # A square wave with ringing edges, and with its end on the high level: the ringing is no period.
+        def step(t: float, f: float, z: float) -> float:
+            w, r = 2.0 * math.pi * f, math.sqrt(1.0 - z * z)
+            return 1.0 - math.exp(-z * w * t) * (math.cos(w * r * t) + z / r * math.sin(w * r * t)) if t > 0 else 0.0
+
+        for f, z in ((12e3, 0.22), (5e3, 0.25), (20e3, 0.3)):
+            st = [i * 5.45e-3 / 20000 for i in range(20001)]
+            ring = [sum((-1) ** k * step(t - k * 0.5e-3, f, z) for k in range(11)) for t in st]
+            self.assertAlmostEqual(_eval("period(x)", {"x": Wave(st, ring, "time")}), 1e-3, delta=1e-5)
+
 
 class RegulatorVoltageTest(unittest.TestCase):
     def test_fixed_voltage_rules(self) -> None:
@@ -419,6 +429,7 @@ class ValuesParsingTest(unittest.TestCase):
             ("C", "1 000p", 1e-9),
             ("C", "4 700 pF", 4.7e-9),
             ("R", "1 000 ohm", 1000.0),
+            ("R", "402 000", 402e3),
             ("R", "1\u00a0000", 1000.0),
             ("C", "4\u202f700\u00a0pF", 4.7e-9),
         ):
@@ -443,6 +454,8 @@ class ValuesParsingTest(unittest.TestCase):
             ("C", "2x 100n", 100e-9),
             ("C", "603 100n", 100e-9),
             ("R", "10k 1%", 10000.0),
+            ("R", "10 100 ppm", 10.0),
+            ("R", "10 100ppm/K", 10.0),
         ):
             got = values.parse_part_value(kind, text)
             self.assertEqual(got.status, "extracted", text)

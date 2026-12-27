@@ -155,7 +155,7 @@ def is_unfitted(text: str) -> bool:
 
 def _value_patterns(kind: str) -> List["re.Pattern[str]"]:
     num = r"(?P<num>" + _NUM + r"(?:[eE][+-]?\d+)?)"
-    spaced = r"(?P<num>(?!(?:201|402|603|805) )[1-9]\d{0,2}(?: \d{3})+)"  # 603 100n: a package code before the value
+    spaced = r"(?P<num>(?!(?:201|402|603|805) (?!000))[1-9]\d{0,2}(?: \d{3})+)"  # 603 100n: a package code before the value
     if kind == "R":
         pre = r"(?P<pre>[mM][eE][gG]|[mkKMGu]|(?<!\s)g)"
         unit_r = r"(?P<unit>[oO][hH][mM][sS]?|R|r|E)"
@@ -179,6 +179,7 @@ _PATTERNS = {k: _value_patterns(k) for k in "RCL"}
 _THOUSANDS = re.compile(r"(?<![\d,.])([1-9]\d{0,2},\d{3})(?![\d.,]|\s*[vVwW%])")
 _VOLTS = re.compile(r"(?<![\w.])(?:(?P<a>\d+)[vV](?P<b>\d+)|(?P<n>" + _NUM + r")\s*(?P<k>k)?[vV](?:dc|DC|ac|AC)?)(?![\w])")
 _TOL = re.compile(r"(?:\+-|\+/-)?\s*(?P<n>" + _NUM + r")\s*%")
+_PPM = re.compile(_NUM + r"\s*ppm", re.I)
 _WATTS = re.compile(r"(?<![\w.])(?:(?P<a>\d+)/(?P<b>\d+)|(?P<n>" + _NUM + r")\s*(?P<m>m)?)\s*[wW](?![\w])")
 _AMPS = re.compile(r"(?<![\w.])(?P<n>" + _NUM + r")\s*(?P<m>m)?A(?![\w])")
 
@@ -204,7 +205,8 @@ def parse_part_value(kind: str, text: str) -> PartValue:
         out.amps = float(m.group("n")) * (1e-3 if m.group("m") else 1.0)
     for pattern in (_VOLTS, _WATTS, _AMPS):
         masked = pattern.sub(lambda q: " " * len(q.group()), masked)
-    masked = _TOL.sub(lambda q: " " * len(q.group()), masked)
+    for pattern in (_TOL, _PPM):
+        masked = pattern.sub(lambda q: " " * len(q.group()), masked)
     if unclear:
         out.status = "ambiguous"
         out.note = "%s: a comma for thousands or a decimal comma?" % unclear.group(1)

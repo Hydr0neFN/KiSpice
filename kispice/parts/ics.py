@@ -211,7 +211,10 @@ def is_fixed_regulator(name: str) -> bool:
 
 def _7879_imax(names: Sequence[str]) -> Optional[float]:
     for name in names:
-        m = _REG_7879.match(re.sub(r"[\s_]+", "", name))
+        clean = re.sub(r"[\s_]+", "", name)
+        if _REG_340.match(clean):
+            return 1.5
+        m = _REG_7879.match(clean)
         if m:
             return {"L": 0.1, "M": 0.5, "S": 2.0}.get(m.group(1).upper(), 1.5)
     return None

@@ -491,7 +491,7 @@ function renderModelSection(part) {
     const hasOwnModel = Boolean(part.entry?.model);
     body.push(h('div', { class: 'model-actions' },
       h('button', { class: 'btn small', type: 'button', disabled: !hasOwnModel, onclick: () => applyPartModel(part, null) }, 'Use automatic model')),
-    !hasOwnModel && h('p', { class: 'hint' }, part.issue
+    !hasOwnModel && h('p', { class: 'hint' }, part.open && part.issue
       ? 'KiSpice has no automatic model for this part. Choose From a file or SPICE text.'
       : 'This part already uses the automatic model.'));
   } else if (modelMode === 'ltspice') {

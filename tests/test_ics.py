@@ -115,6 +115,8 @@ class LegacyLibraryParts(unittest.TestCase):
         bd680 = self.make("Q6", "BD680", ("C", "B", "E"))
         self.assertTrue(bd680.title.startswith("PNP transistor"))
         self.assertEqual(bd680.p("beta"), 2000)
+        pair = self.make("Q9", "BC847BPN", ("C1", "B1", "E1", "C2", "B2", "E2"))  # one NPN and one PNP
+        self.assertEqual(pair.origin, "open")
         m_n = self.make("Q7", "2N7000", ("D", "G", "S"))
         self.assertEqual((m_n.kind, m_n.origin), ("mosfet", "generic"))
         self.assertTrue(m_n.title.startswith("N-channel MOSFET"))
@@ -137,7 +139,7 @@ class LegacyLibraryParts(unittest.TestCase):
         self.assertEqual((r78_std.p("Vout"), r78_std.p("Imax")), (5.0, 1.5))
         for val, volts in (("LM340T-5", 5.0), ("LM340T-12", 12.0), ("LM340T-15", 15.0)):
             r = self.make("U7", val, ("IN", "GND", "OUT"))
-            self.assertEqual((r.kind, r.p("Vout")), ("regulator", volts), val)
+            self.assertEqual((r.kind, r.p("Vout"), r.p("Imax")), ("regulator", volts, 1.5), val)
         self.assertEqual(ics.fixed_voltage("LM320-5", True), -5.0)
         self.assertEqual(ics.fixed_voltage("LM320-12", True), -12.0)
         for pin in ("ADJUST", "VADJ"):
