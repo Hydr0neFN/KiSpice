@@ -6,6 +6,7 @@ let waveFn = null;
 let view = null;
 let markId = '';
 let markTimer = null;
+let signalHintEl = null;
 const openMore = new Set();
 const liveNodes = new Map();
 
@@ -187,6 +188,22 @@ function liveReading(kind, item) {
   return box;
 }
 
+function noCurrentText() {
+  return app.op?.floating?.length
+    ? 'current not computed (check floating nets)'
+    : 'current not computed';
+}
+
+function hasInputWithoutSignal() {
+  const { sources } = app.state.bench;
+  if (sources.some((s) => s.type === 'generator')) return false;
+  if (app.op?.floating?.length) return true;
+  const powered = new Set(sources.flatMap((s) => [s.plus, s.minus].filter(Boolean)));
+  const ground = app.state.ground;
+  return (app.state.parts || []).some((p) => (p.kind === 'connector' || /^J\d+/i.test(p.ref))
+    && p.pins?.some((pin) => pin.net && pin.net !== ground && !powered.has(pin.net) && (pin.type === 'input' || /in/i.test(pin.net))));
+}
+
 function paintLive(id) {
   const rec = liveNodes.get(id);
   if (!rec) return;
@@ -201,7 +218,7 @@ function paintLive(id) {
       if (s.amps < -1e-9) {
         nodes.push(h('span', { class: 'badge warn' }, 'takes current'));
       }
-      nodes.push(h('span', { class: 'hint' }, s.amps === null ? `${fmt(s.volts, 'V', 4)}, unknown current` : `${fmt(s.volts, 'V', 4)}, ${fmt(s.amps, 'A', 4)}, ${fmt(s.watts, 'W', 4)}`));
+      nodes.push(h('span', { class: 'hint' }, s.amps === null ? `${fmt(s.volts, 'V', 4)}, ${noCurrentText()}` : `${fmt(s.volts, 'V', 4)}, ${fmt(s.amps, 'A', 4)}, ${fmt(s.watts, 'W', 4)}`));
     }
   } else if (kind === 'load') {
     const va = voltageOf(item.plus);
@@ -376,10 +393,12 @@ function render() {
   const parts = [];
   if (firstTime) parts.push(h('p', { class: 'panel-intro' }, 'Attach a supply to a net, then point at the circuit.'));
 
+  signalHintEl = h('p', { class: 'hint signal-hint', hidden: !hasInputWithoutSignal() }, 'Inputs without a signal: right-click a net to attach one.');
   parts.push(h('div', { class: 'group' },
     h('header', null, h('h3', null, 'Supplies and signals'), addBtn),
     sources.map(renderSource),
-    own.length ? h('p', { class: 'panel-empty' }, `The schematic has its own sources: ${own.slice(0, 6).join(', ')}${own.length > 6 ? ` and ${own.length - 6} more` : ''}.`) : !sources.length && h('p', { class: 'panel-empty' }, 'No supplies or signal generators.')));
+    own.length ? h('p', { class: 'panel-empty' }, `The schematic has its own sources: ${own.slice(0, 6).join(', ')}${own.length > 6 ? ` and ${own.length - 6} more` : ''}.`) : !sources.length && h('p', { class: 'panel-empty' }, 'No supplies or signal generators.'),
+    signalHintEl));
 
   if (loads.length) {
     parts.push(h('div', { class: 'group' },
@@ -424,6 +443,7 @@ export async function init(root) {
   on('state', view.later);
   on('op', () => {
     for (const id of liveNodes.keys()) paintLive(id);
+    if (signalHintEl) signalHintEl.hidden = !hasInputWithoutSignal();
   });
   on('tab', ({ name, detail }) => {
     if (name === 'power' && detail?.id) focusEntry(root, detail.id);

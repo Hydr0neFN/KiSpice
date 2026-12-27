@@ -931,7 +931,8 @@ def solve_net(
         return _empty_result(net, layers, notes, [], len(modes) if flow is not None else 0)
 
     if board.unfilled:
-        notes.append("%d copper zones are unfilled; press B in the PCB editor to fill." % board.unfilled)
+        word = "zone is" if board.unfilled == 1 else "zones are"  # the same text as in grid.py, so that the study shows it once
+        notes.append("%d copper %s unfilled; press B in the PCB editor to fill." % (board.unfilled, word))
     if board.zones_cut:
         notes.append("The board has too much zone copper to read all of it. The resistance can be too high.")
 

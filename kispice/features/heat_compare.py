@@ -24,11 +24,21 @@ from ..terminal import FAIL, PASS, UNVERIFIED, Command, open_project, show, tabl
 from .heat import add_heat_options, use_heat_options
 
 
+def _find_other(raw: str) -> Path:
+    target = Path(raw.strip())
+    try:
+        return find_root(target)
+    except ValueError as exc:
+        if target.suffix in (".kicad_pro", ".kicad_pcb") and not target.expanduser().exists() and str(exc).endswith(" does not exist"):
+            raise ValueError("%s does not exist" % target) from None
+        raise
+
+
 def _check_project_path(raw: Any) -> Path:
     if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
         raise Problem(400, "project must be a path of a KiCad project")
     try:
-        return find_root(Path(raw.strip()))
+        return _find_other(raw)
     except (ValueError, OSError) as exc:
         raise Problem(400, str(exc)) from None
 
@@ -200,7 +210,10 @@ def _deg(value: Optional[float]) -> str:
 
 
 def _compare_table(answer: Dict[str, Any]) -> None:
-    print("Before: %s (%s)  Now: %s (%s)" % (answer["label_a"], answer["state_a"], answer["label_b"], answer["state_b"]))
+    with_state = lambda text, st: text if st in (None, "settled") else "%s (%s)" % (text, st)  # noqa: E731
+    print("Before: %s  Now: %s" % (with_state(answer["label_a"], answer["state_a"]), with_state(answer["label_b"], answer["state_b"])))
+    if answer["doubts"]:
+        print("Not complete: %s" % "; ".join(answer["doubts"]))
     hot_a = _deg(answer.get("hottest_a"))
     hot_b = _deg(answer.get("hottest_b"))
     if answer.get("hottest_a") is not None or answer.get("hottest_b") is not None:
@@ -208,7 +221,7 @@ def _compare_table(answer: Dict[str, Any]) -> None:
     cu_a = answer.get("copper_loss_a")
     cu_b = answer.get("copper_loss_b")
     if cu_a is not None or cu_b is not None:
-        fmt_cu = lambda v, st: "-" if v is None else "%s (%s)" % (unit_text(v if v >= 1e-9 else 0.0, "W"), st or "settled")  # noqa: E731
+        fmt_cu = lambda v, st: "-" if v is None else with_state(unit_text(v if v >= 1e-9 else 0.0, "W"), st)  # noqa: E731
         print("Copper loss: %s before, %s now" % (fmt_cu(cu_a, answer.get("copper_state_a")), fmt_cu(cu_b, answer.get("copper_state_b"))))
     print()
     rows = []
@@ -238,7 +251,7 @@ def heat_compare(args: argparse.Namespace) -> int:
                 label = exported.commit[:7] if len(exported.commit) >= 7 else exported.rev
                 found = compare(sim, before, project, own_bench=args.own_bench, label_a=label, label_b=project.name, notes=notes)
         else:
-            other = find_root(Path(args.other))
+            other = _find_other(args.other)
             before = Project(other, info=project.info, use_bench=args.own_bench)
             found = compare(sim, before, project, own_bench=args.own_bench, label_a=before.name, label_b=project.name)
     except RevisionError as exc:
@@ -253,16 +266,16 @@ def heat_compare(args: argparse.Namespace) -> int:
     else:
         _compare_table(answer)
         if args.png and answer.get("low") is not None and answer.get("high") is not None:
-            print("\n%s: %s and %s, from %.1f degC (dark) to %.1f degC (light)" % (args.png, answer["label_a"], answer["label_b"], answer["low"], answer["high"]))
+            print("\n%s: %s (left) and %s (right), from %.1f degC (dark) to %.1f degC (light)" % (args.png, answer["label_a"], answer["label_b"], answer["low"], answer["high"]))
         for text in answer["notes"]:
             print("note: %s" % text, file=sys.stderr)
     if answer["state_b"] in ("too hot", "runaway"):
         return FAIL
-    return UNVERIFIED if answer["state_b"] == "not settled" or answer["unknown"] or answer["blind"] else PASS
+    return UNVERIFIED if answer["state_b"] == "not settled" or answer["unknown"] or answer["blind"] or answer["doubts"] else PASS
 
 
 def add_commands(command: Command) -> None:
-    p = command("heat-compare", heat_compare, "Compare temperatures of two boards side by side. Exit code: as heat for PROJECT.")
+    p = command("heat-compare", heat_compare, "Compare temperatures of two boards side by side. Exit code: as heat for PROJECT, and 3 also when the older study has a doubt.")
     target = p.add_mutually_exclusive_group(required=True)
     target.add_argument("--with", dest="other", metavar="PATH", help="another KiCad project, .kicad_pro, .kicad_pcb or folder")
     target.add_argument("--rev", metavar="REV", help="an older git revision of PROJECT")

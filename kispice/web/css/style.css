@@ -160,8 +160,8 @@ input[type="range"]:disabled { --ink: var(--off-ink); background: none; color: v
 /* A part of a tab: a title line and content. Parts are divided by a line, not by boxes. */
 .group { padding: 12px 14px 14px; border-top: 1px solid var(--line); }
 .group:first-child { border-top: 0; }
-.group > header { display: flex; align-items: center; gap: 8px; min-height: 28px; margin-bottom: 6px; }
-.group > header h3 { flex: 1; min-width: 0; }
+.group > header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-height: 28px; margin-bottom: 6px; }
+.group > header h3 { flex: 1 0 auto; max-width: 100%; }
 .row { display: flex; align-items: center; gap: 8px; min-height: 32px; }
 .row > .grow, .grow { flex: 1; min-width: 0; }
 .fields { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 6px 10px; }
@@ -222,7 +222,9 @@ dialog header { display: flex; align-items: center; justify-content: space-betwe
 dialog .body { padding: 2px 16px 12px; overflow: auto; }
 dialog footer { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 16px 14px; }
 
-#toasts { position: fixed; z-index: 50; right: 14px; bottom: 14px; display: flex; flex-direction: column; gap: 8px; width: 340px; }
+#toasts { position: fixed; z-index: 50; right: calc(var(--side) + 14px); bottom: 14px; display: flex; flex-direction: column; gap: 8px; width: 340px; max-width: calc(100vw - var(--side) - 28px); }
+body:has(#plot:not([hidden])) #toasts { bottom: calc(var(--plot) + 14px); }
+body:has(#side[hidden]) #toasts { right: 14px; max-width: calc(100vw - 28px); }
 .toast { display: flex; align-items: flex-start; gap: 9px; padding: 8px 8px 8px 12px; border: 1px solid var(--line); border-radius: 4px; background: var(--raised); box-shadow: 0 6px 22px var(--shadow); animation: rise 120ms ease-out; }
 .toast p { flex: 1; min-width: 0; padding-top: 3px; overflow-wrap: anywhere; }
 .toast > .icon { margin-top: 5px; }
@@ -312,4 +314,5 @@ dialog footer { display: flex; justify-content: flex-end; gap: 8px; padding: 10p
 @media (max-width: 1180px) {
   :root { --side: 330px; }
   #top .project, #link span { display: none; }
+  #toasts { right: 14px; max-width: calc(100vw - 28px); }
 }

@@ -1,10 +1,11 @@
 // Heat tab: board and part temperature study.
 
-import { api, app, degrees, editBench, editText, fmt, fmtFlow, h, NO_ANSWER, numberBox, on, panel, readHeat, report, runStudy, select } from './core.js';
+import { api, app, degrees, editBench, editText, fmt, fmtFlow, h, NO_ANSWER, numberBox, on, panel, readHeat, report, select } from './core.js';
 import { line } from './charts.js';
 import { renderShares } from './shares.js';
-import { renderReachGroup } from './heat_reach.js';
+import { renderReachGroup, runHeatStudy } from './heat_reach.js';
 import { initCompare, renderCompareGroup } from './heat_compare.js';
+import { sortNotes } from './heat_notes.js';
 import { coolingGroup, insideLine, partNotes, sinkFields, sinkLine } from './cooling.js';
 
 const running = { row: null, error: '' };
@@ -16,6 +17,8 @@ let copperShowAll = false;
 let selectedRef = '';
 let selectedNet = '';
 let moreOpen = false;
+let notesOpen = false;
+const partMoreOpen = new Map();
 let networkErrors = new Map();
 
 const STATE_BADGE = {
@@ -86,6 +89,7 @@ function resultLine(heat) {
   if (heat.state === 'settled') {
     if ((heat.blind || []).length) return `Not complete: ${heat.blind.slice(0, 4).join(', ')} can be too hot`;
     if ((heat.unknown || []).length) return `Not complete: the power of ${heat.unknown.slice(0, 4).join(', ')}${heat.unknown.length > 4 ? ' and more' : ''} is unknown`;
+    if ((heat.doubts || []).length) return `Not complete: ${heat.doubts[0]}`;
     const p = parts.find((x) => typeof x.high === 'number');
     return p ? `Settled. Hottest: ${p.ref}, ${hottest(p)}` : 'Settled';
   }
@@ -114,7 +118,7 @@ function pairsText(pairs) {
 const curvePoints = (curve) => (curve ? curve[0].map((t, i) => [t, curve[1][i]]) : []); // the API gives [times, temperatures]
 
 async function runHeat() {
-  const job = await runStudy(running, draw, '/api/heat', {});
+  const job = await runHeatStudy(running, draw, '/api/heat', {});
   if (job) {
     try {
       await readHeat();
@@ -156,6 +160,8 @@ function renderRunGroup() {
     onclick: () => saveReport().catch(report),
   }, 'Save report');
 
+  const notes = heat.ready && Array.isArray(heat.notes) ? heat.notes : [];
+  const { shown } = sortNotes(notes);
   const summary = heat.ready
     ? [
       h('div', { class: 'heat-summary' },
@@ -163,8 +169,8 @@ function renderRunGroup() {
         heat.stale && h('span', { class: 'badge warn' }, 'out of date')),
       insideLine(heat),
       heat.window && h('p', { class: 'hint heat-window' }, heat.window),
-      heat.notes?.length > 0 && h('div', { class: 'heat-notes' },
-        heat.notes.map((n) => h('p', { class: 'note' }, degrees(n)))),
+      shown.length > 0 && h('div', { class: 'heat-notes' },
+        shown.map((n) => h('p', { class: 'note' }, degrees(n)))),
     ]
     : [h('p', { class: 'hint', style: { 'margin-top': '6px' } }, 'Run to work out board and part temperatures.')];
 
@@ -233,6 +239,21 @@ function renderBoardGroup() {
     details);
 }
 
+function renderNotesBox() {
+  const heat = app.heat || { ready: false };
+  if (!heat.ready) return null;
+  const { boxed } = sortNotes(heat.notes || []);
+  if (!boxed.length) return null;
+  const label = `${boxed.length} ${boxed.length === 1 ? 'note' : 'notes'}`;
+  return h('details', {
+    class: 'heat-more heat-notes-box',
+    open: notesOpen,
+    ontoggle: (e) => { notesOpen = e.currentTarget.open; },
+  },
+  h('summary', null, label),
+  h('div', { class: 'heat-notes' }, boxed.map((n) => h('p', { class: 'note' }, degrees(n)))));
+}
+
 function renderPartDetails(part) {
   const ref = part.ref;
   const saved = app.state.bench.heat?.parts?.[ref] || {};
@@ -285,6 +306,17 @@ function renderPartDetails(part) {
 
   const pts = curvePoints(part.curve);
   const actsText = part.acts ? String(part.acts) : 'The heat changes this part in the circuit';
+  const hasVal = (v) => v !== undefined && v !== null && v !== '';
+  const hasMore = Boolean(
+    hasVal(saved.ja) ||
+    hasVal(saved.sink) ||
+    hasVal(saved.rcs) ||
+    hasVal(saved.jct) ||
+    hasVal(saved.tc) ||
+    (Array.isArray(saved.pairs) && saved.pairs.length > 0) ||
+    err
+  );
+  const isMoreOpen = partMoreOpen.has(ref) ? partMoreOpen.get(ref) : hasMore;
 
   return h('tr', { class: 'heat-detail-row' },
     h('td', { colspan: '5' },
@@ -294,18 +326,26 @@ function renderPartDetails(part) {
         part.source !== undefined && h('p', { class: 'hint' }, actsText),
         partNotes(app.heat || {}, ref),
         part.notes?.length > 0 && part.notes.map((n) => h('p', { class: 'note' }, degrees(n))),
+        renderShares(part),
         h('div', { class: 'panel-form' },
           h('label', null, 'Power (W)'),
-          numberBox({ value: saved.power ?? null, unit: 'W', title: `${ref} power (W)`, empty: 'from the simulation', min: 0, onChange: (v) => setPartKey(ref, 'power', v) }),
+          numberBox({ value: saved.power ?? null, unit: 'W', title: `${ref} power (W)`, empty: 'auto', min: 0, onChange: (v) => setPartKey(ref, 'power', v) }),
           h('label', null, 'RthJB (K/W)'),
           numberBox({ value: saved.jb ?? null, title: `${ref} RthJB (K/W)`, empty: 'auto', min: 0, onChange: (v) => setPartKey(ref, 'jb', v) }),
           h('label', null, 'RthJC (K/W)'),
           numberBox({ value: saved.jc ?? null, title: `${ref} RthJC (K/W)`, empty: 'auto', min: 0, onChange: (v) => setPartKey(ref, 'jc', v) }),
+          h('label', null, 'Limit (°C)'),
+          numberBox({ value: saved.limit ?? null, unit: 'degC', title: `${ref} limit (°C)`, empty: 'auto', onChange: (v) => setPartKey(ref, 'limit', v) })),
+        h('details', {
+          class: 'heat-more heat-part-more',
+          open: isMoreOpen,
+          ontoggle: (e) => { partMoreOpen.set(ref, e.currentTarget.open); },
+        },
+        h('summary', null, 'More'),
+        h('div', { class: 'panel-form' },
           h('label', null, 'RthJA (K/W)'),
           numberBox({ value: saved.ja ?? null, title: `${ref} RthJA (K/W)`, empty: 'auto', min: 0, onChange: (v) => setPartKey(ref, 'ja', v) }),
           sinkFields(ref, saved, setPartKey),
-          h('label', null, 'Limit (°C)'),
-          numberBox({ value: saved.limit ?? null, unit: 'degC', title: `${ref} limit (°C)`, empty: 'auto', onChange: (v) => setPartKey(ref, 'limit', v) }),
           h('label', null, 'Tempco (1/K)'),
           numberBox({ value: saved.tc ?? null, title: `${ref} tempco (1/K)`, empty: 'auto', onChange: (v) => setPartKey(ref, 'tc', v) }),
           h('label', null, 'Network'),
@@ -313,8 +353,7 @@ function renderPartDetails(part) {
             netInput,
             h('button', { class: 'btn small', type: 'button', onclick: () => fileInput.click() }, 'XML'),
             fileInput)),
-        err && h('p', { class: 'error-inline' }, err),
-        renderShares(part),
+        err && h('p', { class: 'error-inline' }, err)),
         pts.length > 0 && h('div', { class: 'heat-curve' },
           h('p', { class: 'hint' }, typeof part.top === 'number' ? `Peak: ${tempText(part.top)}` : 'Temperature over time'),
           line(pts, { xUnit: 's', yUnit: 'degC', width: 320, height: 130 })))));
@@ -345,7 +384,7 @@ function renderPartsGroup() {
     const tempTitle = part.how === 'board'
       ? 'Board temperature under this part'
       : part.typical ? 'Calculated from typical thermal resistance' : undefined;
-    const marginText = typeof part.margin === 'number' && Number.isFinite(part.margin) ? fmt(part.margin, 'degC', 3) : '—';
+    const marginText = typeof part.margin === 'number' && Number.isFinite(part.margin) ? fmt(part.margin, 'K', 3) : '—';
 
     body.push(h('tr', {
       class: ['link', isSel && 'marked'],
@@ -524,7 +563,16 @@ function renderCopperGroup() {
 }
 
 export async function init(root) {
-  const p = panel(root, () => [renderRunGroup(), renderBoardGroup(), coolingGroup(app.state.bench.heat || {}, setBoardKey), renderPartsGroup(), renderCopperGroup(), renderReachGroup(() => draw()), renderCompareGroup()]);
+  const p = panel(root, () => {
+    const heat = app.heat || { ready: false };
+    const board = renderBoardGroup();
+    const cool = coolingGroup(app.state.bench.heat || {}, setBoardKey);
+    const parts = renderPartsGroup();
+    const tail = [renderCopperGroup(), renderReachGroup(() => draw()), renderCompareGroup()];
+    return heat.ready
+      ? [renderRunGroup(), parts, renderNotesBox(), board, cool, ...tail]
+      : [renderRunGroup(), board, cool, parts, ...tail];
+  });
   draw = p.draw;
   draw();
   initCompare(p.later);

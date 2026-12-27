@@ -135,7 +135,7 @@ class Study(unittest.TestCase):
             _, r = self.run_study({"cell": 2, "parts": {"U1": dict(extra, power=1, sink=10)}})
             self.assertIsNone(r.parts["U1"].sink_power)
             self.assertAlmostEqual(r.parts["U1"].high, plain.parts["U1"].high, places=6)
-            self.assertTrue(any("U1: the heatsink has no effect" in n and "jct" in n for n in r.notes))
+            self.assertTrue(any("U1: the heatsink has no effect" in n and "RthJC to the top" in n for n in r.notes))
         _, r = self.run_study({"cell": 2, "parts": {"Q1": {"power": 0.2, "sink": 10}}})
         self.assertTrue(any("Q1: the heatsink has no effect. Enter RthJC" in n for n in r.notes))
 

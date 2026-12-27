@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from tests import ngrun
@@ -18,7 +19,7 @@ from kispice.expr import ExprError
 from kispice.features.studies import start_monte_carlo, start_sensitivity, start_solve, start_sweep
 from kispice.ngspice.engine import EngineError, Worker
 from kispice.project import Project
-from kispice.session import Session
+from kispice.session import Job, Session
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 SOURCE = {"id": "SIG1", "type": "generator", "plus": "/SENSE_IN", "minus": "", "on": True, "shape": "sine", "offset": 0.2, "amplitude": 0.05, "frequency": 100}
@@ -184,6 +185,17 @@ class Crash(unittest.TestCase):
         thread.join()
         self.assertEqual(ended, [int(signal.SIGSEGV)])
         self.assertTrue(worker.run(deck, ["op"]).ok)
+
+
+class Progress(unittest.TestCase):
+    def test_the_text_of_a_new_step_is_sent_at_once(self):
+        """A step can take many seconds. Its text came right after the one before, and was lost."""
+        said = []
+        job = Job(SimpleNamespace(emit=lambda kind, view: said.append((view["text"], view["done"]))), 1, "heat", "Temperature")
+        for text, done in (("a", 0.1), ("a", 0.2), ("b", 0.3), ("b", 0.4)):
+            job.text = text
+            job.progress(done, 1.0)
+        self.assertEqual(said, [("a", 0.1), ("b", 0.3)])
 
 
 if __name__ == "__main__":

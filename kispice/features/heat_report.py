@@ -131,6 +131,11 @@ td.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 .shares span { display: block; border-right: 1px solid #ffffff; background: #7d9094; }
 .shares .share-self { background: #b3441e; }
 .shares .share-copper { background: #c98a2b; }
+.share-key { display: inline-block; margin-right: 10px; }
+.share-key i { display: inline-block; width: 10px; height: 8px; vertical-align: middle; margin-right: 3px; border: 1px solid #556669; }
+.share-key .share-self { background: #b3441e; }
+.share-key .share-copper { background: #c98a2b; }
+.share-key .share-part { background: #7d9094; }
 .silent { font-size: 12px; color: #3f5559; margin-top: 6px; }
 .notes { margin: 6px 0 0; padding-left: 18px; }
 .notes li { margin: 2px 0; }
@@ -216,7 +221,7 @@ def _overall_state(answer: Mapping[str, Any]) -> Tuple[str, str]:
     unknown = list(answer.get("unknown") or [])
     blind = list(answer.get("blind") or [])
     if raw == "settled":
-        if unknown or blind:
+        if unknown or blind or answer.get("doubts"):
             return "Not complete", "overall-warn"
         return "Settled", "overall-ok"
     if raw == "too hot":
@@ -587,6 +592,7 @@ def _shares_section(answer: Mapping[str, Any]) -> str:
         return head + '<p class="empty">No shares%s.</p>' % (": the result is %s" % _esc(state) if state in ("runaway", "not settled") else " in this result")
     return head + (
         '<table><thead><tr><th>Ref</th><th class="num">Rise</th><th>Shares of the rise</th></tr></thead><tbody>%s</tbody></table>'
+        '<p class="silent"><span class="share-key"><i class="share-self"></i>self</span><span class="share-key"><i class="share-copper"></i>copper</span><span class="share-key"><i class="share-part"></i>other parts</span></p>'
         '<p class="silent">The hottest parts on the board, with the cooling of this result. A part that is switched off changes the rest, so its share is not what the temperature would drop.</p>'
     ) % "".join(rows)
 
@@ -640,7 +646,7 @@ def _board_stack_info(board: Any) -> Tuple[Optional[float], Optional[float], boo
     nl = len(layers)
     copper = list(st.get("copper") or [])
     gaps = list(st.get("gaps") or [])
-    if nl and len(copper) == nl and len(gaps) == max(0, nl - 1):
+    if nl and len(copper) == nl and len(gaps) == max(0, nl - 1) and st.get("read"):
         cu_um = float(copper[0]) * 1000.0
         thick_mm = float(sum(copper) + sum(gaps))
         return cu_um, thick_mm, True
@@ -772,7 +778,7 @@ def page(answer: Mapping[str, Any], project: Any, bench: Mapping[str, Any], when
         '<header>'
         '<h1>Temperature of %s <span class="overall %s">%s</span></h1>'
         '<p class="meta">%s &middot; KiSpice %s</p>'
-        '<p class="estimate">An estimate, not a measurement. See docs/HEAT.md.</p>'
+        '<p class="estimate">An estimate, not a measurement. A single temperature can be wrong by 40&nbsp;%% of the rise or more. See <a href="https://github.com/Hydr0neFN/KiSpice/blob/main/docs/HEAT.md" target="_blank" rel="noopener">docs/HEAT.md</a>.</p>'
         '</header>'
         % (_esc(name), state_cls, _esc(state_label), _esc(when_text), _esc(__version__))
     )

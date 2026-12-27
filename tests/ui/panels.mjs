@@ -51,7 +51,7 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   // ---- Power ----
   // The input of the new bench floats, so the LED is on or off: 9.6 mA or 18.7 mA
   const psuText = await page.$eval('#tab-power .entry[data-id="PSU1"] .entry-read', (e) => e.textContent);
-  assert(/12\s*V, unknown current/.test(psuText), `PSU1 with a floating input: ${psuText}`);
+  assert(/12\s*V, current not computed \(check floating nets\)/.test(psuText), `PSU1 with a floating input: ${psuText}`);
 
   await core((c) => c.select({ kind: 'net', net: '/SENSE_IN' }));
   await click('#tab-power .group header button');

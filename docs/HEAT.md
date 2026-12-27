@@ -4,25 +4,26 @@ KiSpice works out how hot each part gets, from the power in the simulation and t
 
 ![The tab Heat, and the temperature on the PCB](images/heat.png)
 
-**Use it to compare layouts. Do not use it to approve one temperature:** see [How good it is](#how-good-it-is).
+**Use it to compare layouts. Do not use it to approve one temperature** (a 50 K rise can be 30–100 K in reality): see [How good it is](#how-good-it-is).
 
 ## How to use it
 
 1. Give power to the board and click **Work out temperatures**.
 2. Read the list. The hottest part is first. The button **Heat** on the PCB shows the map, and the pointer reads it.
 3. Look for "unknown". KiSpice does not know the power of a part without a model. Click the part and type its power.
-4. Type `RthJB` or `RthJC` and the limit from the data sheet of each hot part. Without them, KiSpice uses typical values of the package and shows a range.
+4. Type `RthJB` (junction to board) or `RthJC` (junction to case) and the limit from the data sheet of each hot part. Without them, KiSpice uses typical values of the package and shows a range.
 
 ```
-kispice heat --power U1=0.8 --png heat.png     # the list, and a picture of both sides
-kispice heat --tran 20m --ambient 50 --json
+kispice heat PROJECT --power U1=0.8 --png heat.png     # the list, and a picture of both sides
+kispice heat PROJECT --tran 20m --ambient 50 --json
 ```
 
-The exit code is 0 (cool enough), 1 (too hot, or thermal runaway), 2 (error) or 3 (not complete: a power or a junction temperature is unknown, or the loop did not settle).
+The exit code is 0 (cool enough), 1 (too hot, or thermal runaway), 2 (error) or 3 (not complete: a power or a junction temperature is unknown, the loop did not settle, or the transient was too short).
 
 ## What it calculates
 
-- **Power.** The operating point, or the mean of a transient. A typed power replaces it.
+- **Power.** The operating point, or the mean of a transient. A typed power replaces it. A capacitor or an inductor gives only the heat in its resistance (`ESR` or `DCR`), not the energy that it stores. When its model has more parasitic values, for example a model from LTspice with a parallel resistance, KiSpice uses the mean of its whole power. That mean is correct only in a run that settled.
+- **Run time.** A transient must be long enough to settle. When the power of an important part still changes by more than 10 % between the first and the last periods of the mean, KiSpice says so and the result is not complete. A run with less than 4 periods of the generator is too short for this check, so its result is also not complete. When the generators have different frequencies, KiSpice does not make this check. Generators with the shape `dc`, `pwl` or `csv` do not count, because they have no period. KiSpice does not check a circuit without a periodic generator at all, for example a converter that oscillates on its own. Make this run long enough yourself.
 - **Board.** The copper of each layer, the vias and the board material on a grid of 0.5 mm (1 mm for a large board). Both faces lose heat to the air and by radiation. The air is still, without another [cooling](#cooling). The heat of a part goes in through its pads.
 - **Junction.** The board under the part, plus the power times the thermal resistance. A part with an exposed pad or a tab uses `RthJC`, any other known package `RthJB`. When the thermal resistance of a part is not known and the part can be too hot, the result is not complete. A part that stands in free air (TO-220) uses
   `RthJA` and gives no heat to the board. A TO-220 with its tab down also uses `RthJA`, because its footprint has no copper for the tab, but it heats the board through its pins. `RthJA` knows nothing
@@ -82,9 +83,9 @@ KiSpice calculates the Joule loss, the voltage drop and the current density in t
 Without these settings the board stands in still air. Set them in **Cooling** on the tab **Heat**, in `bench.heat`, or on the command line. Each of them gives an **estimate**, and the result says in notes what it assumed.
 
 ```
-kispice heat --air 2                            # 2 m/s of moving air
-kispice heat --plate 25 --plate-side bottom     # a cold plate of 25 °C
-kispice heat --box 0.06 --sink U1=10            # a closed box, and a heatsink of 10 K/W on U1
+kispice heat PROJECT --air 2                            # 2 m/s of moving air
+kispice heat PROJECT --plate 25 --plate-side bottom     # a cold plate of 25 °C
+kispice heat PROJECT --box 0.06 --sink U1=10            # a closed box, and a heatsink of 10 K/W on U1
 ```
 
 | `bench.heat` | Meaning | Without a value |
@@ -188,9 +189,9 @@ kispice heat-reach PROJECT --what RLOAD --low 10 --high 10k --json   # the value
 
 Each trial runs one complete heat study on a snapshot copy of the bench taken at the start of the search; the saved bench never changes. A trial is good when every part with a known temperature is at or below its limit minus the margin and the state is not `too hot`, `runaway`, `not settled` or `error` (a trial that raises counts as not good with state `error`, its text goes into the notes, and the answer is not complete; when the bench as it is now raises, the search ends with that error). For ambient temperature, KiSpice steps from the bench ambient by the smallest clearance, then brackets and bisects to within 1 K (at most 10 trials). For another number, it probes one step (10 %) up and down to pick the likely direction first, marches in each direction with a doubling step to the first change or to the bound itself (a real trial, compared with a relative tolerance rather than an absolute epsilon), then bisects to within 1 % (at most 16 trials). When the present bench is already not good, it searches in the good direction and says so.
 
-The answer has one of three ends (`end` field): `border` (a limit was found), `all_good` (no limit in the range: a number stayed good in both directions, or the ambient stayed good up to its highest value, 200 °C or `--high`), or `stopped` (the trial budget was used up; `stopped` is true and the answer gives the furthest good value reached with "Stopped" in the sentence and notes). When any part is `unknown` or `blind` or a trial failed, the sentence starts with `Not complete:` and the notes give the reason.
+The answer has one of three ends (`end` field): `border` (a limit was found), `all_good` (no limit in the range: a number stayed good in both directions, or the ambient stayed good up to its highest value, 200 °C or `--high`), or `stopped` (the trial budget was used up; `stopped` is true and the answer gives the furthest good value reached with "Stopped" in the sentence and notes). When any part is `unknown` or `blind`, a trial failed, or a good trial did not settle, the sentence starts with `Not complete:` and the notes give the reason.
 
-The exit code is 0 when the present bench is good and the result is complete with no typical limit, 1 when the present bench is not good, 2 on error, and 3 when any part is `unknown` or `blind`, a trial failed, or any trial's worst part uses a typical limit (also when nothing limits).
+The exit code is 0 when the present bench is good and the result is complete with no typical limit, 1 when the present bench is not good, 2 on error, and 3 when any part is `unknown` or `blind`, a trial failed, a good trial did not settle, or any trial's worst part uses a typical limit (also when nothing limits).
 
 What the method does not know: it assumes that moving further in one direction always gets worse, so a circuit with several operating regions can fail inside the range. It inherits all limits of the heat study below, including typical package resistances and typical limits.
 
@@ -205,7 +206,7 @@ kispice heat-compare PROJECT --rev HEAD~1 --png compare.png
 
 By default, both boards use the bench of `PROJECT`, so that only the board differs. The options of `kispice heat` for power and cooling (`--power`, `--air`, `--sink`, ...) work here too, for both boards. Pass `--own-bench` to let the other board use its own bench file: then the options change only `PROJECT`. `--with` accepts the same project forms as the other commands (`.kicad_pro`, `.kicad_pcb`, `.kicad_sch` or a project folder). `--rev` exports the project folder from that git revision into a temporary folder using safe git plumbing commands only.
 
-The exit code is the same as `heat` for `PROJECT`: 0 (cool enough), 1 (too hot, or thermal runaway), 2 (error) or 3 (not complete).
+The exit code is the same as `heat` for `PROJECT`: 0 (cool enough), 1 (too hot, or thermal runaway), 2 (error) or 3 (not complete). It is also 3 when the study of the older board has a doubt, for example a circuit that did not settle.
 
 The table lists each part with its temperature before and now, and the signed change (`+` hotter, `-` colder), sorted by the size of the change. Parts that exist on only one board are marked. A part with the same reference but a different footprint or value gets a note. The PNG output and the **Compare** group at the end of the **Heat** tab show both top-layer maps with one shared colour scale.
 

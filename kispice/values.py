@@ -15,6 +15,47 @@ _INFIX = re.compile(r"^\s*([+-]?)(\d+)(" + _PRE + r"|[RrVEFHA])(\d+)\s*([A-Za-z]
 _UNIT_WORDS = {
     "", "v", "a", "w", "hz", "s", "f", "h", "ohm", "ohms", "r", "c", "degc", "%", "va", "vdc", "vpp", "vrms", "v/us", "v/s", "db", "deg", "wb",
 }
+_UNIT_KIND = {
+    "ohm": "ohm", "ohms": "ohm", "r": "ohm",
+    "f": "F", "h": "H",
+    "v": "V", "vdc": "V", "vpp": "V", "vrms": "V",
+    "a": "A", "s": "s", "hz": "Hz",
+}
+_UNIT_NAME = {
+    "ohm": "a resistance", "F": "a capacitance", "H": "an inductance",
+    "V": "a voltage", "A": "a current", "s": "a time", "Hz": "a frequency",
+}
+_UNIT_EXAMPLE = {
+    "ohm": "4.7k", "F": "100n", "H": "10u",
+    "V": "3.3", "A": "10m", "s": "1m", "Hz": "1k",
+}
+
+
+def unit_of_number(text: object) -> str:
+    """Return the canonical unit (ohm, F, H, V, A, s, Hz) written in a number text, or empty string."""
+    if not isinstance(text, str):
+        return ""
+    s = normalize(text).strip()
+    s = re.sub(r"(?<=\d),(?=\d)", ".", s)
+    m = _PLAIN.match(s)
+    if m and m.group(3).lower() in _UNIT_WORDS:
+        return _UNIT_KIND.get(m.group(3).lower(), "")
+    m = _INFIX.match(s)
+    if m and m.group(5).lower() in _UNIT_WORDS:
+        raw = m.group(5).lower() or (m.group(3).lower() if m.group(3) in "RrVFHA" else "")
+        return _UNIT_KIND.get(raw, "")
+    return ""
+
+
+def check_unit(name: str, text: object, expected: str) -> None:
+    """Raise ValueError when a number text carries the unit letter of another quantity."""
+    want = _UNIT_KIND.get(expected.lower(), "") if expected else ""
+    if not want:
+        return
+    got = unit_of_number(text)
+    if got and got != want:
+        raw = str(text).strip()
+        raise ValueError("%s=%s: %s is %s. %s needs %s, for example %s." % (name, raw, raw, _UNIT_NAME[got], name, want, _UNIT_EXAMPLE[want]))
 
 
 def normalize(text: str) -> str:

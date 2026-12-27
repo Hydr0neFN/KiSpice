@@ -85,15 +85,25 @@ export function toast(level, text, action = null) {
 
 /**
  * Ask something. body is a text or an element. buttons: [{label, value, kind: 'primary' | 'danger'}].
+ * validate(value): return false to keep the dialog open when a button with a truthy value is pressed.
  * Resolves to the value of the button, or null when the user closes the dialog.
  */
-export function dialog({ title, body, buttons = [{ label: 'Close', value: true }], wide = false }) {
+export function dialog({ title, body, buttons = [{ label: 'Close', value: true }], wide = false, validate = null }) {
   return new Promise((resolve) => {
-    const el = h('dialog', { class: wide && 'wide', 'aria-label': title },
-      h('form', { method: 'dialog' },
-        h('header', null, h('h2', null, title), h('button', { class: 'btn quiet icon-only', value: '', title: 'Close', formnovalidate: true }, icon('close'))),
-        h('div', { class: 'body' }, typeof body === 'string' ? h('p', null, body) : body),
-        h('footer', null, buttons.map((b, i) => h('button', { class: ['btn', b.kind], value: String(i) }, b.label)))));
+    const form = h('form', { method: 'dialog' },
+      h('header', null, h('h2', null, title), h('button', { class: 'btn quiet icon-only', value: '', title: 'Close', formnovalidate: true }, icon('close'))),
+      h('div', { class: 'body' }, typeof body === 'string' ? h('p', null, body) : body),
+      h('footer', null, buttons.map((b, i) => h('button', { class: ['btn', b.kind], value: String(i) }, b.label))));
+    if (validate) {
+      form.addEventListener('submit', (e) => {
+        const val = e.submitter?.getAttribute('value');
+        if (!val) return;
+        const chosen = buttons[Number(val)]?.value;
+        if (!chosen) return;
+        if (validate(chosen) === false) e.preventDefault();
+      });
+    }
+    const el = h('dialog', { class: wide && 'wide', 'aria-label': title }, form);
     el.addEventListener('close', () => {
       resolve(el.returnValue === '' ? null : buttons[Number(el.returnValue)].value);
       el.remove();

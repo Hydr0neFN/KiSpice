@@ -29,6 +29,7 @@ from .kicad.design import Component
 from .kicad.link import LinkError
 from .kicad.schematic import page_svg
 from .kicad.writeback import WriteBackError
+from .ltspice.library import MODEL_FOLDER
 from .ngspice.deck import DeckError
 from .ngspice.engine import Cancelled, EngineError
 from .parts.attach import MODEL_ENDINGS, list_models
@@ -44,7 +45,7 @@ KEEP_RUNS = 30
 KEEP_UNDO = 100
 KEEP_POINTS = 3000000  # numbers in the cache of calculated traces
 RUN_LIMIT = 600.0
-UPLOADS = "kispice-models"
+UPLOADS = MODEL_FOLDER
 MODEL_FILES = MODEL_ENDINGS + (".asy",)
 TABLE_FILES = (".csv", ".tsv")
 _CIRCUIT = ("ground", "temperature", "sources", "loads", "instruments", "parts", "models", "vars", "options")
@@ -71,7 +72,7 @@ class Job:
         self.cancel = threading.Event()
         self.started, self.seconds = time.time(), 0.0
         self.finished = threading.Event()
-        self._session, self._told = session, 0.0
+        self._session, self._told, self._said = session, 0.0, ""
 
     def progress(self, done: float, total: float) -> None:
         self.done, self.total = done, total
@@ -85,8 +86,8 @@ class Job:
 
     def _tell(self) -> None:
         now = time.monotonic()
-        if now - self._told > 0.15:
-            self._told = now
+        if now - self._told > 0.15 or self.text != self._said:  # a new step can take long, so its text must not get lost
+            self._told, self._said = now, self.text
             self._session.emit("job", self.view())
 
     def view(self, full: bool = False) -> Dict[str, Any]:

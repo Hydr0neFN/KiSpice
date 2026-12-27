@@ -17,9 +17,9 @@ On the page:
 On the command line:
 
 ```sh
-kispice emi --tran 20u --step 2n --frequency 500k --height 5 --png emi.png
-kispice emi --tran 20u --line 500k --line 5M --with before.kicad_pcb --csv h.csv
-kispice emi --tran 20u --pad PSU1+=J1.1 --side back --plane In1.Cu --json
+kispice emi PROJECT --tran 20u --step 2n --frequency 500k --height 5 --png emi.png
+kispice emi PROJECT --tran 20u --line 500k --line 5M --with before.kicad_pcb --csv h.csv
+kispice emi PROJECT --tran 20u --pad PSU1+=J1.1 --side back --plane In1.Cu --json
 ```
 
 `--step STEP` sets the largest time step of the transient analysis (for example `2n`). `--with` reuses the currents from the one simulation on `OTHER.kicad_pcb` with a shared grid covering both boards, and prints the change from `OTHER` to the project board. Lines that could not be compared are printed under `Not compared:` with the reason. The command also prints the pad chosen for each bench terminal, one line each, with the hint `--pad END=PAD`. `--png` draws the maps side by side on a 40 dB scale below the largest value of all lines. `--csv` writes the last map that was not refused. The folders of `--png` and `--csv` must already exist before the simulation starts.

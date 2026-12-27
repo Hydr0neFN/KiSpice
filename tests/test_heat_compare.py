@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
-import re
 import shutil
 import struct
 import subprocess
@@ -13,10 +14,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from tests import ngrun
-from kispice import server
 from kispice.__main__ import parser
 from kispice.api import Problem
-from kispice.features.heat_compare import _compare, _missing_library_notes, _outside_files, _revisions, _revision_notes
+from kispice.features.heat_compare import _compare, _compare_table, _missing_library_notes, _outside_files, _revisions, _revision_notes
 from kispice.kicad.revision import export_revision
 from kispice.project import Project
 from kispice.sim.analysis import Simulator
@@ -102,7 +102,16 @@ class CompareLogic(unittest.TestCase):
             "U1": SimpleNamespace(footprint="SOT-23", value="1117-3.3"),
         }
         ans = compare_results(a, b, comps_a, comps_b, label_a="rev1", label_b="now").answer()
-        self.assertEqual((ans["state_a"], ans["state_b"]), ("settled", "too hot"))
+        self.assertEqual((ans["state_a"], ans["state_b"], ans["doubts"]), ("settled", "too hot", []))
+        # "settled" is the normal case and stays out of the text: next to "Not complete" it looks like a contradiction.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            _compare_table(ans)
+        self.assertEqual(out.getvalue().splitlines()[0], "Before: rev1  Now: now (too hot)")
+        self.assertNotIn("settled", out.getvalue())
+        # A doubt of one side is a doubt of the change.
+        a.doubts, b.doubts = ["short", "copper"], ["short"]
+        self.assertEqual(compare_results(a, b, comps_a, comps_b, label_a="rev1", label_b="now").answer()["doubts"], ["short", "copper"])
         # U1 |+70| > Q1 |-17|; then only parts (R_NEW, R_OLD).
         self.assertEqual([r["ref"] for r in ans["rows"]], ["U1", "Q1", "R_NEW", "R_OLD"])
         by_ref = {r["ref"]: r for r in ans["rows"]}
@@ -296,6 +305,30 @@ class CompareBoard(unittest.TestCase):
             for row in ans["rows"]:
                 if row["change"] is not None:
                     self.assertAlmostEqual(row["change"], 0.0, places=6)
+
+    def test_equal_labels_include_folder_names_and_missing_pro(self):
+        from kispice.features.heat_compare import _find_other
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pro_a = self._copy_example(base / "board-a")
+            pro_b = self._copy_example(base / "board-b")
+            pa = Project(pro_a)
+            pb = Project(pro_b)
+            bench = dict(pb.bench)
+            bench["analysis"] = {"type": "op"}
+            bench["heat"] = {"cell": 2, "traces": False, "parts": {"U1": {"power": 0.5}}}
+            pb.set_bench(bench, save=False)
+            sim = Simulator()
+            try:
+                ans = compare(sim, pa, pb).answer()
+            finally:
+                sim.close()
+            self.assertEqual(ans["label_a"], "board-a/sensor-board")
+            self.assertEqual(ans["label_b"], "board-b/sensor-board")
+            missing = base / "no-such-file.kicad_pro"
+            with self.assertRaises(ValueError) as ctx:
+                _find_other(str(missing))
+            self.assertIn("no-such-file.kicad_pro", str(ctx.exception))
 
 
 if __name__ == "__main__":

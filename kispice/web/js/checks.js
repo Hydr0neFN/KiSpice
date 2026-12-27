@@ -90,9 +90,25 @@ async function openCheckDialog({ index = -1, initialExpr = '' } = {}) {
   h('option', { value: 'bench', selected: !draft.useSaved }, 'As the bench'),
   h('option', { value: 'saved', selected: draft.useSaved }, savedLabel));
 
+  const exprErr = h('div', { class: 'error-inline number-error', role: 'alert', id: 'check-expr-error', hidden: true });
+  const setExprError = (text) => {
+    exprIn.classList.toggle('wrong', Boolean(text));
+    if (text) {
+      exprIn.setAttribute('aria-invalid', 'true');
+      exprIn.setAttribute('aria-describedby', exprErr.id);
+      exprErr.textContent = text;
+      exprErr.hidden = false;
+    } else {
+      exprIn.removeAttribute('aria-invalid');
+      exprIn.removeAttribute('aria-describedby');
+      exprErr.hidden = true;
+    }
+  };
+  exprIn.addEventListener('input', () => { if (exprIn.value.trim()) setExprError(''); });
+
   const body = h('div', { class: 'panel-form' },
     h('label', null, 'Name'), nameIn,
-    h('label', null, 'Expression'), exprIn,
+    h('label', null, 'Expression'), exprIn, exprErr,
     h('label', null, 'Minimum'), minBox,
     h('label', null, 'Maximum'), maxBox,
     h('label', null, 'Analysis'), analysisSel);
@@ -101,6 +117,22 @@ async function openCheckDialog({ index = -1, initialExpr = '' } = {}) {
     title: index >= 0 ? 'Edit check' : 'Add a check',
     body,
     buttons: [{ label: 'Cancel', value: null }, { label: index >= 0 ? 'Save' : 'Add', value: true, kind: 'primary' }],
+    validate: () => {
+      let first = null;
+      if (!exprIn.value.trim()) {
+        setExprError('Enter an expression, for example V(+5V).');
+        first = exprIn;
+      } else {
+        setExprError('');
+      }
+      if (!minBox.validate() && !first) first = minBox;
+      if (!maxBox.validate() && !first) first = maxBox;
+      if (first) {
+        first.focus();
+        return false;
+      }
+      return true;
+    },
   });
   if (!ok) return;
 
@@ -212,6 +244,16 @@ async function openHeatCheckDialog({ index = -1, initialHeat = '*' } = {}) {
     title: index >= 0 ? 'Edit temperature limit' : 'Add a temperature limit',
     body,
     buttons: [{ label: 'Cancel', value: null }, { label: index >= 0 ? 'Save' : 'Add', value: true, kind: 'primary' }],
+    validate: () => {
+      let first = null;
+      if (!maxBox.validate() && !first) first = maxBox;
+      if (!marginBox.validate() && !first) first = marginBox;
+      if (first) {
+        first.focus();
+        return false;
+      }
+      return true;
+    },
   });
   if (!ok) return;
 

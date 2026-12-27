@@ -132,7 +132,7 @@ function drawProgress() {
 // ---- meter ---------------------------------------------------------------------------------------------------------------------------------
 
 const MODES = [['V', 'V', 'Voltage of a net (V)'], ['dV', 'ΔV', 'Voltage between two nets (D)'], ['I', 'I', 'Current into a pin or through a part (I)'], ['P', 'P', 'Power of a part (P)']];
-const HINTS = { V: 'Point at a net. Click to plot it, right-click to attach a supply.', dV: 'Click the net for the black lead.', I: 'Point at a pin or at a part.', P: 'Point at a part.' };
+const HINTS = { V: 'Point at a net. Click to plot it, right-click to attach a supply.', dV: 'Click the net for the black lead.', I: 'Point at a pin or at a part. Click to plot its current.', P: 'Point at a part. Click to plot its power.' };
 
 function subject(item) {
   if (item.kind === 'net') {
@@ -289,9 +289,9 @@ function buildSplitters() {
 // ---- keys and help ------------------------------------------------------------------------------------------------------------------------------------------------
 
 const HELP = [
-  ['Point', 'The meter shows the net, the pin or the part under the pointer.'], ['Click', 'Select it, and move the free probe there.'], ['Shift + click', 'Add one more probe.'], ['Alt + click', 'Measure the power of a part.'],
+  ['Point', 'Show the reading under the pointer.'], ['Click', 'Select it and plot it (replaces the last unpinned trace).'], ['Shift + click', 'Keep the present traces and add one more.'], ['Alt + click', 'Measure the power of a part.'],
   ['Right click', 'Attach a supply, a generator or a load to a net.'], ['Double click', 'Show the part in the tab Parts.'], ['Wheel, drag', 'Zoom and move.'], ['V  D  I  P', 'Voltage, difference, current, power.'],
-  ['F', 'Show all.'], ['Space', 'Run the analysis.'], ['Esc', 'Clear the selection.'], ['Ctrl + Z', 'Undo. Ctrl + Shift + Z is redo.'], [`1 to ${TABS.length}`, 'The tabs on the right.'],
+  ['/', 'Open the plot and add a trace.'], ['F', 'Show all.'], ['Space', 'Run the analysis.'], ['Esc', 'Clear the selection.'], ['Ctrl + Z', 'Undo. Ctrl + Shift + Z is redo.'], [`1 to ${TABS.length}`, 'The tabs on the right.'],
 ];
 
 const help = async () => {
@@ -314,13 +314,20 @@ function keys(e) {
   else if (command && key === 'y') step('redo');
   else if (command && key === 'enter') run();
   else if (command || e.altKey) return;
-  else if (key === ' ' && !e.target.closest?.('button, [role=tab]')) run();
+  else if (key === ' ' && !e.target.closest?.('button, [role=tab], input[type=checkbox], summary')) run();
   else if (key === 'v') setMode('V');
   else if (key === 'd') setMode('dV');
   else if (key === 'i') setMode('I');
   else if (key === 'p') setMode('P');
   else if (key === 'f') emit('fit');
-  else if (key === '?') help();
+  else if (key === '/') {
+    showPlot(true);
+    const input = $('plot').querySelector('.plot-add');
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  } else if (key === '?') help();
   else if (key === 'escape') {
     if (app.minus) core.liftMinus();
     core.select(null);

@@ -44,7 +44,7 @@ const scenario = (theme) => async ({ page, shot, until }) => {
   await page.mouse.move(inPt.x, inPt.y);
   await until(() => document.querySelector('#reading').textContent === 'floating');
   assert((await tip()).includes('Nothing sets the voltage of this net.'), `tip of /SENSE_IN: ${await tip()}`);
-  assert(/unknown current/.test(await page.$eval('#tab-power .entry[data-id="PSU1"]', (e) => e.textContent)), 'PSU1 shows a current');
+  assert(/current not computed/.test(await page.$eval('#tab-power .entry[data-id="PSU1"]', (e) => e.textContent)), 'PSU1 shows a current');
   await page.mouse.move(outPt.x, outPt.y);
 
   // 3. Real mouse click on /OUT adds trace V(/OUT) and selects the net

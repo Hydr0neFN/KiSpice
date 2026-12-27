@@ -56,6 +56,26 @@ class _Trial:
         }
 
 
+def _possible_targets(bench: Dict[str, Any], models: Any) -> List[str]:
+    """Return selectable target names for reach(): ambient, active sources/loads, vars and tunable parts."""
+    names: List[str] = ["ambient"]
+    for group in ("sources", "loads"):
+        for item in bench.get(group) or []:
+            if item.get("on", True) and item.get("id"):
+                main = benchmod._MAIN.get(item.get("type", ""), "")
+                if main:
+                    names.append("%s.%s" % (item["id"], main))
+                else:
+                    names.append(str(item["id"]))
+    for item in bench.get("vars") or []:
+        if item.get("name"):
+            names.append(str(item["name"]))
+    for ref, model in models.items():
+        if getattr(model, "params", None):
+            names.append(ref)
+    return list(dict.fromkeys(names))
+
+
 def _describe_target(bench: Dict[str, Any], models: Any, what: str, low: Optional[float], high: Optional[float]) -> Tuple[float, str, bool, float, float]:
     """Return (start, unit, log, low, high) for ambient or a tunable path matching bench.get_value."""
     if what == "ambient":
@@ -76,7 +96,12 @@ def _describe_target(bench: Dict[str, Any], models: Any, what: str, low: Optiona
             raise ValueError("the ambient of the bench (%g degC) is outside of the range %g degC to %g degC" % (start, lo, hi))
         return start, "degC", False, lo, hi
 
-    start = benchmod.get_value(bench, what, models)
+    try:
+        start = benchmod.get_value(bench, what, models)
+    except benchmod.BenchError:
+        choices = _possible_targets(bench, models)
+        shown = ", ".join(choices[:16]) + (", ..." if len(choices) > 16 else "")
+        raise ValueError("Unknown name %r. Possible names: %s." % (what, shown)) from None
     ref = what if what in models else what.rpartition(".")[0]
     model = models.get(ref)
     param_name = what[len(ref) + 1:] if ref != what else (next(iter(model.params), "") if model else "")
@@ -160,7 +185,7 @@ def _evaluate(value: float, result: HeatResult, margin: float) -> _Trial:
         state = "over margin"
     else:
         state = result.state
-    complete = not result.unknown and not result.blind
+    complete = not result.unknown and not result.blind and not (good and result.doubts)
     return _Trial(value, good, state, worst_ref, worst_temp, worst_limit, worst_typical, clearance, complete)
 
 
@@ -207,6 +232,7 @@ def reach(sim: Simulator, project: Project, what: str, margin: float = 0.0, low:
     notes: List[str] = [ASSUMPTION]
     unknown_parts: Set[str] = set()
     blind_parts: Set[str] = set()
+    doubts: Set[str] = set()
     said: List[List[str]] = []  # the notes of each study: what it assumed
 
     def run_trial(value: float) -> Optional[_Trial]:
@@ -227,7 +253,7 @@ def reach(sim: Simulator, project: Project, what: str, margin: float = 0.0, low:
                 progress("%s (%s)" % (text, _fmt_val(val, unit)), (_i + share) / max_trials)
         clone = _project_at(project, base_bench, base_models, base_board, what, val)
         try:
-            result = work_out(sim, clone, sub_progress, cancel)
+            result = work_out(sim, clone, sub_progress, cancel, shares=False)
         except Cancelled:
             raise
         except Exception as exc:
@@ -242,6 +268,7 @@ def reach(sim: Simulator, project: Project, what: str, margin: float = 0.0, low:
         blind_parts.update(result.blind)
         said.append(list(dict.fromkeys(result.notes)))
         trial = _evaluate(val, result, margin)
+        doubts.update(result.doubts if trial.good else ())
         trials.append(trial)
         seen[key] = trial
         return trial
@@ -286,6 +313,8 @@ def reach(sim: Simulator, project: Project, what: str, margin: float = 0.0, low:
         notes.append("Not complete: unknown parts: %s." % ", ".join(sorted(unknown_parts)))
     if blind_parts:
         notes.append("Not complete: blind parts: %s." % ", ".join(sorted(blind_parts)))
+    if doubts:
+        notes.append("Not certain: %s." % "; ".join(sorted(doubts)))
 
     if progress is not None:
         progress("Done", 1.0)

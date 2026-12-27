@@ -38,14 +38,103 @@ export function editText(value, unit = '') {
 
 const SCALE = { T: 1e12, G: 1e9, M: 1e6, MEG: 1e6, K: 1e3, k: 1e3, '': 1, m: 1e-3, u: 1e-6, µ: 1e-6, μ: 1e-6, n: 1e-9, p: 1e-12, f: 1e-15 };
 
-/** Read a number: 4k7, 100n, 4.7 kΩ, 1M = mega, 1m = milli. Returns NaN when the text is no number. */
-export function parseNumber(text) {
-  let t = String(text).replace(/[\s\u00a0\u202f]/g, '').replace(/[−–]/g, '-');
+const EXAMPLES = {
+  ohm: '4.7k, 100, 1M',
+  F: '100n, 10u',
+  s: '10m, 2u',
+  Hz: '1k, 10M',
+  degC: '25, 85',
+  W: '0.5, 250m',
+  V: '3.3, 500m',
+  A: '20m, 1.5',
+};
+
+const QUANTITY = {
+  ohm: 'a resistance',
+  V: 'a voltage',
+  A: 'a current',
+  W: 'a power',
+  F: 'a capacitance',
+  H: 'an inductance',
+  s: 'a time',
+  Hz: 'a frequency',
+  degC: 'a temperature',
+  deg: 'an angle',
+  '%': 'a percentage',
+  dB: 'a ratio in dB',
+  'V/us': 'a slew rate',
+};
+
+const NO_UPPER_K = new Set(['W', 'degC']);
+
+export const canonicalUnit = (unit = '') => {
+  const u = String(unit || '').trim();
+  if (!u) return '';
+  if (/^(?:ohms?|Ohms?|Ω|R)$/.test(u)) return 'ohm';
+  if (/^(?:hz|Hz)$/.test(u)) return 'Hz';
+  if (/^(?:°C|degC|C)$/.test(u)) return 'degC';
+  if (/^(?:deg|°)$/.test(u)) return 'deg';
+  if (/^V\/[uµμ]s$/.test(u)) return 'V/us';
+  if (/^[VAWFHs%]$/.test(u) || u === 'dB') return u;
+  return u;
+};
+
+const unitNeedLabel = (unit) => {
+  const canon = canonicalUnit(unit);
+  return canon === 'ohm' ? 'ohm' : unitText(canon || unit);
+};
+
+/** Example texts that fit the unit of a number box. */
+export const numberExamples = (unit = '') => EXAMPLES[canonicalUnit(unit)] || '4.7k, 100n, 1M';
+
+/** Read a number and refuse one that JavaScript cannot hold: 1e999 is Infinity, and the bench would get an empty value. */
+function readNumber(text, unit = '') {
+  const read = readText(text, unit);
+  return Math.abs(read.value) === Infinity ? { value: NaN, error: 'This number is too large.' } : read;
+}
+
+function readText(text, unit) {
+  const raw = String(text ?? '').trim();
+  const examples = numberExamples(unit);
+  if (!raw) return { value: NaN, error: `Enter a number. Examples: ${examples}.` };
+  let t = raw.replace(/[\s\u00a0\u202f]/g, '').replace(/[−–]/g, '-');
   if (/^[^.,]*,[^.,]*$/.test(t)) t = t.replace(',', '.');
-  let m = /^([+-]?\d+)([TGMKkmuµμnp]|R|V|Ω)(\d+)(?:[a-zA-ZΩ]*)$/.exec(t);
-  if (m) return Number(`${m[1]}.${m[3]}`) * (SCALE[m[2]] ?? 1);
-  m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(meg|MEG|Meg|[TGMKkmuµμnpf]?)(?:ohms?|Ohms?|Ω|R|Hz|hz|V\/[uµμ]s|V|A|W|F|H|s|°C|degC|deg|°|C|%|dB)?$/.exec(t);
-  return m ? Number(m[1]) * SCALE[m[2].length > 1 ? 'MEG' : m[2]] : NaN;
+  const expected = canonicalUnit(unit);
+  const wrongUnit = (found) => `${raw} is ${QUANTITY[found]}. This box needs ${unitNeedLabel(expected)}.`;
+
+  let m = /^([+-]?\d+)([TGMKkmuµμnp]|R|V|Ω)(\d+)([a-zA-ZΩ]*)$/.exec(t);
+  if (m) {
+    const [, whole, mid, frac, tail] = m;
+    if (NO_UPPER_K.has(expected) && mid === 'K') {
+      return { value: NaN, error: `${raw}: write ${whole}k${frac}${tail} for kilo, or ${whole}.${frac}${tail} without a letter.` };
+    }
+    const foundMid = mid === 'R' || mid === 'Ω' ? 'ohm' : mid === 'V' ? 'V' : '';
+    const foundTail = tail ? canonicalUnit(tail) : '';
+    const found = QUANTITY[foundTail] ? foundTail : foundMid;
+    if (expected && found && found !== expected) return { value: NaN, error: wrongUnit(found) };
+    return { value: Number(`${whole}.${frac}`) * (SCALE[mid] ?? 1), error: '' };
+  }
+
+  m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(meg|MEG|Meg|[TGMKkmuµμnpf]?)(ohms?|Ohms?|Ω|R|Hz|hz|V\/[uµμ]s|V|A|W|F|H|s|°C|degC|deg|°|C|%|dB)?$/.exec(t);
+  if (!m) return { value: NaN, error: `This is not a number. Examples: ${examples}.` };
+
+  const [, num, prefix, suffix = ''] = m;
+  if (NO_UPPER_K.has(expected) && prefix === 'K') {
+    return { value: NaN, error: `${raw}: write ${num}k${suffix} for kilo, or ${num}${suffix} without a letter.` };
+  }
+  const found = suffix ? canonicalUnit(suffix) : '';
+  if (expected && found && QUANTITY[found] && found !== expected) return { value: NaN, error: wrongUnit(found) };
+  return { value: Number(num) * SCALE[prefix.length > 1 ? 'MEG' : prefix], error: '' };
+}
+
+/** Check a number text against an optional unit. Returns {value, error}. */
+export function checkNumber(text, unit = '') {
+  return readNumber(text, unit);
+}
+
+/** Read a number: 4k7, 100n, 4.7 kΩ, 1M = mega, 1m = milli. Returns NaN when the text is no number or does not fit unit. */
+export function parseNumber(text, unit = '') {
+  return readNumber(text, unit).value;
 }
 
 /** Name of an analysis for the reader: "Transient, 50 ms". The numbers of a bench can be texts such as "50m". */

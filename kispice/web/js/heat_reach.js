@@ -1,6 +1,31 @@
 // "How far can it go" group in the Heat tab: highest ambient or furthest tunable value.
 
-import { api, app, degrees, fmt, h, numberBox, on, picker, runStudy, single } from './core.js';
+import { api, app, degrees, fmt, h, numberBox, on, picker, runJob, single, stopJob } from './core.js';
+
+/** Run a heat study job showing job.text beside Stop instead of "0 of 1". */
+export async function runHeatStudy(state, draw, path, body) {
+  let job = null;
+  const text = h('span', null, 'Starting...');
+  const stop = h('button', { class: 'btn small', type: 'button', disabled: true, onclick: () => stopJob(job.id) }, 'Stop');
+  state.error = '';
+  state.row = h('div', { class: 'progress-row' }, text, stop);
+  draw();
+  try {
+    return await runJob(path, body, {
+      progress: (next) => {
+        job = next;
+        stop.disabled = false;
+        text.textContent = job.text || 'Running...';
+      },
+    });
+  } catch (error) {
+    if (!error.stopped) state.error = error.message || String(error);
+    return null;
+  } finally {
+    state.row = null;
+    draw();
+  }
+}
 
 const state = {
   what: 'ambient',
@@ -65,8 +90,11 @@ function options() {
   return list;
 }
 
-const valText = (value, unit) => (typeof value === 'number' && Number.isFinite(value) ? fmt(value, unit || '', 3) : '—');
-const tempText = (value) => (typeof value === 'number' && Number.isFinite(value) ? fmt(value, 'degC', 3) : '—');
+const valText = (value, unit) => {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+  return unit === 'degC' ? fmt(value, 'degC', 4) : fmt(value, unit || '', 3);
+};
+const tempText = (value) => (typeof value === 'number' && Number.isFinite(value) ? fmt(value, 'degC', 4) : '—');
 
 let lastRedraw = null;
 
@@ -79,8 +107,28 @@ const loadLast = single(async () => {
 });
 
 async function runReach(redraw) {
+  const input = document.querySelector('#tab-heat input[aria-label="Value to push to its limit"]');
+  const raw = input ? input.value.trim() : '';
+  const list = options();
+  let what = state.what || 'ambient';
+  if (raw) {
+    const exact = list.find((o) => o.label === raw || o.value === raw);
+    if (exact) what = exact.value;
+    else {
+      const names = list.map((o) => o.value).slice(0, 12);
+      state.error = `Unknown name '${raw}'. Possible names: ${names.join(', ')}${list.length > 12 ? ', ...' : ''}.`;
+      redraw();
+      return;
+    }
+  } else if (!list.some((o) => o.value === what)) {
+    const names = list.map((o) => o.value).slice(0, 12);
+    state.error = `Unknown name '${what}'. Possible names: ${names.join(', ')}${list.length > 12 ? ', ...' : ''}.`;
+    redraw();
+    return;
+  }
+  state.what = what;
   const margin = typeof state.margin === 'number' && Number.isFinite(state.margin) ? state.margin : 0;
-  const job = await runStudy(state, redraw, '/api/heat/reach', { what: state.what || 'ambient', margin });
+  const job = await runHeatStudy(state, redraw, '/api/heat/reach', { what, margin });
   if (job) {
     try {
       const found = await api('GET', '/api/heat/reach');
@@ -144,7 +192,7 @@ export function renderReachGroup(redraw) {
     h('header', null, h('h3', null, 'How far can it go')),
     h('div', { class: 'panel-form' },
       h('label', null, 'Change'),
-      picker({ value: state.what, options, title: 'Value to push to its limit', onChange: (v) => { state.what = v; } }),
+      picker({ value: state.what, options, free: true, title: 'Value to push to its limit', placeholder: 'ambient or part/source name', onChange: (v) => { state.what = v; } }),
       h('label', null, 'Margin (K)'),
       numberBox({ value: state.margin, title: 'Margin (K)', empty: '0', min: 0, onChange: (v) => { state.margin = v === null ? 0 : v; } })),
     h('div', { class: 'panel-run' }, btn),
