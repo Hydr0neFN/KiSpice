@@ -191,7 +191,7 @@ async function runEmi() {
     height: settings.height,
   };
   const wasReady = Boolean(app.emi?.ready);
-  const job = await runStudy(running, draw, '/api/emi', body);
+  const job = await runStudy(running, later, '/api/emi', body);
   if (job) {
     try {
       await readEmi();
@@ -213,7 +213,7 @@ async function setReference(keep) {
     refError = error.message || String(error);
   } finally {
     refBusy = false;
-    draw();
+    later();
   }
 }
 
