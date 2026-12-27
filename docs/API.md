@@ -300,7 +300,7 @@ Returns the power balance of a finished transient run (or operating point): `{"i
 
 ## Change the bench
 
-- `PUT /api/bench {"rev": REV, "bench": {...}}` replaces the bench and returns the new state. Status 409: another change came first, so read the state again.
+- `PUT /api/bench {"rev": REV, "bench": {...}}` replaces the bench and returns the new state. Status 409: the revision is old or the bench file changed on disk and KiSpice has not loaded it. Fix any errors in the file and read the state again before retrying.
 - `POST /api/set {"changes": {"R4": "47k", "PSU1.volts": 9}}` sets values. `null` puts a part back to the value of the schematic. Answer: `{"rev", "circuit"}`.
 - `POST /api/part {"ref": "U1", "changes": {...}, "everywhere": false}` changes the settings of a part. `changes` holds `model`, `state`, `params`, `tolerance` and
   `accept`; `null` deletes one. `"accept": true` tells that the user trusts the model: checks then pass with it. `everywhere` makes a rule for all parts with the
@@ -348,6 +348,7 @@ The bench of the example:
 
 Other entries:
 
+- A battery `{"id": "BAT1", "type": "battery", "plus": NET, "minus": "", "volts": 3.7, "rout": 0.1}` can also set `ramp` in seconds and `limit` in amperes. Both default to zero. With these defaults, the battery has no ramp of its own and no current limit.
 - A load `{"id": "LOAD1", "type": "r|cc|step", "plus": NET, "minus": "", "on": true, ...}`. Source and load entries reject keys not defined for their type. Step loads take low and high in amperes and delay, width, period and edge in seconds; omitted supported fields use defaults.
 - An instrument `{"id": "DMM1", "type": "dmm|scope10|scope1", "plus": NET, "minus": ""}`.
 - A variable `{"name": "K", "value": 2, "low": 1, "high": 10, "label": "", "unit": ""}`. When both variable bounds are set, Low must not exceed High.

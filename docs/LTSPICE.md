@@ -13,7 +13,7 @@ names the line.
 | Your own text | **SPICE text** in the settings of a part: a `.model` line, a whole `.subckt`, or lines such as `R1 {1} {VCC} 10k`, where `{1}` and `{VCC}` are pins of the part. The text can `.include` a file of the project folder. |
 | An LTspice schematic (`.asc`) | The import of KiCad, see [below](#an-ltspice-schematic). |
 
-In an amplifier model, KiSpice recognizes INP as the non-inverting input and INM or IN_M as the inverting input when it matches pin names.
+In an amplifier model, KiSpice recognizes INP as the non-inverting input and INM or IN_M as the inverting input. If a model has a pin without a known amplifier role or repeats a role, KiSpice matches by pin name instead.
 
 From a file keeps an uploaded model file but lists the reason instead of offering a model when the file is encrypted or contains no SPICE model definitions.
 

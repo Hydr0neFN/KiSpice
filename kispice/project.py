@@ -53,6 +53,7 @@ class Project:
         self.library: List[str] = []
         self.given: Dict[str, Any] = {}  # what the texts of an imported schematic give to a new bench: vars, analysis and temperature
         self.reload()
+        self.bench_mark = kicad.fingerprint([self.bench_path])  # the bench file as read or written
         if use_bench and self.bench_path.exists():
             self.bench = benchmod.load(self.bench_path)
             self.bench_is_new = False
@@ -315,6 +316,7 @@ class Project:
                 self.apply_bench()
                 if save:
                     benchmod.save(self.bench_path, new)
+                    self.bench_mark = kicad.fingerprint([self.bench_path])
                     self.bench_is_new = False
             except Exception:
                 self.bench = old

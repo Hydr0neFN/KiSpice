@@ -5,9 +5,10 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from kispice.kicad.design import Component, Pin
 from kispice.ltspice import library
 from kispice.ltspice.symgen import add_part
-from kispice.parts.attach import LtspiceLibrary, Part, list_models, read_model
+from kispice.parts.attach import LtspiceLibrary, Part, bind, list_models, read_model
 from tests import ngrun
 
 TEXT = """* amplifier\n.param gain=5\n.subckt amp in+ in- out params: k=2\nR1 in+ in-\n+ 10k ; load\nX1 out stage\nD1 out 0 dd\n.ends amp
@@ -83,6 +84,26 @@ class LibraryTest(unittest.TestCase):
         symbol = library.read_asy(self.root / "sym" / "AMP.asy")
         self.assertEqual([p[0] for p in sorted(symbol.pins, key=lambda p: p[1])], ["In+", "In-", "Out"])
         self.assertTrue(symbol.graphics)
+
+    def test_amplifier_binding_keeps_named_supply_and_enable_pins(self):
+        amp = Component("U1", "OPAMP", part="OPAMP")
+        amp.pins = {
+            "1": Pin("U1", "1", "OUT", "output", "OUT"),
+            "2": Pin("U1", "2", "IN-", "input", "FB"),
+            "3": Pin("U1", "3", "IN+", "input", "IN"),
+            "4": Pin("U1", "4", "VEE", "power_in", "VEE"),
+            "5": Pin("U1", "5", "VDD", "power_in", "VDD"),
+            "6": Pin("U1", "6", "AVDD", "power_in", "AVDD"),
+            "7": Pin("U1", "7", "EN", "input", "EN"),
+        }
+        ltspice = LtspiceLibrary()
+        for minus in ("inm", "in_m"):
+            for extra, pins in (("avdd", ["6"]), ("en", ["7"]), ("avdd en", ["6", "7"])):
+                with self.subTest(minus=minus, extra=extra):
+                    text = f".subckt amp inp {minus} out vee vdd {extra}\nE1 out vee inp {minus} 1000\n.ends amp\n"
+                    model = bind(amp, {"type": "spice", "text": text}, self.root, ltspice)
+                    self.assertEqual(model.mapping["rows"], [["3", "2", "1", "4", "5"] + pins])
+                    self.assertEqual(model.issue, "")
 
     def test_index_and_cache(self):
         cache = self.root / "index.json"

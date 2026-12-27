@@ -507,7 +507,8 @@ def guess_pins(comp: Component, pins: Sequence[str]) -> List[List[str]]:
     """Return the KiCad pins of each instance of the model, in the pin order of the model."""
     amps = ics.amplifiers(comp)
     roles = [_role(p) for p in pins]
-    if len(amps) >= 1 and {"+", "-", "O"} <= set(roles):
+    unique = set(roles)
+    if amps and "" not in unique and len(unique) == len(roles) and {"+", "-", "O"} <= unique:
         vp, vn = ics.supply_pins(comp)
         rows = []
         for plus, minus, out in amps:

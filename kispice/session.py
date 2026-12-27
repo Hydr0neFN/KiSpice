@@ -56,7 +56,7 @@ USER_ERRORS = (EngineError, DeckError, BenchError, ExprError, KiCadError, LinkEr
 
 
 class Conflict(Exception):
-    """The page sent a bench that is older than the bench of the server."""
+    """The bench changed before this edit could be saved."""
 
 
 class Job:
@@ -155,7 +155,7 @@ class Session:
         base.mkdir(parents=True, exist_ok=True)
         _remove_old(base)
         self.folder = Path(tempfile.mkdtemp(prefix="session-", dir=str(base)))
-        self._bench_mark = kicad.fingerprint([project.bench_path])
+        self._bench_seen = project.bench_mark
         self._board_mark = kicad.fingerprint([project.board_path])
         self._pending: Dict[str, str] = {}
         self._bad = ""
@@ -283,13 +283,16 @@ class Session:
     def _apply(self, raw: Any, save: bool = True) -> None:
         p = self.project
         with p.lock:
+            if save and kicad.fingerprint([p.bench_path]) != p.bench_mark:
+                raise Conflict("The bench file changed on disk. Check it before trying again.")
             new = benchmod.normalize(raw)
             problems = benchmod.check_values(new)
             if problems:
                 raise BenchError("; ".join(problems[:4]))
             before = {k: p.bench[k] for k in _CIRCUIT}
             p.set_bench(new, save)
-            self._bench_mark = kicad.fingerprint([p.bench_path])
+            if save:
+                self._bench_seen = p.bench_mark
             self.rev += 1
             changed = any(p.bench[k] != before[k] for k in _CIRCUIT)
             if changed:
@@ -908,7 +911,7 @@ class Session:
                     self._design_changed()
                     self._bad = ""
                     self.note("info", "%s changed. KiSpice read the circuit again." % what)
-                except USER_ERRORS as exc:
+                except (Conflict,) + USER_ERRORS as exc:
                     self._bad = mark
                     self.note("error", "%s changed, and KiSpice cannot read the circuit: %s" % (what, _text(exc)))
         mark = kicad.fingerprint([p.board_path])
@@ -917,11 +920,12 @@ class Session:
             self.emit("board", {})
         with p.lock:
             mark = kicad.fingerprint([p.bench_path])
-            if mark != self._bench_mark and self._settled("bench", mark):
-                self._bench_mark = mark
+            if mark != self._bench_seen and self._settled("bench", mark):
+                self._bench_seen = mark
                 if p.bench_path.exists():
                     try:
                         self._apply(benchmod.load(p.bench_path), save=False)
+                        p.bench_mark = mark
                         self.note("info", "The bench file changed. KiSpice read it again.")
                     except USER_ERRORS as exc:
                         self.note("error", "KiSpice cannot read the changed bench file: %s" % _text(exc))

@@ -25,7 +25,7 @@ SCHEMA = 1
 
 SOURCES: Dict[str, Dict[str, Any]] = {
     "psu": {"volts": 5.0, "limit": 1.0, "rout": 0.01, "ramp": 0.0},
-    "battery": {"volts": 3.7, "rout": 0.1},
+    "battery": {"volts": 3.7, "limit": 0.0, "rout": 0.1, "ramp": 0.0},
     "generator": {"shape": "sine", "offset": 0.0, "amplitude": 1.0, "frequency": 1e3, "phase": 0.0, "duty": 0.5, "edge": 0.0, "delay": 0.0, "rout": 50.0, "points": [], "file": ""},
 }
 LOADS: Dict[str, Dict[str, Any]] = {

@@ -223,6 +223,32 @@ class InTheProject(unittest.TestCase):
                         self.assertEqual(status, 0, err.getvalue())
                         self.assertIn(pulse, out.getvalue())
 
+    def test_battery_deck_with_and_without_ramp_and_limit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder) / EXAMPLE.name
+            ngrun.copy_project(EXAMPLE, project)
+            path = project / "sensor-board.kispice.json"
+            battery = {"id": "BAT1", "type": "battery", "plus": "/VIN"}
+            for settings in ({"volts": 9, "rout": 0.1, "ramp": "2m", "limit": 0.2}, {}, {"frequency": 100}):
+                with self.subTest(settings=settings), mock.patch("sys.stdout", io.StringIO()) as out, mock.patch("sys.stderr", io.StringIO()) as err:
+                    path.write_text(json.dumps({"sources": [dict(battery, **settings)]}), encoding="utf-8")
+                    status = cli_main.main(["deck", str(project), "--tran", "5m"])
+                    if "frequency" in settings:
+                        self.assertEqual(status, 2)
+                        self.assertIn("sources BAT1: unknown key 'frequency'", err.getvalue())
+                        self.assertEqual(out.getvalue(), "")
+                    else:
+                        self.assertEqual(status, 0, err.getvalue())
+                        lines = out.getvalue().lower().splitlines()
+                        source = next(line for line in lines if line.startswith("v_bat1_set "))
+                        if settings:
+                            self.assertTrue(source.endswith(" dc 9 pwl(0 0 0.002 9)"), source)
+                            limiter = next(line for line in lines if line.startswith("b_bat1 "))
+                            self.assertIn("i(v_s_bat1)-0.2", limiter)
+                        else:
+                            self.assertTrue(source.endswith(" dc 3.7"), source)
+                            self.assertFalse(any(line.startswith("b_bat1 ") for line in lines))
+
     def project(self):
         """Return the example in a new folder, without its bench file."""
         folder = Path(tempfile.mkdtemp(prefix="kispice-test-"))

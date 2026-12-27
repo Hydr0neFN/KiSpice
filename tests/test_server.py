@@ -40,7 +40,7 @@ from kispice.ngspice.engine import EngineError, Pool, Worker
 from kispice.parts.model import Model, Param
 from kispice.project import Project
 from kispice.server import Server
-from kispice.session import Session
+from kispice.session import Conflict, Session
 from kispice.sim import checks
 from kispice.sim.faults import list_faults
 
@@ -657,6 +657,40 @@ class ServerAndSessionTests(unittest.TestCase):
         self.assertEqual(len(session._undo), undo_len)
         self.assertEqual(len(session._redo), redo_len)
         self.assertEqual(session.project.bench, bench_before)
+
+    def test_failed_bench_reload_blocks_stale_page_save(self) -> None:
+        _, session = self._make_session()
+        path = session.project.bench_path
+        session.set_bench(session.project.bench)
+        rev = session.rev
+        page = copy.deepcopy(session.project.bench)
+        page["probes"].append("V(/VIN)")
+        external = dict(session.project.bench, temperature=42, vars=[{"name": "K1", "value": "10k", "low": "100k", "high": "1k"}])
+        edited = (json.dumps(external, indent=4) + "\n").encode("utf-8")
+        path.write_bytes(edited)
+
+        session.check_files()
+        session.check_files()
+        self.assertEqual(session.rev, rev)
+        self.assertIn("K1: low must be below high", session.messages[-1]["text"])
+        with self.assertRaises(Conflict):
+            session.set_bench(page, rev=rev)
+        self.assertEqual(path.read_bytes(), edited)
+
+        external["vars"][0]["high"] = "200k"
+        path.write_bytes(json.dumps(external).encode("utf-8"))
+        with self.assertRaises(Conflict):
+            session.set_bench(page, rev=rev)
+        with mock.patch.object(session, "refresh"):
+            session.check_files()
+            session.check_files()
+        page = copy.deepcopy(session.project.bench)
+        page["probes"].append("V(/VIN)")
+        session.set_bench(page, rev=session.rev)
+        saved = benchmod.load(path)
+        self.assertEqual(saved["temperature"], 42)
+        self.assertEqual(saved["vars"], external["vars"])
+        self.assertEqual(saved["probes"], page["probes"])
 
     def test_l4_refused_request_closes_connection(self) -> None:
         _, session = self._make_session()
