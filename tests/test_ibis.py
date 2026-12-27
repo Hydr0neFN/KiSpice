@@ -12,9 +12,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests import ngrun
 from tests.test_own_text import part
+from kispice import kicad
 from kispice.kicad.spicefile import no_package
 from kispice.parts import buffers, chip, ibis
 from kispice.parts.attach import LtspiceLibrary, bind, list_models, read_model
@@ -1655,9 +1657,14 @@ class KiCadsOwn(Files):
 
     def test_the_reason_when_kicad_refuses_a_file(self):
         self.package = None  # KiCad wants the three values
-        notes = " ".join(Project(self.write_project("a", "2pF NA NA")).notes)
-        self.assertIn("KiCad cannot write the SPICE netlist", notes)
-        self.assertIn("R_pkg", notes)
+        # On Linux, two kicad-cli that start together can give a warning before the reason.
+        warns = "import subprocess, sys; print('Warning: Invalid lock file \"/tmp/org.kicad.kicad/instances/kicad-cli-10.0\".', file=sys.stderr, flush=True); sys.exit(subprocess.call(sys.argv[1:]))"
+        for name, before in (("a", []), ("b", [sys.executable, "-c", warns])):
+            with self.subTest(name), mock.patch.object(kicad.find(), "cli", before + kicad.find().cli):
+                notes = " ".join(Project(self.write_project(name, "2pF NA NA")).notes)
+                self.assertIn("KiCad cannot write the SPICE netlist", notes)
+                self.assertIn("R_pkg", notes)
+                self.assertNotIn("lock file", notes)
 
     def test_a_file_without_one_package_value(self):
         """KiCad 9 makes a circuit with -1 ohm, -1 H or -1 F from it. The output is then 0 V."""

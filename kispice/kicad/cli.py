@@ -118,8 +118,10 @@ class KiCad:
         except OSError as exc:
             raise KiCadError("kicad-cli did not start: %s" % exc) from exc
         if done.returncode != 0:
-            found = [[ln.strip() for ln in out.decode("utf-8", "replace").splitlines() if ln.strip() and "ontconfig" not in ln] for out in (done.stderr, done.stdout)]
-            lines = list(dict.fromkeys(found[0] or found[1]))
+            # Fontconfig and the lock file of a second kicad-cli (instances/kicad-cli-10.0) give warnings that are not the reason.
+            told = [[ln.strip() for ln in out.decode("utf-8", "replace").splitlines() if ln.strip()] for out in (done.stderr, done.stdout)]
+            found = [[ln for ln in out if "ontconfig" not in ln and "kicad-cli-" not in ln] for out in told]
+            lines = list(dict.fromkeys(found[0] or found[1] or told[0]))
             if len(lines) > 6:  # the first lines tell the reason, the last ones what came of it
                 lines[4:-2] = ["..."]
             raise KiCadError("kicad-cli %s failed (exit %d): %s" % (" ".join(args[:4]), done.returncode, " | ".join(lines)))
