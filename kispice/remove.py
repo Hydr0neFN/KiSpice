@@ -16,6 +16,7 @@ import re
 import secrets
 import shutil
 import socket
+import socketserver
 import stat
 import subprocess
 import sys
@@ -37,7 +38,7 @@ CACHE_FORMS = {  # folder of C -> form of the entries in it
     "runs": r"session-[a-z0-9_]{8}",
     "open": r"[0-9a-f]{16}\.json",
     "fits": r"[0-9a-f]{64}\.json(\.\d+\.part)?",
-    "empty": r"b[34][a-z0-9]*check\.log",  # written by ngspice, which runs there
+    "empty": r"b[34][a-z0-9_]*check\.log|bsim4(v\d)?\.out",  # written by ngspice, which runs there
 }
 CACHE_FILE = re.compile(r"ltspice-index\.json(\.part)?|plugin\.log|problem\.html|projects\.json|\.kispice-[a-z0-9_]{8}")
 CACHE_TREE = re.compile(r"ltspice-lib-([A-Za-z0-9._-]{1,32}-)?[0-9a-f]{12}|ltspice-lib\.tmp-[a-z0-9_]{8}")
@@ -364,7 +365,9 @@ def is_kicad_running(platform: Optional[str] = None) -> Optional[bool]:
     """True when kicad, pcbnew or eeschema runs, False when not, None when this could not be found out."""
     plat = sys.platform if platform is None else platform
     if _is_windows(plat) or _is_darwin(plat):
-        command = ["tasklist", "/FO", "CSV", "/NH"] if _is_windows(plat) else ["ps", "-axo", "comm="]
+        # with the full path: Windows looks for a program in the current folder first, and that can be a project of another person
+        system = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+        command = [os.path.join(system, "tasklist.exe"), "/FO", "CSV", "/NH"] if _is_windows(plat) else ["ps", "-axo", "comm="]
         try:
             done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError):
@@ -1125,7 +1128,15 @@ def _render_status_page(title: str, message: str, refresh: bool, result: Optiona
     return "\n".join(parts).encode("utf-8", "replace")
 
 
-class _HelperServer(ThreadingHTTPServer):
+class LocalServer(ThreadingHTTPServer):
+    """A server on 127.0.0.1. HTTPServer asks the name service for the name of this address: 35 s on some Macs."""
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+class _HelperServer(LocalServer):
     daemon_threads = True
     allow_reuse_address = os.name != "nt"
 

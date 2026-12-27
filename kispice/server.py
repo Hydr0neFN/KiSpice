@@ -18,7 +18,7 @@ import socket
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -27,6 +27,7 @@ from . import __version__, log
 from . import features as _features
 from .api import Problem, Query, Raw, Route, analysis_in, as_list, as_object, need, number_of, one
 from .kicad import cache_dir, writeback
+from .remove import LocalServer
 from .session import USER_ERRORS, Conflict, Session, _text, to_json
 from .sim.analysis import NotMeasured, title
 
@@ -540,7 +541,7 @@ class OpenProject:
             self.file.unlink()
 
 
-class Server(ThreadingHTTPServer):
+class Server(LocalServer):
     """Serves one session."""
 
     daemon_threads = True

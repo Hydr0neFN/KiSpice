@@ -14,6 +14,11 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - `kicad-cli` and the KiCad button work in the project folder, so KiCad settings no longer point into the plugin folder.
 - Install in a terminal now uses `pipx install git+https://github.com/Hydr0neFN/KiSpice`.
 
+### Repaired
+
+- **Windows, security:** KiSpice no longer starts a program with a name such as `kicad-cli.bat` from the folder of the project. Before, `kispice` in a downloaded folder could start it when KiCad was not in its usual place.
+- **macOS:** the page opens at once also when the name service of the network is slow. Before, this could take 35 s.
+
 ## 0.4.0 beta 2 (2026-12-27, test version)
 
 Repairs after a test of each function from the view of a user.

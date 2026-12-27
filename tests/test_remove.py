@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from kispice import __main__ as cli
 from kispice import kicad, remove
 from kispice.kicad import cli as kicad_cli
+from kispice.server import Server
 from kispice.session import _remember_project
 
 OTHER_ID = "com.example.other"
@@ -87,7 +88,7 @@ def _make_install(base: Path, platform: str, *, trailing_nl: bool = True, proj_n
 
     # Known cache entries + foreign file
     for d in ("exports/My_Board-0123456789ab/netlist", "runs/session-abc1_234/op.raw", "open/0123456789abcdef.json", "fits/" + "a" * 64 + ".json",
-              "empty/b3v33check.log", "ltspice-lib-0123456789ab/item.txt", "ltspice-lib.tmp-abcd_123/item.txt"):
+              "empty/b3v33check.log", "empty/b3v3_1check.log", "empty/bsim4v5.out", "ltspice-lib-0123456789ab/item.txt", "ltspice-lib.tmp-abcd_123/item.txt"):
         _write(cache / d, b"kispice")
     for f in ("ltspice-index.json", "ltspice-index.json.part", "plugin.log", "problem.html"):
         _write(cache / f, b"kispice")
@@ -176,7 +177,7 @@ def _make_install(base: Path, platform: str, *, trailing_nl: bool = True, proj_n
 
 class RemoveTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="kispice-rmtest-"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="kispice-rmtest-")).resolve()  # CI on Windows and macOS has a short name or a link in it
         self.addCleanup(shutil.rmtree, str(self.tmp), True)
 
     def test_full_install_each_platform_keeps_user_and_foreign_files(self) -> None:
@@ -742,6 +743,35 @@ class RepairTests(unittest.TestCase):
                 self.assertEqual(kicad_cli._find_cli(), [str(self.tmp / "tool")])
         finally:
             os.chdir(old)
+
+    @unittest.skipUnless(os.name == "nt", "only Windows looks for a program in the current folder")
+    def test_programs_of_the_project_do_not_run(self) -> None:
+        project, tools = self.tmp / "project", self.tmp / "tools"
+        for name in ("kicad-cli.exe", "kicad-cli.bat", "flatpak.bat", "tasklist.exe"):
+            _write(project / name, b"")
+        env = {"PATH": os.pathsep.join([".", str(self.tmp / "none")]), "ProgramFiles": str(self.tmp / "none"), "LOCALAPPDATA": str(self.tmp / "none")}
+        old = os.getcwd()
+        os.chdir(str(project))
+        try:
+            with mock.patch.dict(os.environ, env):
+                for name in ("NoDefaultCurrentDirectoryInExePath", "KISPICE_KICAD_CLI"):
+                    os.environ.pop(name, None)
+                self.assertIsNone(kicad_cli._find_cli())
+                os.environ["PATH"] += os.pathsep + '"%s"' % _write(tools / "kicad-cli.exe", b"").parent
+                self.assertEqual(kicad_cli._find_cli(), [str(tools / "kicad-cli.exe")])
+                self.assertIsNotNone(remove.is_kicad_running())  # the empty tasklist.exe cannot start
+                with contextlib.redirect_stdout(io.StringIO()):
+                    cli.main([])
+                self.assertEqual(subprocess.run(["tasklist", "/NH"], capture_output=True).returncode, 0)  # also for calls to come
+        finally:
+            os.chdir(old)
+
+    def test_a_server_does_not_wait_for_the_name_service(self) -> None:
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("asked the name service")):
+            server = remove._HelperServer("t")
+        server.server_close()
+        self.assertEqual((server.server_name, server.server_port), ("127.0.0.1", server.port))
+        self.assertTrue(issubclass(Server, remove.LocalServer))
 
     @unittest.skipIf(os.name == "nt", "Windows has to change the mode of a read-only file to delete it")
     def test_hard_link_outside_keeps_its_mode(self) -> None:

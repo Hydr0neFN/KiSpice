@@ -49,6 +49,15 @@ def _version_key(path: str) -> List[int]:
     return [int(n) for n in re.findall(r"\d+", path)] or [0]
 
 
+def _on_path(name: str) -> Optional[str]:
+    """Return the program from PATH. On Windows, shutil.which() looks in the current folder first, and that can be a project of another person."""
+    if os.name != "nt":
+        return shutil.which(name)
+    folders = [folder.strip('"') for folder in os.environ.get("PATH", "").split(os.pathsep)]
+    files = (os.path.join(folder, name + ending) for folder in folders if os.path.isabs(folder) for ending in (".exe", ".bat", ".cmd"))
+    return next((file for file in files if os.path.isfile(file)), None)
+
+
 def _find_cli() -> Optional[List[str]]:
     env = os.environ.get("KISPICE_KICAD_CLI")
     if env:
@@ -67,13 +76,14 @@ def _find_cli() -> Optional[List[str]]:
         found = [p for r in roots for p in glob.glob(os.path.join(r, "KiCad", "*", "bin", "kicad-cli.exe"))]
         if found:
             return [max(found, key=_version_key)]
-    path = shutil.which("kicad-cli")
+    path = _on_path("kicad-cli")
     if path:
         return [path]
-    if shutil.which("flatpak"):
-        probe = subprocess.run(["flatpak", "info", "org.kicad.KiCad"], capture_output=True)
+    flatpak = None if os.name == "nt" else shutil.which("flatpak")
+    if flatpak:
+        probe = subprocess.run([flatpak, "info", "org.kicad.KiCad"], capture_output=True)
         if probe.returncode == 0:
-            return ["flatpak", "run", "--command=kicad-cli", "org.kicad.KiCad"]
+            return [flatpak, "run", "--command=kicad-cli", "org.kicad.KiCad"]
     return None
 
 

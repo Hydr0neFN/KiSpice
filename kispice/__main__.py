@@ -408,6 +408,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"  # Windows: never start a program from the current folder, which can be a project of another person
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
