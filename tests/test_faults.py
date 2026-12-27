@@ -15,7 +15,8 @@ from kispice.ngspice.deck import generator_levels
 from kispice.project import Project
 from kispice.session import Session
 from kispice.sim.analysis import operating_point
-from kispice.sim.faults import FaultFinder, bring_up, tolerance
+from kispice.ngspice.engine import EngineError
+from kispice.sim.faults import Prediction, bring_up
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
 KICAD = ngrun.installed()
@@ -107,6 +108,67 @@ class FaultFinderTests(unittest.TestCase):
         dc_by = {r["expr"]: r for r in dc_res["readings"]}
         self.assertIn(dc_by["V(/VOUT)"]["status"], ("ok", "off"))
         self.assertIn(dc_by["V(/VIN)"]["status"], ("ok", "off"))
+
+    def test_floating_input_leaves_the_supplies_known(self):
+        s = self._session("sensor-board")
+        s.project.bench = dict(s.project.bench, sources=[x for x in s.project.bench["sources"] if x["id"] != "SIG1"])
+        self._set_point(s)
+        rows = {r["expr"]: r for r in first_power(s)}
+        for net, most in (("+5V", 0.2), ("+12V", 0.4), ("/VIN", 0.2), ("/VTH", 0.1)):  # no input protection carries the supply to them
+            row = rows["V(%s)" % net]
+            self.assertEqual(row["depends"], [], net)
+            self.assertLess(row["tolerance"], most, net)
+
+    def test_net_behind_a_floating_input_has_no_value(self):
+        s = self._session("buck-converter")
+        s.project.bench = dict(s.project.bench, sources=[x for x in s.project.bench["sources"] if x["id"] != "SIG1"])
+        self._set_point(s)
+        rows = {r["expr"]: r for r in first_power(s)}
+        self.assertEqual(rows["V(/VOUT)"]["depends"], ["/GATE"])
+        self.assertEqual(rows["I(PSU1)"]["depends"], ["/GATE"])
+        self.assertLess(rows["V(/VOUT)"]["tolerance"], 1.0)
+        s.project.bench = dict(s.project.bench, readings={"V(/VOUT)": 0.0, "I(PSU1)": 0.0})
+        res = s.part(Finder).finder.search(seconds=10.0)
+        self.assertEqual([r["status"] for r in res["readings"]], ["unsure", "unsure"])
+        self.assertTrue(res["readings"][0]["text"].startswith("This net depends on GATE, and that net floats."))
+        self.assertTrue(res["readings"][1]["text"].startswith("This current depends on GATE, and that net floats."))
+        self.assertEqual(res["left"], 0)
+
+    def test_search_without_time_tells_what_is_left(self):
+        s = self._session("sensor-board")
+        self._set_point(s)
+        s.project.bench = dict(s.project.bench, readings={"V(+5V)": 5.0})
+        finder = s.part(Finder).finder
+        first = finder.search(seconds=0.0)
+        self.assertGreater(first["left"], 0)
+        self.assertEqual(finder.search(seconds=30.0)["left"], 0)
+
+    def _moves(self, answer, fails=()):
+        """Return the result of _find_moves for two square waves A and B. answer(high) gives the voltage of /VOUT."""
+        s = self._session("buck-converter")
+        finder = s.part(Finder).finder
+        square = dict(next(x for x in s.project.bench["sources"] if x["id"] == "SIG1"))
+        bench = dict(s.project.bench, sources=[dict(square, id="A"), dict(square, id="B")])
+        fails = list(fails)
+
+        def fake(sim, project, changes=None, worker=None, models=None, bench=None, **more):
+            high = {x["id"] for x in bench["sources"] if x["offset"] > 6}
+            if fails and high == fails[0]:
+                fails.pop(0)
+                raise EngineError("too slow")
+            return mock.Mock(volts={"/VOUT": answer(high)}, amps={})
+
+        with mock.patch("kispice.sim.faults.operating_point", side_effect=fake), mock.patch("kispice.sim.faults.Prediction.of", side_effect=lambda p: Prediction(volts=p.volts, amps=p.amps)):
+            return finder._find_moves(bench, None)
+
+    def test_net_that_needs_two_generators_moves(self):
+        self.assertEqual(self._moves(lambda high: 5.0 if high == {"A", "B"} else 0.0), {"/VOUT": ["A", "B"]})
+        self.assertEqual(self._moves(lambda high: 5.0 if high else 0.0), {"/VOUT": ["A", "B"]})
+        self.assertEqual(self._moves(lambda high: 5.0 if "B" in high else 0.0), {"/VOUT": ["B"]})
+        self.assertEqual(self._moves(lambda high: 5.0), {})
+
+    def test_failed_run_gets_a_second_chance(self):
+        self.assertEqual(self._moves(lambda high: 5.0 if "A" in high else 0.0, [set(), {"A"}]), {"/VOUT": ["A"]})
 
     def test_sensor_board_sine_has_no_moving_nets_and_keeps_results(self):
         s = self._session("sensor-board")

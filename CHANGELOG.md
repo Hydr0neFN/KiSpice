@@ -28,6 +28,8 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - In **Parts**, **Use automatic model** is disabled with a hint when no own model is set, and a part with no model and an issue says "No model. The pins are open.".
 - In **First power-on**, long net names wrap instead of being cut off without a sign.
 - In **Debug**, readings whose net or supply current moves with a square, triangle, PWL or CSV generator are marked unsure with a hint to set the generator to DC, and the table shows "moves with <id>" instead of a false fault.
+- An input without a known voltage no longer makes each supply of the board uncertain in the fault finder: KiSpice pulls it with 100 kΩ, not with a short circuit. Only the nets and supply currents that follow the input do not count, and **First power-on** shows "depends on <net>" for them.
+- In **Debug**, the page tells when the time ran out before all faults were calculated.
 - The fault finder proposes solder bridges between adjacent SOIC-8 pads (default pad gap 0.7 mm instead of 0.6 mm).
 - In **First power-on**, voltages and supply currents use the same tolerances as the fault finder, cached per bench without blocking on a running search.
 - In **Debug**, clicking **Find the fault** right after typing a reading starts the search on the first click and ignores double clicks.

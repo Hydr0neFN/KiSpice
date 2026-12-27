@@ -30,7 +30,7 @@ from kispice.features.studies import start_sweep
 from kispice.kicad import writeback
 from kispice.kicad.schematic import Page, PlacedSymbol
 from kispice.ltspice import library
-from kispice.ngspice.deck import Builder, DeckError
+from kispice.ngspice.deck import DeckError, _read_points
 from kispice.ngspice.engine import EngineError, Pool, Worker
 from kispice.parts.model import Model, Param
 from kispice.project import Project
@@ -224,10 +224,8 @@ class FileSafetyTests(unittest.TestCase):
                 os.mkfifo(str(csv_fifo))
                 with self.assertRaisesRegex(ValueError, r"pipe\.lib is not a file\."):
                     library.load(fifo)
-                builder = Builder.__new__(Builder)
-                builder.folder = folder
                 with self.assertRaisesRegex(DeckError, r"pipe\.csv is not a file\."):
-                    builder._points({"id": "SIG1", "shape": "csv", "file": "pipe.csv"})
+                    _read_points({"id": "SIG1", "shape": "csv", "file": "pipe.csv"}, {}, folder)
 
             big_lib = folder / "huge.lib"
             big_lib.write_text("* dummy\n")
@@ -245,10 +243,8 @@ class FileSafetyTests(unittest.TestCase):
             with mock.patch("os.stat", side_effect=fake_stat):
                 with self.assertRaisesRegex(ValueError, r"huge\.lib is larger than 64 MB\."):
                     library.load(big_lib)
-                builder = Builder.__new__(Builder)
-                builder.folder = folder
                 with self.assertRaisesRegex(DeckError, r"huge\.csv is larger than 64 MB\."):
-                    builder._points({"id": "SIG1", "shape": "csv", "file": "huge.csv"})
+                    _read_points({"id": "SIG1", "shape": "csv", "file": "huge.csv"}, {}, folder)
 
     def test_l7_expr_bracket_depth_limit(self) -> None:
         self.assertEqual(parse("(" * 100 + "1" + ")" * 100)[0], "num")

@@ -429,6 +429,20 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   await until(() => /No operating point/.test(document.querySelector('#tab-debug .error-inline')?.textContent || ''));
   assert(!(await page.$('#tab-debug .reading-notes')), 'a failed search must remove the old result');
   page.off('request', failFind);
+
+  // A search that ran out of time says how much is left.
+  const partFind = (request) => (['/api/debug/find', '/api/jobs/find-part'].includes(new URL(request.url()).pathname)
+    ? request.respond({
+      status: 200, contentType: 'application/json', body: JSON.stringify({
+        id: 'find-part', kind: 'find', title: 'Fault finder', status: 'done', done: 1, total: 1, text: '', parts: [], log: [],
+        result: { readings: [], searched: 40, total: 100, left: 60, failed: [], groups: [], next: [], coverage: { seen: 3, of: 40 }, status: 'healthy', text: '', floating: [] },
+      }),
+    })
+    : request.continue());
+  page.on('request', partFind);
+  await page.evaluate(() => [...document.querySelectorAll('#tab-debug button')].find((b) => b.textContent === 'Find the fault').click());
+  await until(() => /60 of 100 faults are not calculated yet/.test(document.querySelector('#tab-debug .search-left')?.textContent || ''));
+  page.off('request', partFind);
   await page.setRequestInterception(false);
   await page.evaluate(() => [...document.querySelectorAll('#tab-debug button')].find((b) => b.textContent === 'Find the fault').click());
   await until(() => document.querySelector('#tab-debug .reading-notes'));

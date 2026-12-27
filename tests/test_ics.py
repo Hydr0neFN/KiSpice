@@ -115,8 +115,9 @@ class LegacyLibraryParts(unittest.TestCase):
         bd680 = self.make("Q6", "BD680", ("C", "B", "E"))
         self.assertTrue(bd680.title.startswith("PNP transistor"))
         self.assertEqual(bd680.p("beta"), 2000)
-        pair = self.make("Q9", "BC847BPN", ("C1", "B1", "E1", "C2", "B2", "E2"))  # one NPN and one PNP
-        self.assertEqual(pair.origin, "open")
+        for value in ("BC847BPN", "BC846UPN", "BC847BPDW1T1G", "BC847BPDXV6T1G", "BC847BVN", "BC817DPN", "BC847QAPN"):  # one NPN and one PNP
+            self.assertEqual(self.make("Q9", value, ("C1", "B1", "E1", "C2", "B2", "E2")).origin, "open", value)
+        self.assertTrue(self.make("Q9", "BC847BDW1T1G", ("C1", "B1", "E1", "C2", "B2", "E2")).title.startswith("NPN transistor"))  # two NPN
         m_n = self.make("Q7", "2N7000", ("D", "G", "S"))
         self.assertEqual((m_n.kind, m_n.origin), ("mosfet", "generic"))
         self.assertTrue(m_n.title.startswith("N-channel MOSFET"))

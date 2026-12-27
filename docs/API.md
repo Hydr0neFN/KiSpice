@@ -480,18 +480,18 @@ A check in `bench.checks` has either `expr` or `heat` (`"*"` or a part reference
 
 ### GET /api/debug/bringup
 
-The list for the first power-on: where to put the probe and what to expect. `tolerance` uses the same part tolerances as the fault finder. `unsure` holds the parts without a model that can change the voltage. `moves` lists the generator IDs whose low and high levels move the net or current more than its tolerance. Supply currents follow at the end with `group: "Supply currents"`, `net: ""` and `amps` in place of `volts`.
+The list for the first power-on: where to put the probe and what to expect. `tolerance` uses the same part tolerances as the fault finder. `unsure` holds the parts without a model that can change the voltage. `moves` lists the generator IDs whose low and high levels move the net or current more than its tolerance. `depends` lists the floating inputs when the net or current follows them: `volts` or `amps` is then no value to compare with. Supply currents follow at the end with `group: "Supply currents"`, `net: ""` and `amps` in place of `volts`.
 
 ```json
 [
   {
     "expr": "V(/SENSE_IN)", "net": "/SENSE_IN", "group": "Supplies", "pad": "J2.2", "pads": ["J2.2", "R2.1"], "volts": 0.2,
-    "tolerance": 0.02, "floating": false, "unsure": [], "moves": [], "reading": null
+    "tolerance": 0.02, "floating": false, "unsure": [], "moves": [], "depends": [], "reading": null
   },
   "... 17 more",
   {
     "expr": "I(PSU1)", "net": "", "group": "Supply currents", "pad": "", "pads": [], "amps": 0.015,
-    "tolerance": 0.002, "floating": false, "unsure": [], "moves": [], "reading": null
+    "tolerance": 0.002, "floating": false, "unsure": [], "moves": [], "depends": [], "reading": null
   }
 ]
 ```
@@ -499,7 +499,7 @@ The list for the first power-on: where to put the probe and what to expect. `tol
 ### POST /api/debug/find {"seconds": 60}
 
 Compares `bench.readings` with all single faults. `next` tells where to measure next: `{"expr", "net", "pad", "pads", "gain", "splits": [{"low", "high",
-"count", "faults"}]}`. `status` is `empty`, `healthy`, `found` or `unexplained`. When there are readings but none counts (all are `unsure` or `error`), `status` is `empty`, `coverage` is `null` and `text` is `"None of the readings counts."`. Each group has `missed`: the expressions that do not fit the group.
+"count", "faults"}]}`. `status` is `empty`, `healthy`, `found` or `unexplained`. When there are readings but none counts (all are `unsure` or `error`), `status` is `empty`, `coverage` is `null` and `text` is `"None of the readings counts."`. Each group has `missed`: the expressions that do not fit the group. `left` counts the faults that did not fit into `seconds`: the next call goes on with them.
 
 ```json
 {
@@ -514,7 +514,7 @@ Compares `bench.readings` with all single faults. `next` tells where to measure 
       },
       "... 1 more"
     ],
-    "searched": 88, "total": 88, "failed": [],
+    "searched": 88, "total": 88, "left": 0, "failed": [],
     "groups": [
       {
         "text": "R3 is open", "causes": ["R3 is open, missing or has a bad solder joint", "R4 is shorted"],

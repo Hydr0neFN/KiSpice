@@ -82,12 +82,15 @@ function renderBringupRow(row, readings) {
   const expected = isCurrent ? row.amps : row.volts;
   const val = readings[row.expr] ?? null;
   const moves = Array.isArray(row.moves) && row.moves.length ? row.moves : null;
+  const depends = !moves && !row.floating && row.depends?.length ? row.depends : null;
+  const noValue = moves || depends; // no number to compare with
   const label = isCurrent ? row.expr.slice(2, -1) : netLabel(row.net);
   const nameCell = isCurrent
     ? h('td', { title: row.expr }, label)
     : h('td', { title: row.net }, h('button', { class: 'ref', type: 'button', onclick: () => select({ kind: 'net', net: row.net }, 'link') }, label));
   const expText = moves
     ? `moves with ${moves.join(', ')}`
+    : depends ? `depends on ${depends.slice(0, 2).map(netLabel).join(', ')}${depends.length > 2 ? ` and ${depends.length - 2} more` : ''}`
     : row.floating ? 'unknown'
       : typeof expected === 'number' ? `${fmt(expected, unit, 3)} ± ${fmt(row.tolerance, unit, 2)}`
         : 'no data';
@@ -101,9 +104,9 @@ function renderBringupRow(row, readings) {
   const rows = [h('tr', null,
     nameCell,
     h('td', null, row.pad ? h('button', { class: 'bringup-pad', type: 'button', title: `Select pad ${row.pad}`, onclick: () => selectPad(row.pad) }, row.pad) : ''),
-    h('td', { class: moves ? 'exp moves' : 'exp' }, expText),
+    h('td', { class: noValue ? 'exp moves' : 'exp', title: depends ? `Depends on ${depends.map(netLabel).join(', ')}, without a known voltage. Connect a supply or the ground to it.` : null }, expText),
     h('td', null, box),
-    h('td', { class: 'mark' }, moves ? null : markIcon(row.floating ? null : expected, val, row.tolerance ?? (isCurrent ? 1e-3 : 0.02), unit)))];
+    h('td', { class: 'mark' }, noValue ? null : markIcon(row.floating ? null : expected, val, row.tolerance ?? (isCurrent ? 1e-3 : 0.02), unit)))];
   if (row.unsure?.length) {
     rows.push(h('tr', { class: 'unsure-row' }, h('td', { colspan: 5 }, formatUnsure(row.unsure))));
   }
@@ -190,6 +193,10 @@ function renderFindResult() {
       const detail = r.status === 'off' && typeof r.tolerance === 'number' ? `${r.text} (± ${fmt(r.tolerance, unit, 2)})` : r.text;
       return h('li', { class: r.status === 'error' ? 'bad' : '' }, `${readingLabel(r.expr)}: ${detail}`);
     })));
+  }
+
+  if (res.left > 0) {
+    out.push(h('p', { class: 'hint search-left' }, `The time ran out: ${res.left} of ${res.total} faults are not calculated yet. Click Find the fault again to go on.`));
   }
 
   if (res.coverage && typeof res.coverage.of === 'number') {
