@@ -457,8 +457,8 @@ class Session:
         with self.project.lock:
             return benchmod.normalize({"analysis": dict(analysis or self.project.bench["analysis"])})["analysis"]
 
-    def start_run(self, analysis: Optional[Dict[str, Any]] = None, live: bool = False) -> Job:
-        """Run the analysis of the bench. A live run replaces the live run before it."""
+    def start_run(self, analysis: Optional[Dict[str, Any]] = None, live: bool = False, currents: bool = False) -> Job:
+        """Run the analysis of the bench. A live run replaces the live run before it. currents: measure the currents of all parts, also in a large circuit."""
         what = self.analysis_of(analysis)
         if what["type"] == "op":
             return self.refresh()
@@ -468,7 +468,7 @@ class Session:
             run.live = live
             step = Step({})
             with self.kept(run):
-                step.result = result = self.sim.run(self.project, what, self.expressions(), folder=run.folder, timeout=RUN_LIMIT, progress=job.message, cancel=job.cancel)
+                step.result = result = self.sim.run(self.project, what, None if currents else self.expressions(), folder=run.folder, timeout=RUN_LIMIT, progress=job.message, cancel=job.cancel)
                 if not result.ok:
                     trouble = failure("ngspice stopped before the end", self.project, result.deck, result.run)
                     step.error, job.parts, job.log = str(trouble), trouble.parts, result.run.log[-80:]

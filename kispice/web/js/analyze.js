@@ -49,6 +49,8 @@ const balance = {
   row: null,
   busy: false,
   error: '',
+  rerun: false, // the run does not hold the currents of all parts
+  from: 0, // start of the average in seconds
   result: null,
   runId: null,
   fetchedRunId: null,
@@ -156,10 +158,10 @@ async function runJobStudy(state, path, body) {
 // ---- Spectrum ----------------------------------------------------------------------------------------------------------------------
 
 /** Run a transient for a group. The analysis of the bench stays as it is. */
-async function runTransient(state) {
-  const { analysis } = app.state.bench;
+async function runTransient(state, analysis = app.state.bench.analysis, currents = false) {
   const job = await runStudy(state, view.draw, '/api/run', {
     live: false,
+    currents,
     analysis: analysis?.type === 'tran' ? analysis : { type: 'tran', ...(app.info?.analyses?.tran || { stop: '10m' }) },
   });
   if (!job) return;
@@ -517,10 +519,12 @@ async function fetchBalance() {
   const seq = ++balance.seq;
   balance.busy = true;
   balance.error = '';
+  balance.rerun = false;
   balance.fetchedRunId = run.id;
   view.draw();
   const params = new URLSearchParams();
   if (balance.loadRefs.size) params.set('loads', [...balance.loadRefs].sort().join(','));
+  if (run.analysis.type === 'tran' && balance.from) params.set('from', balance.from);
   const query = params.toString();
   try {
     const result = await api('GET', `/api/runs/${run.id}/balance${query ? `?${query}` : ''}`);
@@ -529,6 +533,7 @@ async function fetchBalance() {
   } catch (error) {
     if (seq !== balance.seq) return;
     balance.error = error.message || String(error);
+    balance.rerun = Boolean(error.rerun);
   } finally {
     if (seq === balance.seq) {
       balance.busy = false;
@@ -571,6 +576,7 @@ function balanceResult() {
       h('div', { class: 'analyze-metric' },
         h('span', { class: 'hint' }, 'Efficiency'),
         h('strong', null, effText))),
+    notesList(result.notes), // above the parts: a large circuit has a long list
     parts.length > 0 && h('table', { class: 'analyze-table' },
       h('thead', null, h('tr', null,
         h('th', null, 'Load'),
@@ -586,8 +592,7 @@ function balanceResult() {
         h('td', null, refButton(p.ref)),
         h('td', { class: 'num' }, fmt(p.watts, 'W', 3)))))),
     result.unknown?.length > 0 && h('p', { class: 'hint analyze-sub' }, `Unknown power: ${result.unknown.join(', ')}`),
-    parts.some((p) => /^C\d/i.test(p.ref) && p.watts !== 0) && h('p', { class: 'hint analyze-sub' }, 'Small values of a capacitor come from the energy that is in it at the end of the run.'),
-    notesList(result.notes));
+    parts.some((p) => /^C\d/i.test(p.ref) && p.watts !== 0) && h('p', { class: 'hint analyze-sub' }, 'Small values of a capacitor come from the energy that is in it at the end of the run.'));
 }
 
 function balanceGroup() {
@@ -612,7 +617,17 @@ function balanceGroup() {
             onclick: () => runTransient(balance),
           }, 'Run transient')))
       : h('p', { class: 'hint analyze-intro' }, `Using run ${run.id} (${run.analysis.type === 'tran' ? 'transient' : 'operating point'}). Tick the parts that count as loads.`),
+    run?.analysis.type === 'tran' && h('div', { class: 'panel-form' },
+      h('label', null, 'Average from'),
+      numberBox({ value: balance.from, unit: 's', title: 'Start of the average. Leave out the time in which the circuit settles.', min: 0, onChange: (v) => { balance.from = v; fetchBalance(); } })),
     studyState(balance),
+    run && balance.error && balance.rerun && h('div', { class: 'panel-run' },
+      h('button', {
+        class: 'btn primary small',
+        type: 'button',
+        disabled: Boolean(balance.row),
+        onclick: () => runTransient(balance, run.analysis, true),
+      }, 'Run again with all currents')),
     !balance.error && balanceResult());
 }
 

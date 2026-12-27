@@ -283,7 +283,7 @@ Returns `{"unit", "resolution", "top", "notes", "peaks": [{"f", "value"}], "trac
 
 ### GET /api/runs/ID/balance?from=&to=&loads=R1,R2
 
-Returns the power balance of a finished transient run (or operating point): `{"input", "loads", "losses", "efficiency", "error", "parts": [{"ref", "watts", "load"}], "supplies": [{"id", "watts", "charging"}], "bench_loads": [{"id", "watts"}], "unknown", "notes", "window"}`. `input` counts the supplies of the bench and the sources of the schematic. The loads are the bench loads and the parts in `loads`. Parts without a model are listed in `unknown`. `efficiency` is `null` when no load is known or `input` is below 1 uW.
+Returns the power balance of a finished transient run (or operating point): `{"input", "loads", "losses", "efficiency", "error", "parts": [{"ref", "watts", "load"}], "supplies": [{"id", "watts", "charging"}], "bench_loads": [{"id", "watts"}], "unknown", "notes", "window"}`. `input` counts the supplies of the bench and the sources of the schematic. The loads are the bench loads and the parts in `loads`. Parts without a model are listed in `unknown`. `efficiency` is `null` when no load is known or `input` is below 1 uW. `from` and `to` give the window of the average; without them it is the whole run. When the coils and the capacitors store or give back more than 2 % of the power, a note says that the circuit is not settled. A run that does not hold the currents of all parts gives status 422 with `"rerun": true`: run again with `currents`.
 
 ### Others
 
@@ -354,9 +354,10 @@ Other entries: a load `{"id": "LOAD1", "type": "r|cc|step", "plus": NET, "minus"
 
 Each request starts a job. The samples show `GET /api/jobs/ID` after the end.
 
-### POST /api/op, POST /api/run {"analysis": {...}, "live": true}
+### POST /api/op, POST /api/run {"analysis": {...}, "live": true, "currents": true}
 
 Without `analysis` the run uses the analysis of the bench. A live run replaces the live run before it: use it while a slider moves.
+When the parts with a model have more than 150 pins, a run holds only the currents that the probes and the checks need. `currents` measures all of them.
 
 ```json
 {

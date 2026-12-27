@@ -152,6 +152,7 @@ class Deck:
     external: Dict[str, Tuple[str, str, str]] = field(default_factory=dict)  # deck name -> (model name, file name, sha256)
     external_lines: List[str] = field(default_factory=list)  # normalized top-level lines from external model files
     part_lines: Dict[str, List[str]] = field(default_factory=dict)  # emitted lines for each part (without current meters)
+    sense: Optional[Set[str]] = None  # the pins and parts whose currents are measured. None: all
 
     def text(self) -> str:
         """Return a deck that ngspice can run alone. It holds only lines that KiSpice gives to ngspice, so a user can run it without risk."""
@@ -780,6 +781,7 @@ class Builder:
         loop_pin breaks the wire between this pin and its net for Tian loop gain AC runs.
         """
         deck, bench = self.deck, self.bench
+        deck.sense = sense
         if self.design.ground is None:
             raise DeckError("The design has no ground net. Choose the ground net.")
         deck.nodes = dict(self.design.nodes)

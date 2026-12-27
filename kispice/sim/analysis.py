@@ -144,9 +144,10 @@ class Result(Env):
         if comp is None:
             raise ExprError("no part %r" % name)
         pins = [p.id for p in comp.pins.values() if p.id in self.deck.currents]
-        if not pins:
-            if self.models[name].write is None:
-                raise ExprError("%s has no model, so it has no power" % name)
+        sense = self.deck.sense
+        if not pins and self.models[name].write is None:
+            raise ExprError("%s has no model, so it has no power" % name)
+        if not pins or sense is not None and name not in sense and not self.models[name].two_pin:  # the current of one pin gives no power
             raise NotMeasured("the currents of %s were not measured in this run" % name)
         total: Value = 0.0
         for pin in pins:
@@ -224,10 +225,10 @@ def _negate(a: Value) -> Value:
 
 # ---- runs ------------------------------------------------------------------------------------------------------------------------
 
-def sense_for(project: Project, expressions: Sequence[str], small: int = 150) -> Optional[Set[str]]:
-    """Return the pins and parts whose currents the expressions need. None means all pins (small designs)."""
+def sense_for(project: Project, expressions: Optional[Sequence[str]], small: int = 150) -> Optional[Set[str]]:
+    """Return the pins and parts whose currents the expressions and the probes of the bench need. None means all pins: for small designs, or when expressions is None."""
     pins = sum(len(project.design.components[r].pins) for r, m in project.models.items() if m.write is not None)
-    if pins <= small:
+    if expressions is None or pins <= small:
         return None
     out: Set[str] = set()
     for text in expressions:
@@ -253,17 +254,17 @@ class Simulator:
     def close(self) -> None:
         self.pool.close()
 
-    def run(self, project: Project, analysis: Optional[Dict[str, Any]] = None, expressions: Sequence[str] = (), changes: Optional[Dict[str, Any]] = None,
+    def run(self, project: Project, analysis: Optional[Dict[str, Any]] = None, expressions: Optional[Sequence[str]] = (), changes: Optional[Dict[str, Any]] = None,
             folder: Optional[Path] = None, timeout: float = 120.0, progress: Optional[Callable[[str], None]] = None,
             cancel: Optional[threading.Event] = None, heat: Optional[Heat] = None) -> Result:
-        """Run one analysis. When ngspice stops, try again with more robust settings."""
+        """Run one analysis. When ngspice stops, try again with more robust settings. expressions: what the caller reads later. None: the currents of all pins."""
         worker = self.pool.take()
         try:
             return self.run_on(worker, project, analysis, expressions, changes, folder, timeout, progress, cancel, heat=heat)
         finally:
             self.pool.give(worker)
 
-    def run_on(self, worker: Worker, project: Project, analysis: Optional[Dict[str, Any]] = None, expressions: Sequence[str] = (),
+    def run_on(self, worker: Worker, project: Project, analysis: Optional[Dict[str, Any]] = None, expressions: Optional[Sequence[str]] = (),
                changes: Optional[Dict[str, Any]] = None, folder: Optional[Path] = None, timeout: float = 120.0,
                progress: Optional[Callable[[str], None]] = None, cancel: Optional[threading.Event] = None,
                only: Optional[Tuple[str, str, str]] = None, heat: Optional[Heat] = None) -> Result:
@@ -273,7 +274,7 @@ class Simulator:
             bench = benchmod.with_values(project.bench, changes, project.models) if changes else project.bench
             models = project.choose_models(bench) if changes else project.models
             design, values = project.design, benchmod.values(bench)
-            sense = sense_for(project, list(expressions) + list(bench["probes"])) if analysis["type"] != "op" else None
+            sense = sense_for(project, None if expressions is None else list(expressions) + list(bench["probes"])) if analysis["type"] != "op" else None
         best: Optional[Result] = None
         point = analysis["type"] == "op"
         steps = (only,) if only else TRAN_LADDER if analysis["type"] == "tran" else LADDER
