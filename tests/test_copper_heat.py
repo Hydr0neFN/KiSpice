@@ -914,7 +914,7 @@ class CopperIntegration(unittest.TestCase):
     def project(self, heat):
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, str(folder), True)
-        shutil.copytree(str(EXAMPLE), str(folder / "b"))
+        ngrun.copy_project(EXAMPLE, folder / "b")
         p = Project(folder / "b")
         p.bench["heat"] = dict(heat)
         return p

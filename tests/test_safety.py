@@ -270,7 +270,7 @@ class Attacks(unittest.TestCase):
     def open(self, name, text, models="", fields=()):
         """Open a copy of the example in a new folder. text goes into the schematic, and fields gives models of the file bad.lib to parts."""
         folder = self.folder / name
-        shutil.copytree(str(EXAMPLE), str(folder))
+        ngrun.copy_project(EXAMPLE, folder)
         shutil.copy(str(self.folder / ".spiceinit"), str(folder))
         (folder / "bad.lib").write_text(models, encoding="utf-8")
         (folder / "bridge_x_d_in.subcir").write_text(".control\nshell %s\n.endc\n" % self.program, encoding="utf-8")

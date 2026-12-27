@@ -186,7 +186,7 @@ class CompareLogic(unittest.TestCase):
 @unittest.skipUnless(KICAD, "KiCad is not installed")
 class CompareBoard(unittest.TestCase):
     def _copy_example(self, dest: Path) -> Path:
-        shutil.copytree(EXAMPLE, dest)
+        ngrun.copy_project(EXAMPLE, dest)
         return dest / "sensor-board.kicad_pro"
 
     def test_same_board_gives_zero_change_and_shared_scale(self) -> None:

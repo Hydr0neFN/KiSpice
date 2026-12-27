@@ -71,7 +71,7 @@ class Reports(unittest.TestCase):
         example = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
         with tempfile.TemporaryDirectory(prefix="kispice-report-test-") as tmp:
             folder = Path(tmp) / "with-files"
-            shutil.copytree(example, folder / "files")
+            ngrun.copy_project(example, folder / "files")
             root = _find_root_schematic(folder)
             assert root is not None
             self._run_project(folder, root)

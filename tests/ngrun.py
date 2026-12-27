@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from kispice import kicad
 
 KICAD = kicad.find()
+
+
+def copy_project(source, target):
+    """Copy the folder of a project without the lock files of KiCad: a test that runs beside this one makes and deletes them."""
+    return shutil.copytree(str(source), str(target), ignore=shutil.ignore_patterns("~*.lck"))
 NGLIB, CMDIR = KICAD.ngspice, KICAD.codemodels
 
 

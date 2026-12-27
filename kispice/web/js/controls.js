@@ -30,26 +30,36 @@ export function netMenu(net, x, y) {
 // ---- panels ----------------------------------------------------------------------------------------------------------------------------
 
 const TEXT_FIELD = 'textarea, input:not([type=checkbox], [type=radio], [type=range], [type=file], [type=button])';
+const LIST_OPEN = 5000; // ms, see listOpen()
 let edited = null; // the text field with a text that is not in use yet, or the select that the user opened
+let touched = 0; // the time of the last press or key on a select
 let restoring = false;
 
+function onSelect(select) {
+  edited = select;
+  touched = performance.now();
+}
+
 addEventListener('input', (e) => { if (e.target.matches?.(TEXT_FIELD)) edited = e.target; }, true);
-addEventListener('pointerdown', (e) => { edited = e.target.closest?.('select') || edited; }, true);
+addEventListener('pointerdown', (e) => { const select = e.target.closest?.('select'); if (select) onSelect(select); }, true);
 for (const end of ['change', 'focusout']) addEventListener(end, (e) => { if (e.target === edited) edited = null; }, true);
 addEventListener('keydown', (e) => {
   const el = e.target;
-  if (el.tagName === 'SELECT' && e.key !== 'Tab') edited = el;
+  if (el.tagName === 'SELECT' && e.key !== 'Tab') onSelect(el);
   else if (el.tagName === 'INPUT' && e.key === 'Enter') setTimeout(() => { if (edited === el && !el.classList.contains('wrong')) edited = null; });
 }, true);
 
-/** True while the list of a select is open. A select tells nothing when the user leaves its list without a change. */
-const listOpen = (select) => (CSS.supports('selector(:open)') ? select.matches(':open') : select === edited);
+/**
+ * True while the list of a select is open. A select tells nothing when the user leaves its list without a change.
+ * An older browser does not know :open. There the list counts as open for some seconds after the last press or key.
+ */
+const listOpen = (select) => (CSS.supports('selector(:open)') ? select.matches(':open') : select === edited && performance.now() - touched < LIST_OPEN);
 
 /** True while the user types in root or has a list open there: a redraw would take the text away. */
 function isEditing(root) {
   const el = document.activeElement;
   if (!el || !root.contains(el)) return false;
-  return el.tagName === 'SELECT' ? listOpen(el) : el === edited || el.getAttribute('aria-expanded') === 'true';
+  return el.tagName === 'SELECT' ? listOpen(el) : el === edited || el.matches('[role=combobox][aria-expanded=true]');
 }
 
 const nameOf = (el) => el.dataset.key || el.getAttribute('aria-label') || el.title || el.textContent;
