@@ -74,16 +74,30 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
     return req.continue();
   });
 
-  // Hand check of the dBµA/m conversion formula: 20 log10(H / sqrt(2) / 1e-6).
+  // Hand check of the dBµA/m conversion formula, fmtField, and fmtDbChange.
   const dbCheck = await page.evaluate(async () => {
     const core = await import('/js/core.js');
-    return { actual: core.hToDbua(0.22), expected: 20 * Math.log10(0.22 / Math.SQRT2 / 1e-6) };
+    return {
+      actual: core.hToDbua(0.22),
+      expected: 20 * Math.log10(0.22 / Math.SQRT2 / 1e-6),
+      field: core.fmtField(5.2),
+      zeroPos: core.fmtDbChange(0.04),
+      zeroNeg: core.fmtDbChange(-0.04),
+      zeroExact: core.fmtDbChange(0),
+      neg: core.fmtDbChange(-0.2),
+      pos: core.fmtDbChange(0.2),
+      lengths: ['5', '5 mm', '12,5mm', '5 cm', '5V'].map((t) => core.parseNumber(t, 'mm')),
+    };
   });
   assert(Math.abs(dbCheck.actual - dbCheck.expected) < 1e-9, `hToDbua(0.22) mismatch: ${dbCheck.actual} vs ${dbCheck.expected}`);
+  assert(/\d+\s*dBµA\/m RMS \(5\.2\s*A\/m peak\)/.test(dbCheck.field), `Unexpected fmtField(5.2): ${dbCheck.field}`);
+  assert(JSON.stringify(dbCheck.lengths) === '[5,5,12.5,null,null]', `Unexpected lengths: ${JSON.stringify(dbCheck.lengths)}`);
+  assert(dbCheck.zeroPos === '0.0\u00a0dB' && dbCheck.zeroNeg === '0.0\u00a0dB' && dbCheck.zeroExact === '0.0\u00a0dB', `Expected unsigned 0.0 dB, got ${JSON.stringify(dbCheck)}`);
+  assert(dbCheck.neg === '−0.2\u00a0dB' && dbCheck.pos === '+0.2\u00a0dB', `Unexpected signed fmtDbChange: ${JSON.stringify(dbCheck)}`);
 
-  // Switch to Both view so the PCB canvas and EMI button are visible.
-  await page.evaluate(() => [...document.querySelectorAll('#top .seg button')].find((b) => b.textContent === 'Both')?.click());
-  await until(() => document.querySelector('#board canvas.board-canvas'));
+  // Start in Schematic view to verify first calculation switches to PCB view.
+  await page.evaluate(() => [...document.querySelectorAll('#top .seg button')].find((b) => b.textContent === 'Schematic')?.click());
+  await until(() => import('/js/core.js').then((c) => c.app.view === 'schematic'));
 
   // Open EMI tab with no transient run yet: button must be disabled and hint shown.
   await click('#for-emi');
@@ -91,7 +105,7 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
   const calcBtnDisabled = await page.$eval('#tab-emi .emi-field-group button.primary', (b) => b.disabled);
   assert(calcBtnDisabled, 'Expected Calculate the field button to be disabled without a transient');
   const hintText = await page.$eval('#tab-emi .emi-need-tran', (el) => el.textContent.trim());
-  assert(hintText === 'Run a transient first. The map uses its currents.', `Unexpected hint: ${hintText}`);
+  assert(hintText === 'Run a transient first, long enough for the circuit to settle. The map uses its currents.', `Unexpected hint: ${hintText}`);
 
   // Run a transient so the button enables with a finished transient of the present circuit.
   await page.select('#analysis select', 'tran');
@@ -107,7 +121,50 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
   // Calculate with default settings and inspect POST body.
   await page.evaluate(() => [...document.querySelectorAll('#tab-emi button')].find((b) => b.textContent === 'Calculate the field')?.click());
   await until(() => import('/js/core.js').then((c) => c.app.emi?.ready === true));
+  await until(() => import('/js/core.js').then((c) => c.app.view === 'pcb'));
   await until(() => document.querySelector('#tab-emi .emi-lines-table tbody tr'));
+  await page.evaluate(() => [...document.querySelectorAll('#top .seg button')].find((b) => b.textContent === 'Both')?.click());
+  await until(() => document.querySelector('#board canvas.board-canvas'));
+
+  // No settings changed badge with matching defaults.
+  const hasChangedBadge = () => page.evaluate(() => [...document.querySelectorAll('#tab-emi .emi-summary .badge.warn')].find((el) => el.textContent.trim() === 'settings changed')?.getAttribute('title') ?? null);
+  assert((await hasChangedBadge()) === null, 'Did not expect settings changed badge right after calculation');
+  await fill('#tab-emi input[title="Height (mm)"]', '10');
+  await page.keyboard.press('Tab');
+  await waitNode(async () => (await hasChangedBadge()) === 'Click Calculate the field for a map with the new settings.', 'Expected settings changed badge for height');
+  await fill('#tab-emi input[title="Height (mm)"]', '5');
+  await page.keyboard.press('Tab');
+  await waitNode(async () => (await hasChangedBadge()) === null, 'Expected badge cleared after restoring height');
+  await page.evaluate(() => [...document.querySelectorAll('#tab-emi [aria-label="Side"] button')].find((b) => b.textContent === 'Back')?.click());
+  await waitNode(async () => (await hasChangedBadge()) !== null, 'Expected settings changed badge for side');
+  await page.evaluate(() => [...document.querySelectorAll('#tab-emi [aria-label="Side"] button')].find((b) => b.textContent === 'Front')?.click());
+  await waitNode(async () => (await hasChangedBadge()) === null, 'Expected badge cleared after restoring side');
+  await page.evaluate(() => {
+    const sel = document.querySelector('#tab-emi select[aria-label="Reference plane"]');
+    sel.value = 'B.Cu';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await waitNode(async () => (await hasChangedBadge()) !== null, 'Expected settings changed badge for plane');
+  await page.evaluate(() => {
+    const sel = document.querySelector('#tab-emi select[aria-label="Reference plane"]');
+    sel.value = 'auto';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await waitNode(async () => (await hasChangedBadge()) === null, 'Expected badge cleared after restoring plane');
+  await fill('#tab-emi input[title="Switching frequency"]', '500k');
+  await page.keyboard.press('Tab');
+  await waitNode(async () => (await hasChangedBadge()) !== null, 'Expected settings changed badge for switching frequency');
+  await fill('#tab-emi input[title="Switching frequency"]', '');
+  await page.keyboard.press('Backspace');
+  await page.keyboard.press('Tab');
+  await waitNode(async () => (await hasChangedBadge()) === null, 'Expected badge cleared after restoring switching frequency');
+  await fill('#tab-emi input[aria-label="Frequencies"]', '500k, 5M');
+  await page.keyboard.press('Tab');
+  await waitNode(async () => (await hasChangedBadge()) !== null, 'Expected settings changed badge for frequencies list');
+  await fill('#tab-emi input[aria-label="Frequencies"]', '');
+  await page.keyboard.press('Backspace');
+  await page.keyboard.press('Tab');
+  await waitNode(async () => (await hasChangedBadge()) === null, 'Expected badge cleared after restoring frequencies list');
 
   assert(posts.length === 1, `Expected 1 POST /api/emi, got ${posts.length}`);
   assert(posts[0].run === runId, `Expected run=${runId}, got ${posts[0].run}`);
@@ -171,6 +228,14 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
   await page.evaluate(() => [...document.querySelectorAll('#tab-emi button')].find((b) => b.textContent === 'Keep as reference')?.click());
   await until(() => document.querySelector('#tab-emi [aria-label="Field map view"]'));
   assert(refPosts.length === 1 && refPosts[0].keep === true, `Expected keep:true reference post, got ${JSON.stringify(refPosts)}`);
+  const compareText = await page.$eval('#tab-emi .emi-compare-group', (el) => el.textContent || '');
+  assert(compareText.includes('Negative (blue): the field is smaller than in the reference.'), `Missing change hint in compare group: ${compareText}`);
+  const expectedRefTime = await page.evaluate((iso) => {
+    const d = new Date(iso);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }, FIXTURE.reference.time);
+  assert(compareText.includes(expectedRefTime), `Expected reference time ${expectedRefTime} in: ${compareText}`);
   const beforeChange = await canvasPixels();
   await page.evaluate(() => [...document.querySelectorAll('#tab-emi [aria-label="Field map view"] button')].find((b) => b.textContent === 'Change')?.click());
   await until(() => import('/js/core.js').then((c) => c.app.emiView === 'change'));
@@ -205,6 +270,27 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
   state = { ...state, newer_run: false };
   await page.evaluate(async () => (await import('/js/core.js')).emit('runs'));
   await until(() => !document.querySelector('#tab-emi .emi-summary')?.textContent.includes('older run'));
+
+  // Notes sorting: important and unknown notes stand above the tables; below notes stay in the footer.
+  const aboveNotes = ['The circuit is not settled.', 'A new warning note.'];
+  const belowNotes = [
+    'Bench equipment (V1): pads.',
+    'Layer heights are assumed.',
+    'The currents repeat near 500 kHz.',
+    'Tracks lie in the plane layer.',
+    '2 edges are too near to the next edge.',
+    'Only 1 time step.',
+    'At 500 kHz the field over the plane is about 1 % exact.',
+  ];
+  state = { ...state, notes: [...aboveNotes, ...belowNotes] };
+  await page.evaluate(async () => (await import('/js/core.js')).readEmi());
+  await until(() => document.querySelector('#tab-emi .emi-field-group .emi-notes')?.textContent.includes('A new warning note.'));
+  const placedNotes = await page.evaluate(() => ({
+    above: [...document.querySelectorAll('#tab-emi .emi-field-group .emi-notes .note')].map((el) => el.textContent.trim()),
+    below: [...document.querySelectorAll('#tab-emi .emi-footer-group .emi-notes .note')].map((el) => el.textContent.trim()),
+  }));
+  assert(JSON.stringify(placedNotes.above) === JSON.stringify(aboveNotes), `Unexpected notes above tables: ${JSON.stringify(placedNotes.above)}`);
+  assert(JSON.stringify(placedNotes.below) === JSON.stringify(belowNotes), `Unexpected notes below tables: ${JSON.stringify(placedNotes.below)}`);
 
   // m4: keyboard navigation on Frequencies, Hot loops, and Tracks over a gap.
   // page.focus() finds the row and gives it the focus in two steps. A new drawing between them takes the row away.
@@ -245,11 +331,20 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
   await page.evaluate(async () => {
     const core = await import('/js/core.js');
     window.__gapFocusCount = 0;
-    core.on('board-focus', () => { window.__gapFocusCount++; });
+    window.__loopAtGapFocus = [];
+    core.on('board-focus', () => {
+      window.__gapFocusCount++;
+      window.__loopAtGapFocus.push(core.app.emiLoop);
+    });
   });
   await focusRow(firstGapRow);
   await page.keyboard.press('Enter');
   await until(() => window.__gapFocusCount >= 1);
+  const gapState = await page.evaluate(async () => ({
+    seen: window.__loopAtGapFocus[0],
+    now: (await import('/js/core.js')).app.emiLoop,
+  }));
+  assert(gapState.seen === null && gapState.now === null, `Expected setEmiLoop(null) before board-focus, got ${JSON.stringify(gapState)}`);
   await focusRow(firstGapRow);
   await page.keyboard.press(' ');
   await until(() => window.__gapFocusCount >= 2);
@@ -361,6 +456,16 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
   assert(mapOnPixels !== mapOffPixels, 'Expected toggling EMI map off to change PCB canvas pixels');
   const withoutMap = await voltages();
   assert(withoutMap.chips > 0 && withoutMap.scale, `Expected the voltages back without the map, got ${JSON.stringify(withoutMap)}`);
+
+  // Later calculation from Schematic view must not switch the view.
+  await page.evaluate(() => [...document.querySelectorAll('#top .seg button')].find((b) => b.textContent === 'Schematic')?.click());
+  await until(() => import('/js/core.js').then((c) => c.app.view === 'schematic'));
+  const beforeLater = posts.length;
+  await click('#tab-emi .emi-field-group button.primary');
+  await waitNode(() => posts.length === beforeLater + 1, 'Expected POST /api/emi for later calculation');
+  await until(() => !document.querySelector('#tab-emi .emi-field-group button.primary')?.disabled);
+  const viewAfterLater = await page.evaluate(() => import('/js/core.js').then((c) => c.app.view));
+  assert(viewAfterLater === 'schematic', `Expected later calculation to keep schematic view, got ${viewAfterLater}`);
 
   // No horizontal overflow at 360 px side width.
   await page.evaluate(() => document.documentElement.style.setProperty('--side', '360px'));

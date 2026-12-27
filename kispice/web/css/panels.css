@@ -283,5 +283,6 @@
 .emi-show-all { margin-top: 6px; }
 .emi-compare-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
 .emi-notes { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px; }
+.emi-summary + .emi-notes { margin-top: 6px; }
 .emi-less { color: var(--v-low); }
 .emi-more { color: var(--v-max); }

@@ -793,11 +793,13 @@ def emi_cmd(args: argparse.Namespace) -> int:
         Path(args.png).write_bytes(data)
         png_info = (valid, low, hi)
 
+    csv_line: Optional[Dict[str, Any]] = None
     if args.csv:
         valid_lines = [ln for ln in ans.get("lines") or [] if not ln.get("refused") and ln.get("h") is not None]
         if not valid_lines:
             raise ValueError("No magnetic field map to write.")
-        Path(args.csv).write_text(line_csv(ans, valid_lines[-1]), encoding="utf-8")
+        csv_line = valid_lines[-1]
+        Path(args.csv).write_text(line_csv(ans, csv_line), encoding="utf-8")
 
     if board.stack:
         viewer_layer = board.stack[0] if side == "front" else board.stack[-1]
@@ -815,6 +817,8 @@ def emi_cmd(args: argparse.Namespace) -> int:
             valid, low, hi = png_info
             names = ", ".join(_fmt_freq(ln["freq"]) for ln in valid)
             print("\n%s: %s, from %.1f dBuA/m (dark) to %.1f dBuA/m (light)" % (args.png, names, low, hi))
+        if csv_line is not None:
+            print("%s%s: %s" % ("" if png_info is not None else "\n", args.csv, _fmt_freq(csv_line["freq"])))
         print("\n" + _DISCLAIMER)
         for text in notes:
             print("note: %s" % text, file=sys.stderr)

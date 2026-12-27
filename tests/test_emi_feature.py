@@ -784,6 +784,15 @@ class TestEmiCommand(unittest.TestCase):
         self.assertIn("PSU1+ (+5V): U1.3", text)
         self.assertIn("PSU1- (GND): J1.2", text)
 
+    def test_command_csv_prints_path_and_frequency(self):
+        csv_path = self.folder / "map.csv"
+        code, out, _ = self._run_cmd([
+            str(self.folder), "--tran", "10u", "--frequency", "500k", "--line", "500k", "--csv", str(csv_path),
+        ])
+        self.assertEqual(code, 0)
+        self.assertTrue(csv_path.is_file())
+        self.assertIn(f"{csv_path}: 500 kHz", out)
+
 
 @unittest.skipUnless(ngrun.installed(), "KiCad is not installed")
 class TestBuckExample(unittest.TestCase):

@@ -3,8 +3,9 @@
 import {
   api, app, applyEmiData, currentRun, degrees, editBench, fmt, focusBoard, h, hasEmiChange,
   hToDbua, isOld, needBoard, on, panel, parseNumber, readEmi, report, runStudy,
-  setEmiLine, setEmiLoop, setEmiMap, setEmiView, fmtDbChange, numberBox,
+  setEmiLine, setEmiLoop, setEmiMap, setEmiView, setView, fmtDbChange, numberBox,
 } from './core.js';
+import { sortEmiNotes } from './emi_notes.js';
 
 const running = { row: null, error: '' };
 const GAP_PAGE_ROWS = 10;
@@ -27,6 +28,7 @@ let gapsShowAll = false;
 let linesError = '';
 let refBusy = false;
 let refError = '';
+let lastCalc = null;
 
 function projectKey() {
   return `kispice.emi.${app.state?.file || app.state?.name || 'default'}`;
@@ -103,14 +105,49 @@ const fmtDbua = (value) => {
 
 const fmtArea = (value) => (typeof value === 'number' && Number.isFinite(value) ? `${Number(value.toPrecision(3))}\u00a0mm²` : '—');
 
+const pad2 = (n) => String(n).padStart(2, '0');
+
 function fmtRefTime(value) {
   if (value === null || value === undefined || value === '') return '';
-  if (typeof value === 'number') {
-    const d = new Date(value > 1e11 ? value : value * 1000);
-    if (!Number.isNaN(d.getTime())) return d.toLocaleString();
+  const d = typeof value === 'number' ? new Date(value > 1e11 ? value : value * 1000) : new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function sameNumber(a, b) {
+  if (a === null || a === undefined) return b === null || b === undefined;
+  if (b === null || b === undefined) return false;
+  return Math.abs(Number(a) - Number(b)) <= 1e-9 * Math.max(1, Math.abs(Number(b)));
+}
+
+function sameLines(a, b) {
+  if (a === null && b === null) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  return a.every((v, i) => sameNumber(v, b[i]));
+}
+
+function settingsChanged(emi, settings) {
+  if (!emi?.ready) return false;
+  if (typeof emi.height === 'number' && Number.isFinite(emi.height) && !sameNumber(settings.height, emi.height)) return true;
+  const formSide = settings.side || 'front';
+  if (emi.side && formSide !== emi.side) return true;
+  const formPlane = settings.plane || 'auto';
+  const known = Boolean(
+    lastCalc
+    && lastCalc.run === emi.run
+    && sameNumber(lastCalc.height, emi.height)
+    && lastCalc.side === emi.side,
+  );
+  if (known) {
+    if (formPlane !== lastCalc.plane) return true;
+    if (!sameNumber(settings.frequency ?? null, lastCalc.frequency ?? null)) return true;
+    const parsed = parseLinesText(settings.lines);
+    if (!parsed.error && !sameLines(parsed.values, lastCalc.lines)) return true;
+  } else if (formPlane !== 'auto') {
+    const shownPlane = emi.plane?.layer ?? null;
+    if ((formPlane === 'none' ? null : formPlane) !== shownPlane) return true;
   }
-  const d = new Date(value);
-  return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleString();
+  return false;
 }
 
 function resultLine(emi) {
@@ -195,7 +232,20 @@ async function runEmi() {
   if (job) {
     try {
       await readEmi();
-      if (!wasReady && app.emi?.ready) setEmiMap(true);
+      if (app.emi?.ready) {
+        lastCalc = {
+          run: body.run,
+          height: body.height,
+          side: body.side,
+          plane: body.plane,
+          frequency: body.frequency,
+          lines: body.lines ? [...body.lines] : null,
+        };
+      }
+      if (!wasReady && app.emi?.ready) {
+        setEmiMap(true);
+        if (app.tab === 'emi' && app.view === 'schematic') setView('pcb');
+      }
     } catch (error) {
       report(error);
     }
@@ -294,13 +344,17 @@ function renderFieldGroup() {
         return renderPadSelect(entry, savedPads, `${entry.end} (${entry.net})`, firstLabel);
       })));
 
+  const { shown } = sortEmiNotes(emi.ready ? emi.notes : []);
+
   return h('div', { class: 'group emi-field-group' },
     h('header', null, h('h3', null, 'Magnetic field')),
-    !tran && h('p', { class: 'hint emi-need-tran' }, 'Run a transient first. The map uses its currents.'),
+    !tran && h('p', { class: 'hint emi-need-tran' }, 'Run a transient first, long enough for the circuit to settle. The map uses its currents.'),
     h('div', { class: 'panel-form' },
       h('label', null, 'Height (mm)'),
       numberBox({
         value: settings.height,
+        unit: 'mm',
+        showUnit: false,
         title: 'Height (mm)',
         min: 1,
         max: 50,
@@ -336,8 +390,10 @@ function renderFieldGroup() {
     running.error && h('p', { class: 'error-inline' }, running.error),
     emi.ready && h('div', { class: 'emi-summary' },
       h('strong', null, resultLine(emi)),
+      settingsChanged(emi, settings) && h('span', { class: 'badge warn', title: 'Click Calculate the field for a map with the new settings.' }, 'settings changed'),
       emi.stale && h('span', { class: 'badge warn' }, 'out of date'),
       emi.newer_run && h('span', { class: 'badge warn' }, 'older run')),
+    emi.ready && shown.length > 0 && h('div', { class: 'emi-notes' }, shown.map((n) => h('p', { class: 'note' }, degrees(n)))),
     openBlock,
     padsFolded);
 }
@@ -353,6 +409,7 @@ function renderLinesGroup() {
 
   return h('div', { class: 'group emi-lines-group' },
     h('header', null, h('h3', null, 'Frequencies')),
+    h('p', { class: 'hint' }, 'The values are RMS, as a spectrum analyzer shows them.'),
     lines.length
       ? h('table', { class: 'emi-table emi-lines-table' },
         h('thead', null, h('tr', null,
@@ -404,6 +461,7 @@ function renderLoopsGroup() {
 
   return h('div', { class: 'group emi-loops-group' },
     h('header', null, h('h3', null, 'Hot loops')),
+    loops.length > 0 && h('p', { class: 'hint' }, 'Click a loop to see it on the board. A smaller area gives a smaller field.'),
     loops.length
       ? h('table', { class: 'emi-table emi-loops-table' },
         h('thead', null, h('tr', null,
@@ -411,7 +469,7 @@ function renderLoopsGroup() {
           h('th', { class: 'num' }, 'Step'),
           h('th', { class: 'num' }, 'Rise'),
           h('th', { class: 'num' }, 'Area'),
-          h('th', { class: 'num' }, 'Largest field'),
+          h('th', { class: 'num', title: 'At the frequency where the edge of this loop is strongest.' }, 'Largest field'),
           showChange && h('th', { class: 'num' }, 'Change'))),
         h('tbody', null, loops.map((loop, i) => {
           const isSel = app.emiLoop === i;
@@ -461,10 +519,14 @@ function renderGapsGroup() {
           class: 'link',
           data: { index: String(i) },
           tabindex: '0',
-          onclick: () => focusBoard(gap.x, gap.y),
+          onclick: () => {
+            setEmiLoop(null);
+            focusBoard(gap.x, gap.y);
+          },
           onkeydown: (e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
+              setEmiLoop(null);
               focusBoard(gap.x, gap.y);
             }
           },
@@ -516,6 +578,7 @@ function renderCompareGroup() {
   return h('div', { class: 'group emi-compare-group' },
     h('header', null, h('h3', null, 'Compare two layouts')),
     refDesc && h('p', { class: 'hint' }, `Reference: ${refDesc}`),
+    canShowChange && h('p', { class: 'hint' }, 'Negative (blue): the field is smaller than in the reference.'),
     h('div', { class: 'row emi-compare-actions' },
       viewSeg,
       h('button', {
@@ -531,8 +594,9 @@ function renderCompareGroup() {
 
 function renderNotesGroup() {
   const emi = app.emi || { ready: false };
+  const { below } = sortEmiNotes(emi.ready ? emi.notes : []);
   return h('div', { class: 'group emi-footer-group' },
-    emi.notes?.length > 0 && h('div', { class: 'emi-notes' }, emi.notes.map((n) => h('p', { class: 'note' }, degrees(n)))),
+    below.length > 0 && h('div', { class: 'emi-notes' }, below.map((n) => h('p', { class: 'note' }, degrees(n)))),
     h('p', { class: 'hint' }, 'The map compares two layouts of one circuit. It is not an EMC test.'));
 }
 

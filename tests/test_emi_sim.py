@@ -926,9 +926,67 @@ class TestEmiSim(unittest.TestCase):
             # Place fake_edge.time exactly on a sample so count == 1.
             cap = emi_sim.capture(res, _rect_loop_board(), lines=[1e6])
         self.assertTrue(any(
-            "has only 1 time step. Set a smaller largest step" in n
+            "has only 1 time step. Set a smaller Longest step (settings of the run, or --step)" in n
             for n in cap.notes
         ), cap.notes)
+
+    def test_short_record_error_says_run_and_frequency(self) -> None:
+        ts, vs = _trapezoid_wave(1e6, amp=1.0, periods=4, pts_per_period=10, tr_frac=0.05)
+        ts = [t * 100.0 for t in ts]  # 400 us total
+        design = _design({"U1": [("1", "N1"), ("2", "N2")], "U2": [("1", "N1"), ("2", "N2")]})
+        res = _FakeResult(design, {
+            "U1.1": Wave(ts, [-v for v in vs], "time"),
+            "U1.2": Wave(ts, vs, "time"),
+            "U2.1": Wave(ts, vs, "time"),
+            "U2.2": Wave(ts, [-v for v in vs], "time"),
+        })
+        with self.assertRaises(ValueError) as ctx:
+            emi_sim.capture(res, _rect_loop_board(), frequency=500.0)
+        self.assertEqual(
+            str(ctx.exception),
+            "The run of 400 us is shorter than one period of 500 Hz. Is a k or M missing in the switching frequency?",
+        )
+
+    def test_short_record_error_without_user_freq_has_no_hint(self) -> None:
+        ts, vs = _trapezoid_wave(1e6, amp=1.0, periods=4, pts_per_period=10, tr_frac=0.05)
+        ts = [t * 100.0 for t in ts]  # 400 us total
+        design = _design({"U1": [("1", "N1"), ("2", "N2")], "U2": [("1", "N1"), ("2", "N2")]})
+        res = _FakeResult(design, {
+            "U1.1": Wave(ts, [-v for v in vs], "time"),
+            "U1.2": Wave(ts, vs, "time"),
+            "U2.1": Wave(ts, vs, "time"),
+            "U2.2": Wave(ts, [-v for v in vs], "time"),
+        })
+        rhythm = SimpleNamespace(f0=500.0, periods=4, drift=0.0, pin="U1.1", pause=None, end=ts[-1], last=ts[-1])
+        with mock.patch.object(emi_sim, "find_rhythm", return_value=rhythm):
+            with self.assertRaises(ValueError) as ctx:
+                emi_sim.capture(res, _rect_loop_board())
+        self.assertEqual(str(ctx.exception), "The run of 400 us is shorter than one period of 500 Hz.")
+
+    def test_auto_targets_stop_at_harmonic_3000(self) -> None:
+        f0 = 100.0
+        ts, vs = _trapezoid_wave(f0, amp=1.0, periods=6, pts_per_period=20, tr_frac=0.05)
+        design = _design({"U1": [("1", "N1"), ("2", "N2")], "U2": [("1", "N1"), ("2", "N2")]})
+        res = _FakeResult(design, {
+            "U1.1": Wave(ts, [-v for v in vs], "time"),
+            "U1.2": Wave(ts, vs, "time"),
+            "U2.1": Wave(ts, vs, "time"),
+            "U2.2": Wave(ts, [-v for v in vs], "time"),
+        })
+        board = _rect_loop_board()
+        cap_auto = emi_sim.capture(res, board, frequency=f0)
+        self.assertTrue(all(ln.harmonic <= 3000 for ln in cap_auto.lines), cap_auto.lines)
+        self.assertFalse(any(abs(ln.freq - 5e6) < 1e3 for ln in cap_auto.lines), cap_auto.lines)
+
+        cap_asked = emi_sim.capture(res, board, frequency=f0, lines=[5e6])
+        self.assertTrue(any(ln.harmonic == round(5e6 / f0) for ln in cap_asked.lines), cap_asked.lines)
+
+    def test_left_out_reason_text(self) -> None:
+        bc = SimpleNamespace(left_out={})
+        self.assertEqual(
+            emi_sim._left_out_reason(bc, {}, 0.12),
+            "The currents of the copper do not add up (12 % is missing), so there is no map for this frequency.",
+        )
 
 
 class TestStraightTrackEndToEnd(unittest.TestCase):
