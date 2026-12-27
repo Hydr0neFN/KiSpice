@@ -398,8 +398,7 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   // Point 4: type one reading without Enter, ONE real mouse click holding 150 ms starts the search.
   await core((c) => c.editBench((b) => { b.readings = {}; }));
   await until(() => import('/js/core.js').then((c) => Object.keys(c.app.state.bench.readings || {}).length === 0));
-  const ampBox = await page.$('#tab-debug input[title="Measured V(/AMP_OUT)"]');
-  await ampBox.click();
+  await click('#tab-debug input[title="Measured V(/AMP_OUT)"]');
   await page.keyboard.type('0.2');
   const findBtn = await page.evaluateHandle(() => [...document.querySelectorAll('#tab-debug button')].find((b) => b.textContent === 'Find the fault'));
   await findBtn.asElement().evaluate((el) => el.scrollIntoView({ block: 'center' }));
