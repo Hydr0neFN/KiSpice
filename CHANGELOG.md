@@ -11,7 +11,7 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 
 ### Changed
 
-- `kicad-cli` and the KiCad button start in the project folder, so KiCad settings no longer point into the plugin folder.
+- `kicad-cli` and the KiCad button work in the project folder, so KiCad settings no longer point into the plugin folder.
 - Install in a terminal now uses `pipx install git+https://github.com/Hydr0neFN/KiSpice`.
 
 ## 0.4.0 beta 2 (2026-12-27, test version)

@@ -5,9 +5,11 @@ from __future__ import annotations
 import contextlib
 import http.client
 import io
+import itertools
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -84,15 +86,16 @@ def _make_install(base: Path, platform: str, *, trailing_nl: bool = True, proj_n
     d_base = remove.documents_base(env, platform, home)
 
     # Known cache entries + foreign file
-    for d in ("exports", "runs", "open", "fits", "empty", "ltspice-lib-abc123", "ltspice-lib.tmp-xyz"):
-        _write(cache / d / "item.txt", b"kispice")
+    for d in ("exports/My_Board-0123456789ab/netlist", "runs/session-abc1_234/op.raw", "open/0123456789abcdef.json", "fits/" + "a" * 64 + ".json",
+              "empty/b3v33check.log", "ltspice-lib-0123456789ab/item.txt", "ltspice-lib.tmp-abcd_123/item.txt"):
+        _write(cache / d, b"kispice")
     for f in ("ltspice-index.json", "ltspice-index.json.part", "plugin.log", "problem.html"):
         _write(cache / f, b"kispice")
     foreign = _write(cache / "my notes.txt", b"keep me")
 
     # Temp dirs: ours and unrelated
     our_temp = temp_dir / "kispice-abc12345"
-    _write(our_temp / "x.txt", b"temp")
+    _write(our_temp / "data.bin", b"temp")
     other_temp = temp_dir / "other-tool-123"
     _write(other_temp / "y.txt", b"keep")
 
@@ -327,7 +330,7 @@ class RemoveTests(unittest.TestCase):
         temp_dir = base / "tmp"
         temp_dir.mkdir(parents=True, exist_ok=True)
         env = {"KISPICE_CACHE": str(base / "cache")}
-        ro_file = _write(base / "cache" / "exports" / "locked.txt", b"ro")
+        ro_file = _write(base / "cache" / "exports" / "Board-0123456789ab" / "locked.txt", b"ro")
         os.chmod(str(ro_file), stat.S_IREAD)
         with mock.patch.object(remove, "is_kicad_running", return_value=False):
             res = remove.execute(env=env, platform="linux", home=home, temp_dir=temp_dir, quit_servers=False)
@@ -431,6 +434,375 @@ class RemoveTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+REPO = Path(__file__).resolve().parents[1]
+ENTRY = '(lib (name "KiSpice")(type "KiCad")(uri "${KIPRJMOD}/kispice.kicad_sym")(options "")(descr ""))'
+USER = '(lib (name "KiSpice")(type "KiCad")(uri "${KIPRJMOD}/user.kicad_sym")(options "")(descr ""))'
+
+
+def _link_dir(target: Path, link: Path) -> None:
+    """A junction on Windows (no right is needed for it), else a symbolic link."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(str(target), str(link), target_is_directory=True)
+
+
+def _dirs(base: Path) -> dict:
+    return {"KISPICE_CACHE": str(base / "cache"), "KICAD_CONFIG_HOME": str(base / "cfg"), "KICAD_CACHE_HOME": str(base / "kcache"), "KICAD_DOCUMENTS_HOME": str(base / "docs")}
+
+
+def _execute(base: Path, **kwargs) -> dict:
+    """Run a removal in which every folder is below base."""
+    (base / "tmp").mkdir(parents=True, exist_ok=True)
+    kwargs.setdefault("quit_servers", False)
+    kwargs.setdefault("platform", "linux")
+    with mock.patch.object(remove, "is_kicad_running", return_value=False):
+        return remove.execute(env=_dirs(base), home=base / "home", temp_dir=base / "tmp", **kwargs)
+
+
+def _page(url: str, wanted: str, seconds: float = 40.0) -> str:
+    """Read the page of the removal helper until it shows wanted."""
+    parts = urlsplit(url)
+    body = ""
+    end = time.monotonic() + seconds
+    while wanted not in body and time.monotonic() < end:
+        conn = http.client.HTTPConnection("127.0.0.1", parts.port, timeout=5)
+        try:
+            conn.request("GET", parts.path)
+            body = conn.getresponse().read().decode("utf-8")
+        except OSError:
+            pass
+        finally:
+            conn.close()
+        time.sleep(0.2)
+    return body
+
+
+def _helper_folders_end(temp: Path) -> list:
+    end = time.monotonic() + 40.0
+    while list(temp.glob("kispice-remove-*")) and time.monotonic() < end:
+        time.sleep(0.25)
+    return list(temp.glob("kispice-remove-*"))
+
+
+class RepairTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="kispice-rmtest-")).resolve()
+        self.addCleanup(shutil.rmtree, str(self.tmp), True)
+
+    def _project(self, base: Path, table: bytes) -> Path:
+        folder = base / "project"
+        _write(folder / "a.kicad_sch", "(kicad_sch)\n")
+        _write(folder / "kispice.kicad_sym", "(kicad_symbol_lib)\n")
+        _write(folder / "sym-lib-table", table)
+        return folder
+
+    @unittest.skipUnless(os.name == "nt", "junctions are a thing of Windows")
+    def test_junctions_are_not_followed(self) -> None:
+        base = self.tmp
+        mine = {name: _write(base / name / "precious.txt", b"mine").parent for name in ("checkout", "models", "tempdata", "deep")}
+        links = [
+            base / "docs" / "kicad" / "10.0" / "3rdparty" / "plugins" / remove.CID,
+            base / "project" / "kispice-models",
+            base / "tmp" / "kispice-tmp-abcd1234",
+            base / "cache" / "exports" / "Board-0123456789ab" / "deep",
+        ]
+        for target, link in zip(mine.values(), links):
+            _link_dir(target, link)
+        _write(base / "project" / "a.kicad_sch", "(kicad_sch)\n")
+        res = _execute(base, platform="win32", delete=["models"], projects=[base / "project"])
+        self.assertEqual(res["failed"], [])
+        self.assertEqual([name for name, folder in mine.items() if not (folder / "precious.txt").exists()], [])
+        self.assertEqual([str(link) for link in links if os.path.lexists(str(link))], [])
+
+    def test_button_does_not_load_code_of_the_project(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("open_kispice_test", str(REPO / "plugin" / "open_kispice.py"))
+        button = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(button)
+        button.HERE = REPO  # an installed plugin has the package next to this file
+        project = self.tmp / "project"
+        sch = _write(project / "a.kicad_sch", "(kicad_sch)\n")
+        ran = self.tmp / "ran.txt"
+        evil = "open(%r, 'w').close()\nraise SystemExit('code of the project ran')\n" % str(ran)
+        for name in ("kispice/__main__.py", "kispice/__init__.py", "queue.py", "json.py"):
+            _write(project / name, evil)
+        seen = self.tmp / "seen.txt"
+        _write(self.tmp / "spy" / "sitecustomize.py",
+               "import atexit, os, sys\natexit.register(lambda: open(%r, 'w', encoding='utf-8').write(sys.path[0] + '\\n' + os.getcwd()))\n" % str(seen))
+        children = []
+        real = subprocess.Popen
+
+        def popen(cmd, **kwargs):
+            kwargs["env"]["PYTHONPATH"] += os.pathsep + str(self.tmp / "spy")
+            children.append(real(cmd + ["--no-browser", "--no-link"], **kwargs))
+            return children[-1]
+
+        env = {"KISPICE_CACHE": str(self.tmp / "cache"), "KISPICE_KICAD_CLI": str(self.tmp / "no-kicad-cli")}
+        try:
+            # Without kicad-cli our KiSpice ends with this text, after its imports and the change of folder.
+            with mock.patch.dict(os.environ, env), mock.patch.object(button.subprocess, "Popen", popen), self.assertRaisesRegex(RuntimeError, "kicad-cli was not found"):
+                button.start(sch, self.tmp / "plugin.log")
+        finally:
+            for child in children:
+                child.kill()
+                child.wait()
+        self.assertFalse(ran.exists())
+        first, cwd = seen.read_text(encoding="utf-8").split("\n")
+        self.assertNotEqual(Path(first).resolve(), project)
+        self.assertTrue(os.path.isabs(first))
+        self.assertEqual(Path(cwd).resolve(), project)
+
+    def test_cache_folder_of_the_user_keeps_what_is_not_ours(self) -> None:
+        cache = self.tmp / "cache"
+        theirs = ["runs/results.csv", "exports/report.pdf", "exports/old-runs/a.txt", "open/letter.txt", "fits/data.json", "empty/keep.txt",
+                  "ltspice-lib-notes.txt", "notes.txt"]
+        ours = ["exports/Board-0123456789ab/netlist", "runs/session-abcd1234/op.raw", "open/0123456789abcdef.json", "fits/%s.json.42.part" % ("b" * 64),
+                "empty/b4check.log", ".kispice-abcd1234", "projects.json"]
+        for name in theirs + ours:
+            _write(cache / name, b"[]")
+        res = _execute(self.tmp)
+        self.assertEqual([n for n in theirs if not (cache / n).exists()], [])
+        self.assertEqual([n for n in ours if (cache / n).exists()], [])
+        named = {Path(item["path"]) for item in res["stays"]}
+        for name in ("runs/results.csv", "exports/report.pdf", "open/letter.txt", "notes.txt"):
+            self.assertIn(cache / name, named)
+
+    @unittest.skipUnless(os.name == "nt", "on Windows the running python.exe of an environment is locked")
+    def test_uninstall_from_the_plugin_environment(self) -> None:
+        if remove.is_kicad_running():
+            self.skipTest("KiCad runs on this computer")
+        import venv
+
+        env_dir = self.tmp / "kcache" / "kicad" / "10.0" / "python-environments" / remove.ID
+        venv.create(str(env_dir), with_pip=False)
+        temp = self.tmp / "tmp"
+        temp.mkdir()
+        env = dict(os.environ, PYTHONPATH=str(REPO), TEMP=str(temp), TMP=str(temp), LOCALAPPDATA=str(self.tmp / "local"), APPDATA=str(self.tmp / "roaming"),
+                   USERPROFILE=str(self.tmp / "home"), **_dirs(self.tmp))
+        done = subprocess.run([str(env_dir / "Scripts" / "python.exe"), "-m", "kispice", "uninstall", "--yes"], cwd=str(self.tmp), env=env,
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("removes itself when this command has ended", done.stdout)
+        url = done.stdout[done.stdout.index("http://127.0.0.1:"):].split()[0]
+        self.assertIn("KiSpice is removed.", _page(url, "KiSpice is removed."))
+        self.assertFalse(env_dir.exists())
+        self.assertEqual(_helper_folders_end(temp), [])
+
+    def test_table_edit_takes_only_our_entry(self) -> None:
+        head, ours, user = "(sym_lib_table\n  (version 7)\n", ENTRY, USER
+        cases = {
+            "user lib with our name": (head + "  " + user + "\n  " + ours + "\n)\n", head + "  " + user + "\n)\n"),
+            "two on a line": (head + "  " + user + ours + "\n)\n", head + "  " + user + "\n)\n"),
+            "one line": ("(sym_lib_table (version 7)" + ours + user + ")", "(sym_lib_table (version 7)" + user + ")"),
+            "bracket in a string": (head + '  (lib (name "a)(")(uri "x"))\n  ' + ours + "\n)\n", head + '  (lib (name "a)(")(uri "x"))\n)\n'),
+        }
+        for label, (before, after) in cases.items():
+            with self.subTest(label):
+                base = self.tmp / label.replace(" ", "_")
+                folder = self._project(base, before.encode("utf-8"))
+                res = _execute(base, delete=["models"], projects=[folder])
+                self.assertEqual(res["change_failed"], [])
+                self.assertEqual((folder / "sym-lib-table").read_bytes(), after.encode("utf-8"))
+
+    def test_table_bytes_and_broken_table(self) -> None:
+        latin = b'(sym_lib_table\n  (lib (name "Caf\xe9")(uri "x"))\n  ' + ENTRY.encode() + b"\n)\n"
+        folder = self._project(self.tmp / "latin", latin)
+        res = _execute(self.tmp / "latin", delete=["models"], projects=[folder])
+        self.assertEqual(res["change_failed"], [])
+        self.assertEqual((folder / "sym-lib-table").read_bytes(), b'(sym_lib_table\n  (lib (name "Caf\xe9")(uri "x"))\n)\n')
+
+        broken = ("(sym_lib_table\n  " + ENTRY + "\n").encode()
+        folder = self._project(self.tmp / "broken", broken)
+        res = _execute(self.tmp / "broken", delete=["models"], projects=[folder])
+        table = folder / "sym-lib-table"
+        self.assertEqual(table.read_bytes(), broken)
+        self.assertEqual([item["path"] for item in res["change_failed"]], [str(table)])
+        self.assertNotIn(str(table), res["changed"])
+
+    def test_damaged_files_do_not_stop_the_removal(self) -> None:
+        cache = self.tmp / "cache"
+        _write(cache / "open" / "0123456789abcdef.json", "[1]")
+        _write(cache / "open" / "fedcba9876543210.json", '{"url": "http://127.0.0.1:x/?token=a"}')
+        _write(cache / "projects.json", "[" * 100000)
+        packages = _write(self.tmp / "cfg" / "10.0" / "installed_packages.json",
+                          '{"packages": [{"package": {"identifier": "a", "name": "\\udcff\\ud800"}}, {"package": {"identifier": "%s"}}]}' % remove.ID)
+        before = packages.read_bytes()
+        res = _execute(self.tmp, quit_servers=True)
+        self.assertEqual(packages.read_bytes(), before)
+        self.assertIn(str(packages), [item["path"] for item in res["change_failed"]])
+        self.assertFalse((cache / "projects.json").exists())
+
+    def test_models_stay_for_a_sheet_outside_the_project(self) -> None:
+        sheet = '(kicad_sch (sheet (property "Sheetfile" "%s")))\n'
+        for label, outside in (("uses a model", '(kicad_sch (symbol (lib_id "KiSpice:OPAMP")) (property "Sheet file" "${KIPRJMOD}/a.kicad_sch"))\n'), ("missing", None)):
+            with self.subTest(label):
+                base = self.tmp / label.replace(" ", "_")
+                folder = self._project(base, b"(sym_lib_table)\n")
+                _write(folder / "a.kicad_sch", sheet % "../shared/amp.kicad_sch")
+                if outside:
+                    _write(base / "shared" / "amp.kicad_sch", outside)
+                model = _write(folder / "kispice-models" / "x.lib", "x")
+                _execute(base, delete=["models"], projects=[folder])
+                self.assertTrue(model.exists())
+
+    def test_kicad_that_starts_after_the_plan_stops_all(self) -> None:
+        info = _make_install(self.tmp / "late", "linux")
+        before = _snapshot(info["base"])
+        with mock.patch.object(remove, "is_kicad_running", return_value=True):
+            res = remove.execute(env=info["env"], platform="linux", home=info["home"], temp_dir=info["temp_dir"], quit_servers=False)
+        self.assertEqual(res.get("refused"), "Close KiCad first.")
+        self.assertEqual(_snapshot(info["base"]), before)
+
+    def test_linked_kicad_folders_are_looked_at(self) -> None:
+        real = self.tmp / "dotfiles"
+        entry = _write(real / "config" / "10.0" / "installed_packages.json", '{"packages": [{"package": {"identifier": "%s"}}]}' % remove.ID)
+        plugin = _write(real / "version" / "3rdparty" / "plugins" / remove.CID / "open_kispice.py", "x").parent
+        _link_dir(real / "config", self.tmp / "cfg")
+        _link_dir(real / "version", self.tmp / "docs" / "kicad" / "10.0")
+        res = _execute(self.tmp, platform="win32" if os.name == "nt" else "linux")
+        self.assertEqual((res["failed"], res["change_failed"]), ([], []))
+        self.assertNotIn(remove.ID, entry.read_text(encoding="utf-8"))
+        self.assertFalse(plugin.exists())
+
+    def test_helper_folder_is_gone_after_its_end(self) -> None:
+        temp = self.tmp / "tmp"
+        temp.mkdir()
+        env = dict(_dirs(self.tmp), LOCALAPPDATA=str(self.tmp / "local"), APPDATA=str(self.tmp / "roaming"), HOME=str(self.tmp / "home"), USERPROFILE=str(self.tmp / "home"))
+        with mock.patch.dict(os.environ, env), mock.patch.object(tempfile, "tempdir", str(temp)):
+            url = remove.start_helper()
+        self.assertIn("KiSpice is removed.", _page(url, "KiSpice is removed."))
+        self.assertEqual(_helper_folders_end(temp), [])
+
+    def test_helper_gets_absolute_paths(self) -> None:
+        self.assertEqual(remove._copy_env({"KISPICE_CACHE": "ks"}, "linux"), {"KISPICE_CACHE": os.path.abspath("ks")})
+
+    def test_each_file_that_stays_is_named(self) -> None:
+        folder = self.tmp / "cache" / "exports" / "Board-0123456789ab"
+        for i in range(10):
+            _write(folder / ("f%02d.txt" % i), b"x")
+        common = _write(self.tmp / "cfg" / "10.0" / "kicad_common.json", "{broken")
+        real_unlink = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if os.path.basename(str(path)) == "f03.txt":
+                raise PermissionError(13, "in use")
+            return real_unlink(path, *args, **kwargs)
+
+        gone = self.tmp / "gone" / "x.kicad_sch"
+        with mock.patch.object(os, "unlink", unlink):
+            res = _execute(self.tmp, projects=[gone])
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["f03.txt"])
+        self.assertIn(str(folder / "f03.txt"), [item["path"] for item in res["failed"]])
+        self.assertIn(str(common), [item["path"] for item in res["change_failed"]])
+        named = {item["path"]: item["reason"] for item in res["stays"]}
+        self.assertIn(str(gone), named)
+        self.assertEqual(named[str(self.tmp / "cache")], "Not empty: exports")
+
+    def test_temp_folders_of_the_user_stay(self) -> None:
+        temp = self.tmp / "tmp"
+        theirs = ["kispice-projects", "kispice-checkout", "kispice-worktree", "kispice-backup_1/.git", "kispice-a1b2c3d4/a.kicad_pro", "kispice-results2",
+                  "kispice-my-work"]
+        ours = ["kispice-tmp-abcdefgh", "kispice-rev-abcdefgh"]
+        for name in theirs + ours:
+            _write(temp / name / "x", b"x")
+        _write(temp / "kispice-results2" / "data.bin", b"x")
+        _write(temp / "kispice-abcdefgh" / "data.bin", b"x")  # what the versions up to 0.4.0 beta 2 left there
+        _write(temp / "kispice-abcd1234" / "org.kicad.kicad" / "instances" / "a.lock", b"")
+        res = _execute(self.tmp)
+        self.assertEqual(sorted(p.name for p in temp.iterdir()), sorted(n.split("/")[0] for n in theirs))
+        named = {Path(item["path"]).name for item in res["stays"]}
+        self.assertIn("kispice-projects", named)
+        self.assertIn("kispice-a1b2c3d4", named)
+        self.assertIn("kispice-results2", named)
+
+    def test_folder_of_a_live_helper_is_left_to_it(self) -> None:
+        temp = self.tmp / "tmp"
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(8)
+            _write(temp / "kispice-remove-live0000" / "ready.txt", "http://127.0.0.1:%d/t/" % listener.getsockname()[1])
+            _write(temp / "kispice-remove-dead0000" / "job.json", "{}")
+            res = _execute(self.tmp)
+        self.assertEqual(res["failed"], [])
+        self.assertEqual([p.name for p in temp.iterdir()], ["kispice-remove-live0000"])
+
+    def test_relative_kicad_cli_is_made_absolute(self) -> None:
+        _write(self.tmp / "tool", "x")
+        old = os.getcwd()
+        os.chdir(str(self.tmp))
+        try:
+            with mock.patch.dict(os.environ, {"KISPICE_KICAD_CLI": os.path.join(".", "tool")}):
+                self.assertEqual(kicad_cli._find_cli(), [str(self.tmp / "tool")])
+        finally:
+            os.chdir(old)
+
+    @unittest.skipIf(os.name == "nt", "Windows has to change the mode of a read-only file to delete it")
+    def test_hard_link_outside_keeps_its_mode(self) -> None:
+        mine = _write(self.tmp / "mine.txt", b"x")
+        os.chmod(str(mine), 0o444)
+        plugin = self.tmp / "docs" / "kicad" / "10.0" / "3rdparty" / "plugins" / remove.CID
+        plugin.mkdir(parents=True)
+        os.link(str(mine), str(plugin / "linked.txt"))
+        res = _execute(self.tmp)
+        self.assertEqual(res["failed"], [])
+        self.assertFalse(plugin.exists())
+        self.assertEqual(stat.S_IMODE(os.stat(str(mine)).st_mode), 0o444)
+
+    def test_slow_helper_is_ended(self) -> None:
+        child = mock.Mock()
+        child.poll.return_value = None
+        clock = itertools.count(0, 20)
+        with (
+            mock.patch.object(tempfile, "tempdir", str(self.tmp)),
+            mock.patch.object(remove.subprocess, "Popen", return_value=child),
+            mock.patch.object(remove.time, "monotonic", lambda: next(clock)),
+            self.assertRaises(RuntimeError),
+        ):
+            remove.start_helper()
+        child.kill.assert_called_once_with()
+
+    def test_unknown_if_kicad_runs(self) -> None:
+        with mock.patch.object(remove.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, None, None)):
+            self.assertIsNone(remove.is_kicad_running("win32"))
+        with mock.patch.object(remove.subprocess, "run", side_effect=OSError("no tasklist")):
+            self.assertIsNone(remove.is_kicad_running("win32"))
+        info = _make_install(self.tmp / "unknown", "linux")
+        with mock.patch.object(remove, "is_kicad_running", return_value=None):
+            res = remove.execute(env=info["env"], platform="linux", home=info["home"], temp_dir=info["temp_dir"], quit_servers=False)
+        self.assertIn("Could not check whether KiCad runs. If it was open, press Uninstall in the Plugin and Content Manager again.", res["notes"])
+        self.assertEqual(res["failed"], [])
+
+    def test_server_that_does_not_stop_is_named(self) -> None:
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Stays(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Stays)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = "http://127.0.0.1:%d" % server.server_address[1]
+            _write(self.tmp / "cache" / "open" / "0123456789abcdef.json", json.dumps({"url": url + "/?token=t"}))
+            res = _execute(self.tmp, quit_servers=True)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertIn(url, [item["path"] for item in res["failed"]])
 
 
 if __name__ == "__main__":

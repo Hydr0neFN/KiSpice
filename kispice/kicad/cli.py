@@ -52,7 +52,9 @@ def _version_key(path: str) -> List[int]:
 def _find_cli() -> Optional[List[str]]:
     env = os.environ.get("KISPICE_KICAD_CLI")
     if env:
-        return [env] if os.path.exists(env) else shlex.split(env)
+        if not os.path.exists(env):
+            return shlex.split(env)
+        return [os.path.abspath(env) if os.path.dirname(env) else env]  # a run can have another working folder
     if sys.platform == "darwin":
         apps = glob.glob("/Applications/KiCad*/KiCad.app") + glob.glob("/Applications/KiCad.app")
         apps += glob.glob(str(Path.home() / "Applications" / "KiCad*" / "KiCad.app"))
@@ -119,7 +121,7 @@ class KiCad:
         env = dict(os.environ, KICAD_CACHE_HOME=str(cache)) if cache else dict(os.environ)
         done = self._start(args, timeout, env, cwd)
         if done.returncode != 0 and _BAD_LOCK.search(done.stderr):
-            own = tempfile.mkdtemp(prefix="kispice-")
+            own = tempfile.mkdtemp(prefix="kispice-tmp-")
             try:
                 done = self._start(args, timeout, dict(env, TMPDIR=own), cwd)
             finally:

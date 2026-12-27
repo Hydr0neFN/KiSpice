@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -29,20 +30,23 @@ from urllib.parse import parse_qs, urlsplit
 ID = "com.github.hydr0nefn.kispice"
 CID = "com_github_hydr0nefn_kispice"
 GROUPS = ("bench", "backups", "models")
-CACHE_EXACT = frozenset((
-    "exports",
-    "runs",
-    "open",
-    "fits",
-    "empty",
-    "ltspice-index.json",
-    "ltspice-index.json.part",
-    "plugin.log",
-    "problem.html",
-    "projects.json",
-))
-CACHE_PREFIXES = ("ltspice-lib-", "ltspice-lib.tmp-")
-TEMP_NAME = re.compile(r"^kispice-(?:rev-|remove-)?[a-z0-9_]{8}$")  # what tempfile.mkdtemp() makes of our prefixes
+# The names that KiSpice writes in its cache folder C (database.py, session.py, server.py, kicad/cli.py, parts/, ltspice/,
+# plugin/open_kispice.py). Nothing else in C is deleted.
+CACHE_FORMS = {  # folder of C -> form of the entries in it
+    "exports": r"\w{1,40}-[0-9a-f]{12}",
+    "runs": r"session-[a-z0-9_]{8}",
+    "open": r"[0-9a-f]{16}\.json",
+    "fits": r"[0-9a-f]{64}\.json(\.\d+\.part)?",
+    "empty": r"b[34][a-z0-9]*check\.log",  # written by ngspice, which runs there
+}
+CACHE_FILE = re.compile(r"ltspice-index\.json(\.part)?|plugin\.log|problem\.html|projects\.json|\.kispice-[a-z0-9_]{8}")
+CACHE_TREE = re.compile(r"ltspice-lib-([A-Za-z0-9._-]{1,32}-)?[0-9a-f]{12}|ltspice-lib\.tmp-[a-z0-9_]{8}")
+TEMP_NAME = re.compile(r"kispice-(tmp|rev|remove)-[a-z0-9_]{8}")  # what tempfile.mkdtemp() makes of our prefixes
+OLD_TEMP_NAME = re.compile(r"kispice-[a-z0-9_]{8}")  # versions up to 0.4.0 beta 2: a user can have such a folder too
+OLD_TEMP_FILES = {"data.bin", "org.kicad.kicad"}  # all that these versions left in it: a result of ngspice, the lock folder of KiCad
+SHEET_FILE = re.compile(r'\(property\s+"Sheet ?file"\s+"((?:\\.|[^"\\])*)"')
+SEXPR = re.compile(r'\s+|"(?:\\.|[^"\\])*"|[()]|[^\s()"]+')
+LINK_TAGS = (0xA000000C, 0xA0000003)  # Windows symbolic link and junction; other reparse points (OneDrive) are real files
 KICAD_PROCS = frozenset(("kicad", "pcbnew", "eeschema", "kicad.exe", "pcbnew.exe", "eeschema.exe"))
 VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
 ENV_KEYS = (
@@ -61,6 +65,7 @@ ENV_KEYS = (
 NOTE_SCHEMATICS = "Values that were written into schematics and reports are never touched."
 NOTE_API = "The KiCad API switch stays as it is (Preferences > Plugins)."
 PCM_HINT = "Press Uninstall for KiSpice in KiCad's Plugin and Content Manager."
+NOTE_UNKNOWN = "Could not check whether KiCad runs. If it was open, press Uninstall in the Plugin and Content Manager again."
 WAIT_LIMIT = 1800.0
 IDLE_LIMIT = 600.0
 DONE_LINGER = 10.0
@@ -181,42 +186,44 @@ def documents_base(
     return Path(xdg or str(home / ".local" / "share")) / "kicad"
 
 
-def _same_path(a: str, b: str, is_win: bool) -> bool:
-    na = os.path.normpath(a)
-    nb = os.path.normpath(b)
-    if is_win:
-        na = na.replace("\\", "/").lower()
-        nb = nb.replace("\\", "/").lower()
-    return na == nb
+def _key(path: Any, is_win: bool) -> str:
+    """Return the form in which two paths are compared."""
+    key = os.path.normpath(str(path)).replace(os.sep, "/")
+    return key.replace("\\", "/").lower() if is_win else key
 
 
 def _unique_paths(paths: Iterable[Path], is_win: bool) -> List[Path]:
-    out: List[Path] = []
-    seen: Set[str] = set()
+    out: Dict[str, Path] = {}
     for p in paths:
-        key = os.path.normpath(str(p))
-        if is_win:
-            key = key.replace("\\", "/").lower()
-        if key not in seen:
-            seen.add(key)
-            out.append(p)
-    return out
+        out.setdefault(_key(p, is_win), p)
+    return list(out.values())
+
+
+def _is_link(path: Any) -> bool:
+    """True for a symbolic link and for a Windows junction: what they point to is not ours."""
+    try:
+        st = os.lstat(str(path))
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) in LINK_TAGS
+
+
+def _listing(folder: Path) -> List["os.DirEntry[str]"]:
+    try:
+        with os.scandir(str(folder)) as it:
+            return sorted(it, key=lambda e: e.name)
+    except (OSError, ValueError):
+        return []
+
+
+def _some(names: Sequence[str], most: int = 20) -> str:
+    return ", ".join(names[:most]) + (" and %d more" % (len(names) - most) if len(names) > most else "")
 
 
 def _version_dirs(base: Path) -> List[Path]:
-    """Return existing non-symlink KiCad version directories (such as 9.0, 10.0) directly under base."""
-    if not base.is_dir() or os.path.islink(str(base)):
-        return []
-    out: List[Path] = []
-    try:
-        with os.scandir(str(base)) as it:
-            for entry in it:
-                if VERSION_RE.match(entry.name) and entry.is_dir(follow_symlinks=False):
-                    out.append(Path(entry.path))
-    except OSError:
-        return []
-    out.sort(key=lambda p: p.name)
-    return out
+    """Return the KiCad version folders (9.0, 10.0) under base. These folders are KiCad's: a link to one counts."""
+    found = {Path(os.path.realpath(e.path)) for e in _listing(Path(os.path.realpath(str(base)))) if VERSION_RE.match(e.name) and e.is_dir()}
+    return sorted(found, key=lambda p: p.name)
 
 
 def _default_plugin_dir() -> Optional[Path]:
@@ -285,10 +292,14 @@ def uninstall_command(prefix: Optional[Path] = None, plugin_dir: Optional[Path] 
     return "python -m pip uninstall kispice"
 
 
-# ---- safety checks & sizes -------------------------------------------------------------------------------------------------------
+# ---- safety checks ---------------------------------------------------------------------------------------------------------------
 
-def _is_cache_item_name(name: str) -> bool:
-    return name in CACHE_EXACT or any(name.startswith(pref) for pref in CACHE_PREFIXES)
+def _is_cache_entry(path: Path) -> bool:
+    """True when an entry directly in C has a name and a kind that KiSpice writes."""
+    name = path.name
+    if _is_link(path):  # only the link goes
+        return name in CACHE_FORMS or bool(CACHE_FILE.fullmatch(name) or CACHE_TREE.fullmatch(name))
+    return bool((CACHE_TREE if path.is_dir() else CACHE_FILE).fullmatch(name))
 
 
 def _is_allowed_delete(path: Path, kind: str, cache: Path, is_win: bool) -> bool:
@@ -296,13 +307,18 @@ def _is_allowed_delete(path: Path, kind: str, cache: Path, is_win: bool) -> bool
     if not name or name in (".", ".."):
         return False
     if kind == "cache_item":
-        return _is_cache_item_name(name)
+        if path.parent == cache:
+            return _is_cache_entry(path)
+        form = CACHE_FORMS.get(path.parent.name) if path.parent.parent == cache else None
+        return bool(form and re.fullmatch(form, name))
+    if kind == "cache_sub":
+        return path.parent == cache and name in CACHE_FORMS
     if kind == "cache_dir":
         return name == cache.name
     if kind == "cache_parent":
         return is_win and name.lower() == "kispice" and cache.name.lower() == "cache"
     if kind == "temp":
-        return bool(TEMP_NAME.match(name))
+        return bool(TEMP_NAME.fullmatch(name) or OLD_TEMP_NAME.fullmatch(name))
     if kind == "env":
         return name == ID
     if kind == "plugin":
@@ -324,36 +340,6 @@ def _is_allowed_delete(path: Path, kind: str, cache: Path, is_win: bool) -> bool
     return False
 
 
-def _path_size(path: Path) -> int:
-    """Return total bytes of path without following symbolic links."""
-    try:
-        st = os.lstat(str(path))
-    except OSError:
-        return 0
-    if stat.S_ISLNK(st.st_mode):
-        return 0
-    if not stat.S_ISDIR(st.st_mode):
-        return st.st_size
-    total = 0
-    stack = [str(path)]
-    while stack:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as it:
-                for entry in it:
-                    try:
-                        est = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
-                        stack.append(entry.path)
-                    elif stat.S_ISREG(est.st_mode):
-                        total += est.st_size
-        except OSError:
-            continue
-    return total
-
-
 def _is_owned_by_me(path: Path, is_win: bool) -> bool:
     if is_win or not hasattr(os, "getuid"):
         return True
@@ -367,47 +353,27 @@ def _is_owned_by_me(path: Path, is_win: bool) -> bool:
 def _path_inside(candidate: str, folder: Path, is_win: bool) -> bool:
     if not candidate:
         return False
-    c_norm = os.path.normpath(candidate)
-    f_norm = os.path.normpath(str(folder))
-    if is_win:
-        c_norm = c_norm.replace("/", "\\").rstrip("\\").lower()
-        f_norm = f_norm.replace("/", "\\").rstrip("\\").lower()
-        return c_norm == f_norm or c_norm.startswith(f_norm + "\\")
-    c_norm = c_norm.rstrip("/") or "/"
-    f_norm = f_norm.rstrip("/") or "/"
-    return c_norm == f_norm or c_norm.startswith(f_norm.rstrip("/") + "/")
+    c_key = _key(os.path.realpath(candidate), is_win).rstrip("/")
+    f_key = _key(os.path.realpath(str(folder)), is_win).rstrip("/")
+    return c_key == f_key or c_key.startswith(f_key + "/")
 
 
 # ---- KiCad process & running KiSpice detection -----------------------------------------------------------------------------------
 
-def is_kicad_running(platform: Optional[str] = None) -> bool:
-    """Return True when kicad, pcbnew or eeschema is currently running."""
+def is_kicad_running(platform: Optional[str] = None) -> Optional[bool]:
+    """True when kicad, pcbnew or eeschema runs, False when not, None when this could not be found out."""
     plat = sys.platform if platform is None else platform
-    if _is_windows(plat):
+    if _is_windows(plat) or _is_darwin(plat):
+        command = ["tasklist", "/FO", "CSV", "/NH"] if _is_windows(plat) else ["ps", "-axo", "comm="]
         try:
-            done = subprocess.run(
-                ["tasklist", "/FO", "CSV", "/NH"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            for row in csv.reader(done.stdout.splitlines()):
-                if row and row[0].strip().lower() in KICAD_PROCS:
-                    return True
+            done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError):
-            return False
-        return False
-    if _is_darwin(plat):
-        try:
-            done = subprocess.run(["ps", "-axo", "comm="], capture_output=True, text=True, timeout=10)
-            for line in done.stdout.splitlines():
-                name = line.strip().rsplit("/", 1)[-1].lower()
-                if name in KICAD_PROCS:
-                    return True
-        except (OSError, subprocess.SubprocessError):
-            return False
-        return False
+            return None
+        if done.returncode != 0 or done.stdout is None:
+            return None
+        lines = done.stdout.splitlines()
+        names = [row[0] for row in csv.reader(lines) if row] if _is_windows(plat) else [line.rsplit("/", 1)[-1] for line in lines]
+        return any(name.strip().lower() in KICAD_PROCS for name in names)
     # Linux / other POSIX with /proc
     try:
         for entry in os.scandir("/proc"):
@@ -420,7 +386,7 @@ def is_kicad_running(platform: Optional[str] = None) -> bool:
             if comm in KICAD_PROCS:
                 return True
     except OSError:
-        return False
+        return None
     return False
 
 
@@ -440,42 +406,26 @@ def _ping_port(port: int, timeout: float = 0.5) -> bool:
                 pass
 
 
-def quit_running(cache: Path, wait_seconds: float = 10.0, skip_url: str = "") -> List[str]:
-    """Send POST /api/quit to every server listed in C/open/*.json and wait up to wait_seconds."""
+def quit_running(cache: Path, wait_seconds: float = 10.0) -> List[str]:
+    """Ask each KiSpice server of C/open to end. Return the addresses of those that did not end."""
     open_dir = cache / "open"
-    if not open_dir.is_dir() or os.path.islink(str(open_dir)):
+    if _is_link(cache) or _is_link(open_dir):
         return []
-    targets: List[Tuple[int, str, Path]] = []
-    skip_port = None
-    if skip_url:
-        try:
-            skip_port = urlsplit(skip_url).port
-        except ValueError:
-            skip_port = None
-    try:
-        files = list(open_dir.glob("*.json"))
-    except OSError:
-        return []
-    for path in files:
-        if os.path.islink(str(path)):
+    targets: List[Tuple[int, str]] = []
+    for entry in _listing(open_dir):
+        if _is_link(entry.path) or not re.fullmatch(CACHE_FORMS["open"], entry.name):
             continue
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            url = data.get("url", "")
-            parsed = urlsplit(url)
+            data = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+            parsed = urlsplit(data["url"])
             port = parsed.port
             tokens = parse_qs(parsed.query).get("token", [])
-            if not port or not tokens:
-                continue
-            if skip_port is not None and port == skip_port:
-                continue
-            targets.append((port, tokens[0], path))
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
             continue
-    if not targets:
-        return []
-    stopped: List[str] = []
-    for port, token, path in targets:
+        if port and tokens:
+            targets.append((port, tokens[0]))
+    asked: List[int] = []
+    for port, token in targets:
         conn = None
         try:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
@@ -491,39 +441,36 @@ def quit_running(cache: Path, wait_seconds: float = 10.0, skip_url: str = "") ->
             )
             resp = conn.getresponse()
             resp.read()
-            stopped.append("http://127.0.0.1:%d" % port)
-        except (OSError, http.client.HTTPException):
+            if resp.status == 200:  # another answer: another program has this port now
+                asked.append(port)
+        except socket.timeout:
+            asked.append(port)  # still there if it takes a connection after the wait
+        except (OSError, ValueError, http.client.HTTPException):
             pass
         finally:
             if conn is not None:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
+                conn.close()
     deadline = time.monotonic() + wait_seconds
-    while time.monotonic() < deadline:
-        alive = False
-        for port, _, path in targets:
-            if os.path.lexists(str(path)) and _ping_port(port, timeout=0.3):
-                alive = True
-                break
-        if not alive:
-            break
+    while time.monotonic() < deadline and any(_ping_port(port, timeout=0.3) for port in asked):
         time.sleep(0.15)
-    return stopped
+    return ["http://127.0.0.1:%d" % port for port in asked if _ping_port(port, timeout=0.3)]
+
+
+def _helper_is_alive(folder: Path) -> bool:
+    """True when the removal helper that owns this folder still listens."""
+    try:
+        port = urlsplit((folder / "ready.txt").read_text(encoding="utf-8").strip()).port
+    except (OSError, ValueError):
+        return False
+    return bool(port) and _ping_port(port)
 
 
 # ---- settings files of KiCad ----------------------------------------------------------------------------------------------------
 
-def _read_raw_text(path: Path) -> str:
-    with open(str(path), "r", encoding="utf-8", newline="") as inp:
-        return inp.read()
-
-
 def _atomic_write_text(path: Path, text: str) -> None:
     fd, tmp = tempfile.mkstemp(prefix=".kispice-", dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as out:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="") as out:
             out.write(text)
         os.replace(tmp, str(path))
     except Exception:
@@ -534,269 +481,186 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def _inspect_installed_packages(path: Path) -> Optional[Dict[str, Any]]:
-    """Inspect installed_packages.json; return a change descriptor if action or warning is needed."""
-    if not os.path.lexists(str(path)):
-        return None
-    if os.path.islink(str(path)):
-        return {"path": str(path), "kind": "installed_packages", "detail": "Skip symbolic link.", "skip_reason": "symbolic link"}
-    try:
-        raw = _read_raw_text(path)
-        data = json.loads(raw)
-    except (OSError, ValueError) as exc:
-        return {"path": str(path), "kind": "installed_packages", "detail": PCM_HINT, "skip_reason": "Cannot read file: %s" % exc}
+def _edit_installed_packages(raw: str) -> Optional[str]:
+    data = json.loads(raw)
     if not (isinstance(data, dict) and set(data.keys()) == {"packages"} and isinstance(data["packages"], list)):
-        return {"path": str(path), "kind": "installed_packages", "detail": PCM_HINT, "skip_reason": "Unknown file shape. " + PCM_HINT}
-    matched = [
-        item for item in data["packages"]
-        if isinstance(item, dict) and isinstance(item.get("package"), dict) and item["package"].get("identifier") == ID
-    ]
-    if not matched:
-        return None
-    return {"path": str(path), "kind": "installed_packages", "detail": "Remove %s entry." % ID, "skip_reason": ""}
-
-
-def _apply_installed_packages(path: Path) -> Tuple[bool, str]:
-    """Remove ID from installed_packages.json. Return (changed_or_ok, error_or_skip_reason)."""
-    if os.path.islink(str(path)):
-        return False, "symbolic link"
-    try:
-        raw = _read_raw_text(path)
-        had_newline = raw.endswith("\n")
-        data = json.loads(raw)
-    except (OSError, ValueError) as exc:
-        return False, "Cannot read file: %s. %s" % (exc, PCM_HINT)
-    if not (isinstance(data, dict) and set(data.keys()) == {"packages"} and isinstance(data["packages"], list)):
-        return False, "Unknown file shape. " + PCM_HINT
+        raise ValueError("Unknown file shape.")
     kept = [
         item for item in data["packages"]
         if not (isinstance(item, dict) and isinstance(item.get("package"), dict) and item["package"].get("identifier") == ID)
     ]
     if len(kept) == len(data["packages"]):
-        return True, ""
+        return None
     out = json.dumps({"packages": kept}, indent=4, sort_keys=True, ensure_ascii=False)
-    if had_newline:
-        out += "\n"
-    try:
-        _atomic_write_text(path, out)
-    except OSError as exc:
-        return False, str(exc)
-    return True, ""
+    return out + "\n" if raw.endswith("\n") else out
 
 
-def _inspect_kicad_common(path: Path, plugin_dirs: Sequence[Path], is_win: bool) -> Optional[Dict[str, Any]]:
-    """Inspect kicad_common.json for system.working_dir pointing inside one of our plugin folders."""
-    if not os.path.lexists(str(path)):
-        return None
-    if os.path.islink(str(path)):
-        return None
-    try:
-        raw = _read_raw_text(path)
-        data = json.loads(raw)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    system = data.get("system")
-    if not isinstance(system, dict):
-        return None
-    wd = system.get("working_dir")
-    if not isinstance(wd, str) or not wd:
-        return None
-    if not any(_path_inside(wd, pd, is_win) for pd in plugin_dirs):
-        return None
-    return {"path": str(path), "kind": "kicad_common", "detail": 'Reset system.working_dir to "".', "skip_reason": ""}
-
-
-def _apply_kicad_common(path: Path, plugin_dirs: Sequence[Path], is_win: bool) -> Tuple[bool, str]:
-    if os.path.islink(str(path)):
-        return False, "symbolic link"
-    try:
-        raw = _read_raw_text(path)
-        data = json.loads(raw)
-    except (OSError, ValueError) as exc:
-        return False, str(exc)
+def _edit_kicad_common(raw: str, plugin_dirs: Sequence[Path], is_win: bool) -> Optional[str]:
+    data = json.loads(raw)
     system = data.get("system") if isinstance(data, dict) else None
     wd = system.get("working_dir") if isinstance(system, dict) else None
     if not isinstance(wd, str) or not wd or not any(_path_inside(wd, pd, is_win) for pd in plugin_dirs):
-        return True, ""
+        return None
     value = "|".join(re.escape(json.dumps(wd, ensure_ascii=plain)) for plain in (False, True))
     updated, count = re.subn(r'("working_dir"\s*:\s*)(?:%s)' % value, r'\1""', raw)  # only this text: the rest of the file stays as it is
     system["working_dir"] = ""
     if count != 1 or json.loads(updated) != data:
-        return False, "Cannot find system.working_dir in the text of the file."
+        raise ValueError("Cannot find system.working_dir in the text of the file.")
+    return updated
+
+
+def _edit_sym_lib_table(raw: str) -> Optional[str]:
+    """Cut the (lib ...) entries whose uri is our library file. ValueError when the table cannot be parsed."""
+    if "kispice.kicad_sym" not in raw:
+        return None
+    stack: List[List[Any]] = []  # [start, words, has our uri] of each open list
+    cuts: List[Tuple[int, int]] = []
+    pos = 1 if raw.startswith("\ufeff") else 0
+    roots = 0
+    for found in SEXPR.finditer(raw, pos):
+        token = found.group()
+        if found.start() != pos:
+            break
+        pos = found.end()
+        if token.isspace():
+            continue
+        if token == "(":
+            stack.append([found.start(), [], False])
+        elif not stack:
+            raise ValueError("The table has text outside of its brackets.")
+        elif token != ")":
+            stack[-1][1].append(token[1:-1] if token.startswith('"') else token)
+        else:
+            start, words, ours = stack.pop()
+            if words == ["uri", "${KIPRJMOD}/kispice.kicad_sym"] and stack:
+                stack[-1][2] = True
+            elif ours and words[:1] == ["lib"] and len(stack) == 1:
+                cuts.append((start, pos))
+            elif not stack:
+                roots += 1 if words[:1] == ["sym_lib_table"] else 2
+    if stack or pos != len(raw) or roots != 1:
+        raise ValueError("The brackets or quotes of the table do not match.")
+    if not cuts:
+        return None
+    for start, end in reversed(cuts):
+        first = raw.rfind("\n", 0, start) + 1
+        last = raw.find("\n", end) + 1 or len(raw)
+        if not raw[first:start].strip() and not raw[end:last].strip():  # alone on its lines
+            start, end = first, last
+        raw = raw[:start] + raw[end:]
+    return raw
+
+
+def _editor(kind: str, plugin_dirs: Sequence[Path], is_win: bool) -> Callable[[str], Optional[str]]:
+    if kind == "kicad_common":
+        return lambda raw: _edit_kicad_common(raw, plugin_dirs, is_win)
+    return _edit_installed_packages if kind == "installed_packages" else _edit_sym_lib_table
+
+
+def _edit_file(path: Path, edit: Callable[[str], Optional[str]], write: bool = False) -> Optional[str]:
+    """Run edit on the text of path. None: nothing to do. "": done, or possible when not write. Else: why not."""
+    if not os.path.lexists(str(path)):
+        return None
     try:
-        _atomic_write_text(path, updated)
-    except OSError as exc:
-        return False, str(exc)
-    return True, ""
+        # surrogateescape: bytes that are not UTF-8 go back to the file as they were
+        with open(str(path), "r", encoding="utf-8", errors="surrogateescape", newline="") as inp:
+            text = edit(inp.read())
+        if text is None:
+            return None
+        if _is_link(path):
+            return "It is a link. KiSpice does not change the file behind it."
+        text.encode("utf-8", "surrogateescape")
+        if write:
+            _atomic_write_text(path, text)
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError) as exc:
+        return "KiSpice cannot change this file: %s" % exc
+    return ""
 
 
 # ---- project files ---------------------------------------------------------------------------------------------------------------
 
 def _read_projects(cache: Path, extra: Sequence[Path], is_win: bool) -> List[Path]:
     paths: List[Path] = []
-    if not os.path.islink(str(cache)):
-        pfile = cache / "projects.json"
-        if pfile.is_file() and not os.path.islink(str(pfile)):
-            try:
-                loaded = json.loads(pfile.read_text(encoding="utf-8"))
-                if isinstance(loaded, list):
-                    paths.extend(Path(x) for x in loaded if isinstance(x, str) and x)
-            except (OSError, ValueError):
-                pass
+    pfile = cache / "projects.json"
+    if not _is_link(cache) and pfile.is_file() and not _is_link(pfile):
+        try:
+            loaded = json.loads(pfile.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                paths.extend(Path(x) for x in loaded if isinstance(x, str) and x)
+        except (OSError, ValueError, RecursionError):
+            pass
     paths.extend(Path(p) for p in extra)
     return _unique_paths(paths, is_win)
 
 
-def _sym_lib_table_has_kispice(line: str) -> bool:
-    if not re.match(r"^\s*\(\s*lib\b", line):
-        return False
-    if re.search(r'\(\s*uri\s+"?\$\{KIPRJMOD\}/kispice\.kicad_sym"?\s*\)', line):
-        return True
-    if re.search(r'\(\s*name\s+"KiSpice\d*"\s*\)', line):
-        return True
-    return False
-
-
-def _sym_lib_table_lines(table: Path) -> List[int]:
-    """Return 0-based line indices of KiSpice entries in sym-lib-table."""
-    if not table.is_file() or os.path.islink(str(table)):
-        return []
-    try:
-        text = table.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-    return [i for i, ln in enumerate(text.splitlines()) if _sym_lib_table_has_kispice(ln)]
-
-
-def _apply_sym_lib_table(table: Path) -> Tuple[bool, str]:
-    if not os.path.lexists(str(table)):
-        return True, ""
-    if os.path.islink(str(table)):
-        return False, "symbolic link"
-    try:
-        raw = _read_raw_text(table)
-    except OSError as exc:
-        return False, str(exc)
-    lines = raw.splitlines(keepends=True)
-    kept = [ln for ln in lines if not _sym_lib_table_has_kispice(ln)]
-    if len(kept) == len(lines):
-        return True, ""
-    try:
-        _atomic_write_text(table, "".join(kept))
-    except OSError as exc:
-        return False, str(exc)
-    return True, ""
-
-
-def _schematics_using_kispice(folder: Path) -> List[Path]:
-    """Return .kicad_sch files under folder (skipping kispice-backups and kispice-models) containing KiSpice model references."""
-    hits: List[Path] = []
-    if not folder.is_dir() or os.path.islink(str(folder)):
-        return hits
-    skip_dirs = {"kispice-backups", "kispice-models"}
+def _why_models_stay(folder: Path) -> str:
+    """Return why the model files of this project must stay, or ''. Looks at each sheet, also outside the folder."""
+    todo: List[Path] = []
     stack = [folder]
     while stack:
-        current = stack.pop()
+        for entry in _listing(stack.pop()):
+            if entry.name.endswith(".kicad_sch"):
+                todo.append(Path(entry.path))
+            elif entry.name not in ("kispice-backups", "kispice-models") and entry.is_dir(follow_symlinks=False) and not _is_link(entry.path):
+                stack.append(Path(entry.path))
+    users: List[str] = []
+    unread: List[str] = []
+    seen: Set[str] = set()
+    while todo:
+        sheet = todo.pop()
         try:
-            with os.scandir(str(current)) as it:
-                for entry in it:
-                    if entry.is_symlink():
-                        continue
-                    if entry.is_dir(follow_symlinks=False):
-                        if entry.name not in skip_dirs:
-                            stack.append(Path(entry.path))
-                    elif entry.name.endswith(".kicad_sch"):
-                        try:
-                            text = Path(entry.path).read_text(encoding="utf-8", errors="replace")
-                        except OSError:
-                            continue
-                        if "KiSpice:" in text or "kispice-models" in text:
-                            hits.append(Path(entry.path))
-        except OSError:
+            key = os.path.normcase(os.path.realpath(str(sheet)))
+            if key in seen:  # one time for each sheet: a cycle ends
+                continue
+            seen.add(key)
+            if _is_link(sheet):
+                raise OSError("a link")
+            text = sheet.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            unread.append(sheet.name)
             continue
-    hits.sort(key=lambda p: str(p))
-    return hits
+        if "KiSpice:" in text or "kispice-models" in text:
+            users.append(sheet.name)
+        for value in SHEET_FILE.findall(text):
+            ref = re.sub(r"\\(.)", r"\1", value)
+            if ref.replace("\\", "/").startswith("//"):  # do not open a network address that a file names
+                unread.append(ref)
+            else:
+                todo.append(sheet.parent / os.path.expandvars(ref.replace("${KIPRJMOD}", str(folder)).replace("\\", "/")))
+    if users:
+        return "Refused: schematic uses KiSpice models (%s)." % _some(sorted(users), 3)
+    if unread:
+        return "Refused: KiSpice cannot read a sheet (%s)." % _some(sorted(unread), 3)
+    return ""
 
 
-def _inspect_project(entry: Path, selected_groups: Set[str]) -> Optional[Dict[str, Any]]:
-    if entry.suffix in (".kicad_sch", ".kicad_pro", ".kicad_pcb"):
-        folder = entry.parent
+def _inspect_project(entry: Path, folder: Path, selected_groups: Set[str]) -> Optional[Dict[str, Any]]:
+    if folder != entry:
         name = entry.stem
-    elif entry.is_dir():
-        folder = entry
-        pro = sorted(entry.glob("*.kicad_pro"))
-        sch = sorted(entry.glob("*.kicad_sch"))
-        name = pro[0].stem if pro else sch[0].stem if sch else entry.name
     else:
-        return None
-    if not folder.is_dir() or os.path.islink(str(folder)):
-        return None
-
-    groups: Dict[str, Dict[str, Any]] = {}
-
-    # bench
-    bench_file = folder / (name + ".kispice.json")
-    if os.path.lexists(str(bench_file)):
-        groups["bench"] = {
-            "paths": [str(bench_file)],
-            "bytes": _path_size(bench_file),
-            "refused": False,
-            "reason": "",
-            "selected": "bench" in selected_groups,
-            "table_line": False,
-        }
-
-    # backups
-    backups_dir = folder / "kispice-backups"
-    if os.path.lexists(str(backups_dir)):
-        groups["backups"] = {
-            "paths": [str(backups_dir)],
-            "bytes": _path_size(backups_dir),
-            "refused": False,
-            "reason": "",
-            "selected": "backups" in selected_groups,
-            "table_line": False,
-        }
-
-    # models
-    model_paths: List[str] = []
-    model_bytes = 0
-    for item_name in ("kispice-models", "kispice.kicad_sym"):
-        mp = folder / item_name
-        if os.path.lexists(str(mp)):
-            model_paths.append(str(mp))
-            model_bytes += _path_size(mp)
+        known = sorted(folder.glob("*.kicad_pro")) or sorted(folder.glob("*.kicad_sch"))
+        name = known[0].stem if known else folder.name
     table = folder / "sym-lib-table"
-    has_table_line = bool(_sym_lib_table_lines(table))
-    if model_paths or has_table_line:
-        used_by = _schematics_using_kispice(folder)
-        refused = bool(used_by)
-        reason = ""
-        if refused:
-            shown = ", ".join(p.name for p in used_by[:3])
-            if len(used_by) > 3:
-                shown += ", ..."
-            reason = "Refused: schematic uses KiSpice models (%s)." % shown
-        groups["models"] = {
-            "paths": model_paths,
-            "bytes": model_bytes,
-            "refused": refused,
+    table_why = _edit_file(table, _edit_sym_lib_table)
+    groups: Dict[str, Dict[str, Any]] = {}
+    for group, files in zip(GROUPS, ((name + ".kispice.json",), ("kispice-backups",), ("kispice-models", "kispice.kicad_sym"))):
+        paths = [str(folder / f) for f in files if os.path.lexists(str(folder / f))]
+        in_table = group == "models" and table_why is not None
+        if not paths and not in_table:
+            continue
+        reason = _why_models_stay(folder) if group == "models" else ""
+        groups[group] = {
+            "paths": paths,
+            "refused": bool(reason),
             "reason": reason,
-            "selected": ("models" in selected_groups) and not refused,
-            "table_line": has_table_line,
-            "table_path": str(table) if has_table_line else "",
+            "selected": group in selected_groups and not reason,
+            "table_line": in_table,
+            "table_path": str(table) if in_table else "",
+            "table_why": table_why or "",
         }
-
     if not groups:
         return None
-    return {
-        "project": str(entry),
-        "folder": str(folder),
-        "name": name,
-        "groups": groups,
-    }
+    return {"project": str(entry), "folder": str(folder), "name": name, "groups": groups}
 
 
 # ---- planning --------------------------------------------------------------------------------------------------------------------
@@ -810,7 +674,6 @@ def plan(
     plugin_dir: Optional[Path] = None,
     prefix: Optional[Path] = None,
     projects: Sequence[Path] = (),
-    skip_temp: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Return a JSON-able plan describing what will go, what will change, and what stays."""
     env, platform, home = _defaults(env, platform, home)
@@ -832,66 +695,57 @@ def plan(
     remove: List[Dict[str, Any]] = []
     change: List[Dict[str, Any]] = []
     stays: List[Dict[str, Any]] = []
-    foreign: List[str] = []
     notes: List[str] = []
 
     def add_remove(p: Path, kind: str, group: str = "") -> None:
-        item: Dict[str, Any] = {
-            "path": str(p),
-            "kind": kind,
-            "is_link": os.path.islink(str(p)),
-            "bytes": _path_size(p),
-        }
+        item: Dict[str, Any] = {"path": str(p), "kind": kind, "is_link": _is_link(p)}
         if group:
             item["group"] = group
         remove.append(item)
 
-    # 1. Cache C
-    if os.path.lexists(str(cache)):
-        if os.path.islink(str(cache)):
-            add_remove(cache, "cache_dir")
-        elif cache.is_dir():
-            has_foreign = False
-            try:
-                entries = sorted(os.scandir(str(cache)), key=lambda e: e.name)
-            except OSError:
-                entries = []
-            for entry in entries:
-                ep = Path(entry.path)
-                if _is_cache_item_name(entry.name):
-                    add_remove(ep, "cache_item")
-                else:
-                    has_foreign = True
-                    foreign.append(str(ep))
-                    stays.append({"path": str(ep), "kind": "foreign", "reason": "Not a KiSpice file."})
-            if not has_foreign:
-                add_remove(cache, "cache_dir")
-                if is_win and cache.name.lower() == "cache" and cache.parent.name.lower() == "kispice":
-                    # Check parent only holds cache
-                    try:
-                        siblings = [e.name for e in os.scandir(str(cache.parent))]
-                    except OSError:
-                        siblings = ["other"]
-                    if len(siblings) == 1 and siblings[0].lower() == "cache":
-                        add_remove(cache.parent, "cache_parent")
+    def not_ours(p: str) -> None:
+        stays.append({"path": p, "kind": "foreign", "reason": "Not a KiSpice file."})
 
-    # 2. Temporary folders kispice-* belonging to this user
-    skip_norm = os.path.normpath(str(skip_temp)) if skip_temp is not None else ""
-    if tdir.is_dir() and not os.path.islink(str(tdir)):
-        try:
-            temp_entries = sorted(os.scandir(str(tdir)), key=lambda e: e.name)
-        except OSError:
-            temp_entries = []
-        for entry in temp_entries:
-            if not TEMP_NAME.match(entry.name):
-                continue
+    # 1. Cache C: only what KiSpice writes there
+    if _is_link(cache):
+        add_remove(cache, "cache_dir")
+    elif cache.is_dir():
+        all_ours = True
+        for entry in _listing(cache):
             ep = Path(entry.path)
-            if skip_norm and _same_path(str(ep), skip_norm, is_win):
-                continue
-            if not _is_owned_by_me(ep, is_win):
-                continue
-            if entry.is_symlink() or entry.is_dir(follow_symlinks=False):
-                add_remove(ep, "temp")
+            if entry.name in CACHE_FORMS and not _is_link(ep) and ep.is_dir():
+                sub_ours = True
+                for item in _listing(ep):
+                    if re.fullmatch(CACHE_FORMS[entry.name], item.name):
+                        add_remove(Path(item.path), "cache_item")
+                    else:
+                        sub_ours = all_ours = False
+                        not_ours(item.path)
+                if sub_ours:
+                    add_remove(ep, "cache_sub")
+            elif _is_cache_entry(ep):
+                add_remove(ep, "cache_item")
+            else:
+                all_ours = False
+                not_ours(entry.path)
+        if all_ours:
+            add_remove(cache, "cache_dir")
+            if is_win and cache.name.lower() == "cache" and cache.parent.name.lower() == "kispice":
+                if [e.name.lower() for e in _listing(cache.parent)] == ["cache"]:
+                    add_remove(cache.parent, "cache_parent")
+
+    # 2. Temporary folders of KiSpice that belong to this user
+    for entry in _listing(tdir):
+        ep = Path(entry.path)
+        old = OLD_TEMP_NAME.fullmatch(entry.name)
+        if not (old or TEMP_NAME.fullmatch(entry.name)) or not _is_owned_by_me(ep, is_win):
+            continue
+        if not (entry.is_dir(follow_symlinks=False) or _is_link(ep)):
+            continue
+        if old and (_is_link(ep) or not {e.name for e in _listing(ep)} <= OLD_TEMP_FILES):
+            stays.append({"path": str(ep), "kind": "temp", "reason": "Not sure that KiSpice made this folder."})
+        elif not (entry.name.startswith("kispice-remove-") and _helper_is_alive(ep)):  # a live helper removes its own folder
+            add_remove(ep, "temp")
 
     # 3. Python environments & plugin/resources across all V
     env_dirs: List[Path] = []
@@ -931,21 +785,26 @@ def plan(
     # 4. Config changes across all V
     has_installed_entry = False
     for vdir in _version_dirs(c_base):
-        ip = _inspect_installed_packages(vdir / "installed_packages.json")
-        if ip is not None:
-            change.append(ip)
-            if not ip["skip_reason"]:
+        for kind, detail in (("installed_packages", "Remove %s entry." % ID), ("kicad_common", 'Reset system.working_dir to "".')):
+            path = vdir / (kind + ".json")
+            why = _edit_file(path, _editor(kind, all_plugin_candidates, is_win))
+            if why is None:
+                continue
+            if kind == "installed_packages" and why:
+                why += " " + PCM_HINT
+                notes.append("%s: %s" % (path, why))
+            elif kind == "installed_packages":
                 has_installed_entry = True
-            else:
-                notes.append("%s: %s" % (ip["path"], ip["skip_reason"]))
-        kc = _inspect_kicad_common(vdir / "kicad_common.json", all_plugin_candidates, is_win)
-        if kc is not None:
-            change.append(kc)
+            change.append({"path": str(path), "kind": kind, "detail": detail, "skip_reason": why})
 
     # 5. Known projects and their user files
     project_items: List[Dict[str, Any]] = []
     for proj in _read_projects(cache, projects, is_win):
-        info = _inspect_project(proj, selected)
+        folder = proj.parent if proj.suffix in (".kicad_sch", ".kicad_pro", ".kicad_pcb") else proj
+        if _is_link(folder) or not folder.is_dir():
+            stays.append({"path": str(proj), "kind": "project", "reason": "Not looked at: the folder is not there, or it is a link."})
+            continue
+        info = _inspect_project(proj, folder, selected)
         if info is None:
             continue
         project_items.append(info)
@@ -956,28 +815,11 @@ def plan(
             if g["selected"]:
                 for gp in g["paths"]:
                     add_remove(Path(gp), gname, group=gname)
-                if gname == "models" and g.get("table_line"):
-                    change.append({
-                        "path": g["table_path"],
-                        "kind": "sym_lib_table",
-                        "detail": "Remove the KiSpice library entry.",
-                        "skip_reason": "",
-                    })
+                if g["table_line"]:
+                    change.append({"path": g["table_path"], "kind": "sym_lib_table", "detail": "Remove the KiSpice library entry.", "skip_reason": g["table_why"]})
             else:
-                for gp in g["paths"]:
-                    stays.append({
-                        "path": gp,
-                        "kind": gname,
-                        "project": info["name"],
-                        "reason": g["reason"] if g["refused"] else "Kept by default.",
-                    })
-                if gname == "models" and g.get("table_line"):
-                    stays.append({
-                        "path": g["table_path"] + " (KiSpice entry)",
-                        "kind": gname,
-                        "project": info["name"],
-                        "reason": g["reason"] if g["refused"] else "Kept by default.",
-                    })
+                for gp in g["paths"] + ([g["table_path"] + " (KiSpice entry)"] if g["table_line"] else []):
+                    stays.append({"path": gp, "kind": gname, "project": info["name"], "reason": g["reason"] if g["refused"] else "Kept by default."})
 
     notes.append(NOTE_SCHEMATICS)
     notes.append(NOTE_API)
@@ -991,13 +833,10 @@ def plan(
         "change": change,
         "stays": stays,
         "projects": project_items,
-        "foreign": foreign,
         "notes": notes,
         "kicad_running": is_kicad_running(platform),
         "has_plugin": has_plugin,
         "cache": str(cache),
-        "temp_dir": str(tdir),
-        "env_dirs": [str(p) for p in env_dirs],
         "plugin_dirs": [str(p) for p in all_plugin_candidates],
         "prefix_will_go": prefix_will_go,
         "plugin_will_go": plugin_will_go,
@@ -1008,10 +847,10 @@ def plan(
 # ---- execution -------------------------------------------------------------------------------------------------------------------
 
 def _chmod_writable(path: Path, is_dir: bool) -> None:
+    if not is_dir and os.name != "nt":  # POSIX needs only a writable folder; a hard link would get the new mode too
+        return
     try:
         mode = os.lstat(str(path)).st_mode
-        if stat.S_ISLNK(mode):
-            return
         extra = (stat.S_IWUSR | stat.S_IRUSR | stat.S_IXUSR) if is_dir else stat.S_IWUSR
         if (mode & extra) != extra:
             os.chmod(str(path), mode | extra)
@@ -1019,64 +858,51 @@ def _chmod_writable(path: Path, is_dir: bool) -> None:
         pass
 
 
-def _unlink_link(path: Path, is_win: bool) -> None:
+def _unlink_link(path: Path) -> None:
     try:
         os.unlink(str(path))
-    except PermissionError:
-        if is_win:
-            try:
+    except OSError:
+        if os.name != "nt":
+            raise
+        os.rmdir(str(path))  # a junction, or a link to a folder
+
+
+def _clear_once(path: Path, errors: List[Tuple[str, str]]) -> None:
+    """Delete path and all below it, never through a link. Note each failure and go on with the rest."""
+    try:
+        if _is_link(path):
+            _unlink_link(path)
+        elif stat.S_ISDIR(os.lstat(str(path)).st_mode):
+            _chmod_writable(path, True)
+            before = len(errors)
+            with os.scandir(str(path)) as it:
+                entries = [Path(e.path) for e in it]
+            for entry in entries:
+                _clear_once(entry, errors)
+            if len(errors) == before:
                 os.rmdir(str(path))
-                return
-            except OSError:
-                pass
-        raise
-
-
-def _clear_once(path: Path, is_win: bool) -> None:
-    if not os.path.lexists(str(path)):
-        return
-    if os.path.islink(str(path)):
-        _unlink_link(path, is_win)
-        return
-    st = os.lstat(str(path))
-    if not stat.S_ISDIR(st.st_mode):
-        _chmod_writable(path, False)
-        os.unlink(str(path))
-        return
-    _chmod_writable(path, True)
-    with os.scandir(str(path)) as it:
-        entries = list(it)
-    for entry in entries:
-        ep = Path(entry.path)
-        if entry.is_symlink():
-            _unlink_link(ep, is_win)
-        elif entry.is_dir(follow_symlinks=False):
-            _clear_once(ep, is_win)
         else:
-            _chmod_writable(ep, False)
-            os.unlink(str(ep))
-    os.rmdir(str(path))
+            _chmod_writable(path, False)
+            os.unlink(str(path))
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        errors.append((str(path), exc.strerror or str(exc)))
 
 
-def _delete_with_retry(path: Path, is_win: bool, retry_seconds: float = 20.0) -> Optional[str]:
-    """Delete path (never following symlinks). Return None on success, else an error message."""
-    if not os.path.lexists(str(path)):
-        return None
-    deadline = time.monotonic() + (retry_seconds if is_win else 0.0)
+def _delete_with_retry(path: Path, deadline: float) -> List[Tuple[str, str]]:
+    """Delete path; try again until deadline. Return (path, reason) for what stays."""
     while True:
-        try:
-            _clear_once(path, is_win)
-            return None
-        except OSError as exc:
-            if is_win and time.monotonic() < deadline:
-                time.sleep(0.25)
-                continue
-            return exc.strerror or str(exc)
+        errors: List[Tuple[str, str]] = []
+        _clear_once(path, errors)
+        if not errors or time.monotonic() >= deadline:
+            return errors
+        time.sleep(0.25)
 
 
 def _try_rmdir_empty(path: Path) -> bool:
     """Remove path only if it is a real empty directory. Return True if removed."""
-    if not os.path.lexists(str(path)) or os.path.islink(str(path)):
+    if not os.path.lexists(str(path)) or _is_link(path):
         return False
     try:
         os.rmdir(str(path))
@@ -1094,68 +920,63 @@ def execute(
     plugin_dir: Optional[Path] = None,
     prefix: Optional[Path] = None,
     projects: Sequence[Path] = (),
-    skip_temp: Optional[Path] = None,
     retry_seconds: float = 20.0,
     quit_servers: bool = True,
-    skip_url: str = "",
 ) -> Dict[str, Any]:
     """Execute the removal plan and return a summary of removed, changed, failed and staying items."""
     env, platform, home = _defaults(env, platform, home)
     is_win = _is_windows(platform)
-    p = plan(
-        env=env,
-        platform=platform,
-        home=home,
-        temp_dir=temp_dir,
-        delete=delete,
-        plugin_dir=plugin_dir,
-        prefix=prefix,
-        projects=projects,
-        skip_temp=skip_temp,
-    )
+    p = plan(env=env, platform=platform, home=home, temp_dir=temp_dir, delete=delete, plugin_dir=plugin_dir, prefix=prefix, projects=projects)
     cache = Path(p["cache"])
-    if quit_servers:
-        quit_running(cache, wait_seconds=10.0, skip_url=skip_url)
+    alive = quit_running(cache) if quit_servers else []
 
     removed: List[str] = []
     failed: List[Dict[str, str]] = []
     changed: List[str] = []
     change_failed: List[Dict[str, str]] = []
-
-    # Re-check KiCad right before config edits.
-    kicad_now = p["kicad_running"]
-    plugin_dirs = [Path(x) for x in p["plugin_dirs"]]
+    result: Dict[str, Any] = {
+        "removed": removed,
+        "changed": changed,
+        "failed": failed,
+        "change_failed": change_failed,
+        "stays": list(p["stays"]),
+        "notes": list(p["notes"]),
+        "uninstall_command": p["uninstall_command"],
+    }
+    # Look again right before the first deletion: all or nothing.
+    running = is_kicad_running(platform) if p["has_plugin"] else False
+    if running:
+        return dict(result, refused="Close KiCad first.")
+    if running is None:
+        result["notes"].append(NOTE_UNKNOWN)
+    failed.extend({"path": url, "reason": "This KiSpice did not stop. Close it yourself."} for url in alive)
 
     # Track parent folders we actually emptied.
     emptied_parents: Set[Path] = set()
 
-    # Delete leaf items first, then cache_dir, then cache_parent.
-    order = {"cache_dir": 2, "cache_parent": 3}
-    items = sorted(p["remove"], key=lambda it: order.get(it["kind"], 0))
-
-    for item in items:
+    # Delete leaf items first, then the folders of C that must be empty, then C and its parent.
+    order = {"cache_sub": 1, "cache_dir": 2, "cache_parent": 3}
+    deadline = time.monotonic() + (retry_seconds if is_win else 0.0)
+    for item in sorted(p["remove"], key=lambda it: order.get(it["kind"], 0)):
         target = Path(item["path"])
         kind = item["kind"]
+        if not os.path.lexists(str(target)):
+            continue
         if not _is_allowed_delete(target, kind, cache, is_win):
             failed.append({"path": str(target), "reason": "Refused: unexpected path name."})
             continue
-        if kind in ("cache_dir", "cache_parent"):
-            if os.path.islink(str(target)):
-                err = _delete_with_retry(target, is_win, retry_seconds)
-                if err is None:
-                    removed.append(str(target))
-                else:
-                    failed.append({"path": str(target), "reason": err})
-            elif _try_rmdir_empty(target):
+        if kind in order and not _is_link(target):
+            if _try_rmdir_empty(target):
                 removed.append(str(target))
             continue
-        err = _delete_with_retry(target, is_win, retry_seconds)
-        if err is None:
+        errors = _delete_with_retry(target, deadline)
+        if not errors:
             removed.append(str(target))
             if kind in ("env", "plugin", "resources"):
                 emptied_parents.add(target.parent)
-        else:
-            failed.append({"path": str(target), "reason": err})
+        failed.extend({"path": path, "reason": why} for path, why in errors[:20])
+        if len(errors) > 20:
+            failed.append({"path": str(target), "reason": "and %d more" % (len(errors) - 20)})
 
     # Remove empty parents python-environments, 3rdparty/plugins and 3rdparty/resources when we emptied them.
     for parent in sorted(emptied_parents, key=lambda x: str(x)):
@@ -1163,40 +984,18 @@ def execute(
             removed.append(str(parent))
 
     # Apply file edits.
+    plugin_dirs = [Path(x) for x in p["plugin_dirs"]]
     for ch in p["change"]:
-        target = Path(ch["path"])
-        kind = ch["kind"]
-        if ch.get("skip_reason"):
-            change_failed.append({"path": str(target), "reason": ch["skip_reason"]})
-            continue
-        if kind == "installed_packages":
-            if kicad_now:
-                change_failed.append({"path": str(target), "reason": "KiCad is running."})
-                continue
-            ok, reason = _apply_installed_packages(target)
-        elif kind == "kicad_common":
-            if kicad_now:
-                change_failed.append({"path": str(target), "reason": "KiCad is running."})
-                continue
-            ok, reason = _apply_kicad_common(target, plugin_dirs, is_win)
-        elif kind == "sym_lib_table":
-            ok, reason = _apply_sym_lib_table(target)
-        else:
-            ok, reason = False, "Unknown change kind."
-        if ok:
-            changed.append(str(target))
-        else:
-            change_failed.append({"path": str(target), "reason": reason})
+        why = ch["skip_reason"] or _edit_file(Path(ch["path"]), _editor(ch["kind"], plugin_dirs, is_win), write=True)
+        if why:
+            change_failed.append({"path": ch["path"], "reason": why})
+        elif why is not None:
+            changed.append(ch["path"])
 
-    return {
-        "removed": removed,
-        "changed": changed,
-        "failed": failed,
-        "change_failed": change_failed,
-        "stays": p["stays"],
-        "notes": p["notes"],
-        "uninstall_command": p["uninstall_command"],
-    }
+    left = [] if _is_link(cache) else [e.name for e in _listing(cache)]
+    if left:
+        result["stays"].append({"path": str(cache), "kind": "cache_dir", "reason": "Not empty: %s" % _some(left)})
+    return result
 
 
 # ---- helper launcher & detached HTTP page ----------------------------------------------------------------------------------------
@@ -1206,7 +1005,7 @@ def _copy_env(env: Mapping[str, str], platform: str) -> Dict[str, str]:
     for key in ENV_KEYS:
         val = _env_get(env, key, platform)
         if val:
-            out[key] = val
+            out[key] = os.path.abspath(val)  # the helper runs in another folder
     return out
 
 
@@ -1214,18 +1013,11 @@ def _base_python() -> str:
     return getattr(sys, "_base_executable", None) or sys.executable
 
 
-def _make_job(
-    delete: Sequence[str],
-    projects: Sequence[Path],
-    token: str = "",
-    ready_file: Optional[Path] = None,
-    server_url: str = "",
-) -> Tuple[Path, Path]:
-    """Copy remove.py and write a job JSON file into a private kispice-remove-* temp folder."""
+def _make_job(delete: Sequence[str], projects: Sequence[Path], token: str, server_url: str) -> Path:
+    """Copy remove.py and write job.json into a private kispice-remove-* temp folder. Return the folder."""
     temp_base = Path(tempfile.gettempdir())
     work = Path(tempfile.mkdtemp(prefix="kispice-remove-", dir=str(temp_base)))
-    script = work / "remove.py"
-    shutil.copyfile(os.path.abspath(__file__), str(script))
+    shutil.copyfile(os.path.abspath(__file__), str(work / "remove.py"))
     pd = _default_plugin_dir()
     job = {
         "delete": list(delete),
@@ -1238,12 +1030,9 @@ def _make_job(
         "prefix": str(_default_prefix()),
         "projects": [str(Path(p).resolve()) for p in projects],
         "server_url": server_url,
-        "ready_file": str(ready_file) if ready_file is not None else "",
-        "work_dir": str(work),
     }
-    job_file = work / "job.json"
-    job_file.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
-    return work, job_file
+    (work / "job.json").write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
+    return work
 
 
 def _clean_child_env() -> Dict[str, str]:
@@ -1254,43 +1043,17 @@ def _clean_child_env() -> Dict[str, str]:
     return env
 
 
-def run_detached(delete: Sequence[str] = (), projects: Sequence[Path] = ()) -> Dict[str, Any]:
-    """Run removal in a separate base-Python process and return its JSON result (used when running from a folder that will go)."""
-    temp_base = Path(tempfile.gettempdir())
-    work, job_file = _make_job(delete, projects)
-    try:
-        done = subprocess.run(
-            [_base_python(), "-I", str(work / "remove.py"), "--run-job", str(job_file)],
-            cwd=str(temp_base),
-            env=_clean_child_env(),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        if done.returncode != 0 and not done.stdout.strip():
-            raise RuntimeError(done.stderr.strip() or "Helper ended with code %d." % done.returncode)
-        return json.loads(done.stdout)
-    finally:
-        shutil.rmtree(str(work), ignore_errors=True)
-
-
 def start_helper(delete: Sequence[str] = (), projects: Sequence[Path] = (), server_url: str = "") -> str:
     """Start the detached removal HTTP helper and return its URL."""
-    temp_base = Path(tempfile.gettempdir())
-    token = secrets.token_urlsafe(24)
-    work, job_file = _make_job(delete, projects, token=token, server_url=server_url)
+    work = _make_job(delete, projects, secrets.token_urlsafe(24), server_url)
     ready_file = work / "ready.txt"
-    job = json.loads(job_file.read_text(encoding="utf-8"))
-    job["ready_file"] = str(ready_file)
-    job_file.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
 
     apart: Dict[str, Any] = {"creationflags": 0x08000000 | 0x00000200} if os.name == "nt" else {"start_new_session": True}
     log_path = work / "helper.log"
     with open(str(log_path), "w", encoding="utf-8") as log_file:
         child = subprocess.Popen(
-            [_base_python(), "-I", str(work / "remove.py"), "--helper", str(job_file)],
-            cwd=str(temp_base),
+            [_base_python(), "-I", str(work / "remove.py"), "--helper", str(work / "job.json")],
+            cwd=str(work.parent),
             env=_clean_child_env(),
             stdin=subprocess.DEVNULL,
             stdout=log_file,
@@ -1312,6 +1075,8 @@ def start_helper(delete: Sequence[str] = (), projects: Sequence[Path] = (), serv
             shutil.rmtree(str(work), ignore_errors=True)
             raise RuntimeError(detail or "Removal helper ended with code %d." % child.returncode)
         time.sleep(0.05)
+    child.kill()  # a slow helper must not delete later, after the user read that it did not start
+    child.wait()
     shutil.rmtree(str(work), ignore_errors=True)
     raise RuntimeError("Removal helper did not start in 10 seconds.")
 
@@ -1357,7 +1122,7 @@ def _render_status_page(title: str, message: str, refresh: bool, result: Optiona
         if cmd:
             parts.append("<h2>Remove the program</h2><p><code>%s</code></p>" % html.escape(cmd))
     parts.append("</body></html>")
-    return "\n".join(parts).encode("utf-8")
+    return "\n".join(parts).encode("utf-8", "replace")
 
 
 class _HelperServer(ThreadingHTTPServer):
@@ -1435,62 +1200,54 @@ def _load_job_kwargs(job: Dict[str, Any]) -> Dict[str, Any]:
         "plugin_dir": Path(job["plugin_dir"]) if job.get("plugin_dir") else None,
         "prefix": Path(job["prefix"]) if job.get("prefix") else None,
         "projects": [Path(p) for p in (job.get("projects") or ())],
-        "skip_temp": Path(job["work_dir"]) if job.get("work_dir") else None,
     }
 
 
-def _serve_helper(job_file: Path) -> int:
-    job = json.loads(job_file.read_text(encoding="utf-8"))
-    work_dir = Path(job["work_dir"])
+def _remove_for_page(server: _HelperServer, job: Dict[str, Any]) -> None:
     kwargs = _load_job_kwargs(job)
-    token = str(job["token"])
-    ready_file = Path(job["ready_file"]) if job.get("ready_file") else None
+    # The server that started this helper still sends its answer to the page. It ends by itself, so only wait for it.
+    caller = urlsplit(str(job.get("server_url") or "")).port
+    end = time.monotonic() + 10.0
+    while caller and _ping_port(caller) and time.monotonic() < end:
+        time.sleep(0.1)
+    quit_running(cache_folder(kwargs["env"], kwargs["platform"], kwargs["home"]))
 
-    server = _HelperServer(token)
+    # Wait while KiCad runs: all or nothing (nothing is deleted while KiCad is open).
+    wait_start = time.monotonic()
+    while True:
+        p = plan(**kwargs)
+        if not (p["kicad_running"] and p["has_plugin"]):
+            server.set_state("Removing KiSpice", "Removing...", done=False)
+            result = execute(**kwargs)
+            if "refused" not in result:
+                break
+        if time.monotonic() - wait_start >= WAIT_LIMIT:
+            server.set_state(
+                "KiSpice was not removed",
+                "KiCad stayed open for 30 minutes. Nothing was changed.",
+                done=True,
+                result={"stays": p["stays"], "notes": p["notes"]},
+            )
+            return
+        server.set_state("Close KiCad", "Save your work and close KiCad. KiSpice removes itself then. Nothing is removed before.", done=False)
+        time.sleep(0.5)
+    if result["failed"] or result["change_failed"]:
+        server.set_state("KiSpice is not removed completely", "Some items could not go. Delete them yourself, or start KiSpice again and repeat.", done=True, result=result)
+    else:
+        server.set_state("KiSpice is removed.", "You can close this page.", done=True, result=result)
+
+
+def _serve_helper(job_file: Path) -> None:
+    job = json.loads(job_file.read_text(encoding="utf-8"))
+    server = _HelperServer(str(job["token"]))
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
     thread.start()
     try:
-        url = "http://127.0.0.1:%d/%s/" % (server.port, token)
-        if ready_file is not None:
-            _atomic_write_text(ready_file, url)
-
-        # The server that started this helper still sends its answer to the page. It ends by itself, so only wait for it.
-        caller = urlsplit(str(job.get("server_url") or "")).port
-        end = time.monotonic() + 10.0
-        while caller and _ping_port(caller) and time.monotonic() < end:
-            time.sleep(0.1)
-        quit_running(cache_folder(kwargs["env"], kwargs["platform"], kwargs["home"]), wait_seconds=10.0)
-
-        # Wait while KiCad runs: all or nothing (nothing is deleted while KiCad is open).
-        wait_start = time.monotonic()
-        while True:
-            p = plan(**kwargs)
-            if p["kicad_running"] and p["has_plugin"]:
-                if time.monotonic() - wait_start >= WAIT_LIMIT:
-                    server.set_state(
-                        "KiSpice was not removed",
-                        "KiCad stayed open for 30 minutes. Nothing was changed.",
-                        done=True,
-                        result={"stays": p["stays"], "notes": p["notes"], "failed": [], "change_failed": []},
-                    )
-                    break
-                server.set_state(
-                    "Close KiCad",
-                    "Save your work and close KiCad. KiSpice removes itself then. Nothing is removed before.",
-                    done=False,
-                )
-                time.sleep(0.5)
-                continue
-            server.set_state("Removing KiSpice", "Removing...", done=False)
-            if is_kicad_running(kwargs["platform"]) and p["has_plugin"]:
-                continue
-            result = execute(**kwargs, quit_servers=True)
-            failed = result["failed"] or result["change_failed"]
-            if failed:
-                server.set_state("KiSpice is not removed completely", "Some items could not go. Delete them yourself, or start KiSpice again and repeat.", done=True, result=result)
-            else:
-                server.set_state("KiSpice is removed.", "You can close this page.", done=True, result=result)
-            break
+        _atomic_write_text(job_file.parent / "ready.txt", "http://127.0.0.1:%d/%s/" % (server.port, server.token))
+        try:
+            _remove_for_page(server, job)
+        except Exception as exc:  # the page must say that the removal stopped; a dead page says nothing
+            server.set_state("KiSpice is not removed completely", "The removal stopped: %s: %s" % (type(exc).__name__, exc), done=True)
 
         # End 10 s after sending the final state, or after 10 minutes without a fetch.
         done_at = time.monotonic()
@@ -1506,8 +1263,6 @@ def _serve_helper(job_file: Path) -> int:
     finally:
         server.shutdown()
         server.server_close()
-        shutil.rmtree(str(work_dir), ignore_errors=True)
-    return 0
 
 
 # ---- text formatting & CLI entrypoint --------------------------------------------------------------------------------------------
@@ -1572,15 +1327,16 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--yes", action="store_true")
     parser.add_argument("--delete", action="append", choices=GROUPS, default=[])
     parser.add_argument("--helper", default="")
-    parser.add_argument("--run-job", default="")
     args = parser.parse_args(argv)
     if args.helper:
-        return _serve_helper(Path(args.helper))
-    if args.run_job:
-        job = json.loads(Path(args.run_job).read_text(encoding="utf-8"))
-        result = execute(**_load_job_kwargs(job), quit_servers=True)
-        sys.stdout.write(json.dumps(result, ensure_ascii=False))
-        return 0 if not result["failed"] and not result["change_failed"] else 1
+        job_file = Path(args.helper)
+        _serve_helper(job_file)
+        null = os.open(os.devnull, os.O_WRONLY)  # helper.log is our stdout: Windows cannot delete an open file
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+        if TEMP_NAME.fullmatch(job_file.parent.name):
+            _delete_with_retry(job_file.parent, time.monotonic() + 5.0)
+        return 0
     p = plan(delete=args.delete)
     print(format_plan(p))
     if args.dry_run:
@@ -1596,8 +1352,11 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
             print("Cancelled.")
             return 1
     result = execute(delete=args.delete)
+    if "refused" in result:
+        print(result["refused"], file=sys.stderr)
+        return 2
     print()
-    print(format_result(dict(result, notes=[])))  # the plan above has the notes already
+    print(format_result(dict(result, notes=[n for n in result["notes"] if n not in p["notes"]])))  # the plan above has the other notes
     return 0 if not result["failed"] and not result["change_failed"] else 1
 
 

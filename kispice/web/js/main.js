@@ -319,7 +319,9 @@ async function openRemove() {
     const input = h('input', { type: 'checkbox', checked: false, disabled: allRefused, data: { group: key } });
     boxes.set(key, input);
     const note = refused.length ? h('div', { class: 'hint' }, refused.map((p) => `${p.name}: ${p.groups[key].reason}`).join(' ')) : null;
-    optionRows.push(h('div', null, h('label', { class: 'tick' }, input, GROUP_LABELS[key]), note));
+    const takes = allRefused ? withGroup : withGroup.filter((p) => !p.groups[key].refused);
+    const where = takes.length === 1 ? takes[0].name : `${takes.length} projects`;
+    optionRows.push(h('div', null, h('label', { class: 'tick' }, input, `${GROUP_LABELS[key]} in ${where}`), note));
   }
 
   const listItems = (items, render) => (items.length ? h('ul', { class: 'remove-list' }, items.map(render)) : h('p', { class: 'hint' }, 'Nothing.'));

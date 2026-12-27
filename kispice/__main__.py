@@ -41,6 +41,10 @@ def open_page(args: argparse.Namespace) -> int:
     from .kicad.link import Link
     from .server import OpenProject, Server
 
+    folder = os.environ.pop("KISPICE_CHDIR", "")  # set by the button in KiCad
+    if folder:
+        sys.path[0] = os.path.abspath(sys.path[0])  # a later import must not look in the project folder
+        os.chdir(folder)
     place = OpenProject(find_root(Path(args.project)))
     url = place.find()
     if url:
@@ -328,12 +332,16 @@ def uninstall(args: argparse.Namespace) -> int:
         if answer.strip().lower() not in ("y", "yes"):
             print("Cancelled.")
             return 1
-    if p["prefix_will_go"] or p["plugin_will_go"]:
-        result = remove.run_detached(delete=args.delete or ())
-    else:
-        result = remove.execute(delete=args.delete or ())
+    if p["prefix_will_go"] or p["plugin_will_go"]:  # this Python must go too: another process does it
+        url = remove.start_helper(delete=args.delete or ())
+        print("\nKiSpice removes itself when this command has ended. The result: %s" % url)
+        return 0
+    result = remove.execute(delete=args.delete or ())
+    if "refused" in result:
+        print(result["refused"], file=sys.stderr)
+        return ERROR
     print()
-    print(remove.format_result(dict(result, notes=[])))  # the plan above has the notes already
+    print(remove.format_result(dict(result, notes=[n for n in result["notes"] if n not in p["notes"]])))  # the plan above has the other notes
     return 0 if not result["failed"] and not result["change_failed"] else 1
 
 
