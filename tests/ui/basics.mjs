@@ -305,6 +305,20 @@ const scenario = async ({ page, shot, until, api, click, fill, forgive }) => {
   await until(() => document.querySelector('#toasts .toast'));
   const narrowRight = await page.$eval('#toasts', (e) => getComputedStyle(e).right);
   assert(narrowRight === '14px', `narrow #toasts right: ${narrowRight}`);
+
+  // ---- Remove KiSpice dialog: open, see lists, Cancel (no removal) ----
+  await page.evaluate(() => document.activeElement?.blur?.());
+  await page.keyboard.press('?');
+  await until(() => [...document.querySelectorAll('dialog[open] footer button')].some((b) => b.textContent === 'Remove KiSpice...'));
+  await page.evaluate(() => [...document.querySelectorAll('dialog[open] footer button')].find((b) => b.textContent === 'Remove KiSpice...').click());
+  await until(() => document.querySelector('dialog[open] .remove-dialog'));
+  const removeDlg = await page.$eval('dialog[open] .remove-dialog', (e) => e.textContent);
+  assert(removeDlg.includes('What goes') && removeDlg.includes('What stays'), `remove dialog missing lists: ${removeDlg}`);
+  await shot('basics-remove');
+  const checkedBoxes = await page.$$eval('dialog[open] .remove-dialog input[type="checkbox"]', (els) => els.filter((el) => el.checked).length);
+  assert(checkedBoxes === 0, `expected all remove checkboxes unchecked, got ${checkedBoxes}`);
+  await page.evaluate(() => [...document.querySelectorAll('dialog[open] footer button')].find((b) => b.textContent === 'Cancel').click());
+  await until(() => !document.querySelector('dialog[open]'));
 };
 
 await bench('basics', scenario, { keepBench: false });

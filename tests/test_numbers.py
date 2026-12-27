@@ -670,7 +670,7 @@ class ResistorFloorAndCliTest(unittest.TestCase):
                 cli = ["fake-kicad-cli"]
                 version = "9.0.0"
 
-                def run(self, *args, cache=None):
+                def run(self, *args, cache=None, cwd=None):
                     out = Path(args[args.index("-o") + 1])
                     out.write_text("<export/>", encoding="utf-8")
 

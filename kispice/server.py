@@ -18,7 +18,7 @@ import socket
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -27,6 +27,7 @@ from . import __version__, log
 from . import features as _features
 from .api import Problem, Query, Raw, Route, analysis_in, as_list, as_object, need, number_of, one
 from .kicad import cache_dir, writeback
+from .remove import LocalServer
 from .session import USER_ERRORS, Conflict, Session, _text, to_json
 from .sim.analysis import NotMeasured, title
 
@@ -241,6 +242,12 @@ def _select(s: Session, m: Any, q: Query, b: Any) -> Any:
     return {"count": s.link.select([str(x) for x in refs], [str(x) for x in nets], [str(x) for x in pads])}
 
 
+def _get_remove(s: Session, m: Any, q: Query, b: Any) -> Any:
+    from . import remove
+
+    return remove.plan(projects=[s.project.root])
+
+
 def _info(s: Session, m: Any, q: Query, b: Any) -> Any:
     from . import bench as benchmod
     from .expr import FUNCTIONS
@@ -283,6 +290,7 @@ ROUTES: List[Route] = [
     ("POST", r"/api/upload", _upload),
     ("GET", r"/api/writeback", _plan),
     ("POST", r"/api/writeback", _write_back),
+    ("GET", r"/api/remove", _get_remove),
     ("POST", r"/api/kicad/select", _select),
 ]
 _REQUEST_QUERY = re.compile(r"([A-Z]+\s+[^\s?#]*)[?#][^\s]*")
@@ -368,6 +376,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._events()
             if method == "POST" and path == "/api/quit":
                 self._send(200, to_json({"ok": True}), "application/json")
+                self.server.quit()
+                return
+            if method == "POST" and path == "/api/remove":
+                from . import remove
+
+                obj = as_object(body)
+                groups = [] if obj.get("delete") is None else as_list(obj["delete"], "delete")
+                if not all(isinstance(g, str) and g in remove.GROUPS for g in groups):
+                    raise Problem(400, "delete must be a list of bench, backups or models")
+                url_text = remove.start_helper(delete=groups, projects=[self.server.session.project.root], server_url=self.server.url)
+                self._send(200, to_json({"url": url_text}), "application/json")
                 self.server.quit()
                 return
             for wanted, pattern, route in self.server.routes:
@@ -522,7 +541,7 @@ class OpenProject:
             self.file.unlink()
 
 
-class Server(ThreadingHTTPServer):
+class Server(LocalServer):
     """Serves one session."""
 
     daemon_threads = True

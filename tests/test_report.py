@@ -937,7 +937,7 @@ class AcceptanceTests(unittest.TestCase):
     def test_api_doc_matches_server_routes_both_ways(self):
         text = (ROOT / "docs" / "API.md").read_text(encoding="utf-8")
         doc = {(m, re.sub(r"/(?:ID|N)\b", "/{x}", p)) for m, p in re.findall(r"\b(GET|POST|PUT|DELETE)\s+(/api/[a-zA-Z0-9_/]+)", text)}
-        srv = {("GET", "/api/events"), ("POST", "/api/quit")}
+        srv = {("GET", "/api/events"), ("POST", "/api/quit"), ("POST", "/api/remove")}
         for method, pattern, _ in server._COMPILED:
             pat = pattern.pattern[:-2]  # strip \Z
             if pat == "/api/(undo|redo)":

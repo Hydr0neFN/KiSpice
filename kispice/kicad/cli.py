@@ -49,10 +49,21 @@ def _version_key(path: str) -> List[int]:
     return [int(n) for n in re.findall(r"\d+", path)] or [0]
 
 
+def _on_path(name: str) -> Optional[str]:
+    """Return the program from PATH. On Windows, shutil.which() looks in the current folder first, and that can be a project of another person."""
+    if os.name != "nt":
+        return shutil.which(name)
+    folders = [folder.strip('"') for folder in os.environ.get("PATH", "").split(os.pathsep)]
+    files = (os.path.join(folder, name + ending) for folder in folders if os.path.isabs(folder) for ending in (".exe", ".bat", ".cmd"))
+    return next((file for file in files if os.path.isfile(file)), None)
+
+
 def _find_cli() -> Optional[List[str]]:
     env = os.environ.get("KISPICE_KICAD_CLI")
     if env:
-        return [env] if os.path.exists(env) else shlex.split(env)
+        if not os.path.exists(env):
+            return shlex.split(env)
+        return [os.path.abspath(env) if os.path.dirname(env) else env]  # a run can have another working folder
     if sys.platform == "darwin":
         apps = glob.glob("/Applications/KiCad*/KiCad.app") + glob.glob("/Applications/KiCad.app")
         apps += glob.glob(str(Path.home() / "Applications" / "KiCad*" / "KiCad.app"))
@@ -65,13 +76,14 @@ def _find_cli() -> Optional[List[str]]:
         found = [p for r in roots for p in glob.glob(os.path.join(r, "KiCad", "*", "bin", "kicad-cli.exe"))]
         if found:
             return [max(found, key=_version_key)]
-    path = shutil.which("kicad-cli")
+    path = _on_path("kicad-cli")
     if path:
         return [path]
-    if shutil.which("flatpak"):
-        probe = subprocess.run(["flatpak", "info", "org.kicad.KiCad"], capture_output=True)
+    flatpak = None if os.name == "nt" else shutil.which("flatpak")
+    if flatpak:
+        probe = subprocess.run([flatpak, "info", "org.kicad.KiCad"], capture_output=True)
         if probe.returncode == 0:
-            return ["flatpak", "run", "--command=kicad-cli", "org.kicad.KiCad"]
+            return [flatpak, "run", "--command=kicad-cli", "org.kicad.KiCad"]
     return None
 
 
@@ -112,16 +124,16 @@ class KiCad:
     ngspice: Optional[str] = None
     codemodels: Optional[str] = None
 
-    def run(self, *args: str, timeout: float = 120.0, cache: Optional[Path] = None) -> None:
+    def run(self, *args: str, timeout: float = 120.0, cache: Optional[Path] = None, cwd: Optional[Path] = None) -> None:
         """Run kicad-cli and raise KiCadError when it fails. cache is a folder that KiCad uses in place of its own cache."""
         if not self.cli:
             raise KiCadError("kicad-cli was not found. Install KiCad 9 or later, or set KISPICE_KICAD_CLI.")
         env = dict(os.environ, KICAD_CACHE_HOME=str(cache)) if cache else dict(os.environ)
-        done = self._start(args, timeout, env)
+        done = self._start(args, timeout, env, cwd)
         if done.returncode != 0 and _BAD_LOCK.search(done.stderr):
-            own = tempfile.mkdtemp(prefix="kispice-")
+            own = tempfile.mkdtemp(prefix="kispice-tmp-")
             try:
-                done = self._start(args, timeout, dict(env, TMPDIR=own))
+                done = self._start(args, timeout, dict(env, TMPDIR=own), cwd)
             finally:
                 shutil.rmtree(own, ignore_errors=True)
         if done.returncode != 0:
@@ -132,9 +144,9 @@ class KiCad:
                 lines[4:-2] = ["..."]
             raise KiCadError("kicad-cli %s failed (exit %d): %s" % (" ".join(args[:4]), done.returncode, " | ".join(lines)))
 
-    def _start(self, args: Sequence[str], timeout: float, env: Dict[str, str]) -> "subprocess.CompletedProcess[bytes]":
+    def _start(self, args: Sequence[str], timeout: float, env: Dict[str, str], cwd: Optional[Path] = None) -> "subprocess.CompletedProcess[bytes]":
         try:
-            return subprocess.run(self.cli + list(args), capture_output=True, timeout=timeout, env=env)
+            return subprocess.run(self.cli + list(args), capture_output=True, timeout=timeout, env=env, cwd=str(cwd) if cwd is not None else None)
         except subprocess.TimeoutExpired as exc:
             raise KiCadError("kicad-cli did not finish in %g s: %s" % (timeout, " ".join(args[:4]))) from exc
         except OSError as exc:
@@ -227,7 +239,7 @@ class Exports:
             made = work / name
             if is_dir:
                 made.mkdir()
-            self.kicad.run(*args, "-o", str(made), str(self.root), cache=work if own_cache else None)
+            self.kicad.run(*args, "-o", os.path.abspath(str(made)), os.path.abspath(str(self.root)), cache=Path(os.path.abspath(str(work))) if own_cache else None, cwd=self.root.parent)
             if not made.exists():
                 raise KiCadError("kicad-cli wrote no %s for %s" % (name, self.root.name))
             if own_cache:

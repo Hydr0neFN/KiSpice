@@ -49,9 +49,12 @@ def open_file() -> Path:
 
 def start(path: Path, log: Path) -> None:
     """Start KiSpice in its own process, and wait until its page is open."""
+    path = Path(path).resolve()
     apart = {"creationflags": 0x08000000 | 0x00000200} if os.name == "nt" else {"start_new_session": True}
+    # Start in the folder of the plugin, so that no code of the project folder can load. KiSpice goes to the project folder after its imports.
+    env = dict(os.environ, PYTHONPATH=str(HERE), KISPICE_CHDIR=str(path.parent))
     with open(log, "w", encoding="utf-8") as out:
-        child = subprocess.Popen([sys.executable, "-m", "kispice", "open", str(path), "--idle", "60"], cwd=str(HERE), stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **apart)
+        child = subprocess.Popen([sys.executable, "-m", "kispice", "open", str(path), "--idle", "60"], cwd=str(HERE), env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **apart)
     end = time.monotonic() + WAIT
     while time.monotonic() < end:
         text = log.read_text(encoding="utf-8", errors="replace")

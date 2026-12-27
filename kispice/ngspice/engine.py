@@ -260,7 +260,7 @@ class Worker:
             self.stop()
             self._start()
         temporary = folder is None
-        where = Path(tempfile.mkdtemp(prefix="kispice-")) if folder is None else Path(folder).resolve()
+        where = Path(tempfile.mkdtemp(prefix="kispice-tmp-")) if folder is None else Path(folder).resolve()
         where.mkdir(parents=True, exist_ok=True)
         self.runs += 1
         try:

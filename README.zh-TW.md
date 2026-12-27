@@ -68,12 +68,26 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 需要 Python 3.9 以上，不用另外裝套件。
 
 ```
-pip install git+https://github.com/Hydr0neFN/KiSpice
+pipx install git+https://github.com/Hydr0neFN/KiSpice
 kispice doctor                 # 檢查有沒有裝好
 kispice open PROJECT           # PROJECT 可以是專案資料夾或 .kicad_pro 檔
 ```
 
-這樣會裝到 `main` 分支上最新的程式碼。要裝特定版本，就在網址後面加上 tag，例如 `KiSpice@v0.4.0-beta.2`。
+新版的 Debian 和 Ubuntu 不讓你直接用 `pip` 安裝，所以這裡用 `pipx`。這樣會裝到 `main` 分支的最新版。要裝特定版本，就在網址後面加上 tag，例如 `KiSpice@v0.4.0-beta.2`。
+
+### 移除
+
+在 KiSpice 頁面按右上角的 **?**，再按 **Remove KiSpice...**。也可以在終端機執行：
+
+```
+kispice uninstall
+pipx uninstall kispice
+```
+
+這樣會一次清乾淨：外掛、KiCad 幫外掛建的 Python 環境、快取、暫存檔，還有 KiCad 設定裡跟 KiSpice 有關的項目。移除前要先關掉 KiCad。從頁面移除的話，KiSpice 會等你關掉才動手；用指令移除的話，它什麼都不會刪，只會提醒你先關 KiCad。
+工作台檔（`*.kispice.json`）、模型和備份預設都會保留，想一起刪的話，在頁面上打勾，或在指令後面加 `--delete`（可以填 `bench`、`models`、`backups`）。電路圖還在用的模型不會刪，電路圖本身也不會動到。KiCad API 的開關會維持原樣（**設定 > 偏好設定... > 外掛程式**）。
+
+如果只在擴展內容管理員按**卸載**（Uninstall），Python 環境（約 50 MB）和 KiSpice 的快取還會留在電腦裡。舊版也會在瀏覽器裡留下資料，把 `127.0.0.1` 的網站資料清掉就可以了。
 
 ## 快速上手
 
