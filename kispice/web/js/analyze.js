@@ -180,7 +180,7 @@ function spectrumBody() {
 async function computeSpectrum() {
   const run = newestRun('tran');
   if (!run) {
-    spectrum.error = 'No finished transient run is available.';
+    Object.assign(spectrum, { asked: null, result: null, error: 'No finished transient run is available.' });
     view.draw();
     return;
   }
@@ -195,7 +195,7 @@ async function computeSpectrum() {
     Object.assign(spectrum, { result, asked, circuit: run.circuit });
   } catch (error) {
     if (seq !== spectrum.seq) return;
-    spectrum.error = error.message || String(error);
+    Object.assign(spectrum, { asked: null, result: null, error: error.message || String(error) });
   } finally {
     if (seq === spectrum.seq) {
       spectrum.busy = false;
@@ -206,6 +206,7 @@ async function computeSpectrum() {
 
 async function downloadSpectrumCsv() {
   const { asked, seq } = spectrum;
+  if (!asked || spectrum.busy) return;
   spectrum.error = '';
   try {
     const csv = await api('POST', `/api/runs/${asked.run}/spectrum/csv`, asked.body);
@@ -599,7 +600,8 @@ function balanceResult() {
         h('td', null, refButton(p.ref)),
         h('td', { class: 'num' }, fmt(p.watts, 'W', 3)))))),
     result.unknown?.length > 0 && h('p', { class: 'hint analyze-sub' }, `Unknown power: ${result.unknown.join(', ')}`),
-    parts.some((p) => /^C\d/i.test(p.ref) && p.watts !== 0) && h('p', { class: 'hint analyze-sub' }, 'Small values of a capacitor come from the energy that is in it at the end of the run.'));
+    result.window && parts.some((p) => /^[CL]\d/i.test(p.ref) && p.watts !== 0) && h('p', { class: 'hint analyze-sub' },
+      'Coil and capacitor power can include energy stored or released between the ends of the averaging window.'));
 }
 
 function balanceGroup() {

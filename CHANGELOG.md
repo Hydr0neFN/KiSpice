@@ -16,6 +16,7 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - `kispice run` ends with code 2 when a warning is an error, for example "No power source is connected", as `kispice op` does.
 - **Parts:** a click on a row also selects the part in the schematic and on the board, and **Show in KiCad** takes this part.
 - **Debug, First power-on:** more space for the expected value in a narrow window. The text colors for good and warning have more contrast.
+- The power balance hint explains energy stored or released by coils and capacitors over the averaging window.
 
 ### Repaired
 
@@ -27,6 +28,7 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - **Parts:** the pin table of a model with five pins shows all its columns.
 - The KiCad mark at the top goes away about 5 seconds after KiCad closes, not 20.
 - A screen reader says "Run finished." at the end of a run.
+- Analyze disables spectrum CSV export when a spectrum computation fails.
 
 ## 0.4.0 beta 2 (2026-12-27, test version)
 

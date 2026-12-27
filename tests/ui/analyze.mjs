@@ -49,7 +49,9 @@ const scenario = async ({ page, shot, until, click, fill, forgive }) => {
 
   // ---- Spectrum ----
   await set('#tab-analyze [data-group="spectrum"] input[title="Trace for the spectrum"]', 'V(/SENSE_IN)');
+  const firstSpectrum = page.waitForRequest((r) => r.url().endsWith('/spectrum'));
   await clickInGroup(page, 'spectrum', 'Compute spectrum');
+  const firstAsked = await firstSpectrum;
   await until(() => document.querySelector('#tab-analyze [data-group="spectrum"] .study-result svg.chart'));
   const specText = await page.$eval('#tab-analyze [data-group="spectrum"] .study-result', (el) => el.textContent);
   assert(/dBV/.test(specText), `Expected dBV label in spectrum result, got: ${specText}`);
@@ -110,8 +112,10 @@ const scenario = async ({ page, shot, until, click, fill, forgive }) => {
   });
 
   await scrollGroup(page, 'balance');
-  const balanceText = await page.$eval('#tab-analyze [data-group="balance"] .study-result', (el) => el.textContent);
-  assert(/Small values of a capacitor come from the energy/.test(balanceText), `Expected capacitor energy note, got: ${balanceText}`);
+  const energyHint = 'Coil and capacitor power can include energy stored or released between the ends of the averaging window.';
+  const balanceHints = () => page.$$eval('#tab-analyze [data-group="balance"] .study-result p.hint.analyze-sub', (hints) => hints.map((el) => el.textContent));
+  const hints = await balanceHints();
+  assert(hints.includes(energyHint), `Expected stored energy hint for the capacitor, got: ${hints.join(' ')}`);
   await shot('analyze-balance');
 
   // The average can start later, when the circuit is settled.
@@ -121,6 +125,31 @@ const scenario = async ({ page, shot, until, click, fill, forgive }) => {
   await until(() => document.querySelector('#tab-analyze [data-group="balance"] input[title^="Start of the average"]')?.value.replace(/\s/g, '') === '1ms'
     && !document.querySelector('#tab-analyze [data-group="balance"] header button').disabled);
   await set('#tab-analyze [data-group="balance"] input[title^="Start of the average"]', '0');
+
+  // ---- Stored energy hint for transient coils and capacitors ----
+  await until(() => !document.querySelector('#tab-analyze [data-group="balance"] header button').disabled);
+  let balanceResponse;
+  const mockBalance = (request) => new URL(request.url()).pathname.endsWith('/balance')
+    ? request.respond({ status: 200, contentType: 'application/json', body: JSON.stringify(balanceResponse) })
+    : request.continue();
+  const balanceRow = (ref) => `#tab-analyze [data-group="balance"] input[aria-label="Count ${ref} as a load"]`;
+  const showBalance = async (parts, window) => {
+    balanceResponse = { input: 1, loads: 0, losses: 0.01, parts, window };
+    await clickInGroup(page, 'balance', 'Refresh');
+    await until((sel) => document.querySelector(sel), balanceRow(parts[0].ref));
+  };
+  await page.setRequestInterception(true);
+  page.on('request', mockBalance);
+  await showBalance([{ ref: 'L1', watts: 0.01 }], [0, 0.005]);
+  assert((await balanceHints()).includes(energyHint), 'Expected stored energy hint for the coil alone');
+  await showBalance([{ ref: 'L2', watts: 0 }, { ref: 'R1', watts: 0.01 }], [0, 0.005]);
+  assert((await balanceHints()).length === 0, 'Unexpected stored energy hint without a coil or capacitor taking or releasing power');
+  await showBalance([{ ref: 'L3', watts: 0.01 }], null);
+  assert((await balanceHints()).length === 0, 'Unexpected stored energy hint without an averaging window');
+  await page.setRequestInterception(false);
+  page.off('request', mockBalance);
+  await clickInGroup(page, 'balance', 'Refresh');
+  await until((sel) => !document.querySelector(sel), balanceRow('L3'));
 
   // ---- An answer that comes while the user types does not take the text away ----
   const trace = '#tab-analyze [data-group="spectrum"] input[title="Trace for the spectrum"]';
@@ -142,11 +171,12 @@ const scenario = async ({ page, shot, until, click, fill, forgive }) => {
   await click('#tab-analyze [data-group="balance"] table.analyze-table tbody input[type="checkbox"]');
 
   // ---- A run that ends while the balance is on its way is not lost ----
-  await page.evaluate(async () => {
+  const newerRunId = await page.evaluate(async () => {
     const { runJob, readRuns } = await import('/js/core.js');
     document.querySelector('#tab-analyze [data-group="balance"] header button').click();
-    await runJob('/api/run', { live: false, analysis: { type: 'tran', stop: '5m' } });
+    const { result } = await runJob('/api/run', { live: false, analysis: { type: 'tran', stop: '5m' } });
     await readRuns();
+    return result.run;
   });
   await until(() => import('/js/core.js').then((c) => {
     const newest = c.app.runs.filter((r) => r.analysis?.type === 'tran').at(-1);
@@ -159,18 +189,48 @@ const scenario = async ({ page, shot, until, click, fill, forgive }) => {
   await set('#tab-analyze [data-group="spectrum"] input[title="Trace for the spectrum"]', 'V(/OUT)');
   const asked = page.waitForRequest((r) => r.url().endsWith('/spectrum/csv'));
   await clickInGroup(page, 'spectrum', 'CSV');
-  assert(JSON.parse((await asked).postData()).expr === 'V(/SENSE_IN)', 'The CSV file is not the spectrum of the chart');
+  const editedExport = await asked;
+  assert(editedExport.url() === `${firstAsked.url()}/csv` && editedExport.postData() === firstAsked.postData(),
+    'The CSV file does not use the run and form of the chart');
 
-  // ---- Server error shows inside its group ----
-  await scrollGroup(page, 'spectrum');
-  await set('#tab-analyze [data-group="spectrum"] input[title="Trace for the spectrum"]', 'V(NO_SUCH_NET_XYZ)');
+  // ---- A failed spectrum disables CSV until the window is corrected ----
+  const spectrumGroup = '#tab-analyze [data-group="spectrum"]';
+  const spectrumPath = `/api/runs/${newerRunId}/spectrum`;
+  const chart = `${spectrumGroup} .study-result svg.chart`;
+  const csv = `${spectrumGroup} button[title^="Save the spectrum"]`;
+  const showSpectrum = () => until((chart, csv) => document.querySelector(chart) && document.querySelector(`${csv}:enabled`), chart, csv);
+  const to = `${spectrumGroup} input[title="Spectrum end time"]`;
+  await set(`${spectrumGroup} input[title="Spectrum start time"]`, '1m');
+  await set(to, '4m');
+  const valid = page.waitForResponse((r) => new URL(r.url()).pathname === spectrumPath);
   await clickInGroup(page, 'spectrum', 'Compute spectrum');
-  await until(() => Boolean(document.querySelector('#tab-analyze [data-group="spectrum"] .error-inline')?.textContent.trim()));
-  assert(!await page.$('#tab-analyze [data-group="spectrum"] .study-result'), 'The old result still stands below the error');
-  await set('#tab-analyze [data-group="spectrum"] input[title="Trace for the spectrum"]', 'V(/OUT)');
+  assert((await valid).ok(), 'The 1 to 4 ms spectrum failed');
+  await showSpectrum();
+
+  await set(to, '6m');
+  const failed = page.waitForResponse((r) => new URL(r.url()).pathname === spectrumPath);
   await clickInGroup(page, 'spectrum', 'Compute spectrum');
-  await until(() => document.querySelector('#tab-analyze [data-group="spectrum"] .study-result svg.chart'));
-  forgive(/422|Failed to load resource/);
+  assert((await failed).status() === 422, 'The 1 to 6 ms spectrum should fail on the 5 ms run');
+  await until((sel) => /the window 1m to 6m is outside the data \([^)]+\)/.test(document.querySelector(sel)?.textContent || ''), `${spectrumGroup} .error-inline`);
+  forgive(new RegExp(`^422 POST ${spectrumPath}$|^console: Failed to load resource: the server responded with a status of 422(?: \\([^)]+\\))?$`));
+  assert(!await page.$(`${spectrumGroup} .study-result`), 'The old result still stands below the error');
+  assert(await page.$(`${csv}:disabled`), 'CSV is still enabled after the spectrum failed');
+  let strayExports = 0;
+  const countExports = (r) => { if (r.url().endsWith('/spectrum/csv')) strayExports++; };
+  page.on('request', countExports);
+  await clickInGroup(page, 'spectrum', 'CSV');
+
+  await set(to, '3m');
+  await clickInGroup(page, 'spectrum', 'Compute spectrum');
+  await showSpectrum();
+  page.off('request', countExports);
+  assert(strayExports === 0, 'Clicking CSV after the range error sent an export request');
+  const corrected = page.waitForResponse((r) => r.url().endsWith('/spectrum/csv'));
+  await clickInGroup(page, 'spectrum', 'CSV');
+  const exported = await corrected;
+  const { expr, low, high } = JSON.parse(exported.request().postData());
+  assert(exported.ok() && new URL(exported.url()).pathname === `${spectrumPath}/csv`
+    && expr === 'V(/OUT)' && low === 0.001 && high === 0.003, 'CSV did not export the corrected 1 to 3 ms spectrum for the new run');
 
   // ---- Changing the circuit marks results as old ----
   await page.evaluate(() => import('/js/core.js').then((c) => c.setValue('PSU1.volts', 11)));
