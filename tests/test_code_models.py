@@ -48,6 +48,13 @@ class Refused(unittest.TestCase):
                     KiCad(cli=[sys.executable, "-c", self.FAKE % (folder, always)]).run("sch", "export")
                 self.assertIn("failed (exit 1): " + text, str(caught.exception))
 
+    def test_warnings_about_fonts_show_only_without_another_reason(self):
+        font = "Fontconfig error: Cannot load default config file"
+        for told, text in ((font, font), (font + "\nFailed to load the schematic", "Failed to load the schematic")):
+            with self.subTest(text), self.assertRaises(KiCadError) as caught:
+                KiCad(cli=[sys.executable, "-c", "import sys; sys.exit(%r)" % told]).run("sch", "export")
+            self.assertTrue(str(caught.exception).endswith("failed (exit 1): " + text), caught.exception)
+
 
 @unittest.skipUnless(ngrun.NGLIB, "ngspice is not installed")
 class Missing(unittest.TestCase):

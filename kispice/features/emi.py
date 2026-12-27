@@ -38,8 +38,9 @@ _BOX_NOTE = "The two boards do not have the same outline or place. Compare the l
 _CIRCUIT_NOTE = "The circuit, or a name in it, changed after the reference was kept. So the change can have another cause than the layout."
 
 
-# The rise that "startup" adds ends at the value of the source. Another end is a source of the user.
-_STARTUP = re.compile(r"(\{.*\}|\S+)\s+%s$" % re.escape(rise("#")).replace(re.escape("#"), r"\1"))
+# The rise that "startup" adds ends at the DC value of the source, also when an AC value stands between them. Another end is a source of the user.
+_VALUE = r"(?:\{[^{}]*\}|[^\s={}]+)"
+_STARTUP = re.compile(r"((?:^|[\s=])(%s)(?:\s+ac[\s=]+%s(?:\s+%s)?)?)\s+%s$" % (_VALUE, _VALUE, _VALUE, re.escape(rise("#")).replace(re.escape("#"), r"\2")), re.I)
 
 
 def _circuit_key(lines: Sequence[str]) -> str:

@@ -558,6 +558,13 @@ def _steady_rhythm(ft: Sequence[float], currents: Mapping[str, Sequence[float]],
     return rhythm, strong_pin, strong_cross, found[0][3]
 
 
+def _starts_like(burst: Sequence[float], other: Sequence[float], tol: float) -> bool:
+    """Whether the distances between the edges of a burst are the first distances of another burst."""
+    if not 2 <= len(burst) <= len(other):
+        return False
+    return all(abs((b - a) - (d - c)) <= tol for a, b, c, d in zip(burst, burst[1:], other, other[1:]))
+
+
 def find_rhythm(
     times: Sequence[float],
     currents: Mapping[str, Sequence[float]],
@@ -600,9 +607,17 @@ def find_rhythm(
     begins = [ft[0]] + [stop for _start, stop in pauses]
     stops = [start for start, _stop in pauses] + [t_end]
     parts = [(a, b) for a, b in zip(begins, stops) if b - a > near_end][::-1]
+
+    def edges(start: float, stop: float) -> List[float]:
+        return [c for c in cross if start - near_end <= c <= stop + near_end]
+
     for start, stop in parts + [(ft[0], pauses[-1][0])]:
         if whole is None and sum(c > stop + near_end for c in cross) > least:
-            break  # the switching after this time is not steady: an older state would be a wrong answer
+            # The switching after this time is not steady. A burst that starts like this one is the same state, cut by the end of
+            # the record. For all else, an older state would be a wrong answer.
+            later = [edges(a, b) for a, b in parts if a >= stop - near_end]
+            if not all(_starts_like(burst, edges(start, stop), 0.02 * period) for burst in later if burst):
+                break
         if stop - start < least * period:
             continue
         piece: Dict[str, List[float]] = {}
