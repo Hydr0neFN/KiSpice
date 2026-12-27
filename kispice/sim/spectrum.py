@@ -184,6 +184,10 @@ def _find_peaks(freqs: Sequence[float], mags: Sequence[float], resolution: float
         else:
             d = _estimate_shift(coeffs, left / m)
             shift = -d
+        # One line gives a fixed value on the other side too. Another value there means a second line close to it: keep the value of the point.
+        other = _window_response(coeffs, 1.0 + d) / _window_response(coeffs, d)
+        if abs(min(left, right) / m - other) > 0.15:
+            shift = d = 0.0
         f_peak = (k + shift) * resolution
         val_peak = m if use_bin_amp else m * (w0 / _window_response(coeffs, d))
         peaks.append({"f": f_peak, "value": val_peak})

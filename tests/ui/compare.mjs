@@ -31,7 +31,7 @@ const scenario = (theme) => async ({ page, shot, until, click, fill, forgive }) 
   await until(() => document.querySelector('#tab-heat .heat-compare-table tbody tr'));
 
   // The table shows only the first rows until "Show all" is clicked; expand it so U1 is listed.
-  await page.evaluate(() => document.querySelector('#tab-heat .heat-show-all')?.click());
+  await page.evaluate(() => document.querySelector('#tab-heat .heat-compare-group .heat-show-all')?.click());
   await until(() => [...document.querySelectorAll('#tab-heat .heat-compare-table tbody tr')].some((r) => r.cells[0]?.textContent?.trim() === 'U1'));
 
   // Assert U1 row has Before and Now values.

@@ -335,6 +335,8 @@ def bjt_polarity(names: Sequence[str]) -> Optional[int]:
     """Return 1 for NPN, -1 for PNP, or None when the part number is not known."""
     for name in names:
         clean = re.sub(r"[\s_]+", "", name)
+        if re.match(r"BC8\d\d[A-C]?PN", clean, re.I):
+            return None  # one NPN and one PNP transistor
         if _NPN_BJT.match(clean):
             return 1
         if _PNP_BJT.match(clean):

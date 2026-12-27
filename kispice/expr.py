@@ -482,13 +482,19 @@ def _cycles(w: Wave, middle: Optional[float] = None) -> Tuple[List[float], List[
     return places[True], places[False]
 
 
+def _rings_around_its_end(w: Wave) -> bool:
+    """Return True for a step that rings around its last value. A square wave that ends on its high level is none: it goes back by the whole step."""
+    low, high, first, last = min(w.y), max(w.y), w.y[0], w.y[-1]
+    step, edge = last - first, 0.1 * (high - low)
+    if abs(step) < 0.5 * (high - low) or not low + edge < last < high - edge:
+        return False
+    there = next(i for i, v in enumerate(w.y) if (v - last) * step >= 0)
+    return all(abs(w.y[i] - last) < 0.9 * abs(step) for i in range(there, len(w.y)))
+
+
 def _period(a: Value) -> float:
     w = _real(a, "period")
-    low, high = min(w.y), max(w.y)
-    span = high - low
-    first, last = w.y[0], w.y[-1]
-    middle = last if abs(last - first) >= 0.5 * span and low + 0.1 * span < last < high - 0.1 * span else None
-    ups, _ = _cycles(w, middle)
+    ups, _ = _cycles(w, w.y[-1] if _rings_around_its_end(w) else None)
     if len(ups) < 2:
         raise ExprError("the trace has less than two full periods")
     return (ups[-1] - ups[0]) / (len(ups) - 1)
