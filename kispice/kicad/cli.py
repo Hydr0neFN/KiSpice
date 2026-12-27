@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -231,7 +232,18 @@ class Exports:
                 raise KiCadError("kicad-cli wrote no %s for %s" % (name, self.root.name))
             if own_cache:
                 _take_includes(made, work)
-            os.replace(str(made), str(target))
+            for attempt in range(6):
+                try:
+                    os.rename(str(made), str(target))
+                    break
+                except PermissionError:
+                    if target.exists():
+                        break
+                    if attempt == 5:
+                        raise
+                    time.sleep(0.1)
+                except FileExistsError:
+                    break
         except OSError:
             if not target.exists():
                 raise

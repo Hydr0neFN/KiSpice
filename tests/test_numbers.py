@@ -4,21 +4,26 @@ from __future__ import annotations
 
 import copy
 import csv
+import io
+import json
 import math
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from kispice import bench, values
+from kispice import __main__ as cli_main, bench, values
 from kispice.expr import ExprError, Wave, evaluate, parse
+from kispice.kicad import cli as kicad_cli
 from kispice.kicad.design import Component, Design, Pin
 from kispice.ngspice.deck import Builder, Deck
-from kispice.parts import ics
-from kispice.parts.model import Model, Param, smooth_positive
+from kispice.parts import discrete, ics
+from kispice.parts.model import Model, Param, Writer, smooth_positive
 from kispice.project import Project
 from kispice.sim import checks, studies
+from kispice.terminal import ERROR
 from tests import ngrun
 
 
@@ -217,6 +222,50 @@ class ExprEdgesAndCyclesTest(unittest.TestCase):
             _eval("unity(db(a))", {"a": gain})
         self.assertIn("needs a ratio, not dB", str(cm.exception))
 
+    def test_rise_fall_first_complete_pair(self) -> None:
+        # Sine starting at 0 (middle of -1..+1): crosses +0.8 (90 %) before it ever crosses -0.8 (10 %).
+        n = 4000
+        period = 1e-3
+        xs = [i * 2.5 * period / n for i in range(n + 1)]
+        up_wave = Wave(xs, [math.sin(2.0 * math.pi * t / period) for t in xs], "time")
+        down_wave = Wave(xs, [-math.sin(2.0 * math.pi * t / period) for t in xs], "time")
+        expected = math.asin(0.8) / math.pi * period
+        self.assertAlmostEqual(_eval("rise(x)", {"x": up_wave}), expected, delta=0.01 * expected)
+        self.assertAlmostEqual(_eval("fall(x)", {"x": down_wave}), expected, delta=0.01 * expected)
+
+        # No complete 10 % -> 90 % pair at all keeps the existing error text.
+        partial = Wave([0.0, 1e-3, 2e-3, 3e-3], [0.5, 1.0, 0.0, 0.5], "time")
+        with self.assertRaises(ExprError) as cm:
+            _eval("rise(x)", {"x": partial})
+        self.assertEqual(str(cm.exception), "the trace has no 10 % point before the 90 % point")
+
+    def test_period_freq_damped_step_and_duty(self) -> None:
+        # Step from 0 to 1 V with ringing peaking near 1.73 V and settling toward 1 V.
+        f0 = 1000.0
+        w0 = 2.0 * math.pi * f0
+        zeta = 0.1
+        wd = w0 * math.sqrt(1.0 - zeta * zeta)
+        fd = wd / (2.0 * math.pi)
+        xs = [i * 10e-3 / 10000 for i in range(10001)]
+        ys = [1.0 - math.exp(-zeta * w0 * t) * (math.cos(wd * t) + (zeta / math.sqrt(1.0 - zeta * zeta)) * math.sin(wd * t)) for t in xs]
+        self.assertAlmostEqual(max(ys), 1.73, delta=0.02)
+        damped = Wave(xs, ys, "time")
+        self.assertAlmostEqual(_eval("freq(x)", {"x": damped}), fd, delta=0.005 * fd)
+        self.assertAlmostEqual(_eval("period(x)", {"x": damped}), 1.0 / fd, delta=0.005 / fd)
+
+        # _duty() keeps the (min + max) / 2 middle.
+        levels = [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.7]
+        w_duty = Wave([i * 1e-3 for i in range(len(levels))], levels, "time")
+        self.assertAlmostEqual(_eval("duty(x)", {"x": w_duty}), 0.5, delta=0.01)
+
+        # Sine and square ending at arbitrary phases keep the same period within 0.1 %.
+        for phase in (0.0, 0.7, 1.9, 3.3, 4.8):
+            st = [i * (5.0 + phase / (2.0 * math.pi)) * 1e-3 / 5000 for i in range(5001)]
+            sw = Wave(st, [math.sin(2.0 * math.pi * 1000.0 * t + phase) for t in st], "time")
+            self.assertAlmostEqual(_eval("period(x)", {"x": sw}), 1e-3, delta=1e-6)
+            qw = Wave(st, [1.0 if math.sin(2.0 * math.pi * 1000.0 * t + phase) >= 0 else 0.0 for t in st], "time")
+            self.assertAlmostEqual(_eval("period(x)", {"x": qw}), 1e-3, delta=1e-6)
+
 
 class RegulatorVoltageTest(unittest.TestCase):
     def test_fixed_voltage_rules(self) -> None:
@@ -362,6 +411,60 @@ class ValuesParsingTest(unittest.TestCase):
             for kind in ("R", "C", "L"):
                 self.assertIsNone(values.parse_part_value(kind, part).value, "%s as %s" % (part, kind))
 
+    def test_spaced_digit_groups(self) -> None:
+        # (a) whole value with groups of 3 digits, including non-breaking and thin spaces
+        for kind, text, expected in (
+            ("R", "1 000", 1000.0),
+            ("R", "10 000 000", 10e6),
+            ("C", "1 000p", 1e-9),
+            ("C", "4 700 pF", 4.7e-9),
+            ("R", "1 000 ohm", 1000.0),
+            ("R", "1\u00a0000", 1000.0),
+            ("C", "4\u202f700\u00a0pF", 4.7e-9),
+        ):
+            got = values.parse_part_value(kind, text)
+            self.assertEqual(got.status, "exact", text)
+            self.assertAlmostEqual(got.value, expected, delta=expected * 1e-9, msg=text)
+
+        # (b) inside longer text
+        r1 = values.parse_part_value("R", "1 000 5%")
+        self.assertEqual((r1.value, r1.tolerance, r1.status), (1000.0, 0.05, "extracted"))
+        r2 = values.parse_part_value("R", "10 000 1/4W")
+        self.assertEqual((r2.value, r2.watts, r2.status), (10000.0, 0.25, "extracted"))
+        c_no_unit = values.parse_part_value("C", "1 000")
+        self.assertEqual((c_no_unit.status, c_no_unit.value), ("ambiguous", None))
+
+        # (c) texts that must never change
+        for kind, text, expected in (
+            ("R", "10k 0603", 10000.0),
+            ("R", "100 0603", 100.0),
+            ("C", "100n 50V", 100e-9),
+            ("C", "0805 100n", 100e-9),
+            ("C", "2x 100n", 100e-9),
+            ("C", "603 100n", 100e-9),
+            ("R", "10k 1%", 10000.0),
+        ):
+            got = values.parse_part_value(kind, text)
+            self.assertEqual(got.status, "extracted", text)
+            self.assertAlmostEqual(got.value, expected, delta=expected * 1e-9, msg=text)
+
+    def test_lowercase_g_resistor_prefix(self) -> None:
+        self.assertAlmostEqual(values.parse_part_value("R", "1g").value, 1e9)
+        self.assertEqual(values.parse_part_value("R", "1g").status, "exact")
+        self.assertAlmostEqual(values.parse_part_value("R", "1G").value, 1e9)
+        self.assertAlmostEqual(values.parse_part_value("R", "2.2g").value, 2.2e9)
+        self.assertAlmostEqual(values.parse_part_value("R", "1g ohm").value, 1e9)
+        g_tol = values.parse_part_value("R", "1g 5%")
+        self.assertAlmostEqual(g_tol.value, 1e9)
+        self.assertEqual(g_tol.tolerance, 0.05)
+        # Only directly attached to the number (not after a space) and only for R
+        spaced = values.parse_part_value("R", "1 g")
+        self.assertAlmostEqual(spaced.value, 1.0)
+        self.assertEqual(spaced.status, "extracted")
+        self.assertIsNone(values.parse_part_value("R", "1gHz").value)
+        self.assertIsNone(values.parse_part_value("C", "1g").value)
+        self.assertIsNone(values.parse_part_value("L", "1g").value)
+
 
 class StressAndChecksTest(unittest.TestCase):
     def test_dc_sweep_uses_peak_power_and_current_while_tran_uses_mean(self) -> None:
@@ -485,6 +588,125 @@ class StressAndChecksTest(unittest.TestCase):
         self.assertEqual(row["status"], "unverified")
         self.assertIn("SIG1", row["text"])
         self.assertIn("/X", row["text"])
+
+
+class ResistorFloorAndCliTest(unittest.TestCase):
+    def _written_r(self, ohms: float) -> str:
+        comp = Component("R1", str(ohms), part="R")
+        comp.pins = {"1": Pin("R1", "1", "1", net="/A"), "2": Pin("R1", "2", "2", net="GND")}
+        m = discrete.passive(comp, "R", {"value": str(ohms)})
+        lines = []
+        w = Writer("R1", "r1", lambda pin: {"1": "a", "2": "0"}[pin], lines, lambda block: "")
+        discrete._write_r(w, m)
+        return lines[0].split()[-1]
+
+    def test_write_r_shunt_floor_and_ngspice_drop(self) -> None:
+        self.assertEqual(float(self._written_r(0.0)), 1e-3)
+        self.assertAlmostEqual(float(self._written_r(0.5e-3)), 0.5e-3, places=12)
+        self.assertAlmostEqual(float(self._written_r(0.2e-3)), 0.2e-3, places=12)
+        self.assertAlmostEqual(float(self._written_r(1e-7)), 1e-6, places=12)
+        if not ngrun.available():
+            self.skipTest("ngspice is not installed")
+        r_text = self._written_r(0.5e-3)
+        deck = "\n".join(["* shunt", "I1 0 a 10", "R1 a 0 %s" % r_text, ".op", ".end", ""])
+        vec, log, ok = ngrun.run(deck)
+        self.assertTrue(ok, log)
+        key = "v(a)" if "v(a)" in vec else "a"
+        self.assertAlmostEqual(vec[key][-1], 5e-3, delta=1e-5)
+
+    def test_op_error_exit_code_and_small_voltage_format(self) -> None:
+        answer = {
+            "voltages": {"/ZERO": 1.738e-18, "/NEG": -0.0, "/TINY": 5e-13, "/POS": 1e-12},
+            "supplies": {"PSU1": {"volts": 1e-15, "amps": 0.0, "watts": 0.0}},
+            "powers": {},
+        }
+        point = SimpleNamespace(floating=set(), answer=lambda: answer)
+        warnings = [{"level": "error", "text": "No power source"}]
+        proj = SimpleNamespace(design=SimpleNamespace(components={}))
+        args_text = cli_main.parser().parse_args(["op", "proj"])
+        args_json = cli_main.parser().parse_args(["op", "proj", "--json"])
+        with mock.patch.object(cli_main, "open_project", return_value=proj), \
+             mock.patch.object(cli_main, "Simulator", return_value=SimpleNamespace(close=lambda: None)), \
+             mock.patch.object(cli_main, "operating_point", return_value=point), \
+             mock.patch.object(cli_main, "preflight", return_value=warnings):
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+                rc = cli_main.op(args_text)
+            self.assertEqual(rc, ERROR)
+            self.assertIn("error: No power source", err.getvalue())
+            self.assertIn("/ZERO  0 V", out.getvalue())
+            self.assertIn("/NEG   0 V", out.getvalue())
+            self.assertIn("/TINY  0 V", out.getvalue())
+            self.assertIn("/POS   1 pV", out.getvalue())
+            self.assertIn("PSU1    0 V", out.getvalue())
+
+            out_j, err_j = io.StringIO(), io.StringIO()
+            with mock.patch("sys.stdout", out_j), mock.patch("sys.stderr", err_j):
+                rc_j = cli_main.op(args_json)
+            self.assertEqual(rc_j, ERROR)
+            data = json.loads(out_j.getvalue())
+            self.assertEqual(data["voltages"]["/ZERO"], 1.738e-18)
+            self.assertEqual(data["warnings"], warnings)
+
+    def test_exports_make_concurrent_and_permission_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "board.kicad_sch"
+            root.write_text("(kicad_sch)", encoding="utf-8")
+
+            class FakeKiCad:
+                cli = ["fake-kicad-cli"]
+                version = "9.0.0"
+
+                def run(self, *args, cache=None):
+                    out = Path(args[args.index("-o") + 1])
+                    out.write_text("<export/>", encoding="utf-8")
+
+            with mock.patch.object(kicad_cli, "cache_dir", return_value=Path(folder) / "cache"):
+                for round_idx in range(30):
+                    errors = []
+                    exp = kicad_cli.Exports(root, [root], kicad=FakeKiCad(), settings="r%d" % round_idx)
+                    barrier = threading.Barrier(2)
+
+                    def worker() -> None:
+                        try:
+                            barrier.wait()
+                            path = exp.netlist()
+                            self.assertEqual(path.read_text(encoding="utf-8"), "<export/>")
+                        except Exception as exc:
+                            errors.append(exc)
+
+                    t1 = threading.Thread(target=worker)
+                    t2 = threading.Thread(target=worker)
+                    t1.start()
+                    t2.start()
+                    t1.join()
+                    t2.join()
+                    self.assertEqual(errors, [], "round %d" % round_idx)
+
+                # Retry on PermissionError while target does not exist yet
+                exp_retry = kicad_cli.Exports(root, [root], kicad=FakeKiCad(), settings="retry")
+                real_rename = kicad_cli.os.rename
+                calls = [0]
+
+                def flaky_rename(src, dst):
+                    calls[0] += 1
+                    if calls[0] <= 3:
+                        raise PermissionError("held by scanner")
+                    return real_rename(src, dst)
+
+                with mock.patch.object(kicad_cli.os, "rename", side_effect=flaky_rename), \
+                     mock.patch.object(kicad_cli.time, "sleep") as sleep_mock:
+                    target = exp_retry.netlist()
+                self.assertEqual(calls[0], 4)
+                self.assertEqual(sleep_mock.call_count, 3)
+                self.assertEqual(target.read_text(encoding="utf-8"), "<export/>")
+
+                exp_fail = kicad_cli.Exports(root, [root], kicad=FakeKiCad(), settings="fail")
+                with mock.patch.object(kicad_cli.os, "rename", side_effect=PermissionError("locked")), \
+                     mock.patch.object(kicad_cli.time, "sleep") as sleep_mock:
+                    with self.assertRaises(PermissionError):
+                        exp_fail.netlist()
+                self.assertEqual(sleep_mock.call_count, 5)
 
 
 if __name__ == "__main__":

@@ -155,17 +155,22 @@ def is_unfitted(text: str) -> bool:
 
 def _value_patterns(kind: str) -> List["re.Pattern[str]"]:
     num = r"(?P<num>" + _NUM + r"(?:[eE][+-]?\d+)?)"
+    spaced = r"(?P<num>(?!(?:201|402|603|805) )[1-9]\d{0,2}(?: \d{3})+)"  # 603 100n: a package code before the value
     if kind == "R":
+        pre = r"(?P<pre>[mM][eE][gG]|[mkKMGu]|(?<!\s)g)"
+        unit_r = r"(?P<unit>[oO][hH][mM][sS]?|R|r|E)"
         return [
             re.compile(r"(?<![\w.])(?P<int>\d+)(?P<pre>[mM][eE][gG]|[mkKMGRrE])(?P<frac>\d+)(?:ohms?)?(?![\w.])"),
             re.compile(r"(?<![\w.])(?P<lead>[Rr])(?P<frac>\d+)(?![\w.])"),
-            re.compile(r"(?<![\w.])" + num + r"(?:\s*(?P<pre>[mM][eE][gG]|[mkKMGu]))?(?:\s*(?P<unit>[oO][hH][mM][sS]?|R|r|E))?(?![\w.%])"),
+            re.compile(r"(?<![\w.,])" + spaced + r"(?:\s*" + pre + r")?(?:\s*" + unit_r + r")?(?![\w.%])"),
+            re.compile(r"(?<![\w.])" + num + r"(?:\s*" + pre + r")?(?:\s*" + unit_r + r")?(?![\w.%])"),
         ]
     unit = {"C": "[fF]", "L": "[hH]"}[kind]
     return [
         re.compile(r"(?<![\w.])(?P<int>\d+)(?P<pre>[fpnumk])(?P<frac>\d+)(?P<unit>" + unit + r")?(?![\w.])"),
         re.compile(r"(?<![\w.])(?P<int>\d+)(?P<pre>[PNU])(?P<frac>\d{1,2})(?P<unit>" + unit + r")?(?![\w.])"),
         re.compile(r"(?<![\w.])" + num + r"\s*(?P<pre>[PNU])(?P<unit>" + unit + r")?(?![\w.%])"),
+        re.compile(r"(?<![\w.,])" + spaced + r"(?:\s*(?P<pre>[fpnumkKMPNU]))?(?:\s*(?P<unit>" + unit + r"))?(?![\w.%])"),
         re.compile(r"(?<![\w.])" + num + r"(?:\s*(?P<pre>[fpnumkKM]))?(?:\s*(?P<unit>" + unit + r"))?(?![\w.%])"),
     ]
 
@@ -226,7 +231,7 @@ def parse_part_value(kind: str, text: str) -> PartValue:
     elif g.get("int"):
         number = "%s.%s" % (g["int"], g["frac"])
     else:
-        number = g["num"]
+        number = g["num"].replace(" ", "")
     out.span = m.span()
     if rank[0] and kind in "CL" and float(number) != 0:
         out.status = "ambiguous"

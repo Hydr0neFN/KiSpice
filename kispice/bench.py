@@ -41,7 +41,7 @@ SHAPES = ("dc", "sine", "square", "triangle", "pwl", "csv")
 ANALYSES: Dict[str, Dict[str, Any]] = {
     "op": {},
     "tran": {"stop": 10e-3, "step": None, "start": 0.0, "max_step": None, "uic": False, "startup": False},
-    "ac": {"start": 10.0, "stop": 1e6, "points": 20, "source": ""},
+    "ac": {"start": 10.0, "stop": 1e6, "points": 50, "source": ""},
     "dc": {"source": "", "start": 0.0, "stop": 5.0, "step": 0.05},
 }
 PRESETS = ("fast", "normal", "precise")

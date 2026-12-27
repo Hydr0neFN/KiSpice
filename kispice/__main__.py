@@ -80,28 +80,36 @@ def op(args: argparse.Namespace) -> int:
         warnings = preflight(project, point)
     finally:
         sim.close()
+    code = ERROR if any(w["level"] == "error" for w in warnings) else 0
     if args.json:
         show(dict(point.answer(), warnings=warnings))
-        return 0
+        return code
     found = point.answer()
-    word = lambda v, unit: "unknown" if v is None else unit_text(v, unit)  # noqa: E731
+    word = lambda v, unit: "unknown" if v is None else "0 V" if unit == "V" and abs(v) < 1e-12 else unit_text(v, unit)  # noqa: E731
     table(["Net", "Voltage"], [[net, "floating" if net in point.floating else word(v, "V")] for net, v in sorted(found["voltages"].items())])
     if found["supplies"]:
         print()
-        table(["Supply", "Voltage", "Current", "Power"], [[n, unit_text(s["volts"], "V"), word(s["amps"], "A"), word(s["watts"], "W")] for n, s in found["supplies"].items()])
+        table(["Supply", "Voltage", "Current", "Power"], [[n, word(s["volts"], "V"), word(s["amps"], "A"), word(s["watts"], "W")] for n, s in found["supplies"].items()])
     hot = sorted(((ref, w) for ref, w in found["powers"].items() if w is not None and abs(w) > 1e-9), key=lambda x: -abs(x[1]))[:15]
     if hot:
         print()
         table(["Part", "Value", "Power"], [[ref, project.design.components[ref].value, unit_text(w, "W")] for ref, w in hot])
     for w in warnings:
         print("%s: %s" % (w["level"], w["text"]), file=sys.stderr)
-    return 0
+    return code
 
 
 def run(args: argparse.Namespace) -> int:
+    given = analysis_in(args)
+    if args.points is not None:
+        if not args.ac:
+            raise ValueError("--points can only be used with --ac.")
+        if not 1 <= args.points <= 1000:
+            raise ValueError("--points must be between 1 and 1000.")
+        given["points"] = args.points
     session = Session(open_project(args), watch=False)
     try:
-        analysis = session.analysis_of(analysis_in(args))
+        analysis = session.analysis_of(given)
         if analysis["type"] == "op":
             raise ValueError("The bench has no analysis with a trace. Use --tran, --ac or --dc, or the command op.")
         expressions = list(args.measure or []) + list(args.trace or [])
@@ -318,6 +326,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p = command("run", run, "Run an analysis and print measurements.")
     add_analysis(p)
+    p.add_argument("--points", type=int, default=None, metavar="N", help="points per decade for --ac (1 to 1000, default: 50)")
     p.add_argument("--measure", action="append", metavar="EXPR", help='number to print, for example "max(V(OUT))"')
     p.add_argument("--trace", action="append", metavar="EXPR", help="trace for the CSV file (default: the probes of the bench)")
     p.add_argument("--csv", metavar="FILE", help="write the traces to FILE, or - for the terminal")

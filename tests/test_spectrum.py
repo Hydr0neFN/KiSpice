@@ -7,7 +7,7 @@ import unittest
 
 from kispice.__main__ import parser
 from kispice.expr import ExprError, Wave
-from kispice.sim.spectrum import WINDOWS, fft, spectrum, spectrum_csv
+from kispice.sim.spectrum import WINDOWS, _WINDOW_COEFFS, _estimate_shift, fft, spectrum, spectrum_csv
 
 
 def _uneven_times(duration: float, base_n: int) -> list:
@@ -138,6 +138,35 @@ class SpectrumTest(unittest.TestCase):
         args = parser().parse_args(["spectrum", "proj", "V(/OUT)", "--tran", "10m", "--from", "1m", "--to", "9m", "--window", "flattop", "--csv", "out.csv", "--json"])
         self.assertEqual((args.work.__module__, args.expr, args.tran, args.low, args.high, args.window, args.csv, args.json),
                          ("kispice.features.spectrum", "V(/OUT)", "10m", "1m", "9m", "flattop", "out.csv", True))
+
+    def test_exact_main_lobe_off_bin_peaks(self) -> None:
+        n = 4096
+        duration = 1.0
+        times = [i * duration / n for i in range(n + 1)]
+        for win, cycles_list, amp_tol in (
+            ("hann", (10.0, 10.25, 10.5), 0.005),
+            ("blackman", (10.0, 10.25, 10.5), 0.005),
+            ("rect", (10.0, 10.25, 10.5), 0.02),
+            ("rect", (50.0, 50.25, 50.5), 0.005),
+        ):
+            for cycles in cycles_list:
+                with self.subTest(window=win, cycles=cycles):
+                    ys = [math.sin(2.0 * math.pi * cycles * t) for t in times]
+                    res = spectrum(Wave(times, ys, "time"), window=win, points=n)
+                    peak = res.peaks[0]
+                    tol = 0.005 if cycles == 10.0 else amp_tol
+                    self.assertLess(abs(peak["value"] - 1.0), tol)
+                    self.assertLess(abs(peak["f"] - cycles) / res.resolution, 0.05)
+
+        # 10.5 periods of +-1 V square wave with Hann: fundamental is 4/pi = 1.273 V (not 1.321 V)
+        sq = [1.0 if math.sin(2.0 * math.pi * 10.5 * t) >= 0 else -1.0 for t in times]
+        res = spectrum(Wave(times, sq, "time"), window="hann", points=n)
+        self.assertAlmostEqual(res.peaks[0]["value"], 4.0 / math.pi, delta=0.005)
+        self.assertLess(abs(res.peaks[0]["f"] - 10.5) / res.resolution, 0.05)
+
+        # Out-of-range ratios clamp to 0 and 0.5
+        self.assertEqual(_estimate_shift(_WINDOW_COEFFS["hann"], 0.1), 0.0)
+        self.assertEqual(_estimate_shift(_WINDOW_COEFFS["hann"], 1.5), 0.5)
 
 
 if __name__ == "__main__":

@@ -249,6 +249,13 @@ function spectrumResult() {
     }
   }
 
+  if (useDb && pts.length > 0) {
+    let maxDb = -Infinity;
+    for (const p of pts) if (p[1] > maxDb) maxDb = p[1];
+    const floorDb = maxDb - 120;
+    for (const p of pts) if (p[1] < floorDb) p[1] = floorDb;
+  }
+
   const levelText = (val) => {
     if (!useDb) return fmt(val, result.unit, 3);
     if (!Number.isFinite(val) || val <= 0) return '—';

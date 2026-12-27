@@ -1,15 +1,18 @@
 """The bench: values with variables, and what a wrong bench gives."""
 import copy
+import io
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests import ngrun
-from kispice import bench
+from kispice import __main__ as cli_main, bench
 from kispice.expr import ExprError, number
 from kispice.project import Project
 from kispice.session import Session
+from kispice.terminal import ERROR
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 
@@ -28,6 +31,41 @@ class Formulas(unittest.TestCase):
 
     def test_a_variable_uses_the_variables_before_it(self):
         self.assertEqual(bench.values({"vars": [{"name": "A", "value": 2}, {"name": "B", "value": "{3*A}"}]}), {"A": 2.0, "B": 6.0})
+
+    def test_ac_default_points_and_saved_value(self):
+        self.assertEqual(bench.normalize({"analysis": {"type": "ac"}})["analysis"]["points"], 50)
+        self.assertEqual(bench.normalize({"analysis": {"type": "ac", "points": 20}})["analysis"]["points"], 20)
+
+    def test_cli_run_ac_points_validation(self):
+        for argv in (
+            ["run", "proj", "--tran", "1m", "--points", "10"],
+            ["run", "proj", "--dc", "PSU1", "0", "5", "1", "--points", "10"],
+            ["run", "proj", "--points", "10"],
+            ["run", "proj", "--ac", "10", "1M", "--points", "0"],
+            ["run", "proj", "--ac", "10", "1M", "--points", "1001"],
+        ):
+            with self.subTest(argv=argv), mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(cli_main.main(argv), ERROR)
+        args = cli_main.parser().parse_args(["run", "proj", "--ac", "10", "1M", "--points", "100"])
+        self.assertEqual(args.points, 100)
+        seen = []
+
+        class FakeSession:
+            def __init__(self, project, watch=False):
+                pass
+
+            def analysis_of(self, given):
+                seen.append(given)
+                raise ValueError("stop")
+
+            def close(self):
+                pass
+
+        with mock.patch.object(cli_main, "open_project", return_value=None), \
+             mock.patch.object(cli_main, "Session", FakeSession):
+            with self.assertRaisesRegex(ValueError, "stop"):
+                cli_main.run(args)
+        self.assertEqual(seen[0]["points"], 100)
 
 
 @unittest.skipUnless(KICAD, "KiCad is not installed")

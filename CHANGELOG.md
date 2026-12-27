@@ -3,6 +3,23 @@
 The changes of each version of KiSpice, the newest first. A beta is a test version: KiSpice shows it with the number of the final version, for example 0.4.0.
 The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releases).
 
+## Unreleased
+
+### Changed
+
+- AC sweeps use 50 points per decade by default (a saved bench keeps its own number); `kispice run --ac` accepts `--points N` (1 to 1000).
+- The Monte Carlo hint says that each value is random inside its tolerance and equally likely.
+
+### Repaired
+
+- Part values with spaces between groups of three digits (such as `1 000`, `1 000p`, `4 700 pF`) are read as one number, and lowercase `1g` is read as 1 Gohm.
+- Resistors above 0 ohm keep their value down to 1 uohm (shunts below 1 mohm are no longer simulated as 1 mohm); 0 ohm links stay 1 mohm.
+- Spectrum peak finding uses the exact main lobe of the window instead of a parabola, so off-bin peaks are accurate.
+- The dB spectrum chart clamps values at 120 dB below the largest peak (the CSV and table stay as they are).
+- `rise()` and `fall()` take the first complete 10 %-to-90 % pair when a trace starts above 10 %, and `period()`/`freq()` measure a step with ringing around its final value.
+- `kispice op` returns exit code 2 when a warning has level `error` (also with `--json`), and prints voltages below 1 pV as `0 V` in tables.
+- Two KiSpice processes that export the same project at the same time on Windows no longer fail with "Permission denied".
+
 ## 0.4.0 beta 1 (2026-12-27, test version)
 
 Contains all of 0.3.0 beta 3.

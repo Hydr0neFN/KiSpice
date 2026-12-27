@@ -28,7 +28,8 @@ def diode_parameters(points: Sequence[Tuple[float, float]]) -> Tuple[float, floa
 
 def _write_r(w: Writer, m: Model) -> None:
     a, b = m.pins
-    w.add("R", "", "%s %s %s" % (w.node(a), w.node(b), num(max(m.p("R"), 1e-3))))
+    r = m.p("R")
+    w.add("R", "", "%s %s %s" % (w.node(a), w.node(b), num(1e-3 if r <= 0 else max(r, 1e-6))))
 
 
 def _write_c(w: Writer, m: Model) -> None:
