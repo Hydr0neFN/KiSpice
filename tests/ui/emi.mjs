@@ -51,7 +51,7 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
         ...base,
         run: body.run ?? base.run,
         side: body.side ?? base.side,
-        height: body.height ?? base.height,
+        height: Number((body.height ?? base.height).toPrecision(4)), // the server gives 4 digits
         reference: keepRef ? state.reference : null,
         change: keepRef ? base.change : null,
       };
@@ -424,7 +424,7 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
   await new Promise((r) => setTimeout(r, 80));
   // Real mouse click on Calculate the field immediately after editing each of the 3 fields without Enter/Tab.
   const firstClicks = [
-    { selector: '#tab-emi input[title="Height (mm)"]', value: '12', check: (p) => p.height === 12, label: 'height=12' },
+    { selector: '#tab-emi input[title="Height (mm)"]', value: '12.345', check: (p) => p.height === 12.345, label: 'height=12.345' },
     { selector: '#tab-emi input[title="Switching frequency"]', value: '600k', check: (p) => p.frequency === 600000, label: 'frequency=600k' },
     { selector: '#tab-emi input[aria-label="Frequencies"]', value: '500k, 5M', check: (p) => JSON.stringify(p.lines) === JSON.stringify([500000, 5000000]), label: 'lines=[500k,5M]' },
   ];
@@ -435,7 +435,12 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
     await waitNode(() => posts.length === before + 1, `Expected POST /api/emi for ${fc.label}`);
     assert(fc.check(posts.at(-1)), `Expected ${fc.label} from first click, got ${JSON.stringify(posts.at(-1))}`);
     await until(() => !document.querySelector('#tab-emi .emi-field-group button.primary')?.disabled);
+    await waitNode(async () => (await hasChangedBadge()) === null, `Expected no settings changed badge after the calculation with ${fc.label}`, 5000);
   }
+  await fill('#tab-emi input[aria-label="Frequencies"]', '5M, 500k');
+  await page.keyboard.press('Tab');
+  await new Promise((r) => setTimeout(r, 300));
+  assert((await hasChangedBadge()) === null, 'Expected no settings changed badge for the same frequencies in another order');
   await fill('#tab-emi input[title="Height (mm)"]', '10');
   await fill('#tab-emi input[title="Switching frequency"]', '500k');
   await fill('#tab-emi input[aria-label="Frequencies"]', '500k, 5M, 30M');

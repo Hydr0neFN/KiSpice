@@ -302,7 +302,7 @@ class TestRhythm(unittest.TestCase):
 
     def test_a_burst_with_another_current_gives_no_older_state(self) -> None:
         period = 2e-6
-        for load, same in ((1.0, True), (1.02, True), (1.3, False), (0.7, False)):  # current of the last burst
+        for load, same in ((1.0, True), (1.02, True), (1.08, True), (0.92, True), (1.3, False), (0.7, False)):  # current of the last burst
             edges = [(12 * n + (k + 0.08 if k else 0.0)) * period for n in range(5) for k in range(8)][:36]  # 4 pulses after the last pause
             ts, vs = [], []
             for n, edge in enumerate(edges):

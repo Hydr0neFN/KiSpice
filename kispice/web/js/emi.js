@@ -120,22 +120,27 @@ function sameNumber(a, b) {
   return Math.abs(Number(a) - Number(b)) <= 1e-9 * Math.max(1, Math.abs(Number(b)));
 }
 
+/** The answer of the server gives the height with 4 digits. */
+const sameHeight = (a, b) => Math.abs(a - b) <= 5.1e-4 * Math.abs(b);
+
 function sameLines(a, b) {
   if (a === null && b === null) return true;
   if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-  return a.every((v, i) => sameNumber(v, b[i]));
+  const sorted = (list) => [...list].sort((x, y) => x - y);
+  const other = sorted(b);
+  return sorted(a).every((v, i) => sameNumber(v, other[i]));
 }
 
 function settingsChanged(emi, settings) {
   if (!emi?.ready) return false;
-  if (typeof emi.height === 'number' && Number.isFinite(emi.height) && !sameNumber(settings.height, emi.height)) return true;
+  if (typeof emi.height === 'number' && Number.isFinite(emi.height) && !sameHeight(settings.height, emi.height)) return true;
   const formSide = settings.side || 'front';
   if (emi.side && formSide !== emi.side) return true;
   const formPlane = settings.plane || 'auto';
   const known = Boolean(
     lastCalc
     && lastCalc.run === emi.run
-    && sameNumber(lastCalc.height, emi.height)
+    && sameHeight(lastCalc.height, emi.height)
     && lastCalc.side === emi.side,
   );
   if (known) {
@@ -230,23 +235,16 @@ async function runEmi() {
   const wasReady = Boolean(app.emi?.ready);
   const job = await runStudy(running, later, '/api/emi', body);
   if (job) {
+    const before = lastCalc;
     try {
+      lastCalc = { ...body }; // readEmi draws the panel, so set this first
       await readEmi();
-      if (app.emi?.ready) {
-        lastCalc = {
-          run: body.run,
-          height: body.height,
-          side: body.side,
-          plane: body.plane,
-          frequency: body.frequency,
-          lines: body.lines ? [...body.lines] : null,
-        };
-      }
       if (!wasReady && app.emi?.ready) {
         setEmiMap(true);
         if (app.tab === 'emi' && app.view === 'schematic') setView('pcb');
       }
     } catch (error) {
+      lastCalc = before;
       report(error);
     }
   }

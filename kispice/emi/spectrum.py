@@ -559,13 +559,13 @@ def _steady_rhythm(ft: Sequence[float], currents: Mapping[str, Sequence[float]],
 
 
 def _starts_like(ft: Sequence[float], values: Sequence[float], burst: Sequence[float], other: Sequence[float], tol: float) -> bool:
-    """Whether a burst has the edge distances and the current (within 5 %) of the start of another burst."""
+    """Whether a burst has the edge distances and the current (within 10 %) of the start of another burst."""
     if not 2 <= len(burst) <= len(other):
         return False
     if any(abs((b - a) - (d - c)) > tol for a, b, c, d in zip(burst, burst[1:], other, other[1:])):
         return False
     now, then = (_ac_rms(*cut(ft, values, e[0], e[len(burst) - 1])) for e in (burst, other))
-    return abs(now - then) <= 0.05 * max(now, then)
+    return abs(now - then) <= 0.10 * max(now, then)  # the ripple of the load can change it from burst to burst
 
 
 def find_rhythm(
