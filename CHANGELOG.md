@@ -3,43 +3,56 @@
 The changes of each version of KiSpice, the newest first. A beta is a test version: KiSpice shows it with the number of the final version, for example 0.4.0.
 The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releases).
 
-## Unreleased
+## 0.4.0 beta 2 (2026-12-27, test version)
+
+Repairs after a test of each function from the view of a user.
+
+### Added
+
+- **CSV for the next program:** `run`, `noise`, `loop`, `spectrum` and `emi` accept `--csv -` and write only the CSV to stdout. Notes and warnings go to stderr.
+- **AC sweeps:** 50 points per decade by default, and `kispice run --ac` accepts `--points N` (1 to 1000). A saved bench keeps its own number.
+- **Debug, moving nets:** a net or a supply current that moves with a generator shows "moves with SIG1", not a false fault. Set the generator to DC to compare it.
+- **Debug, open inputs:** an input without a known voltage no longer makes each supply of the board uncertain. Only the nets and supply currents that follow the input do not count, and **First power-on** shows "depends on" with the name of the input.
+- **Debug, the result:** the page lists each reading that is off, unsure or an error, shows which readings a group of faults does not explain, and tells when the time ran out before all faults were calculated.
 
 ### Changed
 
-- AC sweeps use 50 points per decade by default (a saved bench keeps its own number); `kispice run --ac` accepts `--points N` (1 to 1000).
-- The Monte Carlo hint says that each value is random inside its tolerance and equally likely.
-- `run`, `noise`, `loop`, `spectrum` and `emi` accept `--csv -` and write only the CSV to stdout (notes, warnings and `run --measure` rows go to stderr); `--csv -` with `--json`, and `-` for `--junit`, `--png`, `--html` or `report --out`, exit with code 2 before any work.
-- `kispice run` prints expression errors as `error: EXPR: MESSAGE` on stderr (also with `--json`), and `kispice op --json` prints error-level warnings on stderr.
-- `--json`, `search` arguments, `emi` exit codes and `--csv -` now have help texts, and the power balance note names `--load REF`.
+- `kispice op` ends with code 2 when a warning is an error. With `--json`, these warnings also go to stderr.
+- `kispice run` writes errors of an expression to stderr as `error: EXPR: MESSAGE`.
+- `--csv -` together with `--json`, and `-` as the file of `--junit`, `--png`, `--html` or `report --out`, end with code 2 before any work.
+- **First power-on** uses the same tolerances as the fault finder.
 
 ### Repaired
 
-- Part values with spaces between groups of three digits (such as `1 000`, `1 000p`, `4 700 pF`) are read as one number, and lowercase `1g` is read as 1 Gohm.
-- Resistors above 0 ohm keep their value down to 1 uohm (shunts below 1 mohm are no longer simulated as 1 mohm); 0 ohm links stay 1 mohm.
-- Spectrum peak finding uses the exact main lobe of the window instead of a parabola, so off-bin peaks are accurate.
-- The dB spectrum chart clamps values at 120 dB below the largest peak (the CSV and table stay as they are).
-- `rise()` and `fall()` take the first complete 10 %-to-90 % pair when a trace starts above 10 %, and `period()`/`freq()` measure a step with ringing around its final value.
-- `kispice op` returns exit code 2 when a warning has level `error` (also with `--json`), and prints voltages below 1 pV as `0 V` in tables.
-- Two KiSpice processes that export the same project at the same time on Windows no longer fail with "Permission denied".
-- Nets fed from an AC source through a transformer and a rectifier no longer warn about missing power or get an automatic supply.
-- Old symbol libraries without descriptions recognise common transistors (by pin names and part number), MOSFETs (from the table), `78xx`/`79xx`/`LM340T` fixed regulators (with current limit from `L`/`M`/`S`/none) and `ADJUST`/`VADJ` pins; `LM320` is treated as negative, and `BD67x`/`BD68x` use the Darlington model.
-- In **Nets without power**, a number error stays below the **Add** button so correcting the value and clicking **Add** once adds the supply.
-- In **Parts**, **Use automatic model** is disabled with a hint when no own model is set, and a part with no model and an issue says "No model. The pins are open.".
-- In **First power-on**, long net names wrap instead of being cut off without a sign.
-- In **Debug**, readings whose net or supply current moves with a square, triangle, PWL or CSV generator are marked unsure with a hint to set the generator to DC, and the table shows "moves with <id>" instead of a false fault.
-- An input without a known voltage no longer makes each supply of the board uncertain in the fault finder: KiSpice pulls it with 100 kΩ, not with a short circuit. Only the nets and supply currents that follow the input do not count, and **First power-on** shows "depends on <net>" for them.
-- In **Debug**, the page tells when the time ran out before all faults were calculated.
-- The fault finder proposes solder bridges between adjacent SOIC-8 pads (default pad gap 0.7 mm instead of 0.6 mm).
-- In **First power-on**, voltages and supply currents use the same tolerances as the fault finder, cached per bench without blocking on a running search.
-- In **Debug**, clicking **Find the fault** right after typing a reading starts the search on the first click and ignores double clicks.
-- In **Debug**, **Clear the readings** clears the previous result and error, and ignores a search that started before the clear. A search that fails removes the old result.
-- In **First power-on**, the difference column is wider so values such as "+120 mV" are no longer cut off.
-- In **Debug**, the fault finder lists each reading that is off, unsure or an error, shows which readings a partial fault group does not explain, and says "None of the readings counts." when no reading can be used.
-- In **Heat**, the table lists all fitted parts before the first calculation.
+Numbers:
+
+- Part values with a space between groups of three digits, such as `1 000` or `4 700 pF`, are one number. `1g` is 1 Gohm.
+- Resistors keep their value down to 1 uohm. A shunt below 1 mohm was simulated as 1 mohm. A link of 0 ohm stays 1 mohm.
+- The peaks of a spectrum are accurate also between two points of the FFT. The dB chart ends 120 dB below the largest peak.
+- `rise()` and `fall()` find the first complete edge when a trace starts above 10 %. `period()` and `freq()` measure the ringing of a step around its final value.
+- `kispice op` shows voltages below 1 pV as `0 V`.
+
+Parts and supplies:
+
+- Symbols of old libraries without a description: KiSpice recognises common transistors, MOSFETs, the regulators `78xx`, `79xx` and `LM340T`, and adjust pins. `LM320` is a negative regulator. `BD67x` and `BD68x` are Darlington transistors.
+- A net behind a transformer and a rectifier gets no warning about missing power and no automatic supply.
+- The fault finder looks for solder bridges between the pads of an SOIC-8.
+
+Command line and files:
+
 - `kispice run --measure EXPR --csv FILE` without `--trace` writes the probes of the bench, as its help says. It wrote the measured number as a constant column.
-- On Windows, the CSV files of `noise`, `loop` and `spectrum` have no empty line after each row any more.
-- `docs/LTSPICE.md` no longer says that KiSpice has no noise analysis.
+- On Windows, the CSV files of `noise`, `loop` and `spectrum` have no empty line after each row.
+- On Windows, two KiSpice processes can export the same project at the same time. One failed with "Permission denied".
+- `--json`, `--csv -`, the arguments of `search` and the exit codes of `emi` have a help text.
+
+Page:
+
+- **Nets without power:** after a wrong number, one click on **Add** adds the supply.
+- **Parts:** **Use automatic model** is off when the part has no model of your own. A part without a model says "No model. The pins are open.".
+- **Debug:** **Find the fault** starts with the first click after you type a reading. **Clear the readings** also removes the old result and stops an older search from showing.
+- **First power-on:** long names and differences such as "+120 mV" are no longer cut off.
+- **Heat:** the table shows all parts before the first calculation.
+- **Monte Carlo:** the hint says that each value inside the tolerance is equally likely.
 
 ## 0.4.0 beta 1 (2026-12-27, test version)
 
