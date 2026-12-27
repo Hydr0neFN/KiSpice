@@ -275,6 +275,7 @@ class BalanceTest(unittest.TestCase):
         bench = benchmod.normalize({"sources": [{"id": "PSU1", "type": "psu", "plus": "IN", "volts": 10.0, "rout": 1e-3}]})
         leaky = _cap("C1", 1e-6)
         leaky.count = 2
+        leaky.capacitor = False  # as a real part with a leak: the meter reads the C and the resistor
         leaky.params["Rpar"] = Param(2000.0, "ohm", 0.0, 1e12, True, "Rpar")
         leaky.write = lambda w, mm: (w.add("C", "", "%s %s 2u" % (w.node("1"), w.node("2"))), w.add("R", "rpar", "%s %s 1k" % (w.node("1"), w.node("2"))))
         for name, model in (("leak", leaky), ("resistor", _res("C1", 1000.0))):

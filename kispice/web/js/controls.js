@@ -42,10 +42,14 @@ addEventListener('keydown', (e) => {
   else if (el.tagName === 'INPUT' && e.key === 'Enter') setTimeout(() => { if (edited === el && !el.classList.contains('wrong')) edited = null; });
 }, true);
 
+/** True while the list of a select is open. A select tells nothing when the user leaves its list without a change. */
+const listOpen = (select) => (CSS.supports('selector(:open)') ? select.matches(':open') : select === edited);
+
 /** True while the user types in root or has a list open there: a redraw would take the text away. */
-export function isEditing(root) {
+function isEditing(root) {
   const el = document.activeElement;
-  return Boolean(el && root.contains(el) && (el === edited || el.getAttribute('aria-expanded') === 'true'));
+  if (!el || !root.contains(el)) return false;
+  return el.tagName === 'SELECT' ? listOpen(el) : el === edited || el.getAttribute('aria-expanded') === 'true';
 }
 
 const nameOf = (el) => el.dataset.key || el.getAttribute('aria-label') || el.title || el.textContent;
@@ -75,33 +79,30 @@ export function keepPlace(root, work) {
  * A button that changes its name needs data-key.
  */
 export function panel(root, render) {
-  let wanted = false;
+  let timer = 0; // the next look at a user who is busy, while a drawing waits
   let presses = 0;
   let held = 0; // the number of the press that holds the panel, or 0
   const draw = () => {
-    wanted = false;
+    clearTimeout(timer);
     keepPlace(root, () => root.replaceChildren(...[render()].flat(Infinity).filter(Boolean)));
     pruneFloatingErrors();
   };
+  // Look again and again: there are many ways to end the typing, and some fields keep their events for themselves.
   const later = () => {
-    if (held || isEditing(root)) wanted = true;
+    clearTimeout(timer);
+    if (held || isEditing(root)) timer = setTimeout(later, 100);
     else draw();
   };
-  const check = () => setTimeout(() => wanted && later());
   const release = () => {
     const ended = held;
     setTimeout(() => {
       if (held === ended) held = 0; // on a busy page the next press comes before this timer
-      check();
     });
   };
   root.addEventListener('pointerdown', () => {
     held = ++presses;
     for (const name of ['pointerup', 'pointercancel', 'dragend']) addEventListener(name, release, { once: true });
   });
-  root.addEventListener('focusout', check);
-  root.addEventListener('change', check);
-  root.addEventListener('keydown', (e) => e.key === 'Enter' && check());
   return { draw, later };
 }
 
@@ -347,10 +348,13 @@ export function picker({ value = '', options, onChange, title = '', placeholder 
     input.setAttribute('aria-expanded', 'false');
     input.removeAttribute('aria-activedescendant');
   };
-  const choose = (option) => {
+  const settle = (text) => { // the focus can stay here, but the user types no more
     close();
-    if (edited === input) edited = null; // the text is in use now, also when the focus stays here
-    input.value = option.label;
+    if (edited === input) edited = null;
+    input.value = text;
+  };
+  const choose = (option) => {
+    settle(option.label);
     input.classList.remove('wrong');
     if (option.value !== present) onChange((present = option.value));
   };
@@ -406,10 +410,8 @@ export function picker({ value = '', options, onChange, title = '', placeholder 
         close();
         if (text !== present) onChange((present = text));
       }
-    } else if (e.key === 'Escape' && list) {
-      input.value = labelOf(present);
-      close();
-    } else return;
+    } else if (e.key === 'Escape' && list) settle(labelOf(present));
+    else return;
     e.preventDefault();
     e.stopPropagation();
   });

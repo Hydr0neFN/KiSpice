@@ -32,18 +32,19 @@ await bench('work', async ({ page, until, api, click, fill, forgive }) => {
   // On a busy page the next press comes before the timer of the last one. The panel must still wait for the end of that press.
   const drawings = await page.evaluate(async () => {
     const { h, panel } = await import('/js/core.js');
-    const wait = () => new Promise((r) => setTimeout(r, 20));
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     const root = document.body.appendChild(h('div'));
     let count = 0;
     const view = panel(root, () => h('button', null, `${++count}`));
     const fire = (name) => root.firstChild.dispatchEvent(new PointerEvent(name, { bubbles: true }));
     view.draw();
     for (const name of ['pointerdown', 'pointerup', 'pointerdown']) fire(name);
-    await wait();
+    await wait(20);
     view.later();
+    await wait(250); // the panel looks at the button every 100 ms
     const during = count;
     fire('pointerup');
-    await wait();
+    await wait(250);
     root.remove();
     return [during, count];
   });
