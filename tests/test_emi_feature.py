@@ -663,6 +663,16 @@ class TestEmiCommand(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, text):
                 self._run_cmd([str(self.folder), "--tran", "10u", "--with", str(path)])
 
+    def test_command_csv_to_stdout_tells_the_line(self):
+        code, out, err = self._run_cmd([
+            str(self.folder), "--tran", "10u", "--frequency", "500k", "--line", "500k", "--line", "2G", "--csv", "-",
+        ])
+        self.assertEqual(code, 3)
+        self.assertTrue(out.startswith("x_mm,y_mm,"))
+        self.assertNotIn("note:", out)
+        self.assertIn("note: the CSV is the map of 500 kHz", err)
+        self.assertIn("note: 2 GHz refused: ", err)
+
     def test_command_exit_3_for_refused_line(self):
         # Line at 1 GHz is above the board-size cap (~1 GHz for 30 mm -> 1e10 Hz is well above)
         code, out, err = self._run_cmd(

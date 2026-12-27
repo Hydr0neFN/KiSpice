@@ -812,6 +812,11 @@ def emi_cmd(args: argparse.Namespace) -> int:
             out["change"] = change
         show(out)
     elif args.csv == "-":
+        if csv_line is not None:
+            print("note: the CSV is the map of %s" % _fmt_freq(csv_line["freq"]), file=sys.stderr)
+        for ln in ans.get("lines") or []:
+            if ln.get("refused"):
+                print("note: %s refused: %s" % (_fmt_freq(ln["freq"]), ln["refused"]), file=sys.stderr)
         for text in notes:
             print("note: %s" % text, file=sys.stderr)
     else:

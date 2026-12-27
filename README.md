@@ -140,7 +140,7 @@ kispice check PROJECT                                    # test the limits of th
 kispice op PROJECT                                       # print the operating point
 kispice run PROJECT --ac 10 10k --measure "bw(V(/OUT))"
 kispice run PROJECT --set R4=47k --measure "pp(V(/OUT))"
-kispice spectrum PROJECT "V(/OUT)" --tran 50m            # peaks of a signal; --csv FILE writes them
+kispice spectrum PROJECT "V(/OUT)" --tran 50m            # peaks of a signal; --csv FILE writes the whole spectrum
 kispice noise PROJECT OUT --source SIG1 --band 10 100k   # noise at a net, and the parts that make most of it
 kispice loop PROJECT U2.1 --band 10 10M                  # loop gain with phase and gain margin
 kispice power PROJECT                                    # power of each part, and the efficiency

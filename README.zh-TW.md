@@ -140,7 +140,7 @@ kispice check PROJECT                                    # 檢查工作台上設
 kispice op PROJECT                                       # 印出工作點
 kispice run PROJECT --ac 10 10k --measure "bw(V(/OUT))"
 kispice run PROJECT --set R4=47k --measure "pp(V(/OUT))"
-kispice spectrum PROJECT "V(/OUT)" --tran 50m            # 列出訊號頻譜的峰值（加上 --csv FILE 可另存成檔案）
+kispice spectrum PROJECT "V(/OUT)" --tran 50m            # 列出訊號頻譜的峰值（加上 --csv FILE 可把整個頻譜存成檔案）
 kispice noise PROJECT OUT --source SIG1 --band 10 100k   # 算出某條 net 上的雜訊，並列出貢獻最多雜訊的元件
 kispice loop PROJECT U2.1 --band 10 10M                  # 迴路增益、相位裕度和增益裕度
 kispice power PROJECT                                    # 每顆元件的功耗和整體效率

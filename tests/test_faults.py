@@ -134,6 +134,38 @@ class FaultFinderTests(unittest.TestCase):
         self.assertTrue(res["readings"][1]["text"].startswith("This current depends on GATE, and that net floats."))
         self.assertEqual(res["left"], 0)
 
+    def test_only_the_open_input_is_the_reason(self):
+        s = self._session("sensor-board")
+        s.project.bench = dict(s.project.bench, sources=[x for x in s.project.bench["sources"] if x["id"] != "SIG1"])
+        self.assertEqual(s.part(Finder).finder.margins().loose, ["/SENSE_F"])  # not the outputs that follow it
+
+    def test_failed_pull_leaves_no_silent_number(self):
+        s = self._session("buck-converter")
+        s.project.bench = dict(s.project.bench, sources=[x for x in s.project.bench["sources"] if x["id"] != "SIG1"])
+        self._set_point(s)
+        finder = s.part(Finder).finder
+        real, calls = operating_point, []
+
+        def busy(*args, bench=None, **more):
+            if any(x["id"].startswith("_PULL") for x in (bench or {}).get("loads", [])):
+                calls.append(more["timeout"])
+                raise EngineError("too slow")
+            return real(*args, bench=bench, **more)
+
+        with mock.patch("kispice.sim.faults.operating_point", side_effect=busy):
+            rows = {r["expr"]: r for r in first_power(s)}
+            self.assertEqual(sorted(calls), [6.0, 6.0, 20.0, 20.0])
+            self.assertEqual(rows["V(/VOUT)"]["depends"], ["/GATE"])
+            self.assertEqual(rows["I(PSU1)"]["depends"], ["/GATE"])
+            self.assertEqual(rows["V(/VIN)"]["depends"], [])
+            for _ in range(4):
+                finder.margins()
+            self.assertEqual(len(calls), 12)  # three tries, not for ever
+        finder._margins.tries = 1
+        self.assertTrue(finder.margins().whole)  # the next call tries again
+        finder._prepare(None)
+        self.assertIs(finder._taken, finder.margins())
+
     def test_search_without_time_tells_what_is_left(self):
         s = self._session("sensor-board")
         self._set_point(s)
@@ -159,7 +191,7 @@ class FaultFinderTests(unittest.TestCase):
             return mock.Mock(volts={"/VOUT": answer(high)}, amps={})
 
         with mock.patch("kispice.sim.faults.operating_point", side_effect=fake), mock.patch("kispice.sim.faults.Prediction.of", side_effect=lambda p: Prediction(volts=p.volts, amps=p.amps)):
-            return finder._find_moves(bench, None)
+            return finder._find_moves(bench, None)[0]
 
     def test_net_that_needs_two_generators_moves(self):
         self.assertEqual(self._moves(lambda high: 5.0 if high == {"A", "B"} else 0.0), {"/VOUT": ["A", "B"]})
