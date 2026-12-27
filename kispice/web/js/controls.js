@@ -70,7 +70,8 @@ export function keepPlace(root, work) {
 
 /**
  * The drawing of a panel. render() returns its content.
- * draw() draws now. later() waits while the user types in the panel or holds a mouse button on it: a click needs the same button at both ends.
+ * draw() draws now: for an action of the user. later() waits while the user types in the panel or holds a mouse button on it: a click needs the same
+ * button at both ends. An answer of the server uses later().
  * A button that changes its name needs data-key.
  */
 export function panel(root, render) {
@@ -118,7 +119,7 @@ function jobRow() {
   return row;
 }
 
-/** Run a study of a panel. state.row is its line while it runs, state.error the text of a failure. Resolves to the job, or to null. */
+/** Run a study of a panel. state.row is its line while it runs, state.error the text of a failure. draw: later() of the panel, because the user can type when the study ends. Resolves to the job, or to null. */
 export async function runStudy(state, draw, path, body) {
   state.error = '';
   state.row = jobRow();
@@ -348,6 +349,7 @@ export function picker({ value = '', options, onChange, title = '', placeholder 
   };
   const choose = (option) => {
     close();
+    if (edited === input) edited = null; // the text is in use now, also when the focus stays here
     input.value = option.label;
     input.classList.remove('wrong');
     if (option.value !== present) onChange((present = option.value));

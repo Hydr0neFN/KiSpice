@@ -201,7 +201,7 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
     ['R1 {1} {2} 2k', false, ''],
   ]) {
     await fill('#tab-parts textarea[aria-label="SPICE text"]', text);
-    await page.evaluate(() => [...document.querySelectorAll('#tab-parts button')].find((b) => b.textContent === 'Use this text').click());
+    await click('#tab-parts ::-p-text(Use this text)'); // a real click: the focus leaves the text, so that the panel can draw
     await until((t, r) => Boolean(document.querySelector('#tab-parts .pin-map')) === t
       && document.querySelector('#tab-parts .part-title')?.textContent.includes('SPICE text')
       && (document.querySelector('#tab-parts .part-head ~ .note.warning')?.textContent || '') === r, table, reason);

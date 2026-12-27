@@ -3,6 +3,7 @@
 import { api, app, degrees, fmt, h, numberBox, on, picker, runJob, single, stopJob } from './core.js';
 
 /** Run a heat study job showing job.text beside Stop instead of "0 of 1". */
+/** The same as runStudy() of core.js, with the text of the step instead of a count. */
 export async function runHeatStudy(state, draw, path, body) {
   let job = null;
   const text = h('span', null, 'Starting...');

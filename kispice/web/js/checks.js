@@ -3,7 +3,7 @@
 import { analysisText, app, currentOf, dialog, dropEntry, editBench, fmt, h, icon, netLabel, numberBox, on, openTab, panel, parseNumber, picker, powerOf, readChecks, report, runStudy, select, voltageOf } from './core.js';
 
 const running = { row: null, error: '' };
-let draw = () => {};
+let view = null;
 
 const STATUS_BADGE = {
   pass: ['pass', 'good'],
@@ -147,7 +147,7 @@ async function openCheckDialog({ index = -1, initialExpr = '' } = {}) {
   }).then(() => readChecks()).catch(report);
 }
 
-const runAll = async () => (await runStudy(running, draw, '/api/checks', {})) && readChecks().catch(report);
+const runAll = async () => (await runStudy(running, view.later, '/api/checks', {})) && readChecks().catch(report);
 
 const partLink = (ref) => h('button', {
   class: 'ref',
@@ -353,14 +353,14 @@ function renderWarningsGroup() {
 }
 
 export async function init(root) {
-  draw = panel(root, () => [renderChecksGroup(), renderWarningsGroup()]).draw;
-  draw();
+  view = panel(root, () => [renderChecksGroup(), renderWarningsGroup()]);
+  view.draw();
   on('state', () => {
     if ((app.state.bench.checks || []).length !== (app.checks || []).length) readChecks().catch(() => {});
-    else draw();
+    else view.later();
   });
-  on('op', draw);
-  on('checks', draw);
+  on('op', view.later);
+  on('checks', view.later);
   on('tab', ({ name, detail }) => {
     if (name === 'checks' && detail?.expr) openCheckDialog({ initialExpr: detail.expr });
   });

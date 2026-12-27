@@ -64,7 +64,7 @@ def _stored(result: Result, ref: str, watts: float, low: float, high: float) -> 
     """
     model, comp = result.models[ref], result.design.components[ref]
     kind = model.kind if model.kind in ("C", "L") else comp.prefix if len(comp.pins) == 2 else ""  # a model of the user has another kind
-    if kind not in ("C", "L"):
+    if kind not in ("C", "L") or "R" in (model.kind, model.element):
         return 0.0
     pins = [p.id for p in comp.pins.values() if p.net]
     measured = [p for p in pins if p in result.deck.currents]
@@ -75,7 +75,8 @@ def _stored(result: Result, ref: str, watts: float, low: float, high: float) -> 
     name = "ESR" if kind == "C" else "DCR"
     ohms = model.p(name) / model.count if name in model.params else 0.0
     if kind == "C":
-        return _mean_value(amps, low, high) * (_middle(volts, low, high) - ohms * _middle(amps, low, high))
+        leak = model.count * _mean_value(volts, low, high) / model.p("Rpar") if "Rpar" in model.params and model.p("Rpar") else 0.0  # amperes
+        return (_mean_value(amps, low, high) - leak) * (_middle(volts, low, high) - ohms * _middle(amps, low, high))
     if name not in model.params and model.element != "L":  # the coil of a user model can have any resistance
         return min(watts, 0.0)
     return (_mean_value(volts, low, high) - ohms * _mean_value(amps, low, high)) * _middle(amps, low, high)

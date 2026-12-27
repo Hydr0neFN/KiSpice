@@ -225,10 +225,10 @@ function renderFindResult() {
 }
 
 async function runFind() {
-  const job = await runStudy(findState, view.draw, '/api/debug/find', { seconds: 60 });
+  const job = await runStudy(findState, view.later, '/api/debug/find', { seconds: 60 });
   if (!job) return;
   findState.result = job.result;
-  view.draw();
+  view.later();
 }
 
 function renderFindFault() {

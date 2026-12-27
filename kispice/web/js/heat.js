@@ -12,6 +12,7 @@ const running = { row: null, error: '' };
 const PAGE_ROWS = 12;
 
 let draw = () => {};
+let later = () => {};
 let showAll = false;
 let copperShowAll = false;
 let selectedRef = '';
@@ -118,7 +119,7 @@ function pairsText(pairs) {
 const curvePoints = (curve) => (curve ? curve[0].map((t, i) => [t, curve[1][i]]) : []); // the API gives [times, temperatures]
 
 async function runHeat() {
-  const job = await runHeatStudy(running, draw, '/api/heat', {});
+  const job = await runHeatStudy(running, later, '/api/heat', {});
   if (job) {
     try {
       await readHeat();
@@ -280,7 +281,7 @@ function renderPartDetails(part) {
       await setPartKey(ref, 'pairs', answer.pairs);
     } catch (error) {
       networkErrors.set(ref, error.message || String(error));
-      draw();
+      later();
     }
   };
 
@@ -568,12 +569,13 @@ export async function init(root) {
     const board = renderBoardGroup();
     const cool = coolingGroup(app.state.bench.heat || {}, setBoardKey);
     const parts = renderPartsGroup();
-    const tail = [renderCopperGroup(), renderReachGroup(() => draw()), renderCompareGroup()];
+    const tail = [renderCopperGroup(), renderReachGroup(() => later()), renderCompareGroup()];
     return heat.ready
       ? [renderRunGroup(), parts, renderNotesBox(), board, cool, ...tail]
       : [renderRunGroup(), board, cool, parts, ...tail];
   });
   draw = p.draw;
+  later = p.later;
   draw();
   initCompare(p.later);
   on('heat', p.later);

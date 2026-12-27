@@ -263,6 +263,28 @@ class BalanceTest(unittest.TestCase):
                 self.assertEqual(note(run, 2e-3, 4e-3), "")
                 self._check_store(run, "C1", ohms)
 
+    def test_a_leak_is_not_stored(self) -> None:
+        """A capacitor with a leak on 10 V, and a part with the name C1 that is a resistor: nothing changes, so there is no note."""
+        design = Design("leak")
+        r1, c1 = Component("R1", "100", part="R"), Component("C1", "1u", part="C")
+        for comp in (r1, c1):
+            comp.pins = {"1": Pin(comp.ref, "1", "1", net="IN"), "2": Pin(comp.ref, "2", "2", net="GND")}
+        design.components = {"R1": r1, "C1": c1}
+        _wire_nets(design)
+        design.set_ground("GND")
+        bench = benchmod.normalize({"sources": [{"id": "PSU1", "type": "psu", "plus": "IN", "volts": 10.0, "rout": 1e-3}]})
+        leaky = _cap("C1", 1e-6)
+        leaky.count = 2
+        leaky.params["Rpar"] = Param(2000.0, "ohm", 0.0, 1e12, True, "Rpar")
+        leaky.write = lambda w, mm: (w.add("C", "", "%s %s 2u" % (w.node("1"), w.node("2"))), w.add("R", "rpar", "%s %s 1k" % (w.node("1"), w.node("2"))))
+        for name, model in (("leak", leaky), ("resistor", _res("C1", 1000.0))):
+            with self.subTest(name):
+                run = self.sim.run(_fake_project(design, {"R1": _res("R1", 100.0), "C1": model}, bench), {"type": "tran", "stop": "1m", "step": "2u"})
+                self.addCleanup(run.run.delete)
+                answer = power_balance(run)
+                self.assertAlmostEqual(answer.input, 1.1, delta=0.001)
+                self.assertEqual([n for n in answer.notes if "not settled" in n], [])
+
     def _check_store(self, run, ref, ohms, share=0.05):
         """The stored power and the loss of the resistance are the whole power of the part."""
         for low, high in ((0.0, 0.25e-3), (3.4e-3, 3.5e-3), (0.0, 0.8e-3)):

@@ -137,7 +137,7 @@ function editVars(change) {
   varError = '';
   editBench(change).catch((error) => {
     varError = error.message;
-    view.draw();
+    view.later();
   });
 }
 
@@ -239,10 +239,10 @@ const oldNote = (state) => state.circuit !== app.state.circuit && h('p', { class
 /** Run a study that has a result of its own. */
 async function study(state, path, body) {
   const { circuit } = app.state;
-  const job = await runStudy(state, view.draw, path, body);
+  const job = await runStudy(state, view.later, path, body);
   if (job) {
     Object.assign(state, { result: job.result, circuit });
-    view.draw();
+    view.later();
   }
   return job;
 }
@@ -254,7 +254,7 @@ function changeSweep(path) {
 
 async function runSweep() {
   const { path, low, high, series, count, log } = sweep;
-  const job = await runStudy(sweep, view.draw, '/api/sweep', { path, low, high, ...(series ? { series } : { count, log }) });
+  const job = await runStudy(sweep, view.later, '/api/sweep', { path, low, high, ...(series ? { series } : { count, log }) });
   if (job?.result.failed) toast('warning', `${job.result.failed} steps of the sweep failed. The list of runs has the reason.`);
 }
 
@@ -287,7 +287,7 @@ function seekResult() {
     await readPlan();
     seek.used = { path: result.path, label, text: editText(value, item.unit) };
     seek.circuit = app.state.circuit; // the result does not depend on the old value
-    view.draw();
+    view.later();
   };
   const used = seek.used && seek.used.path === result.path ? seek.used : null;
   const usedRef = used?.path.split('.')[0];
@@ -352,7 +352,7 @@ async function runMonteCarlo() {
   if (!job) return;
   await readRuns();
   monte.values = (app.runs.find((r) => r.id === job.result.run)?.steps || []).map((s) => s.values?.[0]).filter((v) => typeof v === 'number');
-  view.draw();
+  view.later();
 }
 
 function monteResult() {
