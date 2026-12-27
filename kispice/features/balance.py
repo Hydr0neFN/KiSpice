@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import argparse
 import sys
-from typing import Any, List
+from typing import Any, List, Optional
 
-from ..api import Query, Route, number_of, one
+from ..api import Query, Route, one
+from ..bench import values as bench_values
 from ..expr import ExprError, number
 from ..session import Session
 from ..sim.analysis import Simulator, failure, operating_point
@@ -14,13 +15,20 @@ from ..sim.balance import power_balance
 from ..terminal import PASS, Command, open_project, show, table, unit_text
 
 
+def _time(s: Session, q: Query, name: str) -> Optional[float]:
+    text = one(q, name)
+    if text in (None, ""):
+        return None
+    with s.project.lock:
+        return number(text, bench_values(s.project.bench))
+
+
 def _balance(s: Session, m: Any, q: Query, b: Any) -> Any:
     run_id = int(m.group(1))
     run = s._run(run_id)
     if not run.steps or run.steps[0].result is None:
         raise ExprError("The run has no result.")
-    low = number_of(q, "from")
-    high = number_of(q, "to")
+    low, high = _time(s, q, "from"), _time(s, q, "to")
     loads_raw = str(one(q, "loads", "") or "")
     loads = [x.strip() for x in loads_raw.split(",") if x.strip()]
     return power_balance(run.steps[0].result, loads, low, high).answer()
