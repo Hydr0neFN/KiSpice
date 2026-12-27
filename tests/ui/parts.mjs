@@ -155,8 +155,8 @@ await bench('parts', async ({ page, until, api, click }) => {
   await page.evaluate(() => document.querySelector('#for-heat').click());
   await until(() => document.querySelector('#tab-heat .heat-table'));
   const fittedCount = await page.evaluate(() => import('/js/core.js').then((c) => c.app.state.parts.filter((p) => !p.open).length));
-  const showAllBtn = await page.$('#tab-heat .heat-show-all');
-  if (showAllBtn) await showAllBtn.click();
+  // Find and click in one step: the table can be drawn again between two calls.
+  await page.evaluate(() => document.querySelector('#tab-heat .heat-show-all')?.click());
   await until((n) => document.querySelectorAll('#tab-heat .heat-table tbody tr.link').length === n, fittedCount);
 
   console.log('pass');
