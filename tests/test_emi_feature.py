@@ -119,6 +119,7 @@ class _FakeResult:
             generators=[],
             instruments={},
             lines=list(lines),
+            sense=None,
         )
         self.models = {}
         self.run = SimpleNamespace(delete=lambda: None)
@@ -395,6 +396,33 @@ class TestEmiRoutes(unittest.TestCase):
             self.assertIsNone(cleared["reference"])
             self.assertIsNone(cleared["change"])
 
+    def test_a_run_without_all_currents_runs_again(self):
+        run = _add_run(self.session, 1)
+        run.steps[0].result.deck.sense = {"L1"}  # a circuit with more than 150 pins
+        run.steps[0].changes = {"R1": 4700.0}
+        again, calls, gone, seen = _FakeResult(self.project.design), [], [], []
+        again.run = SimpleNamespace(delete=lambda: gone.append(True))
+
+        def fake_run(project, analysis, expressions, changes, **more):
+            calls.append((project, analysis, expressions, changes))
+            return again
+
+        def fake_capture(result, *args, **more):
+            self.assertFalse(gone)
+            seen.append(result)
+            return SimpleNamespace(f0=500e3)
+
+        self.sim.run = fake_run
+        with mock.patch.object(emi_feature, "capture", side_effect=fake_capture), mock.patch.object(
+            emi_feature, "model", side_effect=lambda *args, **more: _fake_model({"scale": 1.0})
+        ):
+            for height in (5.0, 8.0):  # another height needs no new currents
+                done = _wait_job(self.session, emi_feature._post_emi(self.session, None, {}, {"run": 1, "height": height}))
+                self.assertEqual(done["status"], "done", done)
+        self.assertEqual(calls, [(self.project, run.analysis, None, {"R1": 4700.0})])
+        self.assertEqual(seen, [again])
+        self.assertEqual(gone, [True])
+
     def test_http_server_roundtrip(self):
         _add_run(self.session, 1, kind="tran", ok=True, circuit=1)
         scale_ref = {"scale": 1.0}
@@ -500,8 +528,7 @@ class TestEmiRoutes(unittest.TestCase):
         with mock.patch.object(emi_feature, "capture", return_value=SimpleNamespace(f0=500e3)), mock.patch.object(
             emi_feature, "model", return_value=_fake_model({"scale": 1.0})
         ):
-            jv1 = emi_feature._post_emi(self.session, None, {}, {"run": 1})
-            self.assertEqual(_wait_job(self.session, jv1)["status"], "done")
+            self._calculate()
             kept = emi_feature._reference(self.session, None, {}, {"keep": True})
             self.assertNotIn(emi_feature._CIRCUIT_NOTE, kept["change"]["notes"])
 
@@ -520,10 +547,11 @@ class TestEmiRoutes(unittest.TestCase):
                     self.assertEqual(emi_feature._CIRCUIT_NOTE in ans["change"]["notes"], note)
 
     def _set_deck(self, lines):
-        self.session.runs[1].steps[0].result.deck.lines = list(lines)
+        run = _add_run(self.session, max(self.session.runs) + 1)  # another circuit needs another run
+        run.steps[0].result.deck.lines = list(lines)
 
     def _calculate(self):
-        job = emi_feature._post_emi(self.session, None, {}, {"run": 1})
+        job = emi_feature._post_emi(self.session, None, {}, {"run": max(self.session.runs)})
         self.assertEqual(_wait_job(self.session, job)["status"], "done")
         return emi_feature._get_emi(self.session, None, {}, None)
 
@@ -546,7 +574,7 @@ class TestEmiCommand(unittest.TestCase):
     def _run_cmd(self, argv):
         args = parser().parse_args(["emi"] + argv)
         fake_sim = SimpleNamespace(
-            run=lambda proj, analysis: _FakeResult(proj.design, kind="tran"),
+            run=lambda proj, analysis, expressions: _FakeResult(proj.design, kind="tran"),
             close=lambda: None,
         )
         out_buf = io.StringIO()
@@ -695,7 +723,8 @@ class TestEmiCommand(unittest.TestCase):
     def test_command_step_passes_max_step(self):
         seen = []
 
-        def fake_run(proj, analysis):
+        def fake_run(proj, analysis, expressions):
+            self.assertIsNone(expressions)  # the currents of all pins, also in a large circuit
             seen.append(dict(analysis))
             return _FakeResult(proj.design, kind="tran")
 

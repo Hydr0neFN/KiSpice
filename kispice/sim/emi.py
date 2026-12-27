@@ -197,6 +197,12 @@ def _second_freq_notes(others: Sequence[Tuple[str, float]], f0: float) -> List[s
     return out
 
 
+def _mean_level(wave: Tuple[Sequence[float], Sequence[float]], f0: float, periods: int, end: float) -> float:
+    """Return |I1| of the last whole periods before end."""
+    t, v = cut(wave[0], wave[1], end - periods / f0, end)
+    return abs(phasors(t, v, f0, [1]).amplitudes[1]) if len(t) >= 2 else 0.0
+
+
 def _settling_check(
     pin_waves: Mapping[str, Tuple[List[float], List[float]]],
     f0: float,
@@ -494,6 +500,7 @@ def capture(
 
     f0 = 0.0
     exact = False  # f0 is the frequency of a generator of the bench
+    f_edges = 0.0  # the frequency that the edges show, when KiSpice uses the generator instead
     t_run = t_first  # start of the time with switching that the map can use
     if rhythm is not None:
         rhythm_pin = rhythm.pin
@@ -513,7 +520,9 @@ def capture(
             if 0.25 < ratio <= 0.8:
                 exact = _settling_check(pin_waves, f_gen, min(MOST_PERIODS, steady), t_run, t_win_end)[0] > SETTLED
             if exact:
-                f0 = f_gen
+                if abs(f0 - f_gen) > 0.001 * f_gen:
+                    notes.append("The currents repeat near %s, but not exactly. KiSpice uses the %s of the generator." % (_fmt_freq(f0, 5), _fmt_freq(f_gen, 5)))
+                f_edges, f0 = f0, f_gen
         refine = mult == 1 and not exact
         if f_user is not None and abs(f0 - f_user) > 0.02 * f_user:
             f0 = 0.0
@@ -525,7 +534,7 @@ def capture(
             )
     if f0 == 0.0:
         # The user gave a frequency, and the currents do not show it.
-        refine = False
+        refine, f_edges = False, 0.0
         f_gen = _generator_near(f_user, result, bench)
         exact = f_gen is not None
         f0 = f_gen or f_user
@@ -562,6 +571,14 @@ def capture(
             "The emission of a burst also has lines at the repeat rate of the burst: this map does not show them."
             % (_fmt_time(pause[0]), _fmt_time(pause[1]))
         )
+
+    if pause and rhythm is not None and rhythm.before:
+        now, then = (_mean_level(pin_waves[rhythm_pin], f0, min(periods, rhythm.before), stop) for stop in (t_win_end, pause[0]))
+        if abs(now - then) > SETTLED * max(now, then):
+            notes.append(
+                "The fundamental current of %s is %.3g A before the last pause and %.3g A after it. The map shows the time after it."
+                % (rhythm_pin, then, now)
+            )
 
     drift, settle_pin, settle_lo, settle_hi, settle_periods = _settling_check(
         pin_waves, f0, periods, t_run, t_win_end, [pin for pin, _freq in others]
@@ -644,13 +661,13 @@ def capture(
                     seen_h.add(best_h)
                     harmonics.append(best_h)
 
-    if refine and rhythm_pin in pin_waves:
+    if (refine or f_edges) and rhythm_pin in pin_waves:
         r_tx, r_vy = pin_waves[rhythm_pin]
         r_cross = pin_crossings(r_tx, r_vy)
         f_ref, unc_lines = _refine_f0_and_uncertainty(
-            r_cross, f0, t_win_start, t_win_end, periods, harmonics, cap
+            r_cross, f_edges or f0, t_win_start, t_win_end, periods, harmonics, cap
         )
-        if f_ref != f0:
+        if refine and f_ref != f0:
             f0 = f_ref
             period = 1.0 / f0
             while periods > 1 and t_win_end - periods * period < t_first - 1e-12 * period:
@@ -1018,16 +1035,18 @@ class EmiModel:
         x0 = -box[2] if self.side == "back" else box[0]
         return SheetGrid(nx=nx, ny=ny, dx=dx * 1e-3, dy=dy * 1e-3, x0=x0 * 1e-3, y0=-box[3] * 1e-3)
 
-    def _fits_alone(self, fmap: FieldMap, segs: Sequence[Segment], freq: float) -> bool:
-        """Return True when this height is enough for a map of this board alone."""
-        own = self._points(self._box())
-        if own == fmap.points:
-            return False
+    def _height(self, z_need: float) -> float:
+        """Return the height above the viewer copper in mm for this distance from the plane, rounded up to 0.1 mm."""
+        return math.ceil(max(0.1, (z_need - self._z_viewer) * 1e3) * 10.0 - 1e-9) / 10.0
+
+    def _height_alone(self, fmap: FieldMap, segs: Sequence[Segment], freq: float) -> float:
+        """Return the smallest height in mm for a map of this board alone, or 0 when the height of fmap is enough."""
         try:
-            FieldMap(own, fmap.z, fmap.rs).field(segs, freq)
-        except ValueError:
-            return False
-        return True
+            FieldMap(self._points(self._box()), fmap.z, fmap.rs).field(segs, freq)
+        except ValueError as exc:
+            match = _Z_NEED_RE.search(str(exc))
+            return self._height(float(match.group(1))) if match else math.inf
+        return 0.0
 
     def _call_field(self, fmap: FieldMap, segs: Sequence[Segment], freq: float):
         try:
@@ -1035,10 +1054,8 @@ class EmiModel:
         except ValueError as exc:
             match = _Z_NEED_RE.search(str(exc))
             if match:
-                z_need = float(match.group(1))
-                h_mm = max(0.1, (z_need - self._z_viewer) * 1e3)
-                h_up = math.ceil(h_mm * 10.0 - 1e-9) / 10.0
-                if self._fits_alone(fmap, segs, freq):
+                h_up = self._height(float(match.group(1)))
+                if self._height_alone(fmap, segs, freq) < h_up:
                     raise ValueError("The two boards are far apart on the sheet, so one map of both needs a height of at least %.1f mm. "
                                      "Put both boards at the same place on the sheet, or calculate both with a larger height." % h_up) from exc
                 raise ValueError("For this board the height must be at least %.1f mm." % h_up) from exc

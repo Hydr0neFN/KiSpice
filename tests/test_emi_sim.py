@@ -543,6 +543,11 @@ class TestEmiSim(unittest.TestCase):
             mod.answer(height=1.0)
         self.assertRegex(str(ctx.exception), r"^For this board the height must be at least [\d.]+ mm\.$")
 
+        # The height is too small for the board alone too, but both boards need more -> the text names the two boards.
+        with mock.patch.object(mod, "_box", return_value=(0.0, 0.0, 1000.0, 1000.0)), self.assertRaises(ValueError) as ctx:
+            mod.answer(height=1.0, area=(0.0, 0.0, 2000.0, 2000.0))
+        self.assertRegex(str(ctx.exception), r"^The two boards are far apart")
+
         # Non-transient result -> ValueError.
         op_res = _FakeResult(res.design, res._currents, kind="op")
         with self.assertRaises(ValueError) as ctx2:
@@ -625,6 +630,27 @@ class TestEmiSim(unittest.TestCase):
         ic = abs(cap_c.sources[0].terminals[0].currents[0])
         self.assertLess(abs(ip - ic) / ic, 0.02, f"paused={ip:.4g}, cont={ic:.4g}")
 
+    def test_a_load_step_down_after_skipped_periods(self) -> None:
+        # The load falls from 1 A to 0.3 A at 60 us, and the converter skips 3 periods first. The smaller pulses count.
+        f0 = 500e3
+        ts, vs = _trapezoid_wave(f0, periods=50, duty=0.3)
+        design = _design({"U1": [("1", "N1"), ("2", "N2")], "U2": [("1", "N1"), ("2", "N2")]})
+
+        def captured(size):
+            now = [size(t) * v for t, v in zip(ts, vs)]
+            plus, minus = Wave(ts, now, "time"), Wave(ts, [-v for v in now], "time")
+            return emi_sim.capture(_FakeResult(design, {"U1.1": minus, "U1.2": plus, "U2.1": plus, "U2.2": minus}), _rect_loop_board(), lines=[f0])
+
+        right = abs(captured(lambda t: 0.3).sources[0].terminals[0].currents[0])
+        cap = captured(lambda t: 1.0 if t < 59.9e-6 else 0.0 if t < 65.9e-6 else 0.3)
+        self.assertAlmostEqual(abs(cap.sources[0].terminals[0].currents[0]) / right, 1.0, delta=0.01)
+        self.assertTrue(any("pauses from 58" in n and "to 66 us" in n for n in cap.notes), cap.notes)
+        self.assertTrue(any("before the last pause" in n for n in cap.notes), cap.notes)
+        # The same step, and the converter stops for good at 90 us.
+        cap = captured(lambda t: 1.0 if t < 59.9e-6 else 0.0 if t < 65.9e-6 else 0.3 if t < 89.9e-6 else 0.0)
+        self.assertAlmostEqual(abs(cap.sources[0].terminals[0].currents[0]) / right, 1.0, delta=0.01)
+        self.assertTrue(any("pauses from 88" in n and "to 100 us" in n for n in cap.notes), cap.notes)
+
     def test_b2_settling_note_for_slow_envelope(self) -> None:
         f0 = 500e3
         period = 1.0 / f0
@@ -668,7 +694,8 @@ class TestEmiSim(unittest.TestCase):
         for res, kw in ((_FakeResult(design, waves, **deck), {}), (_FakeResult(design, waves), {"bench": bench})):
             cap = emi_sim.capture(res, board, lines=[500e3], **kw)
             self.assertEqual(cap.f0, 500e3)
-            self.assertFalse(any("repeats at" in n or "generator" in n for n in cap.notes), cap.notes)
+            self.assertFalse(any("repeats at" in n for n in cap.notes), cap.notes)
+            self.assertTrue(any("not exactly. KiSpice uses the 500 kHz of the generator" in n for n in cap.notes), cap.notes)
             cap_moved = emi_sim.capture(res, board, frequency=495e3, lines=[500e3], **kw)
             self.assertEqual(cap_moved.f0, 500e3)
             self.assertTrue(any("has 500 kHz, not the given 495 kHz" in n for n in cap_moved.notes), cap_moved.notes)

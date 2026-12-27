@@ -5,9 +5,10 @@ from __future__ import annotations
 import bisect
 import cmath
 import math
-from dataclasses import dataclass
 import statistics
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from collections import deque
+from dataclasses import dataclass, replace
+from typing import Deque, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 _NO_RHYTHM = (
     "KiSpice finds no steady switching period in the currents. "
@@ -27,6 +28,7 @@ class Rhythm:
     end: float = 0.0       # end of the time that the map can use: the end of the record, or the last edge before a pause (0 if unset)
     last: float = 0.0      # time of the last rising crossing of `pin` (0 if unset)
     pause: Optional[Tuple[float, float]] = None  # start and end of a pause of the switching in the second half of the record
+    before: int = 0        # number of steady periods right before this pause, when the time in use comes after it
 
 
 @dataclass(frozen=True)
@@ -242,31 +244,75 @@ def _walk_back(crossings: Sequence[float], least: int) -> Tuple[float, int]:
     return period, count
 
 
-def _find_pause(times: Sequence[float], values: Sequence[float], crossings: Sequence[float], period: float) -> Optional[Tuple[float, float]]:
-    """Return the start and the end of the last pause of the switching in the second half of the record, or None.
+def _quiet_times(times: Sequence[float], values: Sequence[float], flat: float, least: float) -> List[Tuple[float, float]]:
+    """Return the times without switching: all windows of the length least in which the current moves less than flat, joined."""
+    first, end = times[0], times[-1]
+    if least <= 0.0 or flat <= 0.0 or end - first < least:
+        return []
 
-    In a pause the current stays flat for a period. A gap between crossings alone is no pause: while a circuit settles,
-    its current can switch below the thresholds. The first half does not count, because a converter that starts can stop for some time.
+    def at(t: float, i: int) -> float:
+        """The value at t, with times[i] <= t <= times[i + 1]."""
+        wide = times[i + 1] - times[i]
+        return values[i] + (values[i + 1] - values[i]) * min(1.0, max(0.0, (t - times[i]) / wide)) if wide > 0.0 else values[i + 1]
+
+    out: List[Tuple[float, float]] = []
+    high: Deque[int] = deque()  # samples in the window, with falling values
+    low: Deque[int] = deque()
+    new = a = b = 0
+    last = len(times) - 2
+    for start in sorted({t for t in times if t <= end - least} | {t - least for t in times if t >= first + least}):
+        stop = start + least
+        while new < len(times) and times[new] <= stop:
+            while high and values[high[-1]] <= values[new]:
+                high.pop()
+            while low and values[low[-1]] >= values[new]:
+                low.pop()
+            high.append(new)
+            low.append(new)
+            new += 1
+        while high and times[high[0]] < start:
+            high.popleft()
+        while low and times[low[0]] < start:
+            low.popleft()
+        while a < last and times[a + 1] <= start:
+            a += 1
+        while b < last and times[b + 1] <= stop:
+            b += 1
+        ends = at(start, a), at(stop, b)
+        top = max(ends + ((values[high[0]],) if high else ()))
+        bottom = min(ends + ((values[low[0]],) if low else ()))
+        if top - bottom >= flat:
+            continue
+        if out and start <= out[-1][1]:
+            out[-1] = out[-1][0], stop
+        else:
+            out.append((start, stop))
+    return out
+
+
+def _pauses(times: Sequence[float], values: Sequence[float], crossings: Sequence[float], period: float) -> List[Tuple[float, float]]:
+    """Return the pauses of the switching: the current stays flat for more than a period.
+
+    A gap between crossings alone is no pause: after a load step down, or while a circuit settles, a current can switch below the thresholds.
     """
     if len(crossings) < 2 or period <= 0.0:
-        return None
-    _t, last = cut(times, values, max(times[0], crossings[-1] - 3.0 * period), crossings[-1])
-    flat = 0.05 * (max(last) - min(last))
-    half = 0.5 * (times[0] + times[-1])
-    found = None
-    for start, stop in zip(crossings, list(crossings[1:]) + [times[-1]]):
-        if stop - start <= 1.5 * period or stop <= half:
-            continue
-        # The first part holds the place of the next edge, so half a period is enough there.
-        a, end, least = start + 0.75 * period, stop - 0.25 * period, 0.5 * period
-        while end - a >= least * (1.0 - 1e-6):
-            _t, part = cut(times, values, a, min(a + period, end))
-            if part and max(part) - min(part) < flat:
-                found = start, stop
+        return []
+    _t, near = cut(times, values, max(times[0], crossings[-1] - 3.0 * period), crossings[-1])
+    flat = 0.05 * (max(near) - min(near))
+    end = times[-1]
+    out = _quiet_times(times, values, flat, 1.05 * period)
+    if (not out or out[-1][1] < end - 1e-6 * period) and end - crossings[-1] > 1.5 * period:
+        # At the end of the record the next edge is missing earlier: half a period without a move is enough there.
+        top = bottom = values[-1]
+        still = end
+        for t, v in zip(reversed(times), reversed(values)):
+            top, bottom = max(top, v), min(bottom, v)
+            if top - bottom >= flat:
                 break
-            a += period
-            least = period
-    return found
+            still = t
+        if end - still >= 0.5 * period and still - crossings[-1] <= period:
+            out.append((still, end))
+    return out
 
 
 def _pin_period_and_crossings(
@@ -447,23 +493,24 @@ def find_other_frequencies(
     return tuple(others)
 
 
-def find_rhythm(
-    times: Sequence[float],
-    currents: Mapping[str, Sequence[float]],
-    least: int = 3,
-) -> Rhythm:
-    """Find the steady switching frequency shown by simulated pin currents."""
-    if len(times) < 2 or not currents:
-        raise ValueError(_NO_RHYTHM)
-    ft = [float(t) for t in times]
-    for t0, t1 in zip(ft, ft[1:]):
-        if t1 < t0:
-            raise ValueError("times must be non-decreasing.")
-    if ft[-1] <= ft[0]:
-        raise ValueError(_NO_RHYTHM)
+def _last_drift(times: Sequence[float], values: Sequence[float], f0: float, end: float, rms: float) -> float:
+    """Return the change of the fundamental between the last two periods before end, as a share of the larger one."""
+    period = 1.0 / f0
+    if end - 2.0 * period < times[0] - 1e-12 * period:
+        return 0.0
+    mags = []
+    for stop in (end, end - period):
+        t, v = cut(times, values, stop - period, stop)
+        if len(t) < 2:
+            return 0.0
+        mags.append(phasors(t, v, f0, [1]).amplitudes[1])
+    denom = max(map(abs, mags))
+    return abs(mags[0] - mags[1]) / denom if denom > 1e-9 * rms else 0.0
 
-    t_half = 0.5 * (ft[0] + ft[-1])
-    ranked = _rank_pins(ft, currents, t_half)
+
+def _steady_rhythm(ft: Sequence[float], currents: Mapping[str, Sequence[float]], least: int) -> Tuple[Rhythm, str, List[float], float]:
+    """Return the rhythm of a record, and its strongest pin with the crossings and the period of this pin."""
+    ranked = _rank_pins(ft, currents, 0.5 * (ft[0] + ft[-1]))
     top_rms = ranked[0][0]
     if top_rms <= 0.0:
         raise ValueError(_NO_RHYTHM)
@@ -471,7 +518,7 @@ def find_rhythm(
     candidates = [item for item in ranked if item[0] >= 0.01 * top_rms]
     found: List[Tuple[float, str, List[float], float, int, List[float]]] = []
     for rms, pin, fv, th, vh in candidates:
-        period, count, cross = _pin_period_and_crossings(ft, fv, t_half, least, th=th, vh=vh)
+        period, count, cross = _pin_period_and_crossings(ft, fv, 0.5 * (ft[0] + ft[-1]), least, th=th, vh=vh)
         if period > 0.0 and count >= least:
             found.append((rms, pin, fv, period, count, cross))
 
@@ -497,37 +544,68 @@ def find_rhythm(
     for _rms, pin, fv, period, count, cross in found:
         if _is_other(ft, fv, period, count, cross[-1], f0):
             others.append((pin, 1.0 / period))
-
-    t_end = ft[-1]
-    # Check pause using the strongest pin's crossings against its own switching period (or best_period if same).
-    strong_period = found[0][3]
-    pause = _find_pause(ft, strong_vals, strong_cross, strong_period)
-    # Without a pause the record ends with switching, also when the last pulses are too small for a crossing (a load step down).
-    win_end = t_end
-    if pause and (pause[1] >= t_end or t_end - strong_cross[-1] <= 1.5 * strong_period):
-        win_end = strong_cross[-1]
-
-    drift = 0.0
-    if win_end - 2.0 * best_period >= ft[0] - 1e-12 * best_period:
-        t_last, v_last = cut(ft, strong_vals, win_end - best_period, win_end)
-        t_prev, v_prev = cut(ft, strong_vals, win_end - 2.0 * best_period, win_end - best_period)
-        if len(t_last) >= 2 and len(t_prev) >= 2:
-            i_last = phasors(t_last, v_last, f0, [1]).amplitudes[1]
-            i_prev = phasors(t_prev, v_prev, f0, [1]).amplitudes[1]
-            denom = max(abs(i_last), abs(i_prev))
-            if denom > 1e-9 * strong_rms:
-                drift = abs(i_last - i_prev) / denom
-
-    return Rhythm(
+    rhythm = Rhythm(
         f0=f0,
         periods=best_count,
         pin=best_pin,
-        drift=drift,
+        drift=_last_drift(ft, strong_vals, f0, ft[-1], strong_rms),
         others=tuple(others),
-        end=win_end,
+        end=ft[-1],
         last=best_cross[-1],
-        pause=pause,
     )
+    return rhythm, strong_pin, strong_cross, found[0][3]
+
+
+def find_rhythm(
+    times: Sequence[float],
+    currents: Mapping[str, Sequence[float]],
+    least: int = 3,
+) -> Rhythm:
+    """Find the steady switching frequency shown by simulated pin currents.
+
+    When the switching pauses in the second half of the record, the answer describes the last time with switching.
+    """
+    if len(times) < 2 or not currents:
+        raise ValueError(_NO_RHYTHM)
+    ft = [float(t) for t in times]
+    for t0, t1 in zip(ft, ft[1:]):
+        if t1 < t0:
+            raise ValueError("times must be non-decreasing.")
+    if ft[-1] <= ft[0]:
+        raise ValueError(_NO_RHYTHM)
+
+    whole, strong, cross, period = _steady_rhythm(ft, currents, least)
+    values = [float(v) for v in currents[strong]]
+    t_end = ft[-1]
+    near_end = 1e-6 * period
+    # The first half does not count, because a converter that starts can stop for some time.
+    pauses = _pauses(ft, values, cross, period)
+    if not pauses or pauses[-1][1] <= 0.5 * (ft[0] + t_end):
+        return whole
+
+    # The times with switching between the pauses, the last one first.
+    begins = [ft[0]] + [stop for _start, stop in pauses]
+    stops = [start for start, _stop in pauses] + [t_end]
+    parts = [(a, b) for a, b in zip(begins, stops) if b - a > near_end][::-1]
+    for start, stop in parts + [(ft[0], pauses[-1][0])]:
+        if stop - start < least * period:
+            continue
+        piece: Dict[str, List[float]] = {}
+        t_piece: List[float] = []
+        for pin, vals in currents.items():
+            t_piece, piece[pin] = cut(ft, vals, start, stop)
+        try:
+            part, pin, part_cross, _period = _steady_rhythm(t_piece, piece, least)
+        except ValueError:
+            continue
+        # The last pulse before a pause is no full period: end at its first edge.
+        done = part_cross[-1] if stop - part_cross[-1] <= 1.5 * period else stop
+        pause = next((p for p in pauses if p[0] >= stop - near_end), pauses[-1])
+        before = [c for c in (part_cross if pause[0] >= stop - near_end else cross) if c <= pause[0]]
+        shown = before[-1] if before and pause[0] - before[-1] <= period else pause[0]
+        count = _walk_back(before, 1)[1] if pause[1] <= start + near_end and before and shown == before[-1] else 0
+        return replace(part, end=done, drift=_last_drift(t_piece, piece[pin], part.f0, done, _ac_rms(t_piece, piece[pin])), pause=(shown, pause[1]), before=count)
+    return whole
 
 
 def kirchhoff_error(currents: Sequence[complex]) -> float:

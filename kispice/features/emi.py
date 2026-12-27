@@ -19,7 +19,7 @@ from ..expr import number
 from ..kicad.board import Board
 from ..layout.planes import board_box
 from ..ngspice.engine import Cancelled
-from ..session import Job, Session
+from ..session import RUN_LIMIT, Job, Session
 from ..sim.analysis import Simulator, failure
 from ..sim.emi import HEIGHT, MARGIN, MOST_LINES, EmiModel, _fmt_freq, capture, model
 from ..sim.emi_compare import GRID_TOL, compare, level
@@ -33,7 +33,7 @@ _NO_BOARD = "This project has no board file."
 _DISCLAIMER = "The map compares two layouts of one circuit. It is not an EMC test."
 _BOX_TOL = 2.0
 _BOX_NOTE = "The two boards do not have the same outline or place. Compare the largest values: the change map compares the same place on both boards."
-_CIRCUIT_NOTE = "The circuit changed after the reference was kept, so the change does not come from the layout alone."
+_CIRCUIT_NOTE = "The circuit, or a name in it, changed after the reference was kept. So the change can have another cause than the layout."
 
 
 def _circuit_key(lines: Sequence[str]) -> str:
@@ -223,6 +223,7 @@ class Emi:
         self.session = session
         self._model: Optional[EmiModel] = None
         self._model_key: Any = None
+        self._model_circuit: str = ""  # the circuit key of the run in the model
         self._last: Optional[Dict[str, Any]] = None
         self._mark: Any = None
         self._run_id: Optional[int] = None
@@ -274,7 +275,7 @@ class Emi:
             raise Problem(409, "The magnetic field needs a transient run.")
         if not run.steps or run.steps[0].result is None or not run.steps[0].ok:
             raise Problem(409, "This run did not finish.")
-        result = run.steps[0].result
+        result, changes = run.steps[0].result, run.steps[0].changes
         if getattr(result, "kind", "") != "tran":
             raise Problem(409, "The magnetic field needs a transient run.")
         if run.circuit != self.session.circuit:
@@ -309,7 +310,6 @@ class Emi:
                         lines = ref_lines
 
             bench = copy.deepcopy(p.bench)
-            circuit_key = _circuit_key(result.deck.lines)
             mark = self._stale_mark()
             board_fp = mark[2]
             board_name = p.board_path.name
@@ -350,10 +350,22 @@ class Emi:
 
             with p.lock:
                 cached = self._model if self._model_key == model_key else None
+                circuit_key = self._model_circuit
 
             if cached is None:
-                tell("Reading currents from the transient.", 0.05)
-                captured = capture(result, board, frequency=frequency, lines=lines, pads=pads, cancel=job.cancel)
+                whole = result
+                try:
+                    if result.deck.sense is not None:  # a large circuit: the run holds only the currents of its probes
+                        tell("Simulating again with the currents of all parts.", 0.02)
+                        whole = self.session.sim.run(p, run.analysis, None, changes or None, timeout=RUN_LIMIT, cancel=job.cancel)
+                        if not whole.ok:
+                            raise failure("ngspice stopped before the end", p, whole.deck, whole.run)
+                    tell("Reading currents from the transient.", 0.05)
+                    captured = capture(whole, board, frequency=frequency, lines=lines, pads=pads, cancel=job.cancel)
+                    circuit_key = _circuit_key(whole.deck.lines)
+                finally:
+                    if whole is not result:
+                        whole.run.delete()
                 emi_model = model(captured, board, plane=plane, side=side, settings=settings, cancel=job.cancel, progress=tell)
             else:
                 emi_model = cached
@@ -371,6 +383,7 @@ class Emi:
                     ref["answer"] = copy.deepcopy(new_ref_ans)
                 self._model = emi_model
                 self._model_key = model_key
+                self._model_circuit = circuit_key
                 self._last = ans
                 self._last_box = cur_box
                 self._last_circuit_key = circuit_key
@@ -720,7 +733,7 @@ def emi_cmd(args: argparse.Namespace) -> int:
 
     sim = Simulator()
     try:
-        result = sim.run(project, analysis)
+        result = sim.run(project, analysis, None)
         try:
             if not result.ok:
                 raise failure("ngspice stopped before the end", project, result.deck, result.run)
