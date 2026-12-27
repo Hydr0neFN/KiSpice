@@ -542,6 +542,7 @@ class TestEmiRoutes(unittest.TestCase):
                 (base + ["R_r9 vout 0 10"], True),
                 (base[:4] + ["V_s1 s1_e 0 DC 12 PWL(0 0 20u 12)"], False),  # the run setting "startup"
                 (base[:4] + ["V_s1 s1_e 0 DC 13 PWL(0 0 20u 13)"], True),
+                (base[:4] + ["V_s1 s1_e 0 DC 12 PWL(0 0 20u 5)"], True),  # a rise of the user
             )):
                 with self.subTest(number=number):
                     self._set_deck(lines)

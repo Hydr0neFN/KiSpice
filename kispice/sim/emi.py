@@ -567,7 +567,8 @@ def capture(
 
     if pause:
         notes.append(
-            "The switching pauses from %s to %s: the current moves by less than 5 %%. The map shows the time with switching. "
+            "The switching pauses from %s to %s: the current moves by less than 5 %% of its swing while it switches. "
+            "Switching with a much smaller load can look like a pause too. The map shows the time with switching. "
             "The emission of a burst also has lines at the repeat rate of the burst: this map does not show them."
             % (_fmt_time(pause[0]), _fmt_time(pause[1]))
         )

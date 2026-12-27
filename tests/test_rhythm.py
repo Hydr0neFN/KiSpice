@@ -286,6 +286,30 @@ class TestRhythm(unittest.TestCase):
                 self.assertIsNotNone(found.pause)
                 self.assertGreaterEqual(found.periods, 3)
 
+    def test_an_unsteady_end_after_a_pause_gives_no_older_state(self) -> None:
+        period = 2e-6
+        shake = random.Random(1)
+        shifts = [shake.random() - 0.5 for _ in range(60)]
+        for name, wait in (
+            ("steady", lambda i: period / 0.6),
+            ("not regular", lambda i: period * (1.0 + 0.12 * shifts[i])),
+            ("starts at half of the frequency", lambda i: period * (1.0 + math.exp(-i / 8.0))),
+            ("slows down", lambda i: 2.5e-6 * (1.0 + 0.03 * i)),
+        ):
+            edges, t = [k * period for k in range(30)], 70e-6  # 500 kHz until 60 us, then a pause
+            while t < 100e-6:
+                edges.append(t)
+                t += wait(len(edges) - 30)
+            ts, vs = [], []
+            for edge in edges:
+                ts += [edge, edge + 0.02e-6, edge + 0.6e-6, edge + 0.62e-6]
+                vs += [0.0, 1.0, 1.0, 0.0]
+            with self.subTest(name):
+                if name == "steady":
+                    self.assertAlmostEqual(find_rhythm(ts, {"Q1.1": vs}).f0, 300e3, delta=300.0)
+                else:
+                    self.assertRaisesRegex(ValueError, "no steady switching period", find_rhythm, ts, {"Q1.1": vs})
+
     def test_b3_more_than_12_pins_and_longer_period_does_not_fit(self) -> None:
         f0 = 500e3
         t_end = 20.0 / f0

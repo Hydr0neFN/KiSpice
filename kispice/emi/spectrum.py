@@ -601,6 +601,8 @@ def find_rhythm(
     stops = [start for start, _stop in pauses] + [t_end]
     parts = [(a, b) for a, b in zip(begins, stops) if b - a > near_end][::-1]
     for start, stop in parts + [(ft[0], pauses[-1][0])]:
+        if whole is None and sum(c > stop + near_end for c in cross) > least:
+            break  # the switching after this time is not steady: an older state would be a wrong answer
         if stop - start < least * period:
             continue
         piece: Dict[str, List[float]] = {}

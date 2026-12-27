@@ -38,7 +38,8 @@ _BOX_NOTE = "The two boards do not have the same outline or place. Compare the l
 _CIRCUIT_NOTE = "The circuit, or a name in it, changed after the reference was kept. So the change can have another cause than the layout."
 
 
-_STARTUP = re.compile(r"\s+%s$" % re.escape(rise("#")).replace(re.escape("#"), r"\S+"))
+# The rise that "startup" adds ends at the value of the source. Another end is a source of the user.
+_STARTUP = re.compile(r"(\{.*\}|\S+)\s+%s$" % re.escape(rise("#")).replace(re.escape("#"), r"\1"))
 
 
 def _circuit_key(lines: Sequence[str]) -> str:
@@ -55,7 +56,7 @@ def _circuit_key(lines: Sequence[str]) -> str:
             continue
         if word == ".options":
             line = " ".join(w for w in words if w.lower().startswith("temp="))
-        kept.append(_STARTUP.sub("", line))
+        kept.append(_STARTUP.sub(r"\1", line))
     return "\n".join(sorted(kept))
 
 
