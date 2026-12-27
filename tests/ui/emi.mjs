@@ -10,6 +10,15 @@ const assert = (ok, message) => {
   if (!ok) throw new Error(message);
 };
 
+const waitNode = async (fn, message = 'Timed out waiting for condition', timeout = 20000) => {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    if (await fn()) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(message);
+};
+
 const jsonResponse = (data, status = 200) => ({
   status,
   contentType: 'application/json',
@@ -19,6 +28,7 @@ const jsonResponse = (data, status = 200) => ({
 const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
   const posts = [];
   const refPosts = [];
+  let getCount = 0;
   let jobSeq = 0;
   let state = { ready: false };
 
@@ -27,6 +37,7 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
     const url = new URL(req.url());
     const path = url.pathname;
     if (path === '/api/emi' && req.method() === 'GET') {
+      getCount++;
       return req.respond(jsonResponse(state));
     }
     if (path === '/api/emi' && req.method() === 'POST') {
@@ -171,35 +182,166 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
 
   await shot(`emi-${theme}`);
 
+  // Report A m2: lines without comparison show their reason beside the line.
+  state = {
+    ...state,
+    newer_run: true,
+    change: {
+      ...state.change,
+      left: [
+        { harmonic: 60, freq: 30000000, side: 'now', reason: 'Refused in now: Time step too coarse for 30 MHz.' },
+        { harmonic: 99, freq: 49500000, side: 'before', reason: 'Only in the before layout.' },
+      ],
+    },
+  };
+  await page.evaluate(async () => (await import('/js/core.js')).readEmi());
+  await until(() => document.querySelector('#tab-emi .emi-summary')?.textContent.includes('older run'));
+  const refusedLeftText = await page.$eval('#tab-emi .emi-lines-table tr.emi-refused', (tr) => tr.textContent.trim());
+  assert(refusedLeftText.includes('Refused in now: Time step too coarse for 30 MHz.'), `Expected left reason beside line, got: ${refusedLeftText}`);
+  const leftUnder = await page.$eval('#tab-emi .emi-left', (el) => el.textContent.trim());
+  assert(leftUnder.includes('Only in the before layout.'), `Expected before-only left reason under table, got: ${leftUnder}`);
+
+  // m4: keyboard navigation on Frequencies, Hot loops, and Tracks over a gap.
+  // page.focus() finds the row and gives it the focus in two steps. A new drawing between them takes the row away.
+  const focusRow = (row) => until((s) => {
+    const el = document.querySelector(s);
+    el?.focus();
+    return el !== null && document.activeElement === el;
+  }, row);
+  const firstLineRow = '#tab-emi .emi-lines-table tbody tr:first-child';
+  const secondLineRow = '#tab-emi .emi-lines-table tbody tr:nth-child(2)';
+  assert((await page.$eval(firstLineRow, (el) => el.getAttribute('tabindex'))) === '0', 'Expected tabindex=0 on line row');
+  assert((await page.$eval(firstLineRow, (el) => el.getAttribute('aria-selected'))) === 'true', 'Expected aria-selected=true on first line row');
+  await focusRow(secondLineRow);
+  await page.keyboard.press('Enter');
+  await until(() => import('/js/core.js').then((c) => c.app.emiLine === 1));
+  assert((await page.$eval(secondLineRow, (el) => el.getAttribute('aria-selected'))) === 'true', 'Expected aria-selected=true on second line row');
+  await focusRow(firstLineRow);
+  await page.keyboard.press(' ');
+  await until(() => import('/js/core.js').then((c) => c.app.emiLine === 0));
+
+  const firstLoopRow = '#tab-emi .emi-loops-table tbody tr:first-child';
+  assert((await page.$eval(firstLoopRow, (el) => el.getAttribute('tabindex'))) === '0', 'Expected tabindex=0 on loop row');
+  await focusRow(firstLoopRow);
+  await page.keyboard.press('Enter');
+  await until(() => import('/js/core.js').then((c) => c.app.emiLoop === null));
+  assert((await page.$eval(firstLoopRow, (el) => el.getAttribute('aria-pressed'))) === 'false', 'Expected aria-pressed=false after toggle');
+  await focusRow(firstLoopRow);
+  await page.keyboard.press(' ');
+  await until(() => import('/js/core.js').then((c) => c.app.emiLoop === 0));
+  assert((await page.$eval(firstLoopRow, (el) => el.getAttribute('aria-pressed'))) === 'true', 'Expected aria-pressed=true after Space');
+
+  const firstGapRow = '#tab-emi .emi-gaps-table tbody tr:first-child';
+  assert((await page.$eval(firstGapRow, (el) => el.getAttribute('tabindex'))) === '0', 'Expected tabindex=0 on gap row');
+  await page.evaluate(async () => {
+    const core = await import('/js/core.js');
+    window.__gapFocusCount = 0;
+    core.on('board-focus', () => { window.__gapFocusCount++; });
+  });
+  await focusRow(firstGapRow);
+  await page.keyboard.press('Enter');
+  await until(() => window.__gapFocusCount >= 1);
+  await focusRow(firstGapRow);
+  await page.keyboard.press(' ');
+  await until(() => window.__gapFocusCount >= 2);
+
+  // m2: job completion and reconnect (online) refresh /api/emi.
+  const getsBeforeJob = getCount;
+  await page.evaluate(async () => {
+    const core = await import('/js/core.js');
+    core.emit('job', { id: 'other-tab-emi', kind: 'emi', status: 'done' });
+  });
+  await waitNode(() => getCount > getsBeforeJob, 'Expected readEmi() after emi job finished');
+  const getsBeforeOnline = getCount;
+  await page.evaluate(async () => {
+    const core = await import('/js/core.js');
+    core.emit('online', true);
+  });
+  await waitNode(() => getCount > getsBeforeOnline, 'Expected readEmi() after reconnect');
+
+  // m5: scale must not overlap the view-controls buttons at 900 px and 1440 px.
+  const checkScaleNoOverlap = async (label) => {
+    const boxes = await page.evaluate(() => {
+      const s = document.querySelector('#board .emi-scale')?.getBoundingClientRect();
+      const c = document.querySelector('#board .view-controls')?.getBoundingClientRect();
+      return {
+        scale: s ? { left: s.left, right: s.right, top: s.top, bottom: s.bottom } : null,
+        ctrl: c ? { left: c.left, right: c.right, top: c.top, bottom: c.bottom } : null,
+      };
+    });
+    assert(boxes.scale && boxes.ctrl, `Missing scale or controls at ${label}`);
+    const overlapX = boxes.scale.right > boxes.ctrl.left + 1 && boxes.scale.left < boxes.ctrl.right - 1;
+    const overlapY = boxes.scale.bottom > boxes.ctrl.top + 1 && boxes.scale.top < boxes.ctrl.bottom - 1;
+    assert(!(overlapX && overlapY), `EMI scale overlaps view-controls at ${label}: ${JSON.stringify(boxes)}`);
+  };
+  await checkScaleNoOverlap(`1440-${theme}`);
+  if (theme === 'light') await shot('emi-1440');
+  await page.setViewport({ width: 900, height: 700 });
+  await new Promise((r) => setTimeout(r, 200));
+  await checkScaleNoOverlap(`900-${theme}`);
+  if (theme === 'light') await shot('emi-900');
+  await page.setViewport({ width: 1440, height: 900 });
+  await new Promise((r) => setTimeout(r, 150));
+
   // Remove the reference.
   await page.evaluate(() => [...document.querySelectorAll('#tab-emi button')].find((b) => b.textContent === 'Remove the reference')?.click());
   await until(() => !document.querySelector('#tab-emi [aria-label="Field map view"]'));
   assert(refPosts.length === 2 && refPosts[1].keep === false, `Expected keep:false reference post, got ${JSON.stringify(refPosts)}`);
 
-  // Calculate with own values and verify POST body.
-  const set = async (selector, text) => {
-    await fill(selector, text);
-    await page.keyboard.press('Enter');
-    await page.evaluate(() => document.activeElement?.blur?.());
-    await new Promise((r) => setTimeout(r, 50));
-  };
-  await set('#tab-emi input[title="Height (mm)"]', '10');
+  // M1 & m3: first real mouse click on Calculate the field works after editing each of the 3 fields,
+  // and Tab keeps focus on the next control.
+  const fieldChecks = [
+    { selector: '#tab-emi input[title="Height (mm)"]', value: '10', nextLabel: 'Front' },
+    { selector: '#tab-emi input[title="Switching frequency"]', value: '500k', nextAria: 'Frequencies' },
+    { selector: '#tab-emi input[aria-label="Frequencies"]', value: '500k, 5M, 30M', nextText: 'Calculate the field' },
+  ];
+  for (const fc of fieldChecks) {
+    await fill(fc.selector, fc.value);
+    await page.keyboard.press('Tab');
+    await new Promise((r) => setTimeout(r, 120));
+    const focused = await page.evaluate(() => {
+      const el = document.activeElement;
+      return {
+        tag: el?.tagName || '',
+        text: (el?.textContent || '').trim(),
+        aria: el?.getAttribute('aria-label') || '',
+      };
+    });
+    if (fc.nextLabel) assert(focused.text === fc.nextLabel, `Expected focus on ${fc.nextLabel} after Tab from ${fc.selector}, got ${JSON.stringify(focused)}`);
+    if (fc.nextAria) assert(focused.aria === fc.nextAria, `Expected focus on ${fc.nextAria} after Tab from ${fc.selector}, got ${JSON.stringify(focused)}`);
+    if (fc.nextText) assert(focused.text === fc.nextText, `Expected focus on ${fc.nextText} after Tab from ${fc.selector}, got ${JSON.stringify(focused)}`);
+  }
   await page.evaluate(() => [...document.querySelectorAll('#tab-emi [aria-label="Side"] button')].find((b) => b.textContent === 'Back')?.click());
   await page.evaluate(() => {
     const sel = document.querySelector('#tab-emi select[aria-label="Reference plane"]');
     sel.value = 'B.Cu';
     sel.dispatchEvent(new Event('change', { bubbles: true }));
   });
-  await set('#tab-emi input[title="Switching frequency"]', '500k');
-  await set('#tab-emi input[aria-label="Frequencies"]', '500k, 5M, 30M');
-  await page.evaluate(() => [...document.querySelectorAll('#tab-emi button')].find((b) => b.textContent === 'Calculate the field')?.click());
+  await new Promise((r) => setTimeout(r, 80));
+  // Real mouse click on Calculate the field immediately after editing each of the 3 fields without Enter/Tab.
+  const firstClicks = [
+    { selector: '#tab-emi input[title="Height (mm)"]', value: '12', check: (p) => p.height === 12, label: 'height=12' },
+    { selector: '#tab-emi input[title="Switching frequency"]', value: '600k', check: (p) => p.frequency === 600000, label: 'frequency=600k' },
+    { selector: '#tab-emi input[aria-label="Frequencies"]', value: '500k, 5M', check: (p) => JSON.stringify(p.lines) === JSON.stringify([500000, 5000000]), label: 'lines=[500k,5M]' },
+  ];
+  for (const fc of firstClicks) {
+    const before = posts.length;
+    await fill(fc.selector, fc.value);
+    await click('#tab-emi .emi-field-group button.primary');
+    await waitNode(() => posts.length === before + 1, `Expected POST /api/emi for ${fc.label}`);
+    assert(fc.check(posts.at(-1)), `Expected ${fc.label} from first click, got ${JSON.stringify(posts.at(-1))}`);
+    await until(() => !document.querySelector('#tab-emi .emi-field-group button.primary')?.disabled);
+  }
+  await fill('#tab-emi input[title="Height (mm)"]', '10');
+  await fill('#tab-emi input[title="Switching frequency"]', '500k');
+  await fill('#tab-emi input[aria-label="Frequencies"]', '500k, 5M, 30M');
+  await click('#tab-emi .emi-field-group button.primary');
   await until(() => import('/js/core.js').then((c) => c.app.emi?.height === 10 && c.app.emi?.side === 'back'));
-  assert(posts.length === 2, `Expected 2 POST /api/emi, got ${posts.length}`);
-  assert(posts[1].height === 10, `Expected height=10, got ${posts[1].height}`);
-  assert(posts[1].side === 'back', `Expected side=back, got ${posts[1].side}`);
-  assert(posts[1].plane === 'B.Cu', `Expected plane=B.Cu, got ${posts[1].plane}`);
-  assert(posts[1].frequency === 500000, `Expected frequency=500000, got ${posts[1].frequency}`);
-  assert(JSON.stringify(posts[1].lines) === JSON.stringify([500000, 5000000, 30000000]), `Unexpected lines: ${JSON.stringify(posts[1].lines)}`);
+  assert(posts.at(-1).height === 10, `Expected height=10, got ${posts.at(-1).height}`);
+  assert(posts.at(-1).side === 'back', `Expected side=back, got ${posts.at(-1).side}`);
+  assert(posts.at(-1).plane === 'B.Cu', `Expected plane=B.Cu, got ${posts.at(-1).plane}`);
+  assert(posts.at(-1).frequency === 500000, `Expected frequency=500000, got ${posts.at(-1).frequency}`);
+  assert(JSON.stringify(posts.at(-1).lines) === JSON.stringify([500000, 5000000, 30000000]), `Unexpected lines: ${JSON.stringify(posts.at(-1).lines)}`);
 
   // Toggle EMI map off and back on, verifying pixels change.
   const mapOnPixels = await canvasPixels();

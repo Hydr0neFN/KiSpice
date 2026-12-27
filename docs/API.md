@@ -568,13 +568,14 @@ is `simulation`, `typed`, `unknown` or `none`. `low` and `high` differ when the 
 The magnetic near-field map compares two layouts of the same circuit from a finished transient run. It is not an EMC test. All `h`, `hz` and `peak` values are peak A/m; a spectrum-analyzer level in dBuA/m is `20 log10(H / sqrt(2) / 1e-6)`.
 
 - `POST /api/emi {"run": 1, "frequency": null, "lines": null, "plane": "auto", "side": "front", "height": 5}` starts a job of the kind `emi` (`"Magnetic field"`). Only `run` is required; the other fields use those defaults. `plane` is `"auto"`, `"none"` or a copper layer name. `side` is `"front"` or `"back"`. `height` is 1 to 50 mm. Returns 400 for wrong types, wrong values or a project without a board file, 404 for an unknown run, and 409 for a run that is not a finished transient or is out of date. When a reference is kept, `height`, `side` and the map area come from the reference (and `lines` too when omitted); another `side` or `height` returns 409.
-- `GET /api/emi` returns `{"ready": false}`, or the last answer with `ready`, `stale` (true when the circuit, the board or one of `pads`, `copper` and `thickness` in `bench.heat` changed), `run`, `board` (file name), `reference` (`null` or `{"board", "time", "frequency"}`) and `change` (`null`, the comparison dict `{"lines", "loops", "left", "notes"}`, or `{"refused": "..."}`).
+- `GET /api/emi` returns `{"ready": false}`, or the last answer with `ready`, `stale` (true when the circuit, the board or one of `pads`, `copper` and `thickness` in `bench.heat` changed), `newer_run` (true when a newer finished transient run exists than `run`), `run`, `board` (file name), `reference` (`null` or `{"board", "time", "frequency"}`) and `change` (`null`, the comparison dict `{"lines", "loops", "left", "notes"}`, or `{"refused": "..."}`).
 - `POST /api/emi/reference {"keep": true}` keeps the present answer as the reference (404 without an answer). `{"keep": false}` removes it. Returns the same object as `GET /api/emi`.
 - `GET /api/emi/csv?line=HARMONIC` returns one map line as CSV (`x_mm,y_mm,h_a_per_m,hz_a_per_m,level_dbua_per_m`), 404 without an answer or harmonic, or 409 when that line was refused.
+- In `gaps`, `current` is the largest pin current of the net at the highest map line that KiSpice solved. It is `null` when all lines were refused.
 
 ```json
 {
-  "ready": true, "stale": false, "run": 1, "board": "board.kicad_pcb",
+  "ready": true, "stale": false, "newer_run": false, "run": 1, "board": "board.kicad_pcb",
   "frequency": 500000.0, "periods": 10, "drift": 0.002, "side": "front", "height": 5.0, "cap": 300000000.0,
   "plane": {"layer": "In1.Cu", "net": "GND", "share": 0.92, "gap": 0.21},
   "grid": {"nx": 128, "ny": 96, "x0": -5.0, "y0": -5.0, "dx": 0.315, "dy": 0.315},

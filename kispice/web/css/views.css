@@ -120,6 +120,7 @@
   position: absolute;
   left: 8px;
   top: 8px;
+  right: 168px;
   z-index: 4;
   display: flex;
   flex-direction: column;
@@ -129,8 +130,10 @@
 }
 .heat-scale {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px 6px;
+  max-width: 100%;
   padding: 3px 7px;
   border: 1px solid var(--line);
   border-radius: 4px;
@@ -144,6 +147,8 @@
 .heat-scale-name { font-weight: 600; color: var(--ink); }
 .heat-scale-bar {
   width: 110px;
+  max-width: 100%;
+  min-width: 40px;
   height: 8px;
   border-radius: 2px;
   border: 1px solid var(--line-weak);

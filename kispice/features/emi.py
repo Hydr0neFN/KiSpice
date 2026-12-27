@@ -6,6 +6,7 @@ import argparse
 import copy
 import csv
 import io
+import json
 import math
 import sys
 from datetime import datetime
@@ -31,10 +32,97 @@ from .heat import _check_pads, _pads_in
 _REF_CONFLICT = "The reference has another height or side. Remove the reference first."
 _NO_BOARD = "This project has no board file."
 _DISCLAIMER = "The map compares two layouts of one circuit. It is not an EMC test."
+_BOX_TOL = 2.0
+_BOX_NOTE = "The two boards do not have the same outline or place. Compare the largest values: the change map compares the same place on both boards."
+_CIRCUIT_NOTE = "The circuit changed after the reference was kept, so the change does not come from the layout alone."
+_CIRCUIT_KEYS = (
+    ("ground", None),
+    ("temperature", 27.0),
+    ("sources", []),
+    ("loads", []),
+    ("instruments", []),
+    ("parts", {}),
+    ("models", []),
+    ("vars", []),
+)
+
+
+def _circuit_key(bench: Mapping[str, Any]) -> str:
+    data = {
+        k: copy.deepcopy(bench[k]) if k in bench and bench[k] is not None else copy.deepcopy(default)
+        for k, default in _CIRCUIT_KEYS
+    }
+    return json.dumps(data, sort_keys=True, default=str)
+
+
+def _boxes_differ(a: Optional[Sequence[float]], b: Optional[Sequence[float]]) -> bool:
+    if a is None or b is None or len(a) != 4 or len(b) != 4:
+        return False
+    return any(abs(float(a[i]) - float(b[i])) > _BOX_TOL for i in range(4))
+
+
+def _append_unique(items: List[str], text: str) -> None:
+    if text not in items:
+        items.append(text)
+
+
+def _union_area(
+    ref_area: Tuple[float, float, float, float],
+    box: Tuple[float, float, float, float],
+) -> Tuple[float, float, float, float]:
+    return (
+        min(ref_area[0], box[0] - MARGIN),
+        min(ref_area[1], box[1] - MARGIN),
+        max(ref_area[2], box[2] + MARGIN),
+        max(ref_area[3], box[3] + MARGIN),
+    )
+
+
+def _area_bigger(
+    area: Tuple[float, float, float, float],
+    ref_area: Tuple[float, float, float, float],
+) -> bool:
+    return (
+        area[0] < ref_area[0] - GRID_TOL
+        or area[1] < ref_area[1] - GRID_TOL
+        or area[2] > ref_area[2] + GRID_TOL
+        or area[3] > ref_area[3] + GRID_TOL
+    )
+
+
+def _line_move_notes(asked: Optional[Sequence[float]], answer: Mapping[str, Any]) -> List[str]:
+    if not asked:
+        return []
+    f0 = answer.get("frequency")
+    lines = answer.get("lines") or []
+    if not _is_real(f0) or float(f0) <= 0.0 or not lines:
+        return []
+    f0_val = float(f0)
+    by_h: Dict[int, float] = {}
+    for ln in lines:
+        if ln.get("harmonic") is not None and _is_real(ln.get("freq")):
+            by_h[int(ln["harmonic"])] = float(ln["freq"])
+    out: List[str] = []
+    for f_req in asked:
+        req = float(f_req)
+        h = max(1, round(req / f0_val))
+        shown = by_h.get(h, h * f0_val)
+        if abs(shown - req) > 0.01 * req:
+            _append_unique(
+                out,
+                "%s is not a multiple of %s. The map shows %s."
+                % (_fmt_freq(req), _fmt_freq(f0_val), _fmt_freq(shown)),
+            )
+    return out
 
 
 def _is_real(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _heat_settings(bench: Mapping[str, Any]) -> Tuple[Optional[float], Optional[float], Dict[str, str]]:
@@ -141,7 +229,22 @@ class Emi:
         self._mark: Any = None
         self._run_id: Optional[int] = None
         self._board_name: str = ""
+        self._last_box: Optional[Tuple[float, float, float, float]] = None
+        self._last_circuit_key: str = ""
         self._reference: Optional[Dict[str, Any]] = None
+
+    def _has_newer_run(self) -> bool:
+        if self._run_id is None:
+            return False
+        for run in self.session.runs.values():
+            if run.id <= self._run_id:
+                continue
+            if run.analysis.get("type") != "tran":
+                continue
+            if run.steps and run.steps[0].result is not None and run.steps[0].ok:
+                if getattr(run.steps[0].result, "kind", "") == "tran":
+                    return True
+        return False
 
     def _stale_mark(self) -> Tuple[Any, ...]:
         p = self.session.project
@@ -182,6 +285,8 @@ class Emi:
         with p.lock:
             ref = self._reference
             area: Optional[Tuple[float, float, float, float]] = None
+            ref_area: Optional[Tuple[float, float, float, float]] = None
+            ref_height = height
             if ref is not None:
                 ref_ans = ref["answer"]
                 ref_side = str(ref_ans["side"])
@@ -192,18 +297,29 @@ class Emi:
                     raise Problem(409, _REF_CONFLICT)
                 side = ref_side
                 height = ref_height
-                area = _area_from_answer(ref_ans)
+                ref_area = _area_from_answer(ref_ans)
+                area = ref_area
+                try:
+                    cur_board = p.board()
+                except Exception:
+                    cur_board = None
+                if cur_board is not None:
+                    area = _union_area(ref_area, board_box(cur_board))
                 if lines is None:
                     ref_lines = _lines_from_answer(ref_ans)
                     if ref_lines:
                         lines = ref_lines
 
             bench = copy.deepcopy(p.bench)
+            circuit_key = _circuit_key(bench)
             mark = self._stale_mark()
             board_fp = mark[2]
             board_name = p.board_path.name
 
-        copper, thickness, pads = _heat_settings(bench)
+        try:
+            copper, thickness, pads = _heat_settings(bench)
+        except (ValueError, TypeError) as exc:
+            raise Problem(400, str(exc)) from None
         settings = Settings(copper=copper, thickness=thickness)
         freq_key = None if frequency is None else float(frequency)
         lines_key = None if lines is None else tuple(float(f) for f in lines)
@@ -227,6 +343,12 @@ class Emi:
             board = p.board()
             if board is None:
                 raise ValueError(_NO_BOARD)
+            cur_box = board_box(board)
+            run_area = area
+            recompute_ref = False
+            if ref is not None and ref_area is not None:
+                run_area = _union_area(ref_area, cur_box)
+                recompute_ref = _area_bigger(run_area, ref_area) and ref.get("model") is not None
 
             with p.lock:
                 cached = self._model if self._model_key == model_key else None
@@ -238,13 +360,22 @@ class Emi:
             else:
                 emi_model = cached
 
-            ans = emi_model.answer(height=height, area=area, cancel=job.cancel, progress=tell)
+            ans = emi_model.answer(height=height, area=run_area, cancel=job.cancel, progress=tell)
+            for note in _line_move_notes(lines, ans):
+                _append_unique(ans["notes"], note)
+            new_ref_ans: Optional[Dict[str, Any]] = None
+            if recompute_ref and ref is not None and run_area is not None:
+                new_ref_ans = ref["model"].answer(height=ref_height, area=run_area, cancel=job.cancel, progress=tell)
             with p.lock:
                 if job.cancel.is_set() or mark[0] != self.session.circuit:
                     raise Cancelled("a newer bench is in use")
+                if new_ref_ans is not None and self._reference is ref:
+                    ref["answer"] = copy.deepcopy(new_ref_ans)
                 self._model = emi_model
                 self._model_key = model_key
                 self._last = ans
+                self._last_box = cur_box
+                self._last_circuit_key = circuit_key
                 self._mark = mark
                 self._run_id = run_id
                 self._board_name = board_name
@@ -279,12 +410,20 @@ class Emi:
                 }
                 try:
                     change_out = compare(self._reference["answer"], self._last)
+                    notes = list(change_out.get("notes") or [])
+                    if _boxes_differ(self._reference.get("box"), self._last_box):
+                        _append_unique(notes, _BOX_NOTE)
+                    ref_ck = self._reference.get("circuit_key")
+                    if ref_ck is not None and ref_ck != self._last_circuit_key:
+                        _append_unique(notes, _CIRCUIT_NOTE)
+                    change_out["notes"] = notes
                 except ValueError as exc:
                     change_out = {"refused": str(exc)}
             return dict(
                 self._last,
                 ready=True,
                 stale=self._mark != self._stale_mark(),
+                newer_run=self._has_newer_run(),
                 run=self._run_id,
                 board=self._board_name,
                 reference=ref_out,
@@ -299,6 +438,9 @@ class Emi:
                     raise Problem(404, "No magnetic field result yet.")
                 self._reference = {
                     "answer": copy.deepcopy(self._last),
+                    "model": self._model,
+                    "box": self._last_box,
+                    "circuit_key": self._last_circuit_key,
                     "board": self._board_name,
                     "time": datetime.now().astimezone().isoformat(),
                     "frequency": self._last.get("frequency"),
@@ -476,6 +618,14 @@ def _print_emi(
                 rows.append([ftxt, _fmt_level(ln.get("peak")), _fmt_place(ln.get("at"))])
         table(["Frequency", "Largest field", "Place"], rows)
 
+    if change is not None:
+        left = change.get("left") or []
+        if left:
+            print("\nNot compared:")
+            for entry in left:
+                ftxt = _fmt_freq(entry["freq"]) if entry.get("freq") is not None else "h%s" % entry.get("harmonic")
+                print("  %s: %s" % (ftxt, entry.get("reason", "")))
+
     loops = answer.get("loops") or []
     if loops:
         print("\nHot loops:\n")
@@ -500,11 +650,17 @@ def _print_emi(
                 g["layer"],
                 "%.2f" % g["length"],
                 "%.1f, %.1f mm" % (g["x"], g["y"]),
-                unit_text(g["current"], "A"),
+                "-" if g["current"] is None else unit_text(g["current"], "A"),
             ]
             for g in gaps[:10]
         ]
         table(["Net", "Layer", "Length mm", "Place", "Current"], grows)
+
+    chosen_pads = answer.get("pads") or []
+    if chosen_pads:
+        print("\nPads used for bench terminals (change with --pad END=PAD):")
+        for entry in chosen_pads:
+            print("  %s (%s): %s" % (entry["end"], entry["net"], entry["pad"]))
 
     open_terms = answer.get("open") or []
     if open_terms:
@@ -530,8 +686,20 @@ def emi_cmd(args: argparse.Namespace) -> int:
     height = number(args.height) if args.height is not None else HEIGHT
     if not (1.0 <= height <= 50.0):
         raise ValueError("height must be between 1 and 50 mm")
+    analysis: Dict[str, Any] = {"type": "tran", "stop": args.tran}
+    if args.step is not None:
+        max_step = number(args.step)
+        if max_step <= 0.0:
+            raise ValueError("step must be positive")
+        analysis["max_step"] = max_step
     side = str(args.side)
     plane = str(args.plane)
+
+    for out_path in (args.png, args.csv):
+        if out_path:
+            parent = Path(out_path).parent
+            if not parent.is_dir():
+                raise ValueError("%s does not exist" % parent)
 
     copper, thickness, saved_pads = _heat_settings(project.bench)
     if args.pad:
@@ -554,7 +722,7 @@ def emi_cmd(args: argparse.Namespace) -> int:
 
     sim = Simulator()
     try:
-        result = sim.run(project, {"type": "tran", "stop": args.tran})
+        result = sim.run(project, analysis)
         try:
             if not result.ok:
                 raise failure("ngspice stopped before the end", project, result.deck, result.run)
@@ -570,6 +738,8 @@ def emi_cmd(args: argparse.Namespace) -> int:
         sim.close()
 
     area: Optional[Tuple[float, float, float, float]] = None
+    bn: Optional[Tuple[float, float, float, float]] = None
+    bo: Optional[Tuple[float, float, float, float]] = None
     if other_board is not None:
         bn = board_box(board)
         bo = board_box(other_board)
@@ -582,6 +752,8 @@ def emi_cmd(args: argparse.Namespace) -> int:
 
     now_model = model(captured, board, plane=plane, side=side, settings=settings, progress=tell)
     ans = now_model.answer(height=height, area=area, progress=tell)
+    for note in _line_move_notes(lines, ans):
+        _append_unique(ans["notes"], note)
 
     change: Optional[Dict[str, Any]] = None
     notes = list(ans.get("notes") or [])
@@ -589,7 +761,12 @@ def emi_cmd(args: argparse.Namespace) -> int:
         other_model = model(other_captured, other_board, plane=plane, side=side, settings=settings, progress=tell)
         other_ans = other_model.answer(height=height, area=area, progress=tell)
         change = compare(other_ans, ans)
-        notes.extend(change.get("notes") or [])
+        cnotes = list(change.get("notes") or [])
+        if _boxes_differ(bo, bn):
+            _append_unique(cnotes, _BOX_NOTE)
+        change["notes"] = cnotes
+        for note in cnotes:
+            _append_unique(notes, note)
 
     png_info: Optional[Tuple[List[Dict[str, Any]], float, float]] = None
     if args.png:
@@ -624,12 +801,13 @@ def emi_cmd(args: argparse.Namespace) -> int:
             print("note: %s" % text, file=sys.stderr)
 
     has_refused = any(bool(ln.get("refused")) for ln in ans.get("lines") or [])
-    return UNVERIFIED if (has_refused or ans.get("open")) else PASS
+    return UNVERIFIED if (has_refused or ans.get("open") or (change or {}).get("left")) else PASS
 
 
 def add_commands(command: Command) -> None:
     p = command("emi", emi_cmd, "Compute the magnetic near-field map of the board from a transient simulation.")
     p.add_argument("--tran", default="", metavar="STOP", help="transient analysis up to STOP, for example 20u")
+    p.add_argument("--step", default=None, metavar="STEP", help="largest time step, for example 2n")
     p.add_argument("--frequency", default=None, metavar="F", help="switching frequency in Hz, for example 500k")
     p.add_argument("--line", action="append", default=None, metavar="F", help="spectrum frequency in Hz (repeatable)")
     p.add_argument("--height", default=None, metavar="MM", help="height above the board copper in mm (default: 5)")

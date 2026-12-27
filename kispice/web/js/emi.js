@@ -19,6 +19,8 @@ const DEFAULT_SETTINGS = {
 
 const memStore = new Map();
 let draw = () => {};
+let later = () => {};
+const redrawLater = () => setTimeout(() => later());
 let loaded = false;
 let boardRequested = false;
 let gapsShowAll = false;
@@ -154,6 +156,14 @@ function findChangeLine(emi, line, index) {
   return list.find((c) => c.harmonic === line.harmonic) || list[index] || null;
 }
 
+function findLeftLine(emi, line) {
+  const list = emi?.change && !emi.change.refused ? emi.change.left : null;
+  if (!Array.isArray(list)) return null;
+  const exact = list.find((c) => c.harmonic === line.harmonic && Math.abs((c.freq ?? 0) - (line.freq ?? 0)) <= 1e-6 * Math.max(1, line.freq ?? 0));
+  if (exact) return exact;
+  return list.find((c) => c.harmonic === line.harmonic) || null;
+}
+
 function findChangeLoop(emi, loop, index) {
   const list = emi?.change && !emi.change.refused ? emi.change.loops : null;
   if (!Array.isArray(list)) return null;
@@ -245,7 +255,7 @@ function renderFieldGroup() {
     'aria-label': 'Reference plane',
     onchange: (e) => {
       saveSettings({ plane: e.currentTarget.value });
-      draw();
+      redrawLater();
     },
   }, planeOptions(settings).map(([value, label]) => h('option', { value, selected: settings.plane === value }, label)));
 
@@ -260,7 +270,7 @@ function renderFieldGroup() {
       const value = e.currentTarget.value;
       saveSettings({ lines: value });
       linesError = parseLinesText(value).error;
-      draw();
+      redrawLater();
     },
   });
 
@@ -298,7 +308,7 @@ function renderFieldGroup() {
         onChange: (v) => {
           if (typeof v === 'number' && Number.isFinite(v)) {
             saveSettings({ height: v });
-            draw();
+            redrawLater();
           }
         },
       }),
@@ -315,7 +325,7 @@ function renderFieldGroup() {
         min: 1,
         onChange: (v) => {
           saveSettings({ frequency: v });
-          draw();
+          redrawLater();
         },
       }),
       h('label', null, 'Frequencies'),
@@ -326,7 +336,8 @@ function renderFieldGroup() {
     running.error && h('p', { class: 'error-inline' }, running.error),
     emi.ready && h('div', { class: 'emi-summary' },
       h('strong', null, resultLine(emi)),
-      emi.stale && h('span', { class: 'badge warn' }, 'out of date')),
+      emi.stale && h('span', { class: 'badge warn' }, 'out of date'),
+      emi.newer_run && h('span', { class: 'badge warn' }, 'older run')),
     openBlock,
     padsFolded);
 }
@@ -336,6 +347,9 @@ function renderLinesGroup() {
   if (!emi.ready) return null;
   const lines = emi.lines || [];
   const showChange = Boolean(emi.change && !emi.change.refused);
+  const onlyBefore = showChange && Array.isArray(emi.change.left)
+    ? emi.change.left.filter((l) => l.side === 'before' && !lines.some((line) => line.harmonic === l.harmonic))
+    : [];
 
   return h('div', { class: 'group emi-lines-group' },
     h('header', null, h('h3', null, 'Frequencies')),
@@ -349,23 +363,37 @@ function renderLinesGroup() {
           const isRefused = Boolean(line.refused);
           const isSel = !isRefused && app.emiLine === i;
           const changeRow = showChange ? findChangeLine(emi, line, i) : null;
+          const leftRow = showChange ? findLeftLine(emi, line) : null;
           if (isRefused) {
             return h('tr', { class: 'emi-refused', data: { index: String(i) } },
               h('td', null, fmt(line.freq, 'Hz', 3)),
-              h('td', { colspan: showChange ? '2' : '1', class: 'hint' }, line.refused));
+              h('td', { colspan: showChange ? '2' : '1', class: 'hint' }, leftRow?.reason || line.refused));
           }
           const delta = changeRow?.change;
           const deltaClass = typeof delta === 'number' && delta < -0.05 ? 'emi-less' : typeof delta === 'number' && delta > 0.05 ? 'emi-more' : '';
           return h('tr', {
             class: ['link', isSel && 'marked'],
             data: { index: String(i) },
+            tabindex: '0',
+            'aria-selected': String(isSel),
             onclick: () => setEmiLine(i),
+            onkeydown: (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setEmiLine(i);
+              }
+            },
           },
           h('td', null, fmt(line.freq, 'Hz', 3)),
           h('td', { class: 'num' }, fmtDbua(line.peak)),
-          showChange && h('td', { class: ['num', deltaClass] }, fmtDbChange(delta)));
+          showChange && (changeRow
+            ? h('td', { class: ['num', deltaClass] }, fmtDbChange(delta))
+            : h('td', { class: 'hint' }, leftRow?.reason || '—')));
         })))
-      : h('p', { class: 'panel-empty' }, 'No frequencies calculated.'));
+      : h('p', { class: 'panel-empty' }, 'No frequencies calculated.'),
+    onlyBefore.length > 0 && h('div', { class: 'emi-left' },
+      onlyBefore.map((entry) => h('p', { class: 'hint' },
+        `${entry.freq != null ? fmt(entry.freq, 'Hz', 3) : `h${entry.harmonic}`}: ${entry.reason || ''}`))));
 }
 
 function renderLoopsGroup() {
@@ -393,7 +421,15 @@ function renderLoopsGroup() {
           return h('tr', {
             class: ['link', isSel && 'marked'],
             data: { index: String(i) },
+            tabindex: '0',
+            'aria-pressed': String(isSel),
             onclick: () => setEmiLoop(isSel ? null : i),
+            onkeydown: (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setEmiLoop(isSel ? null : i);
+              }
+            },
           },
           h('td', { class: 'emi-loop-name', title: (loop.parts || []).join(' - ') }, (loop.parts || []).join(' - ')),
           h('td', { class: 'num' }, fmt(loop.step, 'A', 3)),
@@ -424,7 +460,14 @@ function renderGapsGroup() {
         h('tbody', null, visible.map((gap, i) => h('tr', {
           class: 'link',
           data: { index: String(i) },
+          tabindex: '0',
           onclick: () => focusBoard(gap.x, gap.y),
+          onkeydown: (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              focusBoard(gap.x, gap.y);
+            }
+          },
         },
         h('td', { class: 'emi-gap-net', title: gap.net || '' }, gap.net || ''),
         h('td', null, gap.layer || ''),
@@ -514,6 +557,7 @@ export async function init(root) {
     renderNotesGroup(),
   ]);
   draw = p.draw;
+  later = p.later;
   draw();
   if (app.tab === 'emi') loadWhenShown();
   on('tab', ({ name }) => {
@@ -522,7 +566,19 @@ export async function init(root) {
   });
   on('emi', p.later);
   on('state', p.later);
-  on('runs', p.later);
+  on('runs', () => {
+    if (app.emi?.ready && app.emi.run != null && !app.emi.newer_run) {
+      const newer = app.runs.some((r) => r.id > app.emi.run && r.analysis?.type === 'tran' && Array.isArray(r.steps) && r.steps.some((s) => s.ok));
+      if (newer) readEmi().catch(report);
+    }
+    p.later();
+  });
+  on('job', (job) => {
+    if (job?.kind === 'emi' && job.status === 'done') readEmi().catch(report);
+  });
+  on('online', (online) => {
+    if (online) readEmi().catch(report);
+  });
   on('board', p.later);
   on('circuit', p.later);
 }

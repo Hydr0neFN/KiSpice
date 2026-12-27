@@ -8,22 +8,23 @@ KiSpice maps the magnetic near field of a board from the currents of a transient
 
 On the page:
 
-1. Run a transient simulation that covers several steady switching periods.
-2. Open the magnetic field view and pick the run, side (`front` or `back`), height (1 to 50 mm) and reference plane (`auto`, `none` or a layer).
-3. If a bench terminal has no pad, pick its pad in `bench.heat.pads` (the same setting as for copper heat).
-4. Keep the result as a reference, save the changed board, run the map again, and read the difference in dB. Remove the reference before changing height or side.
+1. Run a transient simulation that covers several steady switching periods. The **EMI** tab uses the transient run currently shown in the plot (there is no separate run picker). If you run a newer transient later, the badge **older run** appears beside the summary.
+2. Open the **EMI** tab and set the side (`Front` or `Back`), height (1 to 50 mm), reference plane (`Automatic`, `None` or a layer), and optional switching frequency or frequencies list.
+3. If a bench terminal has no pad yet, pick its pad directly in the **EMI** tab under `Where does ... enter the board?`. Chosen pads appear under `Other pads` so you can change them too. Your choice is saved in `bench.heat.pads` (the same setting as for copper heat).
+4. Keep the result as a reference, save the changed board in KiCad, calculate again, and read the change in dB. Remove the reference before changing height or side.
+5. With a heat map or a magnetic field map turned on, the colours of the voltages on the board are hidden. Turn the map off to see the voltages again.
 
 On the command line:
 
 ```sh
-kispice emi --tran 20u --frequency 500k --height 5 --png emi.png
+kispice emi --tran 20u --step 2n --frequency 500k --height 5 --png emi.png
 kispice emi --tran 20u --line 500k --line 5M --with before.kicad_pcb --csv h.csv
 kispice emi --tran 20u --pad PSU1+=J1.1 --side back --plane In1.Cu --json
 ```
 
-`--with` reuses the currents from the one simulation on `OTHER.kicad_pcb` with a shared grid covering both boards, and prints the change from `OTHER` to the project board. `--png` draws the maps side by side on a 40 dB scale below the largest value of all lines. `--csv` writes the last map that was not refused.
+`--step STEP` sets the largest time step of the transient analysis (for example `2n`). `--with` reuses the currents from the one simulation on `OTHER.kicad_pcb` with a shared grid covering both boards, and prints the change from `OTHER` to the project board. Lines that could not be compared are printed under `Not compared:` with the reason. The command also prints the pad chosen for each bench terminal, one line each, with the hint `--pad END=PAD`. `--png` draws the maps side by side on a 40 dB scale below the largest value of all lines. `--csv` writes the last map that was not refused. The folders of `--png` and `--csv` must already exist before the simulation starts.
 
-Exit code: `0` done, `2` error, `3` not complete (a line was refused, or a bench terminal has no pad).
+Exit code: `0` done, `2` error, `3` not complete (a line was refused or could not be compared, or a bench terminal has no pad).
 
 ## What the numbers mean
 
@@ -31,8 +32,12 @@ Exit code: `0` done, `2` error, `3` not complete (a line was refused, or a bench
 - Displayed and CSV levels in dBuA/m are **RMS** values as a spectrum analyzer shows them: `20 log10(H / sqrt(2) / 1e-6)`.
 - A comparison value is `20 log10(now / before)` in dB, clipped to `+-40 dB` and rounded to 2 decimals. Points where both maps are more than 40 dB below the larger of the two peaks are `null`.
 - A negative change means the field is smaller in the new layout; a positive change means it is larger.
-- Hot loops report the current step, rise time, loop area (mm^2) and largest field at the knee frequency `min(1 / (pi * rise), cap)`.
+- Hot loops report the current step, rise time, loop area (mm^2) and largest field at the knee frequency `min(1 / (pi * rise), cap)`. The area of a hot loop is the sum of its lobes, looked at from above.
 - Gap crossings list tracks that cross a gap in their reference plane (up to 10 shown in text output), with the net current at the highest solved line.
+- KiSpice takes the switching frequency from the currents. When the bench has a generator within 10 % of it, KiSpice uses the exact frequency of the generator. A given `--frequency` that is less than 2 % away from the generator or from the currents moves to their frequency, and a note says so. Any other given frequency stays.
+- A requested frequency that is not a multiple of the switching frequency (more than 1 % away) is moved to the nearest harmonic and gets the note `"<asked> is not a multiple of <f0>. The map shows <shown>."`.
+- If the two boards do not share the same outline or position (more than 2 mm difference on any side), KiSpice compares on the union grid and adds the note `"The two boards do not have the same outline or place. Compare the largest values: the change map compares the same place on both boards."`.
+- If the bench circuit changed after the reference was kept (loads, sources, models), KiSpice adds the note `"The circuit changed after the reference was kept, so the change does not come from the layout alone."`.
 
 ## Method in short steps
 
@@ -47,7 +52,7 @@ Exit code: `0` done, `2` error, `3` not complete (a line was refused, or a bench
 
 | Case | Result |
 |---|---|
-| Track over a solid plane, against the exact formula, 0.2 mm and 1.5 mm above the plane | less than 0.01 dB, down to 20 dB below the peak |
+| Track over a solid plane with a known current, against the exact formula, 0.2 mm and 1.5 mm above the plane | less than 0.01 dB, down to 20 dB below the peak (checks the field calculation step only) |
 | Measured board, 50 to 160 MHz: a 3 mm track over a plane, probe 10 mm above it [1] | peak 1.0 dB too high; 0.7 to 2.6 dB off on the slopes; the null at 11.0 mm (measured: 10.0 mm on one side, 10.8 mm on the other) |
 | The same board at 0.5 GHz and 1 GHz, above the frequency limit of KiSpice for this board (168 MHz) [1] | peak 1.4 dB and 2.7 dB too high; up to 3.3 dB and 8.3 dB off next to the null |
 | Measured 1 mm track on a 0.5 mm board, scanned between 2 and 8 GHz, also above the limit [2] | peak at 0.90 mm from the middle (measured: 0.9 to 1.0 mm); about 3 dB too high at 2 mm |
@@ -60,6 +65,11 @@ switching converter was found with its board files, so this case is not checked.
 
 ## What the map is not
 
+- The circuit must be settled when the map runs. KiSpice compares the periods of the map and as many periods before them. When the fundamental current of a strong pin changes by more than 5 %, it adds a note with both values: make the run longer.
+- A converter in burst mode or with pulse skipping also has lines at the repeat rate of the bursts. The map shows only the time with switching, and a note gives the start and the end of the last pause. A pause in the first half of the run does not count: a converter that starts can stop for some time.
+- A line or a hot loop is refused when a net that carries more than 5 % of its current has no complete copper path. The reason names the net.
+- A second converter switching at another frequency is not in the map and gets the note `"The current of <pin> repeats at <f1>, not at a multiple of <f0>; the map does not show it correctly."`.
+- With a heat map or a magnetic field map shown on the board, the colours of the voltages are hidden.
 - No EMC test and no regulatory chart: use it only to compare two layouts with the same circuit, frequency and height.
 - Magnetic near field of the simulated currents only: no E field, no far field, no cable, no common-mode current and no enclosure.
 - No field of the parts themselves (inductor leakage, package leads or core).

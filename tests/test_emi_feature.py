@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import csv
 import http.client
@@ -16,7 +15,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from kispice import kicad
 from kispice.__main__ import parser
 from kispice.api import Problem, Raw
 from kispice.expr import Wave
@@ -30,14 +28,21 @@ from kispice.sim.studies import Step
 from tests.test_currents import _pad_fp, _rect_edge
 
 
-def _board_text(pad_x: float = 10.0, pad_y: float = 10.0, trace_end_x: float = 20.0) -> str:
+def _board_text(pad_x: float = 10.0, pad_y: float = 10.0, trace_end_x: float = 20.0, shift_x: float = 0.0, shift_y: float = 0.0) -> str:
+    px = pad_x + shift_x
+    py = pad_y + shift_y
+    tx = trace_end_x + shift_x
+    edge = (
+        f'  (gr_rect (start {shift_x} {shift_y}) (end {shift_x + 30.0} {shift_y + 30.0})'
+        ' (stroke (width 0.1) (type default)) (fill none) (layer "Edge.Cuts"))\n'
+    ) if (shift_x or shift_y) else _rect_edge(30.0, 30.0)
     body = (
-        _pad_fp("R1", "1", pad_x, pad_y, 1.0, 1.0, net='1 "N1"')
-        + _pad_fp("R1", "2", trace_end_x, pad_y, 1.0, 1.0, net='2 "GND"')
-        + _pad_fp("C1", "1", pad_x, pad_y + 10.0, 1.0, 1.0, net='1 "N1"')
-        + _pad_fp("C1", "2", trace_end_x, pad_y + 10.0, 1.0, 1.0, net='2 "GND"')
-        + f'  (segment (start {pad_x} {pad_y}) (end {pad_x} {pad_y + 10.0}) (width 0.5) (layer "F.Cu") (net 1))\n'
-        + f'  (segment (start {trace_end_x} {pad_y}) (end {trace_end_x} {pad_y + 10.0}) (width 0.5) (layer "F.Cu") (net 2))\n'
+        _pad_fp("R1", "1", px, py, 1.0, 1.0, net='1 "N1"')
+        + _pad_fp("R1", "2", tx, py, 1.0, 1.0, net='2 "GND"')
+        + _pad_fp("C1", "1", px, py + 10.0, 1.0, 1.0, net='1 "N1"')
+        + _pad_fp("C1", "2", tx, py + 10.0, 1.0, 1.0, net='2 "GND"')
+        + f'  (segment (start {px} {py}) (end {px} {py + 10.0}) (width 0.5) (layer "F.Cu") (net 1))\n'
+        + f'  (segment (start {tx} {py}) (end {tx} {py + 10.0}) (width 0.5) (layer "F.Cu") (net 2))\n'
     )
     return (
         '(kicad_pcb (version 20221018) (generator pcbnew)\n'
@@ -50,7 +55,7 @@ def _board_text(pad_x: float = 10.0, pad_y: float = 10.0, trace_end_x: float = 2
         '  (net 0 "")\n'
         '  (net 1 "N1")\n'
         '  (net 2 "GND")\n'
-        + _rect_edge(30.0, 30.0)
+        + edge
         + body
         + ')\n'
     )
@@ -420,6 +425,91 @@ class TestEmiRoutes(unittest.TestCase):
             srv.quit()
             t.join(timeout=2.0)
 
+    def test_m1_huge_numbers_and_bad_heat_settings_return_400(self):
+        _add_run(self.session, 1, kind="tran", ok=True, circuit=1)
+        huge = 10 ** 400
+        for body in (
+            {"run": 1, "frequency": huge},
+            {"run": 1, "height": huge},
+            {"run": 1, "lines": [huge]},
+        ):
+            with self.subTest(body=body):
+                with self.assertRaises(Problem) as ctx:
+                    emi_feature._post_emi(self.session, None, {}, body)
+                self.assertEqual(ctx.exception.status, 400)
+
+        with mock.patch.dict(self.project.bench["heat"], {"copper": "not-a-number"}):
+            with self.assertRaises(Problem) as ctx:
+                emi_feature._post_emi(self.session, None, {}, {"run": 1})
+            self.assertEqual(ctx.exception.status, 400)
+
+    def test_b1_shifted_board_recomputes_reference_on_union_and_adds_note(self):
+        # Shifting the entire board by 60 mm keeps every relative geometry and current identical,
+        # so the change of the largest field is 20 * log10(1) = 0.0 dB.
+        _add_run(self.session, 1, kind="tran", ok=True, circuit=1)
+        jv1 = emi_feature._post_emi(self.session, None, {}, {"run": 1, "frequency": 500e3, "lines": [500e3]})
+        self.assertEqual(_wait_job(self.session, jv1)["status"], "done")
+        kept = emi_feature._reference(self.session, None, {}, {"keep": True})
+        self.assertEqual(kept["change"]["lines"][0]["change"], 0.0)
+        self.assertNotIn(emi_feature._BOX_NOTE, kept["change"]["notes"])
+
+        self.project.board_path.write_text(_board_text(shift_x=60.0), encoding="utf-8")
+        jv2 = emi_feature._post_emi(self.session, None, {}, {"run": 1, "frequency": 500e3, "lines": [500e3]})
+        self.assertEqual(_wait_job(self.session, jv2)["status"], "done")
+        ans2 = emi_feature._get_emi(self.session, None, {}, None)
+        self.assertIsNotNone(ans2["change"])
+        self.assertNotIn("refused", ans2["change"])
+        self.assertAlmostEqual(ans2["change"]["lines"][0]["change"], 0.0, delta=0.1)
+        self.assertIn(emi_feature._BOX_NOTE, ans2["change"]["notes"])
+
+    def test_m6_non_harmonic_line_adds_note_only_above_1_percent(self):
+        # 250 kHz / 500 kHz = 0.5 -> nearest harmonic h=1 (500 kHz). |500-250|/250 = 100% > 1% -> note.
+        # 502 kHz / 500 kHz = 1.004 -> nearest harmonic h=1 (500 kHz). |500-502|/502 = 0.4% <= 1% -> no note.
+        _add_run(self.session, 1, kind="tran", ok=True, circuit=1)
+        with mock.patch.object(emi_feature, "capture", return_value=SimpleNamespace(f0=500e3)), mock.patch.object(
+            emi_feature, "model", return_value=_fake_model({"scale": 1.0})
+        ):
+            jv1 = emi_feature._post_emi(self.session, None, {}, {"run": 1, "lines": [250e3]})
+            self.assertEqual(_wait_job(self.session, jv1)["status"], "done")
+            ans1 = emi_feature._get_emi(self.session, None, {}, None)
+            self.assertIn("250 kHz is not a multiple of 500 kHz. The map shows 500 kHz.", ans1["notes"])
+
+            jv2 = emi_feature._post_emi(self.session, None, {}, {"run": 1, "lines": [502e3]})
+            self.assertEqual(_wait_job(self.session, jv2)["status"], "done")
+            ans2 = emi_feature._get_emi(self.session, None, {}, None)
+            self.assertFalse(any("is not a multiple of" in n for n in ans2["notes"]))
+
+    def test_n1_newer_run_badge_flag(self):
+        _add_run(self.session, 1, kind="tran", ok=True, circuit=1)
+        with mock.patch.object(emi_feature, "capture", return_value=SimpleNamespace(f0=500e3)), mock.patch.object(
+            emi_feature, "model", return_value=_fake_model({"scale": 1.0})
+        ):
+            jv = emi_feature._post_emi(self.session, None, {}, {"run": 1})
+            self.assertEqual(_wait_job(self.session, jv)["status"], "done")
+
+        self.assertFalse(emi_feature._get_emi(self.session, None, {}, None)["newer_run"])
+        _add_run(self.session, 2, kind="ac", ok=True, circuit=1)
+        _add_run(self.session, 3, kind="tran", ok=False, circuit=1)
+        self.assertFalse(emi_feature._get_emi(self.session, None, {}, None)["newer_run"])
+        _add_run(self.session, 4, kind="tran", ok=True, circuit=1)
+        self.assertTrue(emi_feature._get_emi(self.session, None, {}, None)["newer_run"])
+
+    def test_n2_circuit_change_adds_note(self):
+        _add_run(self.session, 1, kind="tran", ok=True, circuit=1)
+        with mock.patch.object(emi_feature, "capture", return_value=SimpleNamespace(f0=500e3)), mock.patch.object(
+            emi_feature, "model", return_value=_fake_model({"scale": 1.0})
+        ):
+            jv1 = emi_feature._post_emi(self.session, None, {}, {"run": 1})
+            self.assertEqual(_wait_job(self.session, jv1)["status"], "done")
+            kept = emi_feature._reference(self.session, None, {}, {"keep": True})
+            self.assertNotIn(emi_feature._CIRCUIT_NOTE, kept["change"]["notes"])
+
+            self.project.bench["loads"] = [{"id": "LOAD1", "type": "r", "ohms": 10}]
+            jv2 = emi_feature._post_emi(self.session, None, {}, {"run": 1})
+            self.assertEqual(_wait_job(self.session, jv2)["status"], "done")
+            ans2 = emi_feature._get_emi(self.session, None, {}, None)
+            self.assertIn(emi_feature._CIRCUIT_NOTE, ans2["change"]["notes"])
+
 
 class TestEmiCommand(unittest.TestCase):
     def setUp(self):
@@ -530,6 +620,105 @@ class TestEmiCommand(unittest.TestCase):
         self.assertTrue(
             out.strip().endswith("The map compares two layouts of one circuit. It is not an EMC test.")
         )
+
+    def test_command_exit_3_for_a_line_without_a_comparison(self):
+        bare = self.folder / "bare.kicad_pcb"  # placed, but without tracks
+        bare.write_text("".join(ln for ln in _board_text().splitlines(True) if "(segment " not in ln), encoding="utf-8")
+        code, out, _ = self._run_cmd([str(self.folder), "--tran", "10u", "--frequency", "500k", "--line", "500k", "--with", str(bare)])
+        self.assertEqual(code, 3)
+        self.assertIn("500 kHz: Refused in before: Net N1 is open", out)
+
+    def test_command_b1_with_shifted_board_adds_note(self):
+        shifted = self.folder / "shifted.kicad_pcb"
+        shifted.write_text(_board_text(shift_x=60.0), encoding="utf-8")
+        code, out, err = self._run_cmd(
+            [str(self.folder), "--tran", "10u", "--frequency", "500k", "--line", "500k", "--with", str(shifted), "--json"]
+        )
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertAlmostEqual(data["change"]["lines"][0]["change"], 0.0, delta=0.1)
+        self.assertIn(emi_feature._BOX_NOTE, data["change"]["notes"])
+
+        same = self.folder / "same.kicad_pcb"
+        same.write_text(_board_text(), encoding="utf-8")
+        code_s, out_s, _ = self._run_cmd(
+            [str(self.folder), "--tran", "10u", "--frequency", "500k", "--line", "500k", "--with", str(same), "--json"]
+        )
+        self.assertEqual(code_s, 0)
+        self.assertNotIn(emi_feature._BOX_NOTE, json.loads(out_s)["change"]["notes"])
+
+    def test_command_m6_non_harmonic_line_note(self):
+        code, out, err = self._run_cmd(
+            [str(self.folder), "--tran", "10u", "--frequency", "500k", "--line", "250k"]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("250 kHz is not a multiple of 500 kHz. The map shows 500 kHz.", err)
+
+        code2, out2, err2 = self._run_cmd(
+            [str(self.folder), "--tran", "10u", "--frequency", "500k", "--line", "502k"]
+        )
+        self.assertEqual(code2, 0)
+        self.assertNotIn("is not a multiple of", err2)
+
+    def test_command_n3_missing_output_folder_fails_before_sim(self):
+        missing = self.folder / "no_such_dir"
+        for flag in ("--png", "--csv"):
+            with self.subTest(flag=flag):
+                args = parser().parse_args(["emi", str(self.folder), "--tran", "10u", flag, str(missing / "out.bin")])
+                with mock.patch.object(emi_feature, "open_project", return_value=self.project), mock.patch.object(
+                    emi_feature, "Simulator", side_effect=AssertionError("Simulator must not start")
+                ):
+                    with self.assertRaisesRegex(ValueError, "no_such_dir does not exist"):
+                        emi_feature.emi_cmd(args)
+
+    def test_command_step_passes_max_step(self):
+        seen = []
+
+        def fake_run(proj, analysis):
+            seen.append(dict(analysis))
+            return _FakeResult(proj.design, kind="tran")
+
+        args = parser().parse_args(["emi", str(self.folder), "--tran", "10u", "--step", "2n", "--frequency", "500k", "--line", "500k"])
+        fake_sim = SimpleNamespace(run=fake_run, close=lambda: None)
+        with mock.patch.object(emi_feature, "open_project", return_value=self.project), mock.patch.object(
+            emi_feature, "Simulator", return_value=fake_sim
+        ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = emi_feature.emi_cmd(args)
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, [{"type": "tran", "stop": "10u", "max_step": 2e-9}])
+
+        bad_args = parser().parse_args(["emi", str(self.folder), "--tran", "10u", "--step", "0"])
+        with mock.patch.object(emi_feature, "open_project", return_value=self.project):
+            with self.assertRaisesRegex(ValueError, "step must be positive"):
+                emi_feature.emi_cmd(bad_args)
+
+    def test_command_prints_left_and_chosen_pads(self):
+        out_buf = io.StringIO()
+        fake_answer = {
+            "frequency": 500e3,
+            "periods": 5,
+            "plane": None,
+            "lines": [{"harmonic": 1, "freq": 500e3, "peak": 1.0, "at": [10.0, 10.0], "refused": ""}],
+            "loops": [],
+            "gaps": [],
+            "pads": [
+                {"end": "PSU1+", "net": "+5V", "pad": "U1.3"},
+                {"end": "PSU1-", "net": "GND", "pad": "J1.2"},
+            ],
+            "open": [],
+        }
+        fake_change = {
+            "lines": [{"harmonic": 1, "freq": 500e3, "before": 1.0, "now": 1.0, "change": 0.0}],
+            "left": [{"harmonic": 60, "freq": 30e6, "side": "now", "reason": "Refused in now: Time step too coarse."}],
+        }
+        with contextlib.redirect_stdout(out_buf):
+            emi_feature._print_emi(fake_answer, "F.Cu", change=fake_change)
+        text = out_buf.getvalue()
+        self.assertIn("Not compared:", text)
+        self.assertIn("30 MHz: Refused in now: Time step too coarse.", text)
+        self.assertIn("--pad END=PAD", text)
+        self.assertIn("PSU1+ (+5V): U1.3", text)
+        self.assertIn("PSU1- (GND): J1.2", text)
 
 
 if __name__ == "__main__":
