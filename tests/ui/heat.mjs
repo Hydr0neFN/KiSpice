@@ -54,6 +54,39 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
   const shareText = await page.$eval('#tab-heat .heat-shares', (el) => el.textContent || '');
   assert(/Where the heat comes from/.test(shareText) && /Self/.test(shareText) && /%/.test(shareText) && /K/.test(shareText), `Unexpected shares section: ${shareText}`);
 
+  // H4: after a run, Parts table comes before Board and notes are collapsed below Parts.
+  const orderAfterRun = await page.evaluate(() => [...document.querySelectorAll('#tab-heat > .group h3')].map((el) => el.textContent));
+  assert(orderAfterRun.indexOf('Parts') < orderAfterRun.indexOf('Board'), `Expected Parts before Board after run, got ${orderAfterRun}`);
+  // Only the notes about the method go into the closed box. An important note and a note that the page does not know stand above the table.
+  const boxed = ['No stackup in the file; assumed 35 um copper.', 'Part J1 has no body outline; heat spread over its pads.', '12 nets were left out of the copper heat (below 10 mA RMS on every pin).',
+    'Air at 2 m/s: h = 18.1 W/m2K along a flat plate of 60 mm (estimate). A board with parts differs by a factor, tall parts shade others. RthJA and heatsink K/W stay as for still air.',
+    'Heat shares were worked out for the 4 hottest parts only (time limit).', 'The power of U1 moved by more than 10 % when the parts got warm. The table shows the last run.'];
+  const above = ['3 copper zones are unfilled; press B in the PCB editor to fill.', 'Net /SW was left out of the copper heat: its currents do not add up to zero (no model for U2).', 'No board outline found; using the board bounds.',
+    '2 nets were left out of the copper heat: their currents have no defined value (N1, N2).', 'The run has less than 4 periods of the generator, so KiSpice cannot check that the circuit settled. Make the run longer.',
+    'Box: the air in the box goes above 200 degC. The numbers here are for 180.0 degC inside, so the parts get hotter.', 'A note of a later version.'];
+  const sorted = await page.evaluate((notes) => import('/js/heat_notes.js').then((m) => m.sortNotes(notes)), [...boxed, ...above]);
+  assert(JSON.stringify(sorted) === JSON.stringify({ shown: above, boxed }), `Unexpected place of the notes: ${JSON.stringify(sorted)}`);
+  const lost = Array.from({ length: 8 }, (_, i) => `Net N${i} was left out of the copper heat: the board has no net of this name. Update the PCB from the schematic.`);
+  const many = await page.evaluate((notes) => import('/js/heat_notes.js').then((m) => m.sortNotes(notes)), lost);
+  assert(many.boxed.length === 8 && many.shown.join() === '8 nets are not in the copper heat: N0, N1, N2, N3, N4, N5 and 2 more. The notes below the table give the reasons.', `Unexpected line for many nets: ${JSON.stringify(many)}`);
+
+  // H4: inside U1, "Where the heat comes from" appears before the form inputs, and "More" starts closed.
+  const detailCheck = await page.evaluate(() => {
+    const detail = document.querySelector('#tab-heat .heat-detail');
+    const shares = detail?.querySelector('.heat-shares');
+    const form = detail?.querySelector(':scope > .panel-form');
+    const more = detail?.querySelector('details.heat-part-more');
+    return {
+      sharesBeforeForm: Boolean(shares && form && (shares.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING)),
+      moreExists: Boolean(more),
+      moreClosed: more ? !more.open : false,
+      marginText: document.querySelector('#tab-heat .heat-table tbody tr.link .heat-margin')?.textContent || '',
+    };
+  });
+  assert(detailCheck.sharesBeforeForm, 'Expected shares before inputs in U1 details');
+  assert(detailCheck.moreExists && detailCheck.moreClosed, 'Expected closed More <details> in U1 details');
+  assert(/K/.test(detailCheck.marginText), `Expected Margin in K, got ${detailCheck.marginText}`);
+
   // Toggle heat map on PCB and check that canvas pixels change and legend shows two temperatures.
   const canvasPixels = () => page.$eval('#board canvas.board-canvas', (c) => c.toDataURL());
   const beforeMap = await canvasPixels();
@@ -89,11 +122,12 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
   const diff = secondTemp - firstTemp;
   assert(diff > 18 && diff < 28, `Expected U1 to be about 23 °C hotter, got ${diff.toFixed(1)} °C (${firstTemp} -> ${secondTemp})`);
 
-  // Network text "5 1m; 10 100m" is stored as pairs.
-  if (!await page.$('#tab-heat input[aria-label="U1 network"]')) {
-    await page.evaluate(() => [...document.querySelectorAll('#tab-heat .heat-table tbody tr.link')].find((tr) => tr.dataset.ref === 'U1')?.click());
-    await until(() => document.querySelector('#tab-heat input[aria-label="U1 network"]'));
-  }
+  // Network text "5 1m; 10 100m" is stored as pairs (open More <details> first).
+  await page.evaluate(() => {
+    const more = document.querySelector('#tab-heat details.heat-part-more');
+    if (more && !more.open) more.querySelector('summary')?.click();
+  });
+  await until(() => document.querySelector('#tab-heat details.heat-part-more[open] input[aria-label="U1 network"]'));
   await set('#tab-heat input[aria-label="U1 network"]', '5 1m; 10 100m');
   await until(() => import('/js/core.js').then((c) => {
     const pairs = c.app.state.bench.heat?.parts?.U1?.pairs;
@@ -256,7 +290,12 @@ const cooling = async ({ page, shot, until, click, fill }) => {
   await until(() => document.querySelector('#tab-heat input[title="Box U (W/m²K)"]'));
   await until(() => document.querySelector('#tab-heat .heat-table tbody tr[data-ref="U1"]'));
   await page.evaluate(() => document.querySelector('#tab-heat .heat-table tbody tr[data-ref="U1"]').click());
-  await until(() => document.querySelector('#tab-heat input[title="U1 Heatsink (K/W)"]'));
+  await until(() => document.querySelector('#tab-heat details.heat-part-more'));
+  await page.evaluate(() => {
+    const more = document.querySelector('#tab-heat details.heat-part-more');
+    if (more && !more.open) more.querySelector('summary')?.click();
+  });
+  await until(() => document.querySelector('#tab-heat details.heat-part-more[open] input[title="U1 Heatsink (K/W)"]'));
   await set('U1 power (W)', '1');
   await savedPart('power', 1);
   await set('U1 Heatsink (K/W)', '10');

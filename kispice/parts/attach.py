@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Opt
 
 from ..kicad import cache_dir, fingerprint
 from ..kicad.design import Component, letters_of
-from ..kicad.spicefile import KicadNetlist, KicadPart
+from ..kicad.spicefile import KicadNetlist
 from ..ltspice import library
 from ..ltspice.translate import ANALYSES, LOGIC_SUPPLY, NOTES, needs_device, number, param_name, safe_name, translate
 from ..safety import Refused, first_fault, full_paths, normalize, refuse_network, safe_lines
@@ -232,7 +232,7 @@ def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Option
     if touchstone.is_touchstone(path):
         pins, conducts = len(comp.pins) if comp else 0, _CONDUCTS.get(letters_of(comp.ref if comp else ref))
         return _keep((str(path), name.lower(), "pins", str(pins), str(conducts)), lambda: _network(path, name.lower(), pins, conducts))
-    key = (str(path), name.lower(), part.name.lower() if part else "")
+    key = (str(path), name.lower(), part.name.lower() if part else "") + tuple(map(str, folders))
 
     def read() -> Found:
         lib = library.load(path)
@@ -292,7 +292,8 @@ def _take(lib: library.LibFile, name: str, path: Path, folders: Sequence[Path], 
         pins = [drawn[i] for i in sorted(drawn)]
     got = library.extract(main.name, files, [path.parent] + list(folders))
     found = finish(got, Found(part.name if part else title, letter, pins, Block(key, "", []), dict((main if source.kind == "subckt" else source).params), notes,
-                              path=str(path), files=[Path(p) for p in got.files], whole=not got.missing))
+                              path=str(path), files=[Path(p) for p in got.files], whole=not got.missing),
+                   own=any(Path(f).name == library.MODEL_FOLDER for f in folders))
     if source.kind == "model":
         found.params = {k: v for k, v in found.params.items() if k not in NOTES and k not in found.idle}
         found.tuned = lambda values: _tuned(got, source, found, values)
@@ -367,13 +368,16 @@ def _tuned(got: library.Extract, source: library.Definition, found: Found, value
     params.update((k, num(v)) for k, v in values.items())
     line = ".model %s %s%s(%s)" % (name, "ako:%s " % base if base else "", mtype, " ".join(flags + ["%s=%s" % pair for pair in params.items()]))
     new = library.Extract()
-    new.globals, new.missing = got.globals, got.missing
+    new.globals, new.missing, new.absent = got.globals, got.missing, got.absent
     new.defs = [library.Definition(name, "model", mtype, source.path, source.line, [], params, [line]) if d.kind == "model" and d.name == name else d for d in got.defs]
     return finish(new, replace(found, notes=[], block=Block("%s|%s" % (found.block.key, sorted(values.items())), "", []))).block
 
 
-def finish(got: library.Extract, found: Found, params: Sequence[str] = ()) -> Found:
-    """Translate the definitions of a model for ngspice, and put them into found. The last definition is the model. params holds .param and .func lines."""
+def finish(got: library.Extract, found: Found, params: Sequence[str] = (), own: bool = True) -> Found:
+    """Translate the definitions of a model for ngspice, and put them into found. The last definition is the model. params holds .param and .func lines.
+
+    own is False when the search for files does not include the model folder of the project.
+    """
     main = got.defs[-1]
     done = translate(got.defs, list(params) + got.globals)
     lines = [full_paths(ln, Path(found.path).parent) for ln in done.lines]
@@ -393,7 +397,12 @@ def finish(got: library.Extract, found: Found, params: Sequence[str] = ()) -> Fo
     if changes:
         found.notes.append("Approximate translation: %s." % ", ".join(changes[:6]))
     if got.missing:
-        found.problem = "The model needs %s, which KiSpice cannot find." % ", ".join(got.missing[:4])
+        found.problem = "The model needs %s, which KiSpice cannot find." % ", ".join((got.absent or got.missing)[:4])
+        if got.absent:
+            if own:
+                found.problem += " Put the file%s in %s/ or click Add a file." % ("s"[:len(got.absent) > 1], library.MODEL_FOLDER)
+        elif all(re.fullmatch(r"[^\s()]+", name) for name in got.missing):  # the others give their own reason
+            found.problem += " Add its .subckt or .model lines, or a line .include with the name of its file."
     elif done.unsupported:
         reasons = sorted({"%s: %s" % (c.before[:40].strip(), c.after or c.rule) for c in done.unsupported})
         found.problem = "KiSpice cannot translate %d line%s. %s" % (len(done.unsupported), "s"[:len(done.unsupported) > 1], "; ".join(reasons[:3]))
@@ -567,7 +576,7 @@ def bind(comp: Component, spec: Dict[str, Any], folder: Path, ltspice: LtspiceLi
     try:
         if kind == "spice":
             place = ltspice.folder
-            found, own = read_own_text(comp, str(spec.get("text") or ""), folder, [place / "sub", place / "cmp", place] if place else [])
+            found, own = read_own_text(comp, str(spec.get("text") or ""), folder, [folder / library.MODEL_FOLDER] + ([place / "sub", place / "cmp", place] if place else []))
         elif kind == "ltspice":
             found = ltspice.find(str(spec.get("name") or comp.value))
         else:
@@ -577,7 +586,7 @@ def bind(comp: Component, spec: Dict[str, Any], folder: Path, ltspice: LtspiceLi
             files = [path] if path != folder else []
             if ibis.is_ibis(path):
                 return _chip(comp, spec, path, volts or {})
-            found = read_model(path, str(spec.get("name") or ""), comp=comp)
+            found = read_model(path, str(spec.get("name") or ""), [folder / library.MODEL_FOLDER], comp=comp)
     except (LookupError, OSError, ValueError, ArithmeticError, RecursionError) as exc:
         text = str(exc)
         if isinstance(exc, OSError) and exc.strerror:

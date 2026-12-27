@@ -12,7 +12,7 @@ let stars = new Set();
 // The forms and the results. They stay when the panel is drawn again. circuit is the state of the circuit that a result belongs to.
 const sweep = { path: '', low: null, high: null, count: 10, log: true, series: '', row: null, error: '' };
 const goal = { expr: '', unit: '', error: '' }; // the measurement of "Find a value" and of "Tolerances"
-const seek = { path: '', target: 2, row: null, error: '', result: null, circuit: 0 };
+const seek = { path: '', target: 2, row: null, error: '', result: null, circuit: 0, used: null };
 const effects = { row: null, error: '', result: null, circuit: 0 };
 const monte = { count: 100, row: null, error: '', result: null, values: [], circuit: 0 };
 const plan = { changes: [], locks: [], chosen: [] }; // chosen: the parts with a tick
@@ -284,9 +284,14 @@ function seekResult() {
   const use = async (value) => {
     await setValue(result.path, value);
     await readState();
+    await readPlan();
+    seek.used = { path: result.path, label, text: editText(value, item.unit) };
     seek.circuit = app.state.circuit; // the result does not depend on the old value
     view.draw();
   };
+  const used = seek.used && seek.used.path === result.path ? seek.used : null;
+  const usedRef = used?.path.split('.')[0];
+  const usedChange = usedRef ? plan.changes.find((c) => c.ref === usedRef) : null;
   return h('div', { class: 'study-result' },
     result.found ? h('p', null, `${label} = ${x(result.value)} gives ${y(result.result)}.`)
       : result.jump ? h('p', { class: 'warn' }, `The result jumps over the target between ${x(result.jump[0])} and ${x(result.jump[1])}.`)
@@ -297,6 +302,15 @@ function seekResult() {
       h('tbody', null, result.standard.map((s) => h('tr', null,
         h('td', null, s.series), h('td', { class: 'num' }, x(s.value)), h('td', { class: 'num' }, y(s.result)),
         h('td', { class: 'num' }, h('button', { class: 'btn small', type: 'button', onclick: (e) => act(e.currentTarget, () => use(s.value)) }, `Use ${editText(s.value, item.unit)}`)))))),
+    used && usedChange && h('div', { class: 'wb-inline', role: 'status' },
+      h('p', { class: 'hint' }, `${used.label} is ${used.text} on the bench. The schematic still has its old value.`),
+      h('button', {
+        class: 'btn primary small',
+        type: 'button',
+        disabled: Boolean(usedChange.problem),
+        title: usedChange.problem || undefined,
+        onclick: (e) => act(e.currentTarget, () => writeBack([usedChange.ref])),
+      }, 'Write to the schematic')),
     h('p', { class: 'chart-name' }, `${result.expr} for each ${label}. Dashed: the target.`),
     h('div', { class: 'chart-box' }, line(result.tried, { xUnit: item.unit, yUnit: result.unit, log: Boolean(item.log), target: result.target, mark: result.found ? { x: result.value, y: result.result } : null })));
 }
@@ -307,8 +321,8 @@ function seekGroup() {
     h('div', { class: 'panel-form' },
       h('label', null, 'Change'), picker({ value: seek.path, options: choices, title: 'Value to find', onChange: (path) => { seek.path = path; } }),
       h('label', null, 'So that'), goalBox('Measurement to reach'),
-      h('label', null, 'Is'), numberBox({ value: seek.target, unit: goal.unit, title: 'Target', onChange: (v) => { seek.target = v; } })),
-    h('div', { class: 'panel-run' }, studyButton(seek, 'Find it', () => study(seek, '/api/solve', { path: seek.path, expr: goal.expr, target: seek.target }), 'primary')),
+      h('label', null, 'Is'), numberBox({ value: seek.target, unit: goal.unit, min: -Infinity, title: 'Target', onChange: (v) => { seek.target = v; } })),
+    h('div', { class: 'panel-run' }, studyButton(seek, 'Find it', () => { seek.used = null; return study(seek, '/api/solve', { path: seek.path, expr: goal.expr, target: seek.target }); }, 'primary')),
     studyState(seek),
     seekResult());
 }

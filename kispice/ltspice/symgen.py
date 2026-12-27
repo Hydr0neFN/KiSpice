@@ -19,7 +19,7 @@ from . import library
 
 LIBRARY = "KiSpice"
 SYMBOLS = "kispice.kicad_sym"
-MODELS = "kispice-models"
+MODELS = library.MODEL_FOLDER
 STEP = 2.54
 _FONT = "(effects (font (size 1.27 1.27))%s)"
 _OUTPUTS = re.compile(r"(V?OUT|O|Q|SW|LX|PH|PG|PGOOD|FLAG|FAULT)[AB\d_+-]*$", re.I)

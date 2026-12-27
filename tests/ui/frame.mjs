@@ -21,6 +21,7 @@ const scenario = (theme) => async ({ page, shot, until, api, click }) => {
   const pairs = [['4k7', 4700], ['100n', 1e-7], ['1M', 1e6], ['1m', 1e-3], ['4.7 kΩ', 4700], ['2R2', 2.2], ['3V3', 3.3], ['1e-6', 1e-6], ['-5 V', -5], ['10uF', 1e-5], ['2,5', 2.5], ['1meg', 1e6], ['50 %', 50], ['13 V/µs', 13]];
   for (const [t, v] of pairs) equal(await core((c, x) => Number(c.parseNumber(x).toPrecision(9)), t), v, `parseNumber ${t}`);
   equal(await core((c) => String(c.parseNumber('abc'))), 'NaN', 'parseNumber abc');
+  for (const t of ['1e999', '-1e999', '1e308k']) equal(await core((c, x) => c.checkNumber(x, 'V').error, t), 'This number is too large.', `checkNumber ${t}`);
   const shown = [[4700, 'ohm', '4.7\u00a0kΩ'], [1e-7, 'F', '100\u00a0nF'], [999.96, 'V', '1\u00a0kV'], [0, 'V', '0\u00a0V'], [-12, 'V', '−12\u00a0V'], [27, 'degC', '27\u00a0°C'], [0.5, '', '0.5'], [47000, '', '47k'], [45, 'deg', '45°'], [1.23456e-5, 'A', '12.35\u00a0µA'], [2.5e15, 'ohm', '2500\u00a0TΩ'], [0.5, 'V/us', '0.5\u00a0V/µs']];
   for (const [v, u, t] of shown) equal(await core((c, x, y) => c.fmt(x, y), v, u), t, `fmt ${v}`);
 
@@ -62,6 +63,29 @@ const scenario = (theme) => async ({ page, shot, until, api, click }) => {
     await page.keyboard.press(key);
     await until((n) => document.querySelectorAll('#tabs button')[n - 1].getAttribute('aria-selected') === 'true', Number(key));
   }
+
+  // Space opens the focused row of the parts table and does not start a simulation as well
+  await click('#for-parts');
+  await until(() => document.querySelector('#tab-parts .part-back, #tab-parts .parts-table'));
+  await page.evaluate(() => document.querySelector('#tab-parts .part-back')?.click()); // R1 is still selected
+  await until(() => document.querySelector('#tab-parts .parts-table tr[data-ref=R1]'));
+  const posts = [];
+  page.on('request', (r) => r.method() === 'POST' && posts.push(r.url()));
+  await page.focus('#tab-parts .parts-table tr[data-ref=R1]');
+  await page.keyboard.press('Space');
+  await until(() => document.querySelector('#tab-parts .part-back'));
+  await new Promise((r) => setTimeout(r, 300));
+  equal(posts.join(), '', 'requests after Space on a row');
+
+  // Space sets a check box and opens a closed box, and does not start a simulation as well
+  await page.evaluate(() => document.getElementById('tab-parts').insertAdjacentHTML('afterbegin', '<div id="space-test"><input type="checkbox"><details><summary>Notes</summary>Text</details></div>'));
+  for (const [selector, state] of [['input', 'checked'], ['summary', 'open']]) {
+    await page.evaluate((s) => document.querySelector(`#space-test ${s}`).focus(), selector);
+    await page.keyboard.press('Space');
+    equal(await page.evaluate((s) => { const el = document.querySelector(`#space-test ${s}`); return el.checked ?? el.parentElement.open; }, selector), true, `${state} after Space on ${selector}`);
+  }
+  await new Promise((r) => setTimeout(r, 300));
+  equal(posts.join(), '', 'requests after Space on a check box and a closed box');
 };
 
 await bench('frame light', scenario('light'));

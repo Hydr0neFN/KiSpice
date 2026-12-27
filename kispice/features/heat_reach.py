@@ -13,7 +13,7 @@ from ..expr import number
 from ..ngspice.engine import Cancelled
 from ..session import Job, Session
 from ..sim.analysis import Simulator
-from ..sim.heat_reach import reach
+from ..sim.heat_reach import _describe_target, reach
 from ..terminal import FAIL, PASS, UNVERIFIED, Command, open_project, show, table
 from ..values import with_unit
 
@@ -125,6 +125,12 @@ def _post_reach(s: Session, m: Any, q: Query, b: Any) -> Any:
         margin = 0.0
     low = real(b, "low")
     high = real(b, "high")
+    with s.project.lock:
+        bench, models = copy.deepcopy(s.project.bench), s.project.models
+    try:
+        _describe_target(bench, models, what, low, high)
+    except ValueError as exc:
+        raise Problem(400, str(exc)) from None
     return s.part(HeatReach).start(what, margin=margin, low=low, high=high).view()
 
 

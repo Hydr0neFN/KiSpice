@@ -18,7 +18,7 @@ from .expr import ExprError, number, parse, variables
 from .kicad.design import Design, is_ground_name
 from .parts.model import Model
 from .safety import read_text
-from .values import net_voltage
+from .values import check_unit, net_voltage
 
 SCHEMA = 1
 
@@ -297,6 +297,17 @@ def _entry(bench: Dict[str, Any], name: str) -> Optional[Dict[str, Any]]:
 
 
 _MAIN = {"psu": "volts", "battery": "volts", "generator": "amplitude", "r": "ohms", "cc": "amps", "step": "high"}
+_KEY_UNITS = {
+    "volts": "V", "offset": "V", "amplitude": "V",
+    "limit": "A", "amps": "A", "low": "A", "high": "A",
+    "rout": "ohm", "ohms": "ohm", "frequency": "Hz",
+    "ramp": "s", "edge": "s", "delay": "s", "width": "s", "period": "s",
+}
+
+
+def word_values(bench: Dict[str, Any]) -> List[str]:
+    """Return the names of the values that are a text and not a number, such as SIG1.shape."""
+    return ["%s.%s" % (i["id"], k) for i in bench["sources"] for k, default in SOURCES[i["type"]].items() if isinstance(default, str)]
 
 
 def set_value(bench: Dict[str, Any], path: str, value: Any, models: Optional[Dict[str, Model]] = None) -> None:
@@ -314,6 +325,12 @@ def set_value(bench: Dict[str, Any], path: str, value: Any, models: Optional[Dic
         key = key or _MAIN[item2["type"]]
         if key not in item2:
             raise BenchError("%s has no value %r" % (name, key))
+        want = _KEY_UNITS.get(key, "")
+        if want:
+            try:
+                check_unit(path, value, want)
+            except ValueError as exc:
+                raise BenchError(str(exc)) from None
         item2[key] = value
         return
     if models is not None:
@@ -324,6 +341,10 @@ def set_value(bench: Dict[str, Any], path: str, value: Any, models: Optional[Dic
         key = path[len(ref) + 1:] if ref != path else next(iter(model.params), "")
         if key not in model.params:
             raise BenchError("%s has no value %r (it has %s)" % (ref, key, ", ".join(model.params) or "none"))
+        try:
+            check_unit(path, value, model.params[key].unit)
+        except ValueError as exc:
+            raise BenchError(str(exc)) from None
         name = ref
     elif not key:
         raise BenchError("give the name of the value, for example %s.R" % name)
@@ -479,6 +500,10 @@ def held_nets(design: Design, models: Dict[str, Model], bench: Optional[Dict[str
             net = design.components[ref].pins[number_].net
             if net:
                 out.add(net)
+        if m.write is not None and m.kind not in ("opamp", "stub"):
+            for pin in design.components[ref].pins.values():
+                if pin.type == "power_out" and pin.net:
+                    out.add(pin.net)
     for item in (bench or {}).get("sources", []):
         if item.get("on", True):
             for end in ("plus", "minus"):

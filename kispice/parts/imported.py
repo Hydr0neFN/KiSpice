@@ -600,7 +600,7 @@ class Imported:
 
     def folders(self) -> List[Path]:
         lib = self.ltspice.folder
-        return [self.root.parent, self.root.parent / "lib"] + ([lib / "sub", lib / "cmp", lib] if lib else [])
+        return [self.root.parent, self.root.parent / "lib", self.root.parent / library.MODEL_FOLDER] + ([lib / "sub", lib / "cmp", lib] if lib else [])
 
     def collect(self, place: Place, name: str, file: str = "", more: Optional[library.Definition] = None) -> library.Extract:
         """Return a definition and all that it needs. LTspice looks in the texts of the sheet and of the first sheet, in the files that they name, and in the model file of the symbol."""

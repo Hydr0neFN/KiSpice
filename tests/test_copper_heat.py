@@ -132,6 +132,16 @@ class _FakeResult:
 
 
 class CopperPure(unittest.TestCase):
+    def test_the_study_shows_an_unfilled_zone_once(self) -> None:
+        zone = '  (zone (net 1) (net_name "VCC") (layer "B.Cu") (hatch edge 0.5) (polygon (pts (xy 1 1) (xy 9 1) (xy 9 9))))\n'
+        for count, text in ((1, "1 copper zone is unfilled; press B in the PCB editor to fill."), (2, "2 copper zones are unfilled; press B in the PCB editor to fill.")):
+            with self.subTest(count=count):
+                board = _strip_board(zone * count)
+                settings = Settings(cell=0.5, copper=0.035)
+                copper = solve_net(board, "VCC", [{"J1.1": 1.0, "R1.1": -1.0}], settings=settings).notes
+                self.assertEqual([n for n in copper if "unfilled" in n], [text])
+                self.assertEqual([n for n in Grid(board, settings).notes if "unfilled" in n], [text])
+
     def test_strip_loss_matches_i2r_and_enters_grid(self) -> None:
         board = _strip_board(width_mm=1.0, length_mm=40.0)
         design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
@@ -419,6 +429,15 @@ class CopperPure(unittest.TestCase):
         copper_sim._tell_meeting("VCC", [placed[0], ("LOAD2+", "J1.1", [-0.1, 0.2])], {}, notes.append)
         self.assertEqual(len(notes), 1)
 
+    def test_the_rest_of_the_simulation_goes_to_the_largest_current(self) -> None:
+        design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
+        for amps, solved in ((1.0 - 5e-5, True), (1.0 + 4e-3, True), (0.98, False)):
+            with self.subTest(amps=amps):
+                res = _FakeResult(design, {"R1.1": 1.0}, voltages={"VCC": 5.0}, supplies={"V1": ("v", "VCC", "GND")}, bench={"V1": amps})
+                cop = copper_sim.solve_copper(_strip_board(), design, _models({"R1"}), copper_sim.snapshot(res), settings=Settings(cell=0.5))
+                self.assertEqual(any("do not add up to zero" in n for n in cop.notes), not solved, cop.notes)
+                self.assertEqual([n.net for n in cop.nets], ["VCC"][:solved])
+
     def test_a_larger_error_is_not_put_on_the_instruments(self) -> None:
         design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
         res = _FakeResult(design, {"R1.1": 0.5}, voltages={"VCC": 5.0}, supplies={"V1": ("v", "VCC", "GND")}, bench={"V1": 0.8},
@@ -582,14 +601,39 @@ class CopperPure(unittest.TestCase):
             idx[0] += 1
             return copper_sim.CopperResult(loss=val, loss_map={(0, 10.0, 10.0): val}, nets=[], notes=[])
 
-        cool_field = thermal.Field(rise=[[20.0] * 800, [20.0] * 800], outer=1, iterations=1, power=1.0, loss=1.0, balance=0.0, settled=True)
-        with mock.patch.object(copper_sim, "solve_copper", side_effect=drifting), mock.patch.object(thermal, "solve", return_value=cool_field):
+        warmer = [thermal.Field(rise=[[t] * 800, [t] * 800], outer=1, iterations=1, power=1.0, loss=1.0, balance=0.0, settled=True) for t in (20.0, 30.0, 40.0, 50.0, 60.0)]
+        with mock.patch.object(copper_sim, "solve_copper", side_effect=drifting), mock.patch.object(thermal, "solve", side_effect=warmer):
             r2 = study2.run()
         self.assertEqual(r2.state, "not settled")
         self.assertEqual(r2.copper.state, "not settled")
         self.assertEqual(r2.copper.turns, COPPER_TURNS)
         self.assertEqual(idx[0], COPPER_TURNS + 1)  # 1 ambient + COPPER_TURNS updates
         self.assertTrue(any("copper loss still moved" in n.lower() for n in r2.notes), r2.notes)
+
+        # Case 3: the board has the same temperature after the second turn -> the copper is not solved a third time.
+        study3, idx[0] = HeatStudy(None, fake_proj), 0  # type: ignore[arg-type]
+        study3.copper_snap = snap
+        study3._circuit = lambda t: {"R1": 0.0}  # type: ignore[assignment]
+        with mock.patch.object(copper_sim, "solve_copper", side_effect=drifting), mock.patch.object(thermal, "solve", return_value=warmer[0]):
+            r3 = study3.run()
+        self.assertEqual((r3.state, r3.copper.state, r3.copper.turns, idx[0]), ("settled", "settled", 2, 2))
+
+        # The same, but the currents change with the second turn -> a third solution.
+        study4, idx[0], runs = HeatStudy(None, fake_proj), 0, [0]  # type: ignore[arg-type]
+        study4.copper_snap = snap
+        study4._circuit = lambda t: {"R1": 0.0}  # type: ignore[assignment]
+        more = copper_sim.NetSnapshot(**{**vars(snap), "modes": {net: [{pin: 1.02 * i for pin, i in m.items()} for m in modes] for net, modes in snap.modes.items()}})
+        self.assertAlmostEqual(copper_sim.moved(snap, more), 0.02 / 1.02)
+        turn = study4._study_turn
+
+        def study_turn(*args):
+            runs[0] += 1
+            study4.copper_snap = more if runs[0] >= 2 else snap
+            return turn(*args)
+        study4._study_turn = study_turn  # type: ignore[method-assign]
+        with mock.patch.object(copper_sim, "solve_copper", side_effect=drifting), mock.patch.object(thermal, "solve", return_value=warmer[0]):
+            r4 = study4.run()
+        self.assertEqual((r4.copper.state, r4.copper.turns, idx[0]), ("settled", 3, 3))
 
         # Case 3: the loop of the parts fails, so the copper loss is not worked out again.
         for failed, copper_rise, want in (("too hot", 20.0, "too hot"), ("runaway", 20.0, "runaway"), ("runaway", CEILING + 10.0, "runaway")):
@@ -660,7 +704,7 @@ class CopperPure(unittest.TestCase):
         ans = HeatResult(state="settled", parts={}, ambient=27.0, copper=None).answer()
         self.assertEqual(
             set(ans.keys()),
-            {"state", "ambient", "notes", "unknown", "blind", "runs", "gain", "window", "parts", "map", "copper"},
+            {"state", "ambient", "notes", "unknown", "blind", "doubts", "runs", "gain", "window", "parts", "map", "copper"},
         )
         self.assertIsNone(ans["copper"])
 
@@ -818,6 +862,7 @@ class CopperPure(unittest.TestCase):
             "window": "at the operating point",
             "unknown": [],
             "blind": [],
+            "doubts": [],
             "parts": [],
             "copper": {
                 "loss": 0.125,
@@ -922,7 +967,14 @@ class CopperIntegration(unittest.TestCase):
             r_ref = HeatStudy(self.sim, p).run()
         self.assertTrue(seen)
         self.assertEqual([e for e in seen if e], [])
-        self.assertEqual(r_off.answer(), r_ref.answer())
+
+        def _without_shares(answer):
+            out = dict(answer)
+            out["notes"] = [n for n in answer.get("notes", ()) if not n.startswith("Heat shares were worked out for the ")]
+            out["parts"] = [{k: v for k, v in part.items() if k != "shares"} for part in answer.get("parts", ())]
+            return out
+
+        self.assertEqual(_without_shares(r_off.answer()), _without_shares(r_ref.answer()))
 
     def test_a_probe_on_the_example_changes_nothing(self) -> None:
         nets = []

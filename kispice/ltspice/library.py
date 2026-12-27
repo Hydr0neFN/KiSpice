@@ -23,6 +23,7 @@ LOGIC = re.compile(r"u\S*\s+((?:and|nand|or|nor|xor|nxor|buf|inv)(?:3a|3|a)?|aoi
                    r"\s*(\([^)]*\))?\s+(\S+)\s+(\S+)\s+(.*)$", re.I | re.S)
 _OPTIONAL = re.compile(r"\boptional\s*:(.*?)(?=\bparams\s*:|\btext\s*:|$)", re.I)
 CACHE_VERSION = 4
+MODEL_FOLDER = "kispice-models"  # the folder of a project for the model files that the user adds
 
 
 class Definition:
@@ -100,13 +101,17 @@ class Symbol:
 
 
 class Extract:
-    """The definitions a name needs, dependencies first. files are the files that were read, and the places at which the missing ones can come."""
+    """The definitions a name needs, dependencies first. files are the files that were read, and the places at which the missing ones can come.
 
-    __slots__ = ("defs", "missing", "globals", "files")
+    missing has the names of all that was not found, and absent only the files of them.
+    """
+
+    __slots__ = ("defs", "missing", "absent", "globals", "files")
 
     def __init__(self) -> None:
         self.defs: List[Definition] = []
         self.missing: List[str] = []
+        self.absent: List[str] = []
         self.globals: List[str] = []
         self.files: List[str] = []
 
@@ -794,6 +799,7 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
             lost.extend(expected(target, base, search_dirs))
             if target not in result.missing:
                 result.missing.append(target)
+                result.absent.append(target)
         elif os.path.realpath(path) not in known:
             known.add(os.path.realpath(path))
             try:

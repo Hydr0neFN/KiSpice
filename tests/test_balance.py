@@ -98,7 +98,7 @@ class BalanceTest(unittest.TestCase):
         no_load = power_balance(point.result, load_refs=["U9"])
         self.assertIsNone(no_load.efficiency)
         self.assertTrue(any("U9" in note for note in no_load.notes))
-        self.assertTrue(any("No load is known" in note for note in no_load.notes))
+        self.assertTrue(any("No load is known" in note and "Tick the parts that count as loads." in note for note in no_load.notes))
         m_open.kind = "connector"
         self.assertEqual(power_balance(point.result).unknown, [])
 

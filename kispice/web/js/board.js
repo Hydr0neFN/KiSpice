@@ -602,6 +602,14 @@ export async function init(root) {
     heatTipEl.style.top = `${top}px`;
   };
 
+  /** With a heat map on the board, the voltages stay away: two colour scales in one picture mislead. */
+  const mapShown = () => Boolean(app.heatMap && (app.heat?.map || app.heat?.copper));
+
+  const updateVoltScale = () => {
+    voltScale.update();
+    if (mapShown() && (app.mode === 'V' || app.mode === 'dV')) voltScale.el.hidden = true;
+  };
+
   const updateControls = () => {
     for (const b of layerButtons) b.setAttribute('aria-pressed', String(b.dataset.layer === layerMode));
     flipBtn.setAttribute('aria-pressed', String(flip));
@@ -625,7 +633,7 @@ export async function init(root) {
       copperHighEl.textContent = `${fmt(copperInfo.high, '', 3)} A/mm²`;
       copperStaleEl.hidden = !app.heat.stale;
     }
-    voltScale.update();
+    updateVoltScale();
   };
 
   // ---- visibility and colour helpers ----------------------------------------------------------------------------------------------
@@ -657,7 +665,7 @@ export async function init(root) {
 
   /** Return a function that gives the colour of the copper of a net on a layer. */
   const copperColors = () => {
-    if (app.mode === 'I' || app.mode === 'P') return () => cssVar('--v-none');
+    if (app.mode === 'I' || app.mode === 'P' || mapShown()) return () => cssVar('--v-none');
     const colors = activeBoard.nets.map((net) => {
       const volts = displayVoltage(net);
       return volts === undefined ? '' : netColor(net, volts);
@@ -1028,7 +1036,8 @@ export async function init(root) {
         sctx.fillText(fp.ref, sx, sy);
       }
     }
-    chips = app.mode === 'I' ? [] : place(app.mode === 'P' ? powerChips() : voltageChips());
+    if (app.mode === 'P') chips = place(powerChips());
+    else chips = app.mode === 'I' || mapShown() ? [] : place(voltageChips());
 
     cacheCam = { ...cam };
     cacheKey = currentCacheKey(w, ht, dpr);
@@ -1578,7 +1587,7 @@ export async function init(root) {
     if (activeBoard && !root.hidden) render(true);
   });
   on('op', () => {
-    voltScale.update();
+    updateVoltScale();
     tip.refresh();
     if (activeBoard && !root.hidden) render(true);
   });

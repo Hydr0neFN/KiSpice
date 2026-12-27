@@ -1,5 +1,6 @@
 """The heat of a project: the loop of power and temperature, and the answer for each part."""
 import contextlib
+import copy
 import io
 import json
 import math
@@ -24,7 +25,9 @@ from kispice.ngspice.engine import Cancelled, EngineError, Worker
 from kispice.project import Project
 from kispice.sim.analysis import Simulator, operating_point
 from kispice.session import Session
-from kispice.sim.heat import HeatStudy, _short, iterate
+from kispice.sim.heat import HeatStudy, _mean, _short, iterate
+from kispice.expr import Wave
+from kispice.parts.model import Param
 from kispice.thermal.picture import png
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
@@ -280,6 +283,59 @@ class Study(unittest.TestCase):
         self.assertAlmostEqual(plain.high, typed.high, places=6)
         self.assertTrue(any("RthJC does not count" in n for n in typed.notes))
 
+    def study_of_waves(self, waves, periods=10):
+        """Return a study at 100 Hz whose transient gives these waves. All other parts take nothing."""
+        study = HeatStudy(self.sim, self.project({"traces": False}, {"type": "tran", "stop": periods / 100}, bare=True))
+        time = [periods / 100 * k / 1000 for k in range(1001)]
+        run = SimpleNamespace(ok=True, deck=SimpleNamespace(acts={}), axis=lambda: ("time", time), run=SimpleNamespace(close=lambda: None),
+                              trace=lambda name: Wave(time, [waves.get(name, lambda t: 0.0)(t) for t in time]))
+        study.sim = SimpleNamespace(run=lambda *args, **more: run)
+        return study
+
+    def test_stored_energy_is_not_heat(self):
+        study = self.study_of_waves({"P(C1)": lambda t: 5.0, "I(C1)": lambda t: 2.0, "P(C2)": lambda t: 5.0})
+        study.models = {**study.models, "C1": copy.deepcopy(study.models["C1"])}
+        study.models["C1"].params["ESR"] = Param(0.01, "ohm", 0.0, 1.0, False, "")
+        study.slopes = {"C1": 0.0039}  # a typed tc changes only resistors
+        r = study.run()
+        self.assertAlmostEqual(r.parts["C1"].power, 0.04, places=9)
+        self.assertAlmostEqual(r.parts["C1"].peak, 0.04, places=9)
+        self.assertEqual(r.parts["C2"].power, 0.0)
+        self.assertEqual(r.doubts, [])
+
+    def test_a_power_that_still_changes_gets_a_note(self):
+        r = self.study_of_waves({"P(Q1)": lambda t: 10 * t, "P(R1)": lambda t: 0.5}).run()
+        self.assertEqual([n for n in r.notes if "did not settle" in n], ["The circuit did not settle in this run: the power of Q1 still changed from 600 mW to 900 mW. Make the run longer."])
+        self.assertEqual(r.doubts, ["the circuit did not settle in the run"])
+        for waves in ({"P(Q1)": lambda t: 1 + 0.5 * t, "P(R1)": lambda t: 0.5},  # it changes by 3 %
+                      {"P(Q1)": lambda t: 0.05 * t, "P(R1)": lambda t: 0.5},  # it has less than 10 % of the power
+                      {"P(Q1)": lambda t: 0.01 * t}):  # it is small
+            self.assertEqual(self.study_of_waves(waves).run().doubts, [])
+        # A part that gives energy back does not hide the change of the others.
+        r = self.study_of_waves({"P(Q1)": lambda t: 10 * t, "P(R1)": lambda t: -20.0}).run()
+        self.assertEqual(r.doubts, ["the circuit did not settle in the run"])
+
+    def test_a_run_that_is_too_short_to_compare_gets_a_note(self):
+        for periods, short in ((2, True), (3, True), (4, False), (10, False)):  # the mean takes the last half: 4 periods give 2 to compare
+            r = self.study_of_waves({"P(Q1)": lambda t: 1.0}, periods=periods).run()
+            self.assertEqual(r.doubts, ["the run is too short to check that the circuit settled"] if short else [], periods)
+            self.assertEqual(any("less than 4 periods" in n for n in r.notes), short, periods)
+
+    def test_a_generator_without_a_period_does_not_count(self):
+        for shape in ("dc", "pwl", "csv"):
+            study = self.study_of_waves({"P(Q1)": lambda t: 10 * t})
+            wave = next(s for s in study.bench["sources"] if s["type"] == "generator")
+            study.bench["sources"].append(dict(wave, id="SIG9", shape=shape, frequency=1e3))
+            r = study.run()
+            self.assertEqual((r.window, r.doubts), ("mean of the last 5 periods", ["the circuit did not settle in the run"]), shape)
+
+    def test_the_mean_of_a_part_of_a_wave(self):
+        wave = Wave([0.0, 1.0, 3.0], [0.0, 2.0, -2.0])
+        self.assertAlmostEqual(_mean(wave, 0.0), 1 / 3)
+        self.assertAlmostEqual(_mean(wave, 0.5, 2.0), 1.75 / 1.5)
+        self.assertAlmostEqual(_mean(wave, 0.0, square=True), (4 / 3 + 8 / 3) / 3)
+        self.assertAlmostEqual(_mean(wave, 1.0, 2.0, square=True), 4 / 3)
+
     def test_a_transient_that_runs_away_is_not_settled(self):
         heat = {"cell": 1.0, "ambient": 25, "parts": {"U1": {"jc": 34}}}
         r = self.with_law(heat, {"U1": lambda t: 0.2 * 2 ** ((t - 25) / 10)}, {"type": "tran", "stop": 1e-3})
@@ -416,6 +472,30 @@ class Study(unittest.TestCase):
         code, _, err = run("--power", "U77=1")
         self.assertEqual(code, 2)
         self.assertIn("U77", err)
+        # H12: invalid --power value gives a clear message.
+        for text, reason in (("abc", "U1='abc' is not a number"), ("{abc}", "'{abc}' is not a valid power in W")):
+            code, _, err = run("--power", "U1=" + text)
+            self.assertEqual(code, 2)
+            self.assertIn(reason, err)
+        # H3: --ac and --dc are not offered by heat.
+        with self.assertRaises(SystemExit) as cm:
+            run("--ac", "10", "1k")
+        self.assertEqual(cm.exception.code, 2)
+        with self.assertRaises(SystemExit) as cm:
+            run("--dc", "PSU1", "0", "5", "1")
+        self.assertEqual(cm.exception.code, 2)
+        # H3: a saved AC analysis is refused instead of silently running operating point.
+        p_ac = self.project({}, analysis={"type": "ac", "start": 10, "stop": "1k"})
+        with self.assertRaises(ValueError) as ctx:
+            HeatStudy(self.sim, p_ac)
+        self.assertIn("operating point or a transient", str(ctx.exception))
+        # H11: CLI skips shares unless --shares or --html is passed.
+        code, text, _ = run("--power", "U1=1", "--json")
+        self.assertEqual(code, 0)
+        self.assertTrue(all(not part.get("shares") for part in json.loads(text)["parts"]))
+        code, text, _ = run("--power", "U1=1", "--shares", "--json")
+        self.assertEqual(code, 0)
+        self.assertTrue(any(part.get("shares") for part in json.loads(text)["parts"]))
 
 
 class Output(unittest.TestCase):
