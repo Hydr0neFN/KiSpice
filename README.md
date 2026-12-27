@@ -20,18 +20,32 @@ To let an AI draw the schematic and lay out the board, see the sister project [K
 - **Give power.** Attach a supply with a current limit, a battery, a signal generator or a load to a net. Meters and oscilloscope probes load the circuit as the real ones do.
 - **Tune.** Move a slider and see the result at once. Sweep a value, find the value that gives a result, take it from an E-series, and write it back to the schematic.
   Variables move several values together. Monte Carlo, a sensitivity list and the worst case show what the tolerances do.
-- **Analyze.** Get the spectrum of a signal, the noise and the parts that make most of it, the gain and phase margin of a loop that stays closed, and the power of each part with the efficiency.
+- **Analyze** (new in 0.3). Get the spectrum of a signal, the noise and the parts that make most of it, the gain and phase margin of a loop that stays closed, and the power of each part with the efficiency.
 - **Use LTspice models.** Search the library of your LTspice installation, also for ICs. KiSpice translates the model for ngspice and connects it to the pins of your part.
 - **Use the files of part makers.** SPICE files work as they are, also those for PSpice and HSPICE. [S-parameter files](docs/TOUCHSTONE.md) give models of beads, inductors, capacitors
   and filters. [IBIS files](docs/IBIS.md) give the signals at the pins of digital ICs. KiSpice can make a KiCad symbol from a SPICE model or an S-parameter file.
 - **Debug the real board.** The PCB shows the expected voltage on the copper. Type what your multimeter reads, and KiSpice names the faults that fit and the next point to measure.
-- **Heat.** Get the temperature of each part from its power and the copper of the PCB, with a map on the board. It is good for [comparing layouts](docs/HEAT.md#how-good-it-is), not for one exact temperature.
-- **Magnetic field.** Map the magnetic near field from a transient simulation to [compare two layouts](docs/EMI.md) of one circuit. It is not an EMC test.
+- **Heat** (new in 0.3). Get the temperature of each part from its power and the copper of the PCB, with a map on the board. It is good for [comparing layouts](docs/HEAT.md#how-good-it-is), not for one exact temperature.
+- **Magnetic field** (new in 0.4). Map the magnetic near field from a transient simulation to [compare two layouts](docs/EMI.md) of one circuit. It is not an EMC test.
 - **Check.** Set limits for a measurement and test them in the page or in CI. KiSpice warns when a part gets too much voltage, current or power.
 
 ![Tune: seven values of C6 in an AC sweep, and the sliders](docs/images/tune.png)
 
 ![Debug: two wrong readings on the board, and the answer: R3 is open](docs/images/debug.png)
+
+## Versions
+
+This page describes the newest test version, 0.4.0 beta 1. The latest final version is 0.2.0.
+
+| Version | State | What it added |
+|---|---|---|
+| 0.4 | [test version](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.4.0-beta.1), contains all of 0.3 | [magnetic field](docs/EMI.md): the tab **EMI** and `kispice emi` |
+| 0.3 | [test version](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.3.0-beta.3) | [heat](docs/HEAT.md), noise, loop gain, spectrum, power and efficiency, the library of LTspice 26.2 |
+| 0.2 | [final](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.2.0) | [S-parameter files](docs/TOUCHSTONE.md) and [IBIS files](docs/IBIS.md) |
+| 0.1 | [final](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.1.0) | measure, give power, tune, LTspice models, debug, check |
+
+On Windows, open the project of another person only with 0.3 or later: 0.1 and 0.2 can send your user name and a hash of your password to another computer ([why](#safety)).
+The [changelog](CHANGELOG.md) lists the changes of each version.
 
 ## Install
 
@@ -39,7 +53,7 @@ You need KiCad 9.0.1 or later. LTspice is optional. On Ubuntu 24.04 and Debian 1
 
 ### As a button in KiCad
 
-1. Get `KiSpice-VERSION-kicad.zip` from the [latest release](https://github.com/Hydr0neFN/KiSpice/releases/latest).
+1. Get `KiSpice-VERSION-kicad.zip` from the [latest release](https://github.com/Hydr0neFN/KiSpice/releases/latest), or a test version from [all releases](https://github.com/Hydr0neFN/KiSpice/releases). Remove an older version of KiSpice first.
 2. In the first window of KiCad, open **Plugin and Content Manager**, click **Install from File...** and choose the zip file.
 3. In **Preferences > Preferences... > Plugins** (macOS: **KiCad > Settings... > Plugins**), switch on **Enable KiCad API**.
 4. Start KiCad again and open your schematic or your PCB. The button is in the toolbar at the top. The first time, KiCad needs an internet connection and about a minute to prepare it.
@@ -57,6 +71,8 @@ pip install git+https://github.com/Hydr0neFN/KiSpice
 kispice doctor                 # test the installation
 kispice open PROJECT           # PROJECT is a project folder or a .kicad_pro file
 ```
+
+This installs the newest state of `main`. For one version, add its tag: `KiSpice@v0.2.0`.
 
 ## First steps
 
@@ -149,6 +165,7 @@ KiSpice removes your home folder, project folder, user name, host name and token
 - [S-parameter files](docs/TOUCHSTONE.md) and [IBIS files](docs/IBIS.md): how to use them, how good the models are, the limits
 - [Temperature](docs/HEAT.md): how to use it, the method, the comparison with measured boards
 - [Magnetic field](docs/EMI.md): how to use it, the method, what the map is not
+- [Changelog](CHANGELOG.md): the changes of each version
 - [How KiSpice works](docs/ARCHITECTURE.md): the modules, a run from start to end, the tests
 - [HTTP API](docs/API.md), [the page](docs/PAGE.md), [sources of the part data](docs/PART-DATA.md)
 
