@@ -32,6 +32,7 @@ _DRIVES = ("output", "bidirectional", "tri_state", "power_out", "open_collector"
 _ABSENT = ("dnp", "excluded", "connector", "protection", "crystal", "open", "tvs")
 _POINTS = ("TP", "J", "P", "CN", "CON", "X", "K", "BT")
 _MOVING = ("square", "triangle", "pwl", "csv")
+_TRIES = 3  # a bench whose runs fail is calculated again on the next calls, but not for ever
 _PULL = 100e3  # ohm. A floating input has a weak pull at most. A stiff one would push its supply through the input protection.
 # How far typical values of a generic model are from a real part: added to the value, or a factor.
 _LOOSE = {"Vf": 0.1, "Vbe": 0.05, "beta": 2.0, "Vth": 1.3, "Ron": 2.0, "Vp": 1.5, "Idss": 1.5, "Iq": 2.0, "Ib": 2.0, "VOH": 1.5, "VOL": 1.5, "CTR": 1.5, "Vdrop": 1.3, "Vz": 1.05}
@@ -383,6 +384,8 @@ class Margins:
     undefined: Set[str] = field(default_factory=set)
     loose: List[str] = field(default_factory=list)
     moves: Dict[str, List[str]] = field(default_factory=dict)
+    tries: int = 1
+    whole: bool = True  # False when a run failed: the next call tries again
 
 
 class FaultFinder:
@@ -394,6 +397,7 @@ class FaultFinder:
         self.lock = threading.Lock()
         self._margins_lock = threading.Lock()
         self._margins: Optional[Margins] = None
+        self._taken: Optional[Margins] = None
         self.healthy = Prediction()
         self.faults: List[Fault] = []
         self.known: Dict[str, Prediction] = {}
@@ -413,70 +417,105 @@ class FaultFinder:
         with self._margins_lock:
             with self.project.lock:
                 mark = self._signature()
-                if self._margins is not None and self._margins.mark == mark:
-                    return self._margins
+                old = self._margins if self._margins is not None and self._margins.mark == mark else None
+                if old is not None and (old.whole or old.tries >= _TRIES):
+                    return old
                 bench = dict(self.project.bench)
                 bench["sources"] = [dict(s) for s in bench["sources"]]
             start = time.monotonic()
-            healthy = Prediction.of(operating_point(self.sim, self.project, cancel=cancel, bench=bench))
+            point = operating_point(self.sim, self.project, cancel=cancel, bench=bench, causes=True)
+            healthy = Prediction.of(point)
             seconds = time.monotonic() - start
-            slack, undefined, loose = self._find_slack(healthy, 16 if seconds < 0.3 else max(4, int(5 / seconds)), cancel, bench)
-            moves = self._find_moves(bench, cancel)
-            result = Margins(mark=mark, healthy=healthy, slack=slack, undefined=undefined, loose=loose, moves=moves)
+            inputs = self._inputs(healthy)
+            slack, undefined, pulled = self._find_slack(healthy, inputs, 16 if seconds < 0.3 else max(4, int(5 / seconds)), cancel, bench)
+            moves, moved = self._find_moves(bench, cancel)
+            loose = [n for n in inputs if n in point.floating] or inputs  # an output that follows an open input is not the reason
+            result = Margins(mark=mark, healthy=healthy, slack=slack, undefined=undefined, loose=loose, moves=moves,
+                             tries=old.tries + 1 if old is not None else 1, whole=pulled and moved)
             self._margins = result
             return result
 
     def _prepare(self, cancel: Optional[threading.Event]) -> None:
         m = self.margins(cancel)
-        if m.mark == self.mark:
+        if m is self._taken:
             return
         self.healthy, self.slack, self.undefined, self.loose, self.moves = m.healthy, m.slack, m.undefined, m.loose, m.moves
-        self.faults, self.known, self.loads = list_faults(self.project), {}, {}
+        if m.mark != self.mark:
+            self.faults, self.known, self.loads = list_faults(self.project), {}, {}
         moving_nets = {k for k in m.moves if k in self.project.design.nets}
         self.blind = self.undefined | moving_nets | {n for n in self.project.design.nets if unknown_drivers(self.project, [n])}
-        self.mark = m.mark
+        self.mark, self._taken = m.mark, m
 
-    def _find_slack(self, healthy: Prediction, count: int, cancel: Optional[threading.Event],
-                    bench: Dict[str, Any]) -> Tuple[Dict[str, float], Set[str], List[str]]:
+    def _calm(self, boards: Sequence[Dict[str, Any]], cancel: Optional[threading.Event]) -> List[Optional[Prediction]]:
+        """Calculate the operating point of each bench, or None. The second round is for the runs that a busy computer stopped."""
+        out: List[Optional[Prediction]] = [None] * len(boards)
+
+        def work(worker: Worker, job: Tuple[int, float]) -> Prediction:
+            return Prediction.of(operating_point(self.sim, self.project, None, worker, timeout=job[1], cancel=cancel, bench=boards[job[0]]))
+
+        for limit in (6.0, 20.0):
+            jobs = [(i, limit) for i, p in enumerate(out) if p is None]
+            for (i, _), result in zip(jobs, self.sim.pool.map(jobs, work, cancel) if jobs else ()):
+                if isinstance(result, Cancelled):
+                    raise result
+                if isinstance(result, Prediction):
+                    out[i] = result
+        return out
+
+    def _find_slack(self, healthy: Prediction, inputs: Sequence[str], count: int, cancel: Optional[threading.Event],
+                    bench: Dict[str, Any]) -> Tuple[Dict[str, float], Set[str], bool]:
         """Find how much the part tolerances move each net: run boards where each value is at one end of its range.
 
-        Two more runs pull all floating inputs to the ground and to the highest supply. What follows them has no known value.
+        Two more runs pull all floating inputs to the ground and to the highest supply. What follows them has no known value. When such a
+        run fails, only the nets of the supplies are sure. The last answer is False then.
         """
         rnd = random.Random(1)
         values = variations(self.project)
-        jobs = [({path: rnd.choice((low, high)) for path, low, high in values}, "") for _ in range(count if values else 0)]
-        loose = self._inputs(healthy)
+        jobs = [{path: rnd.choice((low, high)) for path, low, high in values} for _ in range(count if values else 0)]
         rail = max(healthy.volts, key=lambda n: healthy.volts[n] or 0.0, default="")
-        pulled = [({}, n) for n in (self.project.design.ground, rail) if n] if loose else []
         slack: Dict[str, float] = {}
         undefined: Set[str] = set()
 
-        def work(worker: Worker, job: Tuple[Dict[str, float], str]) -> Prediction:
-            board = bench
-            if job[1]:
-                pulls = [{"id": "_PULL%d" % i, "type": "r", "plus": n, "minus": job[1], "ohms": _PULL, "on": True} for i, n in enumerate(loose) if n != job[1]]
-                board = dict(bench, loads=bench["loads"] + pulls)
-            return Prediction.of(operating_point(self.sim, self.project, job[0] or None, worker, timeout=6.0, cancel=cancel, bench=board))
+        def work(worker: Worker, changes: Dict[str, float]) -> Prediction:
+            return Prediction.of(operating_point(self.sim, self.project, changes, worker, timeout=6.0, cancel=cancel, bench=bench))
 
-        for job, result in zip(jobs + pulled, self.sim.pool.map(jobs + pulled, work, cancel)):
-            if isinstance(result, Cancelled):
-                raise result
-            if not isinstance(result, Prediction):
-                continue
-            rows = [("V", n, v, healthy.volts.get(n)) for n, v in result.volts.items()]
-            rows += [("I", "I(%s)" % k, v, healthy.amps[k]) for k, v in result.amps.items() if k in healthy.amps]
+        def compare(found: Prediction, pulled: bool) -> None:
+            rows = [("V", n, v, healthy.volts.get(n)) for n, v in found.volts.items()]
+            rows += [("I", "I(%s)" % k, v, healthy.amps[k]) for k, v in found.amps.items() if k in healthy.amps]
             for kind, name, a, b in rows:
-                if a is None or b is None and not job[1]:
+                if a is None or b is None and not pulled:
                     continue
                 d = abs(a - (b or 0.0))
-                if job[1] and d > tolerance(kind, b):
+                if pulled and d > tolerance(kind, b):
                     undefined.add(name)
                 else:
                     slack[name] = max(slack.get(name, 0.0), d)
-        return slack, undefined, loose
 
-    def _find_moves(self, bench: Dict[str, Any], cancel: Optional[threading.Event]) -> Dict[str, List[str]]:
-        """Find the nets and supply currents that move between the lowest and the highest level of each active non-sine generator."""
+        for result in self.sim.pool.map(jobs, work, cancel):
+            if isinstance(result, Cancelled):
+                raise result
+            if isinstance(result, Prediction):
+                compare(result, False)
+        boards = []
+        for end in (self.project.design.ground, rail) if inputs else ():
+            if end:
+                pulls = [{"id": "_PULL%d" % i, "type": "r", "plus": n, "minus": end, "ohms": _PULL, "on": True} for i, n in enumerate(inputs) if n != end]
+                boards.append(dict(bench, loads=bench["loads"] + pulls))
+        ends = self._calm(boards, cancel)
+        for found in ends:
+            if found is not None:
+                compare(found, True)
+        whole = all(p is not None for p in ends)
+        if not whole:
+            undefined |= set(healthy.volts) - benchmod.held_nets(self.project.design, {}, bench)
+            undefined |= {"I(%s)" % k for k in healthy.amps}
+        return slack, undefined, whole
+
+    def _find_moves(self, bench: Dict[str, Any], cancel: Optional[threading.Event]) -> Tuple[Dict[str, List[str]], bool]:
+        """Find the nets and supply currents that move between the lowest and the highest level of each active non-sine generator.
+
+        The second answer is False when a run failed: a net can then move without a mark.
+        """
         values = benchmod.values(bench)
         levels: Dict[str, Tuple[float, float]] = {}
         for item in bench["sources"]:
@@ -489,26 +528,17 @@ class FaultFinder:
             if low != high:
                 levels[item["id"]] = (low, high)
         if not levels:
-            return {}
+            return {}, True
         none: FrozenSet[str] = frozenset()
         every = frozenset(levels)
         # One generator against all others low, and against all others high: a net can need two of them, as the output of an AND gate does.
         pairs = {g: ((none, frozenset([g])), (every - {g}, every)) for g in levels}
         boards = list(dict.fromkeys(b for pair in pairs.values() for ends in pair for b in ends))
 
-        def work(worker: Worker, job: Tuple[FrozenSet[str], float]) -> Prediction:
-            high, limit = job
-            sources = [dict(s, shape="dc", offset=levels[s["id"]][s["id"] in high]) if s["id"] in levels else s for s in bench["sources"]]
-            return Prediction.of(operating_point(self.sim, self.project, None, worker, timeout=limit, cancel=cancel, bench=dict(bench, sources=sources)))
+        def still(high: FrozenSet[str]) -> Dict[str, Any]:
+            return dict(bench, sources=[dict(s, shape="dc", offset=levels[s["id"]][s["id"] in high]) if s["id"] in levels else s for s in bench["sources"]])
 
-        found: Dict[FrozenSet[str], Prediction] = {}
-        for limit in (6.0, 20.0):  # the second round is for runs that a busy computer stopped
-            todo = [b for b in boards if b not in found]
-            for board, result in zip(todo, self.sim.pool.map([(b, limit) for b in todo], work, cancel) if todo else ()):
-                if isinstance(result, Cancelled):
-                    raise result
-                if isinstance(result, Prediction):
-                    found[board] = result
+        found = {b: p for b, p in zip(boards, self._calm([still(b) for b in boards], cancel)) if p is not None}
 
         def differ(kind: str, a: Optional[float], b: Optional[float]) -> bool:
             if a is None or b is None:
@@ -526,7 +556,7 @@ class FaultFinder:
                 moved |= {"I(%s)" % k for k in set(a.amps) | set(b.amps) if differ("I", a.amps.get(k), b.amps.get(k))}
             for name in moved:
                 moves.setdefault(name, []).append(gid)
-        return moves
+        return moves, len(found) == len(boards)
 
     def _inputs(self, healthy: Prediction) -> List[str]:
         """Return the floating nets that go into a modelled part. The state of the circuit depends on them."""

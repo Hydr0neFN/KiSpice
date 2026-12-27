@@ -116,7 +116,9 @@ def run(args: argparse.Namespace) -> int:
         if analysis["type"] == "op":
             raise ValueError("The bench has no analysis with a trace. Use --tran, --ac or --dc, or the command op.")
         own = list(session.project.bench["probes"])
-        names = list(args.trace or own or args.measure or [])
+        names = list(args.trace or own)
+        if args.csv and not names:
+            raise ValueError("The bench has no probes. Use --trace EXPR.")
         session.project.bench["probes"] = list(args.measure or []) + (names if args.csv else list(args.trace or [])) or own
         job = session.start_run(analysis)
         job.finished.wait()

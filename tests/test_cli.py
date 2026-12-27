@@ -166,6 +166,19 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertIn("max(V(/OUT)) =", err)
         self.assertIn("error: V(/NO_SUCH_NET): no net", err)
 
+    def test_run_csv_without_probes_is_refused(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="kispice-cli-none-"))
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        board = tmp / "board"
+        shutil.copytree(str(SENSOR), str(board))
+        path = board / "sensor-board.kispice.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text(encoding="utf-8")), probes=[])), encoding="utf-8")
+        for more in ([], ["--measure", "max(V(/OUT))"]):
+            code, out, err = _run_cli(["run", str(board), "--tran", "1m", "--csv", str(tmp / "run.csv")] + more, tmp)
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn("The bench has no probes. Use --trace EXPR.", err)
+            self.assertFalse((tmp / "run.csv").exists())
+
     def test_run_wrong_net_error_goes_to_stderr(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="kispice-cli-err-"))
         self.addCleanup(shutil.rmtree, str(tmp), True)
