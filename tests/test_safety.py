@@ -186,7 +186,7 @@ class Files(unittest.TestCase):
             data.setdefault("schematic", {})["ngspice"] = {"workbook_filename": name}
             settings.write_text(json.dumps(data), encoding="utf-8")
             notes = " ".join(Project(self.folder).notes)
-            for text in ("pipe is not a file", "zero is not a file", "large is larger than 64 MB"):
+            for text in ("pipe is not a file", "zero is not a file", "large is larger than 64 MiB"):
                 self.assertIn(text, notes)
 
 

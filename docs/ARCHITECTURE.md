@@ -151,6 +151,8 @@ each name that kicad-cli opens: the sheets, the model files and the files that t
 text that it would never write, so the module permits only the usual forms of a name, and `read_tree()` only a file with the tokens that KiCad writes. All other forms are refused. The computer of a project that the user opened is permitted
 (`safety.trust()`): never call that function with a name from a project. The test does not see a link in the project folder that leads to another computer. `KISPICE_NETWORK_FILES=1` switches it off.
 
+PCB files larger than 64 MiB are refused before parsing; the advice to open and resave a board is for parse failures, not a file-size refusal.
+
 ## Files that KiSpice writes
 
 | File | When |

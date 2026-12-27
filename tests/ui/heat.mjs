@@ -1,4 +1,6 @@
 // End-to-end test for the Heat tab and PCB heat map in light and dark themes.
+import { truncateSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { bench } from './harness.mjs';
 
 const assert = (ok, message) => {
@@ -336,8 +338,21 @@ const cooling = async ({ page, shot, until, click, fill }) => {
   await until(() => !/Air in the box|The heatsink takes/.test(document.querySelector('#tab-heat').textContent));
 };
 
+const pcbError = (write, expected) => async ({ page, until, click, server }) => {
+  write(join(server.folder, 'sensor-board.kicad_pcb'));
+  await click('#for-heat');
+  await page.evaluate(() => [...document.querySelectorAll('#tab-heat button')].find((b) => b.textContent === 'Work out temperatures').click());
+  await until(() => document.querySelector('#tab-heat .error-inline'));
+  const text = await page.$eval('#tab-heat .error-inline', (el) => el.textContent);
+  assert(text === expected, `Expected ${JSON.stringify(expected)}, got ${JSON.stringify(text)}`);
+};
+
 await bench('heat light', scenario('light'), { width: 1440, height: 900 });
 await bench('heat dark', scenario('dark'), { theme: 'dark', width: 1440, height: 900 });
 await bench('copper light', copper('light'), { keepBench: true, width: 1440, height: 900 });
 await bench('copper dark', copper('dark'), { keepBench: true, theme: 'dark', width: 1440, height: 900 });
 await bench('cooling', cooling, { width: 1440, height: 900 });
+await bench('heat oversized PCB', pcbError((pcb) => truncateSync(pcb, 64 * 1024 * 1024 + 1),
+  'sensor-board.kicad_pcb is larger than 64 MiB.'));
+await bench('heat malformed PCB', pcbError((pcb) => writeFileSync(pcb, '(kicad_pcb'),
+  'KiSpice cannot read sensor-board.kicad_pcb: incomplete S-expression. Open it in KiCad and save it again.'));

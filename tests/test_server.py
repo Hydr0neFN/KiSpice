@@ -32,6 +32,7 @@ from kispice import kicad
 from kispice.expr import ExprError, parse
 from kispice.features.studies import start_sweep
 from kispice.kicad import writeback
+from kispice.kicad.board import Board
 from kispice.kicad.schematic import Page, PlacedSymbol
 from kispice.ltspice import library
 from kispice.ngspice.deck import DeckError, _read_points
@@ -252,10 +253,25 @@ class FileSafetyTests(unittest.TestCase):
                 return st
 
             with mock.patch("os.stat", side_effect=fake_stat):
-                with self.assertRaisesRegex(ValueError, r"huge\.lib is larger than 64 MB\."):
+                with self.assertRaisesRegex(ValueError, r"huge\.lib is larger than 64 MiB\."):
                     library.load(big_lib)
-                with self.assertRaisesRegex(DeckError, r"huge\.csv is larger than 64 MB\."):
+                with self.assertRaisesRegex(DeckError, r"huge\.csv is larger than 64 MiB\."):
                     _read_points({"id": "SIG1", "shape": "csv", "file": "huge.csv"}, {}, folder)
+
+    def test_board_size_refusal_is_not_a_parse_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pcb = Path(tmp) / "vme-wren.kicad_pcb"
+            with pcb.open("wb") as f:
+                f.truncate(64 * 1024 * 1024 + 1)
+            with self.assertRaises(ValueError) as oversized:
+                Board(pcb)
+
+            pcb.write_text("(kicad_pcb", encoding="utf-8")
+            with self.assertRaises(ValueError) as malformed:
+                Board(pcb)
+
+            self.assertEqual(str(oversized.exception), "vme-wren.kicad_pcb is larger than 64 MiB.")
+            self.assertEqual(str(malformed.exception), "KiSpice cannot read vme-wren.kicad_pcb: incomplete S-expression. Open it in KiCad and save it again.")
 
     def test_l7_expr_bracket_depth_limit(self) -> None:
         self.assertEqual(parse("(" * 100 + "1" + ")" * 100)[0], "num")
