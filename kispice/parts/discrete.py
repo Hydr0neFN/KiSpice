@@ -315,6 +315,33 @@ def bridge(comp: Component) -> Model:
     return m
 
 
+_NPN_BJT = re.compile(
+    r"^(BC(1(0[789]|4[01]|6[789]|7[1234]|8[234])|23[789]|33[78]|368|517|54[6-9]|550|63[579]|81[78]|84\d|850)"
+    r"|BD(13[579]|23[357]|24[13]|679)|BF(199|494)"
+    r"|2N(1613|1711|2219|2222|2369|3019|3053|3055|3439|3440|3704|390[34]|412[34]|440[01]|5088|5089|5109|5210|5551|6292|377[13])"
+    r"|MPSA(06|42)|TIP(31|41|12[012])|S8050|S901[348]|MJE340)(?!\d)",
+    re.I,
+)
+_PNP_BJT = re.compile(
+    r"^(BC(1(5[789]|6[01]|7[789])|21[234]|30[789]|32[78]|369|516|55[6-9]|560|63[68]|640|80[78]|85[6-9]|860)"
+    r"|BD(13[68]|140|23[468]|24[24]|680)"
+    r"|2N(290[4-7]|3702|390[56]|4033|4126|440[23]|5087|5401|6107)"
+    r"|MPSA(56|92)|TIP(32|42|12[567])|S8550|S901[25]|MJE350|MJ2955)(?!\d)",
+    re.I,
+)
+
+
+def bjt_polarity(names: Sequence[str]) -> Optional[int]:
+    """Return 1 for NPN, -1 for PNP, or None when the part number is not known."""
+    for name in names:
+        clean = re.sub(r"[\s_]+", "", name)
+        if _NPN_BJT.match(clean):
+            return 1
+        if _PNP_BJT.match(clean):
+            return -1
+    return None
+
+
 def _polarity(comp: Component, text: str, positive: str, negative: str) -> Optional[List[int]]:
     found = [1 if m.group().lower() == positive else -1 for m in re.finditer(positive + "|" + negative, text, re.I)]
     return found or None
@@ -325,6 +352,9 @@ def bjt(comp: Component, override: Dict[str, Any]) -> Model:
     text = " ".join([comp.part, comp.description, comp.keywords])
     rows = devices(comp, (("C", "COLLECTOR"), ("B", "BASE"), ("E", "EMITTER")))
     signs = _polarity(comp, text, "npn", "pnp")
+    if signs is None:
+        pol = bjt_polarity(names)
+        signs = [pol] if pol is not None else None
     if rows is None or signs is None:
         return open_model(comp, "KiSpice cannot read the type or the pins of this transistor. Choose a model.", "bjt", True, "Transistor")
     signs = (signs + signs[-1:] * len(rows))[: len(rows)] if len(rows) > 1 else signs[:1]
@@ -341,7 +371,7 @@ def bjt(comp: Component, override: Dict[str, Any]) -> Model:
     if limit:
         m.limits["volts_ce"] = float(limit.group(1))
     m.notes.append("Generic transistor. The real current gain differs from part to part.")
-    darlington = bool(re.search(r"darlington", text, re.I)) or bool(re.match(r"TIP1[0-4]\d|BC51[67]|MPSA1[34]", names[0].upper()))
+    darlington = bool(re.search(r"darlington", text, re.I)) or bool(re.match(r"TIP1[0-4]\d|BC51[67]|BD6[78]\d|MPSA1[34]", names[0].upper()))
     bias = re.search(r"(\d+(?:\.\d+)?)\s*k(?:ohm)?\s*/\s*(\d+(?:\.\d+)?|NONE|-)\s*k?", normalize(comp.description), re.I) if re.search(r"digital|resistor|BRT", text, re.I) else None
     if bias:
         m.params["R1"] = Param(float(bias.group(1)) * 1e3, "ohm", 1e2, 1e6, True, "Built-in base resistor")
@@ -380,12 +410,14 @@ def mosfet(comp: Component, override: Dict[str, Any]) -> Model:
     text = normalize(" ".join([comp.part, comp.description, comp.keywords]))
     rows = devices(comp, (("D", "DRAIN"), ("G", "GATE"), ("S", "SOURCE")))
     signs = _polarity(comp, text.replace("NMOS", "N-CH").replace("PMOS", "P-CH").replace("_", "-"), "n-ch", "p-ch")
+    found = partdb.mosfet(names)
+    if signs is None and found is not None:
+        signs = [1 if found["vth"] >= 0 else -1]
     if rows is None or signs is None:
         return open_model(comp, "KiSpice cannot read the type or the pins of this MOSFET. Choose a model.", "mosfet", True, "MOSFET")
     if re.search(r"n and p|n/p|p/n", text, re.I) and len(rows) == 2:
         signs = [1, -1]
     signs = (signs + signs[-1:] * len(rows))[: len(rows)] if len(rows) > 1 else signs[:1]
-    found = partdb.mosfet(names)
     data = found or {"vth": 2.0 * signs[0], "ron": 0.05, "vgs": 10.0, "qg": 10e-9, "vds_max": 60.0}
     amps = re.search(r"(\d+(?:\.\d+)?)\s*(m)?A\s*I[dD]", comp.description)
     volts = re.search(r"(\d+(?:\.\d+)?)\s*V\s*V[dD][sS]", comp.description)

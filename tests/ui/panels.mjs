@@ -97,6 +97,29 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   await page.keyboard.up('Control');
   await until(() => import('/js/core.js').then((c) => c.app.state.bench.sources.some((s) => s.id === 'SIG1')));
 
+  // Unpowered row: error sits below Add (order: 2) so fixing the number and clicking Add once works.
+  await core((c) => c.editBench((b) => { b.sources = []; }));
+  await until(() => document.querySelector('#tab-power .unpowered-row input.number'));
+  await fill('#tab-power .unpowered-row input.number', 'abc');
+  await page.keyboard.press('Enter');
+  await until(() => document.querySelector('#tab-power .unpowered-row > .number-error'));
+  const errBelow = await page.$eval('#tab-power .unpowered-row', (row) => {
+    const err = row.querySelector('.number-error');
+    const btn = row.querySelector('button.btn');
+    return getComputedStyle(err).order === '2' && err.getBoundingClientRect().top >= btn.getBoundingClientRect().bottom - 1;
+  });
+  assert(errBelow, 'unpowered-row error must appear below the Add button');
+  await fill('#tab-power .unpowered-row input.number', '5');
+  await click('#tab-power .unpowered-row button.btn');
+  await until(() => import('/js/core.js').then((c) => c.app.state.bench.sources.some((s) => s.volts === 5)));
+  await core((c) => c.editBench((b) => {
+    b.sources = [
+      { id: 'PSU1', type: 'psu', plus: '/VIN', minus: '', volts: 12, limit: 0.5, rout: 0.01, ramp: 0, on: true },
+      { id: 'SIG1', type: 'generator', plus: '/SENSE_IN', minus: '', shape: 'sine', offset: 0.2, amplitude: 0.05, frequency: 100, phase: 0, duty: 0.5, edge: 0, delay: 0, rout: 50, points: [], file: '', on: true },
+    ];
+  }));
+  await until(() => document.querySelector('#tab-power .entry[data-id="PSU1"]'));
+
   // Configure transient 50 ms so Tune sweep/solve/Monte Carlo work on max(V(/OUT)).
   await core((c) => c.editBench((b) => {
     b.analysis = { type: 'tran', stop: '50m', step: null, start: 0, max_step: null, uic: false };
@@ -361,6 +384,16 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   // ---- Debug ----
   await page.evaluate(() => document.querySelector('#for-debug').click());
   await until(() => document.querySelector('#tab-debug input[title="Measured V(+5V)"]'));
+  const unclipped = await page.evaluate(() => {
+    const cell = document.querySelector('#tab-debug .bringup-table td:nth-child(1)');
+    const btn = cell.querySelector('.ref');
+    const old = btn.textContent;
+    btn.textContent = 'Debugger/SWD_TRG_VERY_LONG_NET_NAME';
+    const ok = cell.scrollWidth <= cell.clientWidth && btn.scrollWidth <= btn.clientWidth;
+    btn.textContent = old;
+    return ok;
+  });
+  assert(unclipped, 'long net name in First power-on table must wrap without clipping');
   await set('#tab-debug input[title="Measured V(+5V)"]', '5.0');
   await set('#tab-debug input[title="Measured V(/AMP_OUT)"]', '0.2');
   await until(() => import('/js/core.js').then((c) => c.app.state.bench.readings['V(/AMP_OUT)'] === 0.2));

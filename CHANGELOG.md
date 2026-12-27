@@ -19,6 +19,12 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - `rise()` and `fall()` take the first complete 10 %-to-90 % pair when a trace starts above 10 %, and `period()`/`freq()` measure a step with ringing around its final value.
 - `kispice op` returns exit code 2 when a warning has level `error` (also with `--json`), and prints voltages below 1 pV as `0 V` in tables.
 - Two KiSpice processes that export the same project at the same time on Windows no longer fail with "Permission denied".
+- Nets fed from an AC source through a transformer and a rectifier no longer warn about missing power or get an automatic supply.
+- Old symbol libraries without descriptions recognise common transistors (by pin names and part number), MOSFETs (from the table), `78xx`/`79xx`/`LM340T` fixed regulators (with current limit from `L`/`M`/`S`/none) and `ADJUST`/`VADJ` pins; `LM320` is treated as negative, and `BD67x`/`BD68x` use the Darlington model.
+- In **Nets without power**, a number error stays below the **Add** button so correcting the value and clicking **Add** once adds the supply.
+- In **Parts**, **Use automatic model** is disabled with a hint when no own model is set, and a part with no model and an issue says "No model. The pins are open.".
+- In **First power-on**, long net names wrap instead of being cut off without a sign.
+- In **Heat**, the table lists all fitted parts before the first calculation.
 
 ## 0.4.0 beta 1 (2026-12-27, test version)
 

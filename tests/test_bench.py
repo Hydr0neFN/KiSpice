@@ -10,6 +10,9 @@ from unittest import mock
 from tests import ngrun
 from kispice import __main__ as cli_main, bench
 from kispice.expr import ExprError, number
+from kispice.kicad.design import Component, Design, Pin
+from kispice.parts.choose import choose
+from kispice.parts.model import Model
 from kispice.project import Project
 from kispice.session import Session
 from kispice.terminal import ERROR
@@ -66,6 +69,108 @@ class Formulas(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "stop"):
                 cli_main.run(args)
         self.assertEqual(seen[0]["points"], 100)
+
+
+def _rectifier_circuit(source_tail="SIN(0 12 50)", tr_dnp=False, bridge_dnp=False, clamp_only=False, out_net="/rect"):
+    design = Design("rect", ground="GND")
+    v1 = Component("V1", "VSIN", part="VSIN", fields={"Sim.Device": "V"}, pins={
+        "1": Pin("V1", "1", "+", "passive", "/ac_in"),
+        "2": Pin("V1", "2", "-", "passive", "GND"),
+    })
+    comps = {"V1": v1}
+    models = {
+        "V1": Model("V1", "kicad", "kicad", "SPICE model of the schematic: " + source_tail, element="V", two_pin=True, pins=("1", "2"), write=lambda w, m: None),
+    }
+    if clamp_only:
+        d1 = Component("D1", "1N4148", lib="Diode", part="D", pins={
+            "1": Pin("D1", "1", "K", "passive", out_net),
+            "2": Pin("D1", "2", "A", "passive", "/ac_in"),
+        })
+        comps["D1"] = d1
+        models["D1"] = choose(d1, {}, None)
+    else:
+        tr = Component("T1", "12V", lib="Device", part="Transformer_1P_1S", dnp=tr_dnp, pins={
+            "1": Pin("T1", "1", "P1", "passive", "/ac_in"),
+            "2": Pin("T1", "2", "P2", "passive", "GND"),
+            "3": Pin("T1", "3", "S1", "passive", "/sec1"),
+            "4": Pin("T1", "4", "S2", "passive", "/sec2"),
+        })
+        br = Component("D1", "MB6S", lib="Diode_Bridge", part="D_Bridge_+AA-", dnp=bridge_dnp, pins={
+            "1": Pin("D1", "1", "+", "passive", out_net),
+            "2": Pin("D1", "2", "~", "passive", "/sec1"),
+            "3": Pin("D1", "3", "~", "passive", "/sec2"),
+            "4": Pin("D1", "4", "-", "passive", "GND"),
+        })
+        comps.update({"T1": tr, "D1": br})
+        models.update({"T1": choose(tr, {}, None), "D1": choose(br, {}, None)})
+    u1 = Component("U1", "LM7805", lib="Regulator_Linear", part="LM7805_TO220", pins={
+        "1": Pin("U1", "1", "VI", "power_in", out_net),
+        "2": Pin("U1", "2", "GND", "power_in", "GND"),
+        "3": Pin("U1", "3", "VO", "power_out", "+5V"),
+    })
+    comps["U1"] = u1
+    models["U1"] = choose(u1, {}, None)
+    design.components = comps
+    for c in comps.values():
+        for p in c.pins.values():
+            if p.net:
+                design.nets.setdefault(p.net, []).append(p)
+    return design, models, bench.empty()
+
+
+class RectifiedFeed(unittest.TestCase):
+    def test_ac_transformer_bridge_regulator_has_no_warning(self):
+        design, models, b = _rectifier_circuit()
+        self.assertEqual(bench.unpowered(design, models, b), [])
+        self.assertEqual(bench.suggest_sources(design, models, b), [])
+
+    def test_voltage_named_net_behind_rectifier_gets_no_auto_supply(self):
+        design, models, b = _rectifier_circuit(out_net="+12V")
+        self.assertEqual(bench.unpowered(design, models, b), [])
+        self.assertEqual(bench.suggest_sources(design, models, b), [])
+
+    def test_warning_stays_for_dc_unfitted_and_clamp(self):
+        for name, kwargs in (
+            ("dc_only", {"source_tail": "DC 12"}),
+            ("tr_dnp", {"tr_dnp": True}),
+            ("bridge_dnp", {"bridge_dnp": True}),
+            ("clamp_only", {"clamp_only": True}),
+        ):
+            with self.subTest(case=name):
+                design, models, b = _rectifier_circuit(**kwargs)
+                self.assertEqual([u["net"] for u in bench.unpowered(design, models, b)], ["/rect"])
+
+    def test_negative_voltage_net_walk(self):
+        design = Design("neg", ground="GND")
+        tr = Component("T1", "12V", part="TR_AUX", pins={
+            "1": Pin("T1", "1", "1", "passive", "/ac_in"),
+            "2": Pin("T1", "2", "2", "passive", "GND"),
+            "3": Pin("T1", "3", "3", "passive", "/sec1"),
+            "4": Pin("T1", "4", "4", "passive", "GND"),
+        })
+        br = Component("D1", "MB6S", lib="Diode_Bridge", part="D_Bridge_+AA-", pins={
+            "1": Pin("D1", "1", "+", "passive", "GND"),
+            "2": Pin("D1", "2", "~", "passive", "/sec1"),
+            "3": Pin("D1", "3", "~", "passive", "GND"),
+            "4": Pin("D1", "4", "-", "passive", "-12V"),
+        })
+        u1 = Component("U1", "LM7905", lib="old", part="7905", pins={
+            "1": Pin("U1", "1", "GND", "power_in", "GND"),
+            "2": Pin("U1", "2", "VI", "power_in", "-12V"),
+            "3": Pin("U1", "3", "VO", "power_out", "-5V"),
+        })
+        design.components = {"T1": tr, "D1": br, "U1": u1}
+        for c in design.components.values():
+            for p in c.pins.values():
+                if p.net:
+                    design.nets.setdefault(p.net, []).append(p)
+        models = {ref: choose(c, {}, None) for ref, c in design.components.items()}
+        b = bench.normalize({"sources": [{"id": "SIG1", "type": "generator", "plus": "/ac_in", "shape": "sine", "on": True}]})
+        self.assertEqual(bench.unpowered(design, models, b), [])
+        self.assertEqual(bench.suggest_sources(design, models, b), [])
+        b["sources"][0]["shape"] = "dc"
+        self.assertEqual([u["net"] for u in bench.unpowered(design, models, b)], ["-12V"])
+        self.assertEqual(len(bench.suggest_sources(design, models, b)), 1)
 
 
 @unittest.skipUnless(KICAD, "KiCad is not installed")

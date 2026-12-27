@@ -10,7 +10,7 @@ from ..kicad.design import Component
 from ..kicad.spicefile import KicadPart
 from ..values import is_unfitted, parse_number, parse_part_value
 from . import discrete, ics
-from .model import Model, Param, Writer, first_pin, norm, num, open_model, part_names, rise, terminals
+from .model import Model, Param, Writer, devices, first_pin, norm, num, open_model, part_names, rise, terminals
 
 _LEVEL = re.compile(r"\s*(?:dc\s*=?\s*)?(\{[^{}]*\}|[-+.\d]\S*)(?!.*\b(?:pulse|sine?|exp|pwl|sffm|am|trnoise|trrandom|external)\b)", re.I)  # a source without a waveform
 _PLAIN_C = re.compile(r"[\d.]+(e[+-]?\d+)?[a-z]*( +(ic|m) *= *\S+)*", re.I)  # not a formula: ngspice makes other devices from it
@@ -212,7 +212,7 @@ def _kind(comp: Component) -> str:
 
 
 def _by_table(comp: Component, override: Dict[str, Any]) -> Optional[Model]:
-    """Recognise a part with an unknown library by its part number."""
+    """Recognise a part with an unknown library by its part number and pin names."""
     from . import partdb
 
     names = part_names(comp, override)
@@ -220,8 +220,15 @@ def _by_table(comp: Component, override: Dict[str, Any]) -> Optional[Model]:
         return ics.opamp(comp, override)
     if partdb.comparator(names) and ics.amplifiers(comp):
         return ics.comparator(comp, override)
-    if partdb.adjustable(names) and first_pin(comp, "ADJ", "FB", "VFB"):
+    if partdb.adjustable(names) and first_pin(comp, "ADJ", "FB", "VFB", "ADJUST", "VADJ"):
         return ics.regulator(comp, override)
+    if first_pin(comp, "GND") and ((first_pin(comp, "VI") and first_pin(comp, "VO")) or (first_pin(comp, "IN") and first_pin(comp, "OUT"))):
+        if any(ics.is_fixed_regulator(n) for n in names):
+            return ics.regulator(comp, override)
+    if devices(comp, (("C", "COLLECTOR"), ("B", "BASE"), ("E", "EMITTER"))) and discrete.bjt_polarity(names) is not None:
+        return discrete.bjt(comp, override)
+    if devices(comp, (("D", "DRAIN"), ("G", "GATE"), ("S", "SOURCE"))) and partdb.mosfet(names) is not None:
+        return discrete.mosfet(comp, override)
     return None
 
 

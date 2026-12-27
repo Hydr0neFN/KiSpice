@@ -249,6 +249,7 @@ function presentModelSentence(part) {
     open: 'Left open (not fitted).',
     stub: 'Modelled as a load on the supply pins.',
   };
+  if (part.origin === 'open' && part.issue) return 'No model. The pins are open.';
   return map[part.origin] || 'No simulation model is assigned.';
 }
 
@@ -487,8 +488,12 @@ function renderModelSection(part) {
 
   const body = [];
   if (modelMode === 'auto') {
+    const hasOwnModel = Boolean(part.entry?.model);
     body.push(h('div', { class: 'model-actions' },
-      h('button', { class: 'btn small', type: 'button', onclick: () => applyPartModel(part, null) }, 'Use automatic model')));
+      h('button', { class: 'btn small', type: 'button', disabled: !hasOwnModel, onclick: () => applyPartModel(part, null) }, 'Use automatic model')),
+    !hasOwnModel && h('p', { class: 'hint' }, part.issue
+      ? 'KiSpice has no automatic model for this part. Choose From a file or SPICE text.'
+      : 'This part already uses the automatic model.'));
   } else if (modelMode === 'ltspice') {
     if (!app.state.ltspice) {
       body.push(h('p', { class: 'hint' }, 'KiSpice did not find LTspice on this computer. Choose From a file or SPICE text, or set KISPICE_LTSPICE to its folder.'));

@@ -10,6 +10,7 @@
 .var-row > .number-error { grid-column: 1 / -1; order: 2; text-align: right; margin-top: 0; }
 .entry-vals .field, .entry-more .field, .unpowered-row, label.tick { flex-wrap: wrap; }
 .entry-vals .field > .number-error, .entry-more .field > .number-error, .unpowered-row > .number-error, .panel-form > .inline > .number-error, label.tick > .number-error { flex: 1 0 100%; text-align: right; }
+.unpowered-row > .number-error { order: 2; }
 
 /* ---- Power entries ---------------------------------------------------------------------------------------------------------------- */
 
@@ -148,7 +149,8 @@
 .bringup-group h4 { margin: 0 0 2px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
 .bringup-table { table-layout: fixed; }
 .bringup-table td { padding: 3px 3px; }
-.bringup-table td:nth-child(1) { width: 32%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bringup-table td:nth-child(1) { width: 32%; white-space: normal; overflow-wrap: anywhere; }
+.bringup-table td:nth-child(1) .ref { white-space: normal; overflow-wrap: anywhere; text-align: left; max-width: 100%; }
 .bringup-table td:nth-child(2) { width: 14%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bringup-table td:nth-child(3) { width: 25%; }
 .bringup-table td:nth-child(4) { width: 22%; }

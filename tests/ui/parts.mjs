@@ -127,5 +127,37 @@ await bench('parts', async ({ page, until, api, click }) => {
   const trustShown = await page.evaluate(() => /I compared this model/.test(document.querySelector('#tab-parts')?.textContent || ''));
   assert(!trustShown, 'M9: trust checkbox should be hidden when the model is broken');
 
+  // R4/UI: "Use automatic model" button state & hint, and "No model. The pins are open." sentence.
+  await setFilter('all');
+  await openPart('R1');
+  await page.select(modeSel, 'auto');
+  await until(() => /already uses the automatic model/.test(document.querySelector('#tab-parts .model-section')?.textContent || ''));
+  const autoDisabled = await page.$eval('#tab-parts .model-actions button', (b) => b.disabled);
+  assert(autoDisabled, 'Use automatic model should be disabled when part has no own model');
+  await page.select(modeSel, 'short');
+  await page.evaluate(() => [...document.querySelectorAll('#tab-parts .model-actions button')].find((b) => b.textContent === 'Set short').click());
+  await until(() => /Replaced by a short\./.test(document.querySelector('#tab-parts .model-section')?.textContent || ''));
+  await page.select(modeSel, 'auto');
+  await until(() => document.querySelector('#tab-parts .model-actions button')?.disabled === false);
+  await page.$eval('#tab-parts .model-actions button', (b) => b.click());
+  await until(() => document.querySelector('#tab-parts .model-actions button')?.disabled === true);
+
+  await api('POST', '/api/part', { ref: 'R1', changes: { value: 'notanumber' } });
+  await page.evaluate(() => import('/js/core.js').then((c) => c.readState()));
+  await until(() => /No model\. The pins are open\./.test(document.querySelector('#tab-parts .model-section')?.textContent || ''));
+  const issueHint = await page.$eval('#tab-parts .model-section', (e) => e.textContent);
+  assert(/KiSpice has no automatic model for this part\. Choose From a file or SPICE text\./.test(issueHint), `issue hint: ${issueHint}`);
+  await api('POST', '/api/part', { ref: 'R1', changes: { value: null } });
+  await page.evaluate(() => import('/js/core.js').then((c) => c.readState()));
+  await until(() => import('/js/core.js').then((c) => c.app.state.parts.find((p) => p.ref === 'R1')?.origin === 'ideal'));
+
+  // Heat tab before first calculation lists all fitted parts (including ideal passives).
+  await page.evaluate(() => document.querySelector('#for-heat').click());
+  await until(() => document.querySelector('#tab-heat .heat-table'));
+  const fittedCount = await page.evaluate(() => import('/js/core.js').then((c) => c.app.state.parts.filter((p) => !p.open).length));
+  const showAllBtn = await page.$('#tab-heat .heat-show-all');
+  if (showAllBtn) await showAllBtn.click();
+  await until((n) => document.querySelectorAll('#tab-heat .heat-table tbody tr.link').length === n, fittedCount);
+
   console.log('pass');
 });
