@@ -260,7 +260,13 @@ class HeatStudy:
 
     def _bounds(self, name: str, entry: Mapping[str, Any]) -> None:
         for key, (low, high) in BOUNDS.items():
-            if entry.get(key) not in (None, "") and not low <= self._number(entry[key], 0.0) <= high:
+            if entry.get(key) in (None, ""):
+                continue
+            try:
+                value = self._number(entry[key], 0.0)
+            except ExprError as exc:
+                raise ExprError("%s: %s: %s" % (name, key, exc)) from exc
+            if not low <= value <= high:
                 raise ValueError("%s: %s must be between %g and %g" % (name, key, low, high))
 
     # ---- power ---------------------------------------------------------------------------------------------------------------

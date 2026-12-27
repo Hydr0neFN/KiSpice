@@ -89,11 +89,12 @@ def _check_heat(heat: Dict[str, Any]) -> List[str]:
     parts = heat.get("parts", {})
     if not isinstance(parts, dict):
         return problems + ["heat: parts must be an object"]
+    part_keys = PART_HEAT + ("pairs",)
     for ref, entry in parts.items():
         if not isinstance(entry, dict):
             problems.append("heat: the entry of %s is not correct" % ref)
             continue
-        problems += ["heat: %s: unknown key %r" % (ref, k) for k in entry if k not in PART_HEAT + ("pairs",)]
+        problems += ["heat: %s: unknown key %r. Allowed heat part keys: %s." % (ref, k, ", ".join(part_keys)) for k in entry if k not in part_keys]
         problems += ["heat: %s: %s must be a number or an expression" % (ref, k) for k in PART_HEAT if not _numeric(entry.get(k))]
         pairs = entry.get("pairs") or []
         if not _pairs(pairs) or len(pairs) > 20 or not all(isinstance(x, (int, float)) and not isinstance(x, bool) and 0 < x < 1e12 for p in pairs for x in p):
@@ -133,11 +134,18 @@ def _check(raw: Dict[str, Any]) -> List[str]:
             if name.lower() in seen:
                 problems.append("%s: the id %r is used twice" % (group, name))
             seen.add(name.lower())
-            if not _one_of(item.get("type"), kinds):
+            kind = item.get("type")
+            if not _one_of(kind, kinds):
                 problems.append("%s %s: the type must be one of %s" % (group, name, ", ".join(kinds)))
+            elif group != "instruments":
+                for key in item:
+                    if key in ("id", "type", "plus", "minus", "on") or key in kinds[kind] or (kind == "psu" and key == "auto"):
+                        continue
+                    hint = "; use low/high for step current." if kind == "step" and key in ("from_amps", "to_amps") else "."
+                    problems.append("%s %s: unknown key %r%s" % (group, name, key, hint))
             if not item.get("plus") or not isinstance(item["plus"], str) or not isinstance(item.get("minus") or "", str):
                 problems.append("%s %s: the net (plus) is missing or is not a name" % (group, name))
-            if group == "sources" and item.get("type") == "generator":
+            if group == "sources" and kind == "generator":
                 if not _one_of(item.get("shape", "sine"), SHAPES):
                     problems.append("%s: the shape must be one of %s" % (name, ", ".join(SHAPES)))
                 if not _pairs(item.get("points", [])):
@@ -153,12 +161,29 @@ def _check(raw: Dict[str, Any]) -> List[str]:
     if not all(isinstance(text, str) for text in raw.get("probes", [])):
         problems.append("probes: each entry must be an expression")
     names: Set[str] = set()
-    for item in raw.get("vars", []):
+    entries = raw.get("vars", [])
+    bounded = []
+    for item in entries:
         name = item.get("name", "") if isinstance(item, dict) else ""
         if not isinstance(name, str) or not re.match(r"[A-Za-z_]\w{0,31}$", name) or name in names:
             problems.append("vars: the name %r is not correct or is used twice" % name)
             continue
         names.add(name)
+        if item.get("low") not in (None, "") and item.get("high") not in (None, ""):
+            bounded.append(item)
+    known: Dict[str, float] = {}
+    if bounded and len(names) == len(entries):
+        try:
+            known = values(raw)
+        except ExprError:
+            pass  # still check bounds that do not need variables
+    for item in bounded:
+        try:
+            low, high = number(item["low"], known), number(item["high"], known)
+        except ExprError:
+            continue
+        if low > high:
+            problems.append("vars: %s: low must be below high" % item["name"])
     if not _one_of(raw.get("analysis", {}).get("type", "op"), ANALYSES):
         problems.append("analysis: the type must be one of %s" % ", ".join(ANALYSES))
     for item in raw.get("checks", []):

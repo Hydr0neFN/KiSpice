@@ -96,6 +96,10 @@ kispice heat PROJECT --box 0.06 --sink U1=10            # a closed box, and a he
 | `plate_h` | heat transfer of the gap to the plate in W/m²K | 1000 (a pad of 1 mm with 1 W/mK), assumed |
 | `box` | free outer surface of a closed box in m² | no box |
 | `box_u` | heat transfer through the wall of the box in W/m²K | 5.5 (painted sheet steel), assumed |
+| `parts.REF.ja` | junction-to-ambient thermal resistance override in K/W | model value, if available |
+| `parts.REF.jb` | junction-to-board thermal resistance override in K/W | model value, if available |
+| `parts.REF.jc` | junction-to-case thermal resistance override in K/W | model value, if available |
+| `parts.REF.limit` | temperature limit override in °C | typical limit for the part type |
 | `parts.REF.sink` | heatsink to the air in K/W | no heatsink |
 | `parts.REF.rcs` | case to heatsink in K/W | 0.5, assumed |
 | `parts.REF.jct` | junction to the top of the case in K/W | see below |

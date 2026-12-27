@@ -69,6 +69,27 @@ def _fake_project(design: Design, models: dict, b: dict) -> SimpleNamespace:
     return proj
 
 
+class StorageNoteTest(unittest.TestCase):
+    def test_opposite_storage_changes_do_not_cancel_the_note(self) -> None:
+        watts = {"PSU1": 9.0, "LOAD1": 8.75, "L1": 0.5, "C1": -0.25}
+        result = SimpleNamespace(
+            kind="tran",
+            deck=SimpleNamespace(sense=None, supplies=["PSU1"], loads=["LOAD1"]),
+            design=SimpleNamespace(components={"L1": Component("L1", "10u"), "C1": Component("C1", "100u")}),
+            models={ref: Model(ref, ref[0], "ideal", write=lambda w, m: None) for ref in ("L1", "C1")},
+            axis=lambda: ("time", [0.0, 1e-3]),
+            _power=watts.__getitem__,
+        )
+        stored = {"L1": 0.338, "C1": -0.355}
+        with mock.patch.object(balance, "_stored", side_effect=lambda run, ref, *args: stored[ref]):
+            answer = power_balance(result)
+        self.assertEqual(answer.notes, ["Stored energy changed; use a settled window covering whole cycles before treating these powers as losses. "
+                                        "Largest change: C1 (-0.355 W)."])
+        self.assertEqual({p["ref"]: p["watts"] for p in answer.parts}, {"L1": 0.5, "C1": -0.25})
+        self.assertEqual((answer.input, answer.loads, answer.losses, answer.error), (9.0, 8.75, 0.25, 0.0))
+        self.assertAlmostEqual(answer.efficiency, 8.75 / 9.0)
+
+
 @unittest.skipUnless(ngrun.available(), "ngspice is not installed")
 class BalanceTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -229,7 +250,7 @@ class BalanceTest(unittest.TestCase):
         def note(run, low, high):
             answer = power_balance(run, low=low, high=high)
             self.assertLess(abs(answer.error), 1e-3 * max(answer.input, answer.loads))
-            return " ".join(n for n in answer.notes if "not settled" in n)
+            return " ".join(n for n in answer.notes if n.startswith("Stored energy changed;"))
 
         for name in ("ESR", "ESR and Rpar", "file"):  # a model of the user has another kind and no parameters
             if name == "ESR and Rpar":
@@ -239,8 +260,8 @@ class BalanceTest(unittest.TestCase):
             with self.subTest(model=name):
                 run = self.sim.run(_fake_project(design, {"R1": _res("R1", 100.0), "C1": cap}, bench), {"type": "tran", "stop": "4m", "step": "2u"})
                 self.addCleanup(run.run.delete)
-                self.assertIn("capacitors take", note(run, 0.0, 0.25e-3))
-                self.assertIn("the most from C1", note(run, 3.4e-3, 3.5e-3))
+                self.assertIn("Largest change: C1 (+", note(run, 0.0, 0.25e-3))
+                self.assertIn("Largest change: C1 (-", note(run, 3.4e-3, 3.5e-3))
                 # Whole periods of the settled circuit: the capacitor takes a third of the input, all of it in its ESR.
                 self.assertEqual(note(run, 2e-3, 4e-3), "")
                 parts = {p["ref"]: p["watts"] for p in power_balance(run, low=2e-3, high=4e-3).parts}
@@ -260,7 +281,7 @@ class BalanceTest(unittest.TestCase):
             with self.subTest(coil=name), mock.patch.object(Component, "prefix", "L"):
                 run = self.sim.run(_fake_project(design, {"R1": _res("R1", 100.0), "C1": coil}, bench), {"type": "tran", "stop": "4m", "step": "2u"})
                 self.addCleanup(run.run.delete)
-                self.assertIn("capacitors take", note(run, 0.0, 0.25e-3))
+                self.assertIn("Largest change: C1 (+", note(run, 0.0, 0.25e-3))
                 self.assertEqual(note(run, 2e-3, 4e-3), "")
                 self._check_store(run, "C1", ohms)
 
@@ -285,7 +306,7 @@ class BalanceTest(unittest.TestCase):
                 self.addCleanup(run.run.delete)
                 answer = power_balance(run)
                 self.assertAlmostEqual(answer.input, 1.1, delta=0.001)
-                self.assertEqual([n for n in answer.notes if "not settled" in n], [])
+                self.assertEqual([n for n in answer.notes if n.startswith("Stored energy changed;")], [])
 
     def _check_store(self, run, ref, ohms, share=0.05):
         """The stored power and the loss of the resistance are the whole power of the part."""

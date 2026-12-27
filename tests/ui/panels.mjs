@@ -151,6 +151,23 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   await core((c) => c.setValue('PSU1.volts', 12));
   await until(() => import('/js/core.js').then((c) => Math.abs(c.app.state.bench.sources.find((s) => s.id === 'PSU1').volts - 12) < 0.01));
 
+  // Tune rejects inverted variable bounds and keeps the saved interval.
+  await page.evaluate(() => [...document.querySelectorAll('#tab-tune button')].find((b) => b.textContent === 'Add a variable').click());
+  await set('#tab-tune input[aria-label="K1 high"]', '1k');
+  await until(() => import('/js/core.js').then((c) => c.app.state.bench.vars.find((v) => v.name === 'K1')?.high === 1000));
+  const savedK1 = (await api('GET', '/api/state')).bench.vars.find((v) => v.name === 'K1');
+  const [rejected] = await Promise.all([
+    page.waitForResponse((r) => r.request().method() === 'PUT' && new URL(r.url()).pathname === '/api/bench'),
+    set('#tab-tune input[aria-label="K1 low"]', '100k'),
+  ]);
+  assert(rejected.status() === 422, `Expected inverted K1 bounds to give 422, got ${rejected.status()}`);
+  await until(() => document.querySelector('#tab-tune p.error-inline')?.textContent === 'vars: K1: low must be below high');
+  const keptK1 = (await api('GET', '/api/state')).bench.vars.find((v) => v.name === 'K1');
+  assert(keptK1.low === savedK1.low && keptK1.high === savedK1.high, 'Expected K1 bounds to stay unchanged after the refusal');
+  forgive(/^422 PUT \/api\/bench$|^console: Failed to load resource: the server responded with a status of 422(?: \([^)]+\))?$/);
+  await click('#tab-tune button[title="Remove K1"]');
+  await until(() => import('/js/core.js').then((c) => !c.app.state.bench.vars.some((v) => v.name === 'K1')));
+
   // Sweep with 5 steps.
   await set('#tab-tune input[title="Number of steps"]', '5');
   await page.evaluate(() => [...document.querySelectorAll('#tab-tune button')].find((b) => b.textContent === 'Run the sweep').click());

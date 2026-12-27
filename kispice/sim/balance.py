@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -195,12 +194,11 @@ def power_balance(result: Result, load_refs: Iterable[str] = (),
 
     if result.kind == "tran" and input_power >= MIN_INPUT and abs(error) > 0.02 * input_power:
         notes.append("The balance error is above 2 %% of input: %s." % ("the power of some parts is unknown" if unknown else "set a smaller largest time step"))
-    net = sum(stored.values())
-    if abs(net) > 0.02 * max(input_power, load_power, MIN_INPUT):
-        most = max(stored, key=lambda ref: math.copysign(1.0, net) * stored[ref])
+    if sum(abs(w) for w in stored.values()) > 0.02 * max(input_power, load_power, MIN_INPUT):
+        most = max(stored, key=lambda ref: abs(stored[ref]))
         notes.append(
-            "The coils and capacitors %s %.3g W on average, the most %s %s: the circuit is not settled, or the average does not cover whole periods. "
-            "So the losses and the efficiency are wrong. Run the transient longer, and start the average later." % (("take", net, "in", most) if net > 0.0 else ("give", -net, "from", most)))
+            "Stored energy changed; use a settled window covering whole cycles before treating these powers as losses. "
+            "Largest change: %s (%+.3g W)." % (most, stored[most]))
 
     return BalanceResult(
         input=input_power,

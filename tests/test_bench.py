@@ -1,6 +1,7 @@
 """The bench: values with variables, and what a wrong bench gives."""
 import copy
 import io
+import json
 import shutil
 import tempfile
 import unittest
@@ -34,6 +35,30 @@ class Formulas(unittest.TestCase):
 
     def test_a_variable_uses_the_variables_before_it(self):
         self.assertEqual(bench.values({"vars": [{"name": "A", "value": 2}, {"name": "B", "value": "{3*A}"}]}), {"A": 2.0, "B": 6.0})
+
+    def test_variable_bounds_use_bench_values_and_si_numbers(self):
+        scale = {"name": "Scale", "value": "10k"}
+        with self.assertRaisesRegex(bench.BenchError, "^vars: K1: low must be below high$"):
+            bench.normalize({"vars": [{"name": "K1", "low": "{2*Scale}", "high": "1k"}, scale]})
+        for bounds in ({"low": "900", "high": "1k"}, {"low": "{Scale/2}", "high": "10k"},
+                       {"low": "{Scale}", "high": "10k"}, {"low": "100k"}, {"low": None, "high": "1k"},
+                       {"low": "100k", "high": ""}, {"low": "{Missing}", "high": "1k"}, {}):
+            with self.subTest(bounds=bounds):
+                entry = dict(bounds, name="K1", value=1)
+                self.assertEqual(bench.normalize({"vars": [entry, scale]})["vars"][0], entry)
+
+    def test_literal_bounds_are_checked_even_with_an_invalid_variable_value(self):
+        invalid = {"name": "Scale", "value": "{Missing}"}
+        with self.assertRaisesRegex(bench.BenchError, "^vars: K1: low must be below high$"):
+            bench.normalize({"vars": [invalid, {"name": "K1", "low": "100k", "high": "1k"}]})
+        normal = bench.normalize({"vars": [invalid, {"name": "K1", "low": "{Scale}", "high": "1k"}]})
+        self.assertIn("Scale: the name 'Missing' is not known", bench.check_values(normal))
+
+    def test_generator_keys_follow_the_schema_not_the_shape(self):
+        generator = {"id": "SIG1", "type": "generator", "plus": "/VIN", "shape": "dc", "duty": 0.6}
+        self.assertEqual(bench.normalize({"sources": [generator]})["sources"][0]["duty"], 0.6)
+        with self.assertRaisesRegex(bench.BenchError, "^sources SIG1: unknown key 'freq'\\.$"):
+            bench.normalize({"sources": [dict(generator, freq=100)]})
 
     def test_ac_default_points_and_saved_value(self):
         self.assertEqual(bench.normalize({"analysis": {"type": "ac"}})["analysis"]["points"], 50)
@@ -171,10 +196,33 @@ class RectifiedFeed(unittest.TestCase):
         b["sources"][0]["shape"] = "dc"
         self.assertEqual([u["net"] for u in bench.unpowered(design, models, b)], ["-12V"])
         self.assertEqual(len(bench.suggest_sources(design, models, b)), 1)
+        suggested = bench.suggest_sources(design, models, b)[0]
+        self.assertIs(bench.normalize({"sources": [suggested]})["sources"][0]["auto"], True)
 
 
 @unittest.skipUnless(KICAD, "KiCad is not installed")
 class InTheProject(unittest.TestCase):
+    def test_deck_rejects_unknown_step_current_keys_before_defaults(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder) / "buck-converter"
+            ngrun.copy_project(EXAMPLE.parent / project.name, project)
+            path = project / "buck-converter.kispice.json"
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            step = {"id": "LOAD1", "type": "step", "plus": raw["loads"][0]["plus"]}
+            for settings, pulse in (({"from_amps": 0.5}, None), ({"to_amps": 1.5}, None),
+                                    ({"low": 0.5, "high": 1.5}, "PULSE(0.5 1.5 "), ({}, "PULSE(0 0.1 ")):
+                with self.subTest(settings=settings), mock.patch("sys.stdout", io.StringIO()) as out, mock.patch("sys.stderr", io.StringIO()) as err:
+                    raw["loads"][0] = dict(step, **settings)
+                    path.write_text(json.dumps(raw), encoding="utf-8")
+                    status = cli_main.main(["deck", str(project)])
+                    if pulse is None:
+                        self.assertEqual(status, 2)
+                        self.assertIn("loads LOAD1: unknown key %r; use low/high for step current." % next(iter(settings)), err.getvalue())
+                        self.assertEqual(out.getvalue(), "")
+                    else:
+                        self.assertEqual(status, 0, err.getvalue())
+                        self.assertIn(pulse, out.getvalue())
+
     def project(self):
         """Return the example in a new folder, without its bench file."""
         folder = Path(tempfile.mkdtemp(prefix="kispice-test-"))

@@ -26,7 +26,7 @@ from kispice.project import Project
 from kispice.sim.analysis import Simulator, operating_point
 from kispice.session import Session
 from kispice.sim.heat import HeatStudy, _mean, _short, iterate
-from kispice.expr import Wave
+from kispice.expr import ExprError, Wave
 from kispice.parts.model import Param
 from kispice.thermal.picture import png
 
@@ -379,6 +379,22 @@ class Study(unittest.TestCase):
             with self.subTest(heat), self.assertRaisesRegex(ValueError, word):
                 HeatStudy(self.sim, self.project(heat))
 
+    def test_heat_expression_errors_name_the_scope_and_key(self):
+        p = self.project({}, bare=True)
+        for heat, scope in (({"parts": {"R1": {"ja": "abc"}}}, "R1: ja"), ({"ambient": "abc"}, "heat: ambient")):
+            with self.subTest(scope=scope):
+                p.set_bench(dict(p.bench, heat=heat), save=False)
+                with self.assertRaisesRegex(ExprError, "^%s: the name 'abc' is not known$" % scope):
+                    HeatStudy(self.sim, p)
+        notes = None
+        for ja in (60, "{2*rth}"):
+            p.set_bench(dict(p.bench, heat={"parts": {"R1": {"power": 0.5, "ja": ja}}}, vars=[{"name": "rth", "value": 30}]), save=False)
+            result = HeatStudy(self.sim, p).run()
+            self.assertAlmostEqual(result.parts["R1"].high, result.ambient + 30, places=6)
+            if notes is None:
+                notes = result.notes
+            self.assertEqual(result.notes, notes)
+
     def test_a_large_typed_power_is_not_a_runaway(self):
         _, r = self.run_study({"cell": 1.0, "parts": {"U1": {"power": 50}}})
         self.assertEqual((r.state, r.parts["U1"].state), ("too hot", "too hot"))
@@ -515,6 +531,11 @@ class Output(unittest.TestCase):
 
 
 class Bench(unittest.TestCase):
+    def test_unknown_heat_part_key_lists_the_allowed_keys(self):
+        with self.assertRaises(benchmod.BenchError) as caught:
+            benchmod.normalize({"heat": {"parts": {"R1": {"rthja": 60}}}})
+        self.assertEqual(str(caught.exception), "heat: R1: unknown key 'rthja'. Allowed heat part keys: power, ja, jb, jc, limit, tc, sink, rcs, jct, pairs.")
+
     def test_the_settings_of_the_heat(self):
         good = {"ambient": "40", "position": "flat", "cell": "auto", "h": None, "parts": {"Q1": {"jb": "rth*2", "pairs": [[1, 0.01]]}}}
         self.assertEqual(benchmod.normalize({"heat": good})["heat"], good)

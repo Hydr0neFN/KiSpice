@@ -36,6 +36,7 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - `kispice op` no longer reports an overload when another source pushes current back into a supply.
 - `kispice report --show` prints the report even when the folder given with `--out` does not exist.
 - Spectrum CSV from the page keeps expression headers that look like formulas as text in spreadsheets.
+- Power balance warns when stored energy changes even if coils and capacitors cancel out. The bench rejects unknown source and load settings and inverted Tune bounds. Heat errors name the setting and list allowed keys when a part key is unknown.
 
 ## 0.4.0 beta 2 (2026-12-27, test version)
 
