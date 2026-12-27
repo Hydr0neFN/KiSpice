@@ -40,7 +40,7 @@ def power_cmd(args: argparse.Namespace) -> int:
     sim = Simulator()
     try:
         if args.tran:
-            result = sim.run(project, {"type": "tran", "stop": args.tran})
+            result = sim.run(project, {"type": "tran", "stop": args.tran}, None)
             try:
                 if not result.ok:
                     raise failure("ngspice stopped before the end", project, result.deck, result.run)

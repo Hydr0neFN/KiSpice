@@ -114,6 +114,14 @@ const scenario = async ({ page, shot, until, click, fill, forgive }) => {
   assert(/Small values of a capacitor come from the energy/.test(balanceText), `Expected capacitor energy note, got: ${balanceText}`);
   await shot('analyze-balance');
 
+  // The average can start later, when the circuit is settled.
+  const later = page.waitForRequest((r) => /\/balance\?/.test(r.url()));
+  await set('#tab-analyze [data-group="balance"] input[title^="Start of the average"]', '1m');
+  assert(new URL((await later).url()).searchParams.get('from') === '0.001', 'The balance does not start at 1 ms');
+  await until(() => document.querySelector('#tab-analyze [data-group="balance"] input[title^="Start of the average"]')?.value.replace(/\s/g, '') === '1ms'
+    && !document.querySelector('#tab-analyze [data-group="balance"] header button').disabled);
+  await set('#tab-analyze [data-group="balance"] input[title^="Start of the average"]', '0');
+
   // ---- A run that ends while the balance is on its way is not lost ----
   await page.evaluate(async () => {
     const { runJob, readRuns } = await import('/js/core.js');

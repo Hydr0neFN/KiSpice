@@ -15,7 +15,7 @@ from kispice.kicad.design import Component, Design, Pin
 from kispice.kicad.spicefile import KicadNetlist
 from kispice.ngspice.deck import Builder
 from kispice.parts.model import Model, Param
-from kispice.sim.analysis import Simulator, operating_point
+from kispice.sim.analysis import NotMeasured, Simulator, operating_point
 from kispice.sim.balance import power_balance
 from tests import ngrun
 
@@ -202,13 +202,40 @@ class BalanceTest(unittest.TestCase):
             kind="tran",
             models=proj.models,
             design=design,
-            deck=SimpleNamespace(supplies={"SIG1": ("v_s_sig1#branch", "IN", "GND")}, loads=[]),
+            deck=SimpleNamespace(supplies={"SIG1": ("v_s_sig1#branch", "IN", "GND")}, loads=[], sense=None),
             axis=lambda: ("time", [0.0, 1e-3]),
             _power=lambda name: Wave([0.0, 1e-3], [1.0, 1.0], "time") if name == "SIG1" else Wave([0.0, 1e-3], [0.4, 0.4], "time"),
         )
         bal_err = power_balance(fake_res)
         self.assertGreater(abs(bal_err.error), 0.02 * bal_err.input)
         self.assertTrue(any("2 %" in note for note in bal_err.notes))
+
+    def test_note_when_the_circuit_is_not_settled(self) -> None:
+        design = Design("settle")
+        r1, c1 = Component("R1", "100", part="R"), Component("C1", "1u", part="C")
+        r1.pins = {"1": Pin("R1", "1", "1", net="IN"), "2": Pin("R1", "2", "2", net="OUT")}
+        c1.pins = {"1": Pin("C1", "1", "1", net="OUT"), "2": Pin("C1", "2", "2", net="GND")}
+        design.components = {"R1": r1, "C1": c1}
+        _wire_nets(design)
+        design.set_ground("GND")
+        bench = benchmod.normalize({"sources": [{"id": "SIG1", "type": "generator", "plus": "IN", "shape": "sine", "offset": 0, "amplitude": 5.0, "frequency": 1000.0, "rout": 1e-3}]})
+        cap = _cap("C1", 1e-6)
+        cap.params["ESR"] = Param(50.0, "ohm", 0.0, 1e3, True, "ESR")
+        cap.write = lambda w, mm: (w.add("C", "", "%s esr 1u" % w.node("1")), w.add("R", "e", "esr %s 50" % w.node("2")))
+        run = self.sim.run(_fake_project(design, {"R1": _res("R1", 100.0), "C1": cap}, bench), {"type": "tran", "stop": "4m", "step": "2u"})
+        self.addCleanup(run.run.delete)
+
+        def note(low, high):
+            answer = power_balance(run, low=low, high=high)
+            self.assertLess(abs(answer.error), 1e-3 * max(answer.input, answer.loads))
+            return " ".join(n for n in answer.notes if "not settled" in n)
+
+        self.assertIn("capacitors take", note(0.0, 0.25e-3))
+        self.assertIn("the most from C1", note(3.4e-3, 3.5e-3))
+        # Whole periods of the settled circuit: the capacitor takes a third of the input, all of it in its ESR.
+        self.assertEqual(note(2e-3, 4e-3), "")
+        parts = {p["ref"]: p["watts"] for p in power_balance(run, low=2e-3, high=4e-3).parts}
+        self.assertAlmostEqual(parts["C1"] / parts["R1"], 0.5, delta=0.01)
 
     def test_charging_supply_and_low_power_efficiency(self) -> None:
         design = Design("chg")
@@ -276,6 +303,28 @@ class BalanceTest(unittest.TestCase):
         b["loads"][0]["on"] = False
         b["sources"].clear()
         self.assertEqual(power_balance(point.result).answer(), before)
+
+    def test_a_large_circuit_needs_the_currents_of_all_parts(self) -> None:
+        design = Design("large", nodes={"GND": "0", "IN": "in"}, ground="GND")
+        models = {}
+        for i in range(80):  # 160 pins: a run measures only what its traces need
+            ref = "R%d" % (i + 1)
+            design.components[ref] = Component(ref=ref, value="8k", pins={"1": Pin(ref, "1", "", "passive", "IN"), "2": Pin(ref, "2", "", "passive", "GND")})
+            models[ref] = _res(ref, 8000.0)
+        _wire_nets(design)
+        bench = benchmod.normalize({"sources": [{"id": "PSU1", "type": "psu", "plus": "IN", "minus": "GND", "volts": 10.0, "rout": 0}], "probes": ["I(R1)"]})
+        proj = _fake_project(design, models, bench)
+        some = self.sim.run(proj, {"type": "tran", "stop": "1m"})
+        self.assertAlmostEqual(some.trace("I(R1)").y[-1], 1.25e-3, delta=1e-6)
+        with self.assertRaises(NotMeasured):
+            power_balance(some)
+        some.run.delete()
+        whole = self.sim.run(proj, {"type": "tran", "stop": "1m"}, None)
+        bal = power_balance(whole)
+        whole.run.delete()
+        self.assertAlmostEqual(bal.input, 1.0, delta=1e-3)
+        self.assertEqual(len(bal.parts), 80)
+        self.assertEqual(bal.unknown, [])
 
     def test_cli_parser(self) -> None:
         args = parser().parse_args(["power", "proj", "--tran", "5m", "--from", "1m", "--to", "5m", "--load", "R1", "--load", "R2", "--json"])
