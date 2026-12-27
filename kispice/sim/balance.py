@@ -8,7 +8,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from ..expr import ExprError, Wave, _window, integral
 from .analysis import NotMeasured, Result
-from .heat import SILENT, _mean
+from .heat import SILENT
 
 MIN_INPUT = 1e-6  # 1 uW: below this, efficiency is not defined
 
@@ -58,14 +58,33 @@ def _mean_value(value: Any, low: Optional[float], high: Optional[float]) -> floa
 
 
 def _stored(result: Result, ref: str, watts: float, low: float, high: float) -> float:
-    """Return the power that goes into the store of a coil or a capacitor (negative: it gives energy back). Its resistance takes the rest."""
-    model = result.models[ref]
-    name = {"C": "ESR", "L": "DCR"}.get(model.kind)
-    if name is None:
+    """Return the power that goes into the store of a coil or a capacitor (negative: it gives energy back). Its resistance takes the rest.
+
+    A capacitor: the charge that stays in it, times its mean voltage. A coil: the same with its flux and its current. In a settled circuit both are 0.
+    """
+    model, comp = result.models[ref], result.design.components[ref]
+    kind = model.kind if model.kind in ("C", "L") else comp.prefix if len(comp.pins) == 2 else ""  # a model of the user has another kind
+    if kind not in ("C", "L"):
         return 0.0
-    if set(model.params) != {model.kind, name}:  # the resistance is not known here
+    pins = [p.id for p in comp.pins.values() if p.net]
+    measured = [p for p in pins if p in result.deck.currents]
+    if len(pins) != 2 or not measured:
         return min(watts, 0.0)
-    return watts - model.p(name) / model.count * _mean(result.trace("I(%s)" % ref), low, high, True)
+    one, other = measured[0], pins[1 - pins.index(measured[0])]
+    volts, amps = result.trace("V(%s, %s)" % (one, other)), result.trace("I(%s)" % one)
+    name = "ESR" if kind == "C" else "DCR"
+    ohms = model.p(name) / model.count if name in model.params else 0.0
+    if kind == "C":
+        return _mean_value(amps, low, high) * (_middle(volts, low, high) - ohms * _middle(amps, low, high))
+    if name not in model.params and model.element != "L":  # the coil of a user model can have any resistance
+        return min(watts, 0.0)
+    return (_mean_value(volts, low, high) - ohms * _mean_value(amps, low, high)) * _middle(amps, low, high)
+
+
+def _middle(wave: Wave, low: float, high: float) -> float:
+    """Return the value in the middle between the start and the end of the window."""
+    part = _window(wave, low, high)
+    return 0.5 * (float(part.y[0]) + float(part.y[-1]))
 
 
 def power_balance(result: Result, load_refs: Iterable[str] = (),
@@ -86,6 +105,8 @@ def power_balance(result: Result, load_refs: Iterable[str] = (),
         if ends[0] < first - slack or ends[1] > last + slack or not ends[0] < ends[1]:  # else each part looks unknown and the sums are 0
             raise ExprError("The window %g s to %g s is outside the run (%g s to %g s) or empty." % (ends[0], ends[1], first, last))
         low, high = max(ends[0], first), min(ends[1], last)
+        if not low < high:
+            raise ExprError("The window starts at the end of the run (%g s)." % last)
         win: Optional[List[float]] = [low, high]
     elif result.kind == "tran":
         _, x = result.axis()
@@ -177,8 +198,8 @@ def power_balance(result: Result, load_refs: Iterable[str] = (),
     if abs(net) > 0.02 * max(input_power, load_power, MIN_INPUT):
         most = max(stored, key=lambda ref: math.copysign(1.0, net) * stored[ref])
         notes.append(
-            "The circuit is not settled: its coils and capacitors %s %.3g W on average, the most %s %s. So the losses and the efficiency are wrong. "
-            "Run the transient longer, and start the average later." % (("take", net, "in", most) if net > 0.0 else ("give", -net, "from", most)))
+            "The coils and capacitors %s %.3g W on average, the most %s %s: the circuit is not settled, or the average does not cover whole periods. "
+            "So the losses and the efficiency are wrong. Run the transient longer, and start the average later." % (("take", net, "in", most) if net > 0.0 else ("give", -net, "from", most)))
 
     return BalanceResult(
         input=input_power,
