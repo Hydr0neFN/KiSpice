@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import copy
+import csv
 import ctypes
 import http.client
+import io
 import json
 import os
 import re
@@ -471,6 +473,27 @@ class ServerAndSessionTests(unittest.TestCase):
             head, *rows = text.splitlines()
             self.assertEqual(head, "frequency,V(/OUT)")
             self.assertAlmostEqual(max(float(row.split(",")[1]) for row in rows), max(spectrum["traces"][0]["y"]))
+        finally:
+            conn.close()
+
+    def test_spectrum_csv_writes_arithmetic_headers_as_text(self) -> None:
+        server = self._start_example_server()
+        status, started = _request(server, "POST", "/api/run", {"analysis": {"type": "tran", "stop": "1m"}})
+        self.assertEqual(status, 200, started)
+        run_id = self._poll_job(server, started["id"])["result"]["run"]
+        path = "/api/runs/%d/spectrum/csv" % run_id
+        conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+        try:
+            headers = {"Content-Type": "application/json", "X-KiSpice-Token": server.token}
+            for expr in ("  =1+2", "+1+2", "-1+2", "\t1+2", "\n1+2", "\r=1+2"):
+                with self.subTest(expr=expr):
+                    conn.request("POST", path, json.dumps({"expr": expr}).encode("utf-8"), headers)
+                    resp = conn.getresponse()
+                    text = resp.read().decode("utf-8")
+                    self.assertEqual(resp.status, 200, text)
+                    rows = csv.reader(io.StringIO(text, newline=""))
+                    self.assertEqual(next(rows), ["frequency", "'" + expr])
+                    self.assertEqual(len(next(rows)), 2)
         finally:
             conn.close()
 

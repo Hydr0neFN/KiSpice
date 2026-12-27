@@ -120,7 +120,7 @@ A module imports only from its own layer and the layers above it in this table, 
 5. When ngspice stops, the run starts again with more robust settings: `LADDER` and `TRAN_LADDER` in `analysis.py`. A result that needs more capacitance
    inside the models has a warning.
 
-The operating-point command prints part stress and solver diagnostics on stderr; with --json it records them in stress, attempt and log.
+The operating-point command prints part stress and solver diagnostics on stderr. With `--json` it records them in `stress`, `attempt` and `log`. A supply that takes current from the circuit is not in output current limit.
 
 ## When a file changes
 

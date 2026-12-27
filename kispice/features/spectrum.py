@@ -79,8 +79,16 @@ def _spectrum_csv(s: Session, m: Any, q: Query, b: Any) -> Any:
     run_id = int(m.group(1))
     p = _params(b)
     out = _compute(s, run_id, p["expr"], p["low"], p["high"], p["window"], p["points"])
-    traces = [dict(t, label=t["label"] or p["expr"]) for t in out["traces"]]
-    return Raw(spectrum_csv(traces).encode("utf-8"), "text/csv; charset=utf-8",
+    traces = out["traces"]
+    line_end = "\n"
+    if any(not t["label"] for t in traces):
+        label = p["expr"]
+        if label.startswith(("\t", "\r", "\n")) or label.lstrip().startswith(("=", "+", "-", "@")):
+            label = "'" + label
+            if "\r" in label:
+                line_end = "\r\n"  # also quote carriage returns on older Python
+        traces = [dict(t, label=t["label"] or label) for t in traces]
+    return Raw(spectrum_csv(traces, line_end=line_end).encode("utf-8"), "text/csv; charset=utf-8",
                "%s-run%d-spectrum.csv" % (s.project.name, run_id))
 
 

@@ -19,7 +19,7 @@ API. All samples come from the example project in `examples/sensor-board`. `"...
 
 ## Access
 
-- `GET /?token=TOKEN` sets the cookie `kispice_PORT` and goes to `/`. A script sends the header `X-KiSpice-Token` instead.
+- `GET /?token=TOKEN` sets the cookie `kispice_PORT` and goes to `/`. For requests other than `GET`, the page sends its server ID in `X-KiSpice-Instance`. The server rejects a missing or different ID with status 403. A script sends `X-KiSpice-Token` instead of the cookie and does not need the ID.
 - The server refuses other `Host` and `Origin` headers. For a `POST` or `PUT` with a JSON body, send `Content-Type: application/json` and `Content-Length` in bytes. Chunked transfer is not supported. Bodyless calls do not need these headers.
 - An error is `{"error": "text for the user", "parts": ["U1"]}` with status 400, 401, 403, 404, 409, 413, 415, 422 or 500. `parts` holds the parts that
   ngspice names. `"rerun": true` (422) tells that the run did not save this current: put the expression into `bench.probes` and run again.
@@ -279,7 +279,7 @@ One number for each measurement and step.
 
 Computes the single-sided FFT spectrum of a transient trace of run `ID`. Body: `{"expr", "low", "high", "window", "points"}`. `window` is `rect`, `hann` (default), `blackman` or `flattop`. `points` is `0` (automatic, 1024 to 65536) or a power of 2.
 
-Returns `{"unit", "resolution", "top", "notes", "peaks": [{"f", "value"}], "traces": [{"label", "x", "y"}]}` with `y` as magnitude, one entry for each step. `/api/runs/ID/spectrum/csv` takes the same body and returns `text/csv`. CSV magnitudes are linear; a trace without a step label uses its expression as the column name.
+Returns `{"unit", "resolution", "top", "notes", "peaks": [{"f", "value"}], "traces": [{"label", "x", "y"}]}` with `y` as magnitude, one entry for each step. `/api/runs/ID/spectrum/csv` takes the same body and returns `text/csv`. CSV magnitudes are linear. A trace without a step label uses its expression as the column name. The server adds an apostrophe if the expression starts with a tab or line break, or its first non-space character is `=`, `+`, `-` or `@`. This keeps the column name as text in a spreadsheet.
 
 ### GET /api/runs/ID/balance?from=&to=&loads=R1,R2
 
@@ -708,7 +708,7 @@ Query options: `files` (`1`, `true`, `yes` or `on` includes schematic, board and
 
 | Event | Data | Do |
 |---|---|---|
-| hello | rev, version | read the state |
+| hello | rev, version, instance | read the state if the page has the same server ID; otherwise show that KiSpice has ended |
 | state | rev, circuit | read the state again |
 | design | rev | the schematic changed: read the state and the sheets again |
 | board | | the PCB changed: read it again |

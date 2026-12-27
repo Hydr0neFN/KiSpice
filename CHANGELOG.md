@@ -29,9 +29,13 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - The KiCad mark at the top goes away about 5 seconds after KiCad closes, not 20.
 - A screen reader says "Run finished." at the end of a run.
 - Analyze disables spectrum CSV export when a spectrum computation fails.
-- EMI CSV includes the selected frequency. Spectrum CSV from the page names unstepped traces. Heat reports label the temperature margin, and the command line rejects missing output folders. The API guide explains job responses and JSON request headers.
+- EMI CSV includes the selected frequency. Spectrum CSV from the page names unstepped traces. Heat reports label the temperature margin. The command line rejects missing output folders for files it writes. The API guide explains job responses and JSON request headers.
 - `kispice op` reports overloaded parts, supplies in current limit and solver warnings. `kispice open` tries the same ports first so the browser can remember the theme and starred values.
 - The docs now describe the typical fuse and ferrite bead models. The page guide lists the note helpers and current styles. The S9014 rating links to the right data sheet.
+- An old KiSpice tab cannot change another project even if it opens on the same port.
+- `kispice op` no longer reports an overload when another source pushes current back into a supply.
+- `kispice report --show` prints the report even when the folder given with `--out` does not exist.
+- Spectrum CSV from the page keeps expression headers that look like formulas as text in spreadsheets.
 
 ## 0.4.0 beta 2 (2026-12-27, test version)
 

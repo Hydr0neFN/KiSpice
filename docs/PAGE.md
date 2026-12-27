@@ -54,6 +54,7 @@ Tabs may import dedicated note-formatting helpers; those helpers do not export `
 - An item is `{kind: 'net', net}`, `{kind: 'part', ref}` or `{kind: 'pin', ref, num, net}`.
 - Pointer over an item: `hover(item)`, and `hover(null)` when it leaves. Click: `pick(item, event)`. Right click on a net: `netMenu(net, x, y)`. The meter and the plot follow.
 - Change the bench only with `editBench((bench) => { ... })`, `setPart()`, `setValue()` (for sliders) or `addEntry()`. They reject with `ApiError`: use `.catch(report)`, or `act(button, async () => ...)` for a button.
+- `api.js` sends the server ID from the page with every request other than `GET`. If the event stream reconnects with a different ID, the page shows that KiSpice has ended.
 - A panel draws with `panel(root, render)`. `draw()` draws now. `later()` waits while the user types in the panel or holds a mouse button on it: use it after `state`.
   The focus stays on the control with the same name. A button that changes its name needs `data-key`.
 - While the user holds a slider, `state` events wait (`holdState`), but `op` events come. So live readings listen to `op` and change only their own text.

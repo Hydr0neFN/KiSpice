@@ -354,8 +354,13 @@ def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> 
     for item in project.bench["sources"]:
         name = item["id"]
         if name in result.deck.supplies and item["type"] == "psu" and item.get("limit") not in (None, "", 0):
-            limit, amps = number(item["limit"], result.values), _peak(result._current(name))
-            if amps > 0.97 * limit:
+            limit, current = number(item["limit"], result.values), result._current(name)
+            amps = _peak(current)
+            output = amps
+            if result.kind == "op":
+                volts = number(item["volts"], result.values)
+                output = math.tanh(volts / 0.01) * _mean(current)  # the output branch of the PSU model
+            if output > 0.97 * limit:
                 add(name, "current limit", amps, limit, "A", "bad", "%s is in current limit: %s. A net is overloaded or shorted" % (name, with_unit(amps, "A", 3)))
     return sorted(rows, key=lambda r: (r["level"] != "bad", r["ref"]))
 

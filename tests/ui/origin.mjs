@@ -1,6 +1,8 @@
 // The browser remembers the theme and part values starred in Tune when a project reopens.
 import assert from 'node:assert/strict';
-import { bench } from './harness.mjs';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { bench, ROOT, serve } from './harness.mjs';
 
 await bench('origin', async ({ page, server, until, click }) => {
   const first = new URL(server.url);
@@ -40,3 +42,70 @@ await bench('origin', async ({ page, server, until, click }) => {
   await click('#for-tune');
   assert.equal(await hasSlider(), chosenStar === 'true', 'The Tune slider does not match the saved star');
 }, { theme: null });
+
+await bench('same-origin project switch', async ({ page, server, until, api, forgive }) => {
+  // Lose the last event, and hold reconnects until the other tab has set its cookie.
+  await page.evaluateOnNewDocument(() => {
+    const Stream = window.EventSource;
+    window.EventSource = class extends Stream {
+      constructor(...args) {
+        super(...args);
+        this.addEventListener('closed', (event) => event.stopImmediatePropagation());
+      }
+    };
+  });
+  await page.reload();
+  await until(() => document.body.dataset.ready === 'true');
+  const oldRev = await page.evaluate(async () => (await import('/js/core.js')).app.state.rev);
+  const origin = new URL(server.url).origin;
+  let resume;
+  const replaced = new Promise((resolve) => { resume = resolve; });
+  await page.setRequestInterception(true);
+  page.on('request', async (request) => {
+    if (request.resourceType() === 'eventsource') await replaced;
+    return request.continue();
+  });
+
+  await server.stop();
+  const other = await serve(join(ROOT, 'examples/buck-converter'), true);
+  try {
+    assert.equal(new URL(other.url).origin, origin);
+    const fresh = await page.browser().newPage();
+    await fresh.goto(other.url);
+    await fresh.waitForFunction(() => document.body.dataset.ready === 'true');
+    assert((await api('GET', '/api/info')).root.endsWith('buck-converter.kicad_sch'));
+    const before = await api('GET', '/api/state');
+    assert.equal(before.rev, oldRev, 'The stale edit must not be stopped by the bench revision');
+    const path = join(other.folder, 'buck-converter.kispice.json');
+    const saved = readFileSync(path, 'utf8');
+
+    const status = await page.evaluate(async () => {
+      const { editBench } = await import('/js/core.js');
+      try {
+        await editBench((bench) => { bench.temperature = 42; });
+        return 200;
+      } catch (error) {
+        return error.status;
+      }
+    });
+    forgive(/^403 PUT \/api\/bench$|^console: Failed to load resource: the server responded with a status of 403(?: \([^)]+\))?$/);
+    assert.equal(status, 403, 'The stale tab could write to the new project');
+    assert.deepEqual((await api('GET', '/api/state')).bench, before.bench);
+    assert.equal(readFileSync(path, 'utf8'), saved);
+
+    const missing = await fresh.evaluate(async ({ rev, bench }) => {
+      const answer = await fetch('/api/bench', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rev, bench: { ...bench, temperature: 42 } }),
+      });
+      return answer.status;
+    }, before);
+    assert.equal(missing, 403, 'The server accepted a cookie write without a page ID');
+    resume();
+    await until(() => document.querySelector('#ended h2')?.textContent === 'KiSpice has ended');
+    await fresh.close();
+  } finally {
+    resume();
+    await other.stop();
+  }
+});

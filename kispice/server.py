@@ -372,6 +372,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._enter(query["token"][0])
             if not self._known():
                 raise Problem(401, "Open KiSpice from KiCad or from the terminal. This page has no access.")
+            if method != "GET" and not self.headers.get("X-KiSpice-Token"):
+                if self.headers.get("X-KiSpice-Instance") != self.server.instance:
+                    raise Problem(403, "This page is no longer connected to its project. Open KiSpice again.")
             if method == "GET" and path == "/api/events":
                 return self._events()
             if method == "POST" and path == "/api/quit":
@@ -475,7 +478,10 @@ class Handler(BaseHTTPRequestHandler):
         if WEB not in target.parents or not target.is_file():
             raise Problem(404, "not found")
         kind = {".js": "text/javascript; charset=utf-8", ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}.get(target.suffix)
-        self._send(200, target.read_bytes(), kind or mimetypes.guess_type(target.name)[0] or "application/octet-stream")
+        data = target.read_bytes()
+        if target == WEB / "index.html":
+            data = data.replace(b"__KISPICE_INSTANCE__", self.server.instance.encode("ascii"))
+        self._send(200, data, kind or mimetypes.guess_type(target.name)[0] or "application/octet-stream")
 
     def _events(self) -> None:
         """Send the events of the session until the page closes."""
@@ -485,7 +491,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._head(200, "text/event-stream", None)
             self.end_headers()
-            self.wfile.write(b"retry: 1000\n\nevent: hello\ndata: %s\n\n" % to_json({"rev": session.rev, "version": __version__}))
+            self.wfile.write(b"retry: 1000\n\nevent: hello\ndata: %s\n\n" % to_json({"rev": session.rev, "version": __version__, "instance": self.server.instance}))
             self.wfile.flush()
             while True:
                 try:
@@ -552,6 +558,7 @@ class Server(LocalServer):
         self.session, self.verbose, self.idle = session, verbose, idle
         self.port: int = self.server_address[1]
         self.token = secrets.token_urlsafe(24)
+        self.instance = secrets.token_urlsafe(16)
         log.hide(self.token)
         self.routes = _compile_routes()
         self.cookie = "kispice_%d" % self.port

@@ -71,6 +71,8 @@ def check_file_options(args: argparse.Namespace) -> None:
         if getattr(args, name, None) == "-":
             raise ValueError("--%s needs a file name, not -" % name)
     for name in ("junit", "png", "html", "csv", "out"):
+        if name == "out" and args.command == "report" and args.show:
+            continue
         value = getattr(args, name, None)
         if value and value != "-":
             parent = Path(value).parent

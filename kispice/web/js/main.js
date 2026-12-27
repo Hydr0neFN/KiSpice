@@ -422,6 +422,7 @@ async function boot() {
   system.addEventListener('change', () => stored('theme') || setTheme(system.matches ? 'dark' : 'light'));
   const wait = h('p', { class: 'empty' }, 'KiSpice reads the project.');
   $('sheet').append(wait);
+  on('closed', () => document.body.append(h('div', { id: 'ended' }, h('h2', null, 'KiSpice has ended'), h('p', { class: 'hint' }, 'Open it again from KiCad or from the terminal. You can close this page.'))));
   try {
     await core.start();
   } catch (error) {
@@ -450,7 +451,6 @@ async function boot() {
   on('runs', () => {
     if (currentRun() && $('plot').hidden && currentRun().created * 1000 > Date.now() - 4000) showPlot(true);
   });
-  on('closed', () => document.body.append(h('div', { id: 'ended' }, h('h2', null, 'KiSpice has ended'), h('p', { class: 'hint' }, 'Open it again from KiCad or from the terminal. You can close this page.'))));
   await Promise.all([load('sheet', $('sheet')), load('board', $('board')), load('plot', $('plot')), ...TABS.map(([id]) => load(id, $(`tab-${id}`)))]);
   document.body.dataset.ready = 'true';
 }

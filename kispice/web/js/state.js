@@ -1,7 +1,7 @@
 // What the page knows, its changes, and the events that tell about them.
 
 import { editText, fmt } from './numbers.js';
-import { api, ApiError, single } from './api.js';
+import { api, ApiError, INSTANCE, single } from './api.js';
 import { report, toast } from './elements.js';
 
 /** What the page knows. Every module reads it, only this file writes it. */
@@ -462,8 +462,17 @@ export function start() {
   return new Promise((resolve, reject) => {
     const events = new EventSource('/api/events');
     const hear = (name, fn) => events.addEventListener(name, (e) => fn(JSON.parse(e.data || '{}')));
+    const end = () => {
+      events.close();
+      setOnline(false);
+      emit('closed');
+    };
     hear('hello', async (hello) => {
       try {
+        if (hello.instance !== INSTANCE) {
+          end();
+          return reject(new ApiError(403, 'This page is no longer connected to its project. Open KiSpice again.'));
+        }
         if (app.info && app.info.version !== hello.version) return location.reload();
         app.info = app.info || (await api('GET', '/api/info'));
         await readState();
@@ -511,11 +520,7 @@ export function start() {
       else if (ref) select({ kind: 'part', ref }, 'kicad');
       emit('kicad-select', data);
     });
-    hear('closed', () => {
-      events.close();
-      setOnline(false);
-      emit('closed');
-    });
+    hear('closed', end);
     events.onerror = () => {
       setOnline(false);
       if (!app.state) reject(new ApiError(0, 'KiSpice does not answer. Start it again from KiCad or from the terminal.'));

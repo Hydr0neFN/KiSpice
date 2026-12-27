@@ -94,6 +94,7 @@ class CliParserAndRefusalTests(unittest.TestCase):
             (["heat", "--html", "-"], "error: --html needs a file name, not -"),
             (["report", "-o", "-"], "error: --out needs a file name, not -"),
             (["report", "--out", "-"], "error: --out needs a file name, not -"),
+            (["report", "--show", "--out", "-"], "error: --out needs a file name, not -"),
         ]
         for argv, want in cases:
             with self.subTest(argv=argv):
@@ -270,6 +271,36 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertTrue(err.startswith("error:"), repr(err))
         data = json.loads(out)
         self.assertTrue(any(w["level"] == "error" for w in data["warnings"]))
+
+    def test_op_does_not_report_a_back_driven_psu_as_overloaded(self) -> None:
+        folder = _copy_example("sensor-board")
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        path = folder / "sensor-board.kispice.json"
+        bench = json.loads(path.read_text(encoding="utf-8"))
+        bench["sources"] = [
+            {"id": "PSU1", "type": "psu", "plus": "/VIN", "volts": 5, "limit": "100u"},
+            {"id": "PSU2", "type": "psu", "plus": "/VIN", "volts": 6},
+        ]
+        path.write_text(json.dumps(bench), encoding="utf-8")
+        code, out, err = _run_cli(["op", str(folder), "--json"], folder)
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertLess(data["supplies"]["PSU1"]["amps"], -97e-6)
+        self.assertFalse(any(row["ref"] == "PSU1" and row["what"] == "current limit" for row in data["stress"]), data["stress"])
+
+    def test_report_show_ignores_missing_output_folder(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kispice-cli-report-") as tmp:
+            folder = Path(tmp)
+            args = ["report", str(SENSOR), "--out", "missing/report.zip"]
+            code, out, err = _run_cli(args + ["--show"], folder)
+            self.assertEqual(code, 0, err)
+            self.assertIn("=== report.txt ===", out)
+            self.assertEqual(list(folder.iterdir()), [])
+
+            code, out, err = _run_cli(args, folder)
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn("missing does not exist", err)
+            self.assertEqual(list(folder.iterdir()), [])
 
 
 if __name__ == "__main__":
