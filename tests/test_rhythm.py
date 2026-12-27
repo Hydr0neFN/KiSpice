@@ -7,7 +7,7 @@ import random
 import unittest
 from typing import List, Tuple
 
-from kispice.emi import Rhythm, cut, find_rhythm, phasors
+from kispice.emi import Rhythm, cut, find_other_frequencies, find_rhythm, phasors
 
 
 def _sinc(x: float) -> float:
@@ -214,6 +214,80 @@ class TestRhythm(unittest.TestCase):
         self.assertEqual(r.others[0][0], "B.1")
         self.assertAlmostEqual(r.others[0][1], f2, delta=0.02 * f2)
         self.assertGreater(r.drift, 0.005)
+
+    def test_b1_burst_pause_trailing_and_internal(self) -> None:
+        f_true = 500e3
+        period = 1.0 / f_true
+        pts_per_period = 40
+        # Trailing pause: switches 10 cycles (0..20 us), then flat until 50 us.
+        ts = [i * period / pts_per_period for i in range(pts_per_period * 25 + 1)]
+        vals_end = [
+            1.0 if (i <= pts_per_period * 10 and (i % pts_per_period) < pts_per_period // 2) else 0.0
+            for i in range(len(ts))
+        ]
+        r_end = find_rhythm(ts, {"Q1.1": vals_end})
+        self.assertAlmostEqual(r_end.f0, f_true, delta=0.01 * f_true)
+        self.assertTrue(r_end.pause)
+        self.assertLess(abs(r_end.end - 10.0 * period), period)
+        self.assertLess(r_end.end, ts[-1] - 1.5 * period)
+
+        # Internal pause: switches 0..6T, pauses 6T..14T, switches 14T..25T.
+        vals_mid = [
+            1.0 if ((i <= pts_per_period * 6 or i >= pts_per_period * 14) and (i % pts_per_period) < pts_per_period // 2) else 0.0
+            for i in range(len(ts))
+        ]
+        r_mid = find_rhythm(ts, {"Q1.1": vals_mid})
+        self.assertAlmostEqual(r_mid.f0, f_true, delta=0.01 * f_true)
+        self.assertTrue(r_mid.pause)
+        self.assertGreater(r_mid.end, 20.0 * period)
+
+        # One pulse is missing (pulse skipping): the shortest pause.
+        vals_skip = [0.0 if i // pts_per_period == 12 else (1.0 if (i % pts_per_period) < pts_per_period // 2 else 0.0) for i in range(len(ts))]
+        self.assertTrue(find_rhythm(ts, {"Q1.1": vals_skip}).pause)
+
+        # A converter that starts, stops from 3T to 9T and then runs is no burst.
+        vals_start = [0.0 if 3 <= i // pts_per_period < 9 else (1.0 if (i % pts_per_period) < pts_per_period // 2 else 0.0) for i in range(len(ts))]
+        self.assertIsNone(find_rhythm(ts, {"Q1.1": vals_start}).pause)
+
+        # The current switches at 20 % of its level from 2T to 14T, below the thresholds: this is no pause.
+        vals_low = [
+            (0.2 if 2 <= i // pts_per_period < 14 else 1.0) if (i % pts_per_period) < pts_per_period // 2 else 0.0
+            for i in range(len(ts))
+        ]
+        r_low = find_rhythm(ts, {"Q1.1": vals_low})
+        self.assertAlmostEqual(r_low.f0, f_true, delta=0.01 * f_true)
+        self.assertIsNone(r_low.pause)
+
+    def test_b3_more_than_12_pins_and_longer_period_does_not_fit(self) -> None:
+        f0 = 500e3
+        t_end = 20.0 / f0
+        n = 800
+        times = [i * t_end / n for i in range(n + 1)]
+        cur = {f"U{i}.1": [math.sin(2.0 * math.pi * f0 * t) for t in times] for i in range(1, 13)}
+        # 13th pin at 330 kHz (10 % of strongest) and 14th pin at 250 kHz (longer period).
+        cur["U13.1"] = [0.1 * math.sin(2.0 * math.pi * 330e3 * t) for t in times]
+        cur["U14.1"] = [0.1 * math.sin(2.0 * math.pi * 250e3 * t) for t in times]
+        r = find_rhythm(times, cur)
+        self.assertAlmostEqual(r.f0, f0, delta=0.01 * f0)
+        by_pin = dict(r.others)
+        self.assertIn("U13.1", by_pin)
+        self.assertIn("U14.1", by_pin)
+        self.assertAlmostEqual(by_pin["U13.1"], 330e3, delta=0.02 * 330e3)
+        self.assertAlmostEqual(by_pin["U14.1"], 250e3, delta=0.02 * 250e3)
+
+    def test_b3_find_other_frequencies_exact_rule(self) -> None:
+        f0 = 500e3
+        t_end = 20.0 / f0
+        n = 1200
+        times = [i * t_end / n for i in range(n + 1)]
+        cur = {f"U{i}.1": [math.sin(2.0 * math.pi * f0 * t) for t in times] for i in range(1, 13)}
+        cur["H2.1"] = [0.05 * math.sin(2.0 * math.pi * 1000e3 * t) for t in times]  # k=2, fits
+        cur["OFF.1"] = [0.05 * math.sin(2.0 * math.pi * 1015e3 * t) for t in times]  # |2.03 - 2| = 0.03 > 0.02
+        cur["SUB.1"] = [0.05 * math.sin(2.0 * math.pi * 250e3 * t) for t in times]   # longer period: does not fit
+        others = dict(find_other_frequencies(times, cur, f0))
+        self.assertNotIn("H2.1", others)
+        self.assertIn("OFF.1", others)
+        self.assertIn("SUB.1", others)
 
 
 if __name__ == "__main__":

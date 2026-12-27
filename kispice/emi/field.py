@@ -214,3 +214,71 @@ def moment(segments: Sequence[Segment]) -> FieldVector:
         my += cur * (rz * lx - rx * lz)
         mz += cur * (rx * ly - ry * lx)
     return (mx, my, mz)
+
+
+def loop_area(segments: Sequence[Segment], step: float, dy: float = 0.1e-3) -> float:
+    """Return the effective loop area in m2 as integral(|psi(x, y)|) dx dy / step.
+
+    psi(x, y) is the net current encircled around (x, y) viewed from above across all layers.
+    Unlike |mz| / step, opposite-sense lobes add instead of cancelling.
+    """
+    if step <= 0.0 or dy <= 0.0 or not segments:
+        return 0.0
+    slanted: List[Tuple[float, float, float, float, float, complex]] = []
+    y_min = math.inf
+    y_max = -math.inf
+    for seg in segments:
+        cur = complex(seg.current)
+        if cur == 0j:
+            continue
+        x1, y1 = float(seg.start[0]), float(seg.start[1])
+        x2, y2 = float(seg.end[0]), float(seg.end[1])
+        if y1 == y2:
+            continue
+        if y2 > y1:
+            y_lo, y_hi = y1, y2
+            signed = cur
+        else:
+            y_lo, y_hi = y2, y1
+            signed = -cur
+        if y_lo < y_min:
+            y_min = y_lo
+        if y_hi > y_max:
+            y_max = y_hi
+        slanted.append((x1, y1, (x2 - x1) / (y2 - y1), y_lo, y_hi, signed))
+    if not slanted or y_max <= y_min:
+        return 0.0
+
+    span_y = y_max - y_min
+    n_rows = max(1, int(math.ceil(span_y / dy)))
+    row_dy = span_y / n_rows
+    inv_dy = 1.0 / row_dy
+    buckets: List[List[Tuple[float, complex]]] = [[] for _ in range(n_rows)]
+
+    for x1, y1, dx_dy, y_lo, y_hi, signed in slanted:
+        r_lo = max(0, int(math.floor((y_lo - y_min) * inv_dy - 0.5)))
+        r_hi = min(n_rows - 1, int(math.ceil((y_hi - y_min) * inv_dy - 0.5)))
+        for r in range(r_lo, r_hi + 1):
+            yr = y_min + (r + 0.5) * row_dy
+            if y_lo <= yr < y_hi:
+                x = x1 + (yr - y1) * dx_dy
+                buckets[r].append((x, signed))
+
+    total = 0.0
+    for events in buckets:
+        if not events:
+            continue
+        events.sort(key=lambda item: item[0])
+        psi = 0j
+        n_ev = len(events)
+        i = 0
+        while i < n_ev - 1:
+            x_cur = events[i][0]
+            psi += events[i][1]
+            i += 1
+            while i < n_ev and events[i][0] == x_cur:
+                psi += events[i][1]
+                i += 1
+            if i < n_ev:
+                total += abs(psi) * (events[i][0] - x_cur)
+    return (total * row_dy) / float(step)

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import bisect
 import cmath
 import math
 from dataclasses import dataclass
 import statistics
-from typing import Dict, Iterable, List, Mapping, Sequence, Tuple, Union
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 _NO_RHYTHM = (
     "KiSpice finds no steady switching period in the currents. "
@@ -23,6 +24,8 @@ class Rhythm:
     pin: str        # the pin that shows it
     drift: float    # |I1 of the last period - I1 of the period before| / the larger one, at the strongest pin
     others: Tuple[Tuple[str, float], ...]  # (pin, Hz) of pins with a frequency that does not fit f0
+    end: float = 0.0       # time of the last rising crossing of the strongest pin (0 if unset)
+    pause: Optional[Tuple[float, float]] = None  # start and end of a pause of the switching in the second half of the record
 
 
 @dataclass(frozen=True)
@@ -44,8 +47,9 @@ def _window_points(
     """Extract piecewise-linear (t, v) knots covering [t_start, t_end] exactly."""
     pts: List[Tuple[float, float]] = []
     n = len(times)
+    start_i = max(0, bisect.bisect_left(times, t_start) - 1)
     # Locate the segment containing t_start.
-    for i in range(n - 1):
+    for i in range(start_i, n - 1):
         t0, t1 = times[i], times[i + 1]
         if t1 < t_start or (t1 == t_start and t1 < t_end):
             continue
@@ -237,46 +241,146 @@ def _walk_back(crossings: Sequence[float], least: int) -> Tuple[float, int]:
     return period, count
 
 
-def _pin_period(
+def _find_pause(times: Sequence[float], values: Sequence[float], crossings: Sequence[float], period: float) -> Optional[Tuple[float, float]]:
+    """Return the start and the end of the last pause of the switching in the second half of the record, or None.
+
+    In a pause the current stays flat for a period. A gap between crossings alone is no pause: while a circuit settles,
+    its current can switch below the thresholds. The first half does not count, because a converter that starts can stop for some time.
+    """
+    if len(crossings) < 2 or period <= 0.0:
+        return None
+    _t, last = cut(times, values, max(times[0], crossings[-1] - 3.0 * period), crossings[-1])
+    flat = 0.05 * (max(last) - min(last))
+    half = 0.5 * (times[0] + times[-1])
+    found = None
+    for start, stop in zip(crossings, list(crossings[1:]) + [times[-1]]):
+        if stop - start <= 1.5 * period or stop <= half:
+            continue
+        # The first part holds the place of the next edge, so half a period is enough there.
+        a, end, least = start + 0.75 * period, stop - 0.25 * period, 0.5 * period
+        while end - a >= least * (1.0 - 1e-6):
+            _t, part = cut(times, values, a, min(a + period, end))
+            if part and max(part) - min(part) < flat:
+                found = start, stop
+                break
+            a += period
+            least = period
+    return found
+
+
+def _pin_period_and_crossings(
     times: Sequence[float],
     values: Sequence[float],
     t_half: float,
     least: int,
-) -> Tuple[float, int]:
-    """Return (period_s, count) for one pin using 0.3 / 0.7 hysteresis, or (0.0, 0)."""
-    th, vh = cut(times, values, t_half, times[-1])
-    if not vh:
-        return 0.0, 0
-    lo = min(vh)
-    hi = max(vh)
-    span = hi - lo
-    if span <= 0.0:
-        return 0.0, 0
-    low_th = lo + 0.3 * span
-    high_th = lo + 0.7 * span
+    th: Optional[Sequence[float]] = None,
+    vh: Optional[Sequence[float]] = None,
+) -> Tuple[float, int, List[float]]:
+    """Return (period_s, count, all_crossings) using 0.3 / 0.7 hysteresis, or (0.0, 0, [])."""
+    if th is None or vh is None:
+        th, vh = cut(times, values, t_half, times[-1])
+    span_all = max(values) - min(values) if values else 0.0
+    if span_all <= 0.0:
+        return 0.0, 0, []
 
-    half_crossings = _crossings(th, vh, low_th, high_th)
-    period, count = _walk_back(half_crossings, least)
+    if vh:
+        lo = min(vh)
+        hi = max(vh)
+        span_half = hi - lo
+        if span_half > 0.1 * span_all:
+            low_th = lo + 0.3 * span_half
+            high_th = lo + 0.7 * span_half
+            half_crossings = _crossings(th, vh, low_th, high_th)
+            period, count = _walk_back(half_crossings, least)
+            if period > 0.0:
+                all_crossings = _crossings(times, values, low_th, high_th)
+                total = 0
+                for a, b in zip(reversed(all_crossings[:-1]), reversed(all_crossings[1:])):
+                    dt = b - a
+                    if abs(dt - period) > 0.02 * period:
+                        break
+                    total += 1
+                return period, max(count, total), all_crossings
+
+    # Fallback: use the whole record thresholds (e.g. burst mode that paused before t_half).
+    lo = min(values)
+    hi = max(values)
+    low_th = lo + 0.3 * (hi - lo)
+    high_th = lo + 0.7 * (hi - lo)
     all_crossings = _crossings(times, values, low_th, high_th)
-    if period <= 0.0:
-        return _walk_back(all_crossings, least)
-    # Count how many trailing intervals in the whole record fit the steady period.
-    total = 0
-    for a, b in zip(reversed(all_crossings[:-1]), reversed(all_crossings[1:])):
-        dt = b - a
-        if abs(dt - period) > 0.02 * period:
-            break
-        total += 1
-    return period, max(count, total)
+    period, count = _walk_back(all_crossings, least)
+    return period, count, all_crossings
 
 
-def _fits_period(period: float, base: float) -> bool:
-    """Return True if period is a whole multiple or whole part of base within 2 %."""
-    if period <= 0.0 or base <= 0.0:
+def pin_crossings(times: Sequence[float], values: Sequence[float]) -> List[float]:
+    """Return rising crossing times of one pin waveform using 0.3 / 0.7 hysteresis."""
+    if len(times) < 2 or len(times) != len(values):
+        return []
+    t_half = 0.5 * (float(times[0]) + float(times[-1]))
+    _period, _count, cross = _pin_period_and_crossings(times, values, t_half, 1)
+    return cross
+
+
+def _fits_frequency(f_pin: float, f0: float) -> bool:
+    """Return True if f_pin is k * f0 with whole k >= 1 and |f_pin / f0 - k| <= 0.02."""
+    if f_pin <= 0.0 or f0 <= 0.0:
         return False
-    ratio = period / base if period >= base else base / period
+    ratio = f_pin / f0
     k = round(ratio)
-    return k >= 1 and abs(ratio - k) <= 0.02 * k
+    return k >= 1 and abs(ratio - k) <= 0.02
+
+
+def _rank_pins(
+    ft: Sequence[float],
+    currents: Mapping[str, Sequence[float]],
+    t_half: float,
+) -> List[Tuple[float, str, List[float], List[float], List[float]]]:
+    """Rank pins by AC RMS over the second half, keeping the cut second-half wave."""
+    n = len(ft)
+    t_end = ft[-1]
+    ranked: List[Tuple[float, str, List[float], List[float], List[float]]] = []
+    for pin, vals in currents.items():
+        if len(vals) != n:
+            raise ValueError("current for pin %s has length %d, expected %d." % (pin, len(vals), n))
+        fv = [float(v) for v in vals]
+        th, vh = cut(ft, fv, t_half, t_end)
+        rms = _ac_rms(th, vh)
+        ranked.append((rms, pin, fv, th, vh))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    # Fallback to full-record RMS if the second half is completely quiet (e.g. burst pause).
+    if ranked and ranked[0][0] <= 0.0:
+        ranked = [(_ac_rms(ft, fv), pin, fv, th, vh) for _rms, pin, fv, th, vh in ranked]
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+    return ranked
+
+
+def find_other_frequencies(
+    times: Sequence[float],
+    currents: Mapping[str, Sequence[float]],
+    f0: float,
+    least: int = 3,
+) -> Tuple[Tuple[str, float], ...]:
+    """Return (pin, Hz) for every pin with AC RMS >= 1 % of strongest whose frequency does not fit f0."""
+    if len(times) < 2 or not currents or f0 <= 0.0:
+        return ()
+    ft = [float(t) for t in times]
+    if ft[-1] <= ft[0]:
+        return ()
+    t_half = 0.5 * (ft[0] + ft[-1])
+    ranked = _rank_pins(ft, currents, t_half)
+    top_rms = ranked[0][0]
+    if top_rms <= 0.0:
+        return ()
+    others: List[Tuple[str, float]] = []
+    for rms, pin, fv, th, vh in ranked:
+        if rms < 0.01 * top_rms:
+            break
+        period, count, _cross = _pin_period_and_crossings(ft, fv, t_half, least, th=th, vh=vh)
+        if period > 0.0 and count >= least:
+            f_pin = 1.0 / period
+            if not _fits_frequency(f_pin, f0):
+                others.append((pin, f_pin))
+    return tuple(others)
 
 
 def find_rhythm(
@@ -288,7 +392,6 @@ def find_rhythm(
     if len(times) < 2 or not currents:
         raise ValueError(_NO_RHYTHM)
     ft = [float(t) for t in times]
-    n = len(ft)
     for t0, t1 in zip(ft, ft[1:]):
         if t1 < t0:
             raise ValueError("times must be non-decreasing.")
@@ -296,34 +399,25 @@ def find_rhythm(
         raise ValueError(_NO_RHYTHM)
 
     t_half = 0.5 * (ft[0] + ft[-1])
-    ranked: List[Tuple[float, str, List[float]]] = []
-    for pin, vals in currents.items():
-        if len(vals) != n:
-            raise ValueError("current for pin %s has length %d, expected %d." % (pin, len(vals), n))
-        fv = [float(v) for v in vals]
-        th, vh = cut(ft, fv, t_half, ft[-1])
-        rms = _ac_rms(th, vh)
-        ranked.append((rms, pin, fv))
-
-    ranked.sort(key=lambda item: (-item[0], item[1]))
+    ranked = _rank_pins(ft, currents, t_half)
     top_rms = ranked[0][0]
     if top_rms <= 0.0:
         raise ValueError(_NO_RHYTHM)
 
-    candidates = [item for item in ranked if item[0] > 0.01 * top_rms][:12]
-    found: List[Tuple[float, str, List[float], float, int]] = []
-    for rms, pin, fv in candidates:
-        period, count = _pin_period(ft, fv, t_half, least)
+    candidates = [item for item in ranked if item[0] >= 0.01 * top_rms]
+    found: List[Tuple[float, str, List[float], float, int, List[float]]] = []
+    for rms, pin, fv, th, vh in candidates:
+        period, count, cross = _pin_period_and_crossings(ft, fv, t_half, least, th=th, vh=vh)
         if period > 0.0 and count >= least:
-            found.append((rms, pin, fv, period, count))
+            found.append((rms, pin, fv, period, count, cross))
 
     if not found:
         raise ValueError(_NO_RHYTHM)
 
-    strong_rms, strong_pin, strong_vals, best_period, best_count = found[0]
+    strong_rms, strong_pin, strong_vals, best_period, best_count, strong_cross = found[0]
     best_pin = strong_pin
-    for _rms, pin, _fv, period, count in found[1:]:
-        if period <= best_period:
+    for rms, pin, _fv, period, count, _cross in found[1:]:
+        if period <= best_period or rms < 0.2 * strong_rms:
             continue
         ratio = period / best_period
         mult = round(ratio)
@@ -334,15 +428,21 @@ def find_rhythm(
 
     f0 = 1.0 / best_period
     others: List[Tuple[str, float]] = []
-    for _rms, pin, _fv, period, _count in found:
-        if not _fits_period(period, best_period):
-            others.append((pin, 1.0 / period))
+    for _rms, pin, _fv, period, _count, _cross in found:
+        f_pin = 1.0 / period
+        if not _fits_frequency(f_pin, f0):
+            others.append((pin, f_pin))
+
+    t_end = ft[-1]
+    win_end = strong_cross[-1] if strong_cross else t_end
+    # Check pause using the strongest pin's crossings against its own switching period (or best_period if same).
+    strong_period = found[0][3]
+    pause = _find_pause(ft, strong_vals, strong_cross, strong_period)
 
     drift = 0.0
-    t_end = ft[-1]
-    if t_end - 2.0 * best_period >= ft[0] - 1e-12 * best_period:
-        t_last, v_last = cut(ft, strong_vals, t_end - best_period, t_end)
-        t_prev, v_prev = cut(ft, strong_vals, t_end - 2.0 * best_period, t_end - best_period)
+    if win_end - 2.0 * best_period >= ft[0] - 1e-12 * best_period:
+        t_last, v_last = cut(ft, strong_vals, win_end - best_period, win_end)
+        t_prev, v_prev = cut(ft, strong_vals, win_end - 2.0 * best_period, win_end - best_period)
         if len(t_last) >= 2 and len(t_prev) >= 2:
             i_last = phasors(t_last, v_last, f0, [1]).amplitudes[1]
             i_prev = phasors(t_prev, v_prev, f0, [1]).amplitudes[1]
@@ -356,6 +456,8 @@ def find_rhythm(
         pin=best_pin,
         drift=drift,
         others=tuple(others),
+        end=win_end,
+        pause=pause,
     )
 
 

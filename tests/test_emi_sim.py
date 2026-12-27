@@ -13,14 +13,16 @@ from types import SimpleNamespace
 from typing import List, Sequence, Tuple
 from unittest import mock
 
-from kispice.emi import Segment
+from kispice.emi import Segment, loop_area
 from kispice.expr import ExprError, Wave
 from kispice.kicad.board import Board
 from kispice.kicad.design import Component, Design, Pin
-from kispice.layout.planes import Plane, board_area, board_box, layer_plane, nearest_plane
+from kispice.layout.gaps import GapReport
+from kispice.layout.planes import board_area, board_box, layer_plane, nearest_plane
 from kispice.ngspice.engine import Cancelled
 from kispice.parts.model import Model, Param
 from kispice.sim import emi as emi_sim
+from kispice.sim.emi_compare import compare
 from kispice.thermal.grid import Settings
 from tests.test_currents import _pad_fp, _wrap_board, _zone_poly
 
@@ -48,7 +50,7 @@ def _design(specs):
 class _FakeResult:
     """Minimal transient stand-in for Result supporting capture()."""
 
-    def __init__(self, design, currents, kind="tran", supplies=None, loads=(), bench=None, generators=()):
+    def __init__(self, design, currents, kind="tran", supplies=None, loads=(), bench=None, generators=(), tags=None, lines=()):
         self.design = design
         self.kind = kind
         self._currents = dict(currents)  # positive INTO the part
@@ -57,6 +59,8 @@ class _FakeResult:
             supplies=dict(supplies or {}),
             loads=list(loads),
             generators=list(generators),
+            tags=dict(tags or {}),
+            lines=list(lines),
             instruments={},
         )
         self._currents.update(bench or {})
@@ -451,11 +455,8 @@ class TestEmiSim(unittest.TestCase):
             + '  (segment (start 5 10) (end 25 10) (width 0.5) (layer "F.Cu") (net 1))\n'
             + '  (segment (start 5 20) (end 25 20) (width 0.5) (layer "F.Cu") (net 2))\n'
         )
-        # Use R1/R2 as non-connectors so PSU1+ has no automatic connector pad.
+        # Two connectors have the net VIN, so PSU1+ has no automatic pad.
         nets = '  (net 0 "")\n  (net 1 "VIN")\n  (net 2 "GND")\n'
-        board = _wrap_board(body, w=35.0, h=30.0, nets=nets)
-        design = _design({"J1": [("1", "VIN"), ("2", "GND")], "R1": [("1", "VIN"), ("2", "GND")]})
-        # Make J1 prefix non-connector by naming pad with R prefix? Use two connectors instead!
         body2 = body + (
             _pad_fp("J2", "1", 10.0, 10.0, 1.0, 1.0, net='1 "VIN"')
             + _pad_fp("J2", "2", 10.0, 20.0, 1.0, 1.0, net='2 "GND"')
@@ -512,6 +513,15 @@ class TestEmiSim(unittest.TestCase):
         # Line above cap: diag = 0.05 m -> cap = c / 0.5 ~ 600 MHz.
         cap_high = emi_sim.capture(res, board, lines=[1e9])
         self.assertIn("above the limit", cap_high.lines[0].refused)
+
+        # Without a solved line, a track over a gap has no current to show (None, not 0 A).
+        over = SimpleNamespace(kind="gap", net="N1", layer="F.Cu", plane="B.Cu", x=20.0, y=10.0, length=1.0, detour=None, path=())
+        for asked, known in (([1e9], False), ([1e6, 1e9], True)):
+            with self.subTest(lines=asked):
+                got = emi_sim.model(emi_sim.capture(res, board, lines=asked), board, plane="none", settings=Settings(cell=0.5, copper=0.035))
+                got._gaps = GapReport([over], {}, [], [])
+                current = got.answer(height=5.0)["gaps"][0]["current"]
+                self.assertEqual(current is not None and current > 0.0, known, current)
 
         # 7 lines -> ValueError.
         with self.assertRaises(ValueError):
@@ -570,6 +580,268 @@ class TestEmiSim(unittest.TestCase):
         ev.set()
         with self.assertRaises(Cancelled):
             emi_sim.capture(res, board, cancel=ev)
+
+    def test_b1_pause_note_and_switching_window_level(self) -> None:
+        f0 = 500e3
+        period = 1.0 / f0
+        pts = 40
+        ts = [i * period / pts for i in range(pts * 25 + 1)]
+        vs = [
+            1.0 if (i <= pts * 10 and (i % pts) < pts // 2) else 0.0
+            for i in range(len(ts))
+        ]
+        # Reference continuous switching wave with the same period and amplitude.
+        ts_c = [i * period / pts for i in range(pts * 10 + 1)]
+        vs_c = [1.0 if (i % pts) < pts // 2 else 0.0 for i in range(len(ts_c))]
+        design = _design({"U1": [("1", "N1"), ("2", "N2")], "U2": [("1", "N1"), ("2", "N2")]})
+        res_p = _FakeResult(design, {
+            "U1.1": Wave(ts, [-v for v in vs], "time"),
+            "U1.2": Wave(ts, vs, "time"),
+            "U2.1": Wave(ts, vs, "time"),
+            "U2.2": Wave(ts, [-v for v in vs], "time"),
+        })
+        res_c = _FakeResult(design, {
+            "U1.1": Wave(ts_c, [-v for v in vs_c], "time"),
+            "U1.2": Wave(ts_c, vs_c, "time"),
+            "U2.1": Wave(ts_c, vs_c, "time"),
+            "U2.2": Wave(ts_c, [-v for v in vs_c], "time"),
+        })
+        board = _rect_loop_board()
+        cap_p = emi_sim.capture(res_p, board, lines=[f0])
+        cap_c = emi_sim.capture(res_c, board, lines=[f0])
+        self.assertTrue(any(
+            "The switching pauses from 20 us to 50 us." in n  # the rising edge at 10 periods, and the end of the run
+            and "The map shows the time with switching." in n
+            and "repeat rate of the burst" in n
+            for n in cap_p.notes
+        ), cap_p.notes)
+        self.assertEqual(cap_c.notes, [n for n in cap_c.notes if "switching pauses" not in n])
+        # Fundamental current must match the switching interval, not be diluted by the pause.
+        ip = abs(cap_p.sources[0].terminals[0].currents[0])
+        ic = abs(cap_c.sources[0].terminals[0].currents[0])
+        self.assertLess(abs(ip - ic) / ic, 0.02, f"paused={ip:.4g}, cont={ic:.4g}")
+
+    def test_b2_settling_note_for_slow_envelope(self) -> None:
+        f0 = 500e3
+        period = 1.0 / f0
+        ts = [i * period / 40.0 for i in range(40 * 20 + 1)]
+        # Adjacent periods differ by ~1.6 %, whole window varies from ~0.80 A to ~0.99 A (~20 %).
+        vs = [(0.9 + 0.1 * math.cos(2.0 * math.pi * t / (20.0 * period))) * math.sin(2.0 * math.pi * f0 * t) for t in ts]
+        design = _design({"U1": [("1", "N1"), ("2", "N2")], "U2": [("1", "N1"), ("2", "N2")]})
+        res = _FakeResult(design, {
+            "U1.1": Wave(ts, [-v for v in vs], "time"),
+            "U1.2": Wave(ts, vs, "time"),
+            "U2.1": Wave(ts, vs, "time"),
+            "U2.2": Wave(ts, [-v for v in vs], "time"),
+        })
+        cap = emi_sim.capture(res, _rect_loop_board(), lines=[f0])
+        self.assertGreater(cap.drift, 0.05)
+        self.assertTrue(any(
+            "The circuit is not settled" in n and "Run the transient longer." in n
+            for n in cap.notes
+        ), cap.notes)
+
+        # Steady wave has no "not settled" note.
+        cap_ok = emi_sim.capture(self._loop_result(f0=f0, periods=12), _rect_loop_board(), lines=[f0])
+        self.assertFalse(any("not settled" in n for n in cap_ok.notes), cap_ok.notes)
+
+    def test_b2_generator_frequency_exact_from_deck_and_bench(self) -> None:
+        board = _rect_loop_board()
+        f_wave = 500.5e3  # 0.1 % away from 500 kHz generator
+        ts, vs = _trapezoid_wave(f_wave, amp=1.0, periods=8, tr_frac=0.05)
+        design = _design({"U1": [("1", "N1"), ("2", "N2")], "U2": [("1", "N1"), ("2", "N2")]})
+        waves = {
+            "U1.1": Wave(ts, [-v for v in vs], "time"),
+            "U1.2": Wave(ts, vs, "time"),
+            "U2.1": Wave(ts, vs, "time"),
+            "U2.2": Wave(ts, [-v for v in vs], "time"),
+        }
+        # From deck SIN line.
+        res_deck = _FakeResult(
+            design,
+            waves,
+            generators=("G1",),
+            tags={"G1": "g1"},
+            lines=["V_g1_set g1_set 0 DC 0 SIN(0 1 500000 0 0 0)"],
+        )
+        cap_deck = emi_sim.capture(res_deck, board, lines=[500e3])
+        self.assertEqual(cap_deck.f0, 500e3)
+
+        # The circuit settles: the strongest pins repeat at 525 kHz, 5 % beside the generator that drives U3.
+        ts5, vs5 = _trapezoid_wave(525e3, amp=1.0, periods=10, tr_frac=0.05)
+        gate = [0.1 * math.sin(2.0 * math.pi * 500e3 * t) for t in ts5]
+        near = _FakeResult(
+            _design({"U1": [("1", "N1"), ("2", "N2")], "U2": [("1", "N1"), ("2", "N2")], "U3": [("1", "N1"), ("2", "N2")]}),
+            {
+                "U1.1": Wave(ts5, [-v for v in vs5], "time"),
+                "U1.2": Wave(ts5, vs5, "time"),
+                "U2.1": Wave(ts5, vs5, "time"),
+                "U2.2": Wave(ts5, [-v for v in vs5], "time"),
+                "U3.1": Wave(ts5, gate, "time"),
+                "U3.2": Wave(ts5, [-v for v in gate], "time"),
+            },
+            generators=("G1",),
+            tags={"G1": "g1"},
+            lines=["V_g1_set g1_set 0 DC 0 SIN(0 1 500000 0 0 0)"],
+        )
+        for given, moved in ((None, False), (495e3, True)):
+            cap_near = emi_sim.capture(near, board, frequency=given, lines=[500e3])
+            self.assertEqual(cap_near.f0, 500e3)
+            self.assertTrue(any("repeats at 525 kHz, not at a multiple of 500 kHz" in n for n in cap_near.notes), cap_near.notes)
+            self.assertFalse(any("U3" in n for n in cap_near.notes), cap_near.notes)
+            self.assertEqual(any("has 500 kHz, not the given 495 kHz" in n for n in cap_near.notes), moved)
+
+        # From optional bench argument.
+        res_plain = _FakeResult(design, waves)
+        cap_bench = emi_sim.capture(
+            res_plain,
+            board,
+            lines=[500e3],
+            bench=[{"type": "generator", "shape": "sine", "frequency": 500e3}],
+        )
+        self.assertEqual(cap_bench.f0, 500e3)
+
+    def test_b2_crossing_fit_refinement_and_uncertainty_note(self) -> None:
+        # Hand calculation: crossings at k*T + (-1)^k * 0.01*T, n=11 (k=0..10).
+        # Linear fit gives b = T_fit ~ T, residuals s ~ 0.01*T.
+        # For h=20 and periods=10: se_end/T * 10 * 20 = sqrt(2)*0.01*20 = 0.283 > 0.1.
+        # With OLS: S_kk = sum_{k=-5}^{5} k^2 = 110, se_fit = s / sqrt(110),
+        # cycles = (0.01 / sqrt(110)) * 10 * 20 ~ 0.19 > 0.1.
+        period = 2e-6
+        f0 = 1.0 / period
+        cross = [k * period + (0.01 if k % 2 else -0.01) * period for k in range(11)]
+        f_use, unc = emi_sim._refine_f0_and_uncertainty(cross, f0, 0.0, 10.0 * period, 10, [1, 20], 100e6)
+        self.assertAlmostEqual(f_use, f0, delta=0.005 * f0)
+        self.assertNotIn(1, unc)
+        self.assertIn(20, unc)
+        self.assertGreater(unc[20], 0.1)
+
+    def test_m1_user_frequency_within_and_outside_2pct(self) -> None:
+        board = _rect_loop_board()
+        res = self._loop_result(f0=500e3, amp=1.0, periods=10)
+
+        # Within 2 %: uses found 500 kHz, note names both.
+        cap_in = emi_sim.capture(res, board, frequency=497e3, lines=[500e3])
+        self.assertAlmostEqual(cap_in.f0, 500e3, delta=50.0)
+        self.assertTrue(any("497 kHz" in n and "500 kHz" in n for n in cap_in.notes), cap_in.notes)
+
+        # The found frequency is 2 * 250 kHz (converter with 2 phases): 250 kHz stays, no note.
+        cap_mult = emi_sim.capture(res, board, frequency=250e3, lines=[500e3])
+        self.assertAlmostEqual(cap_mult.f0, 250e3, delta=25.0)
+        self.assertEqual(cap_mult.lines[0].harmonic, 2)
+        self.assertFalse(any("given" in n for n in cap_mult.notes), cap_mult.notes)
+
+        # 2 * 248 kHz = 496 kHz is within 2 % of 500 kHz: half of the found frequency, with a note.
+        cap_half = emi_sim.capture(res, board, frequency=248e3, lines=[500e3])
+        self.assertAlmostEqual(cap_half.f0, 250e3, delta=25.0)
+        self.assertTrue(any("248 kHz" in n and "250 kHz" in n for n in cap_half.notes), cap_half.notes)
+
+        # Outside 2 %: keeps user 400 kHz, note names found 500 kHz.
+        cap_out = emi_sim.capture(res, board, frequency=400e3, lines=[400e3])
+        self.assertEqual(cap_out.f0, 400e3)
+        self.assertTrue(any("500 kHz" in n and "400 kHz" in n for n in cap_out.notes), cap_out.notes)
+
+    def test_b3_user_frequency_second_converter_note(self) -> None:
+        f0 = 500e3
+        t_end = 12.0 / f0
+        n = 600
+        ts = [i * t_end / n for i in range(n + 1)]
+        specs = {f"U{i}": [("1", f"N{i}"), ("2", f"M{i}")] for i in range(1, 15)}
+        design = _design(specs)
+        waves = {}
+        for i in range(1, 13):
+            v = [math.sin(2.0 * math.pi * f0 * t) for t in ts]
+            waves[f"U{i}.1"] = Wave(ts, v, "time")
+            waves[f"U{i}.2"] = Wave(ts, [-x for x in v], "time")
+        v13 = [0.1 * math.sin(2.0 * math.pi * 330e3 * t) for t in ts]
+        waves["U13.1"] = Wave(ts, v13, "time")
+        waves["U13.2"] = Wave(ts, [-x for x in v13], "time")
+        v14 = [0.1 * math.sin(2.0 * math.pi * 250e3 * t) for t in ts]
+        waves["U14.1"] = Wave(ts, v14, "time")
+        waves["U14.2"] = Wave(ts, [-x for x in v14], "time")
+        res = _FakeResult(design, waves)
+        cap = emi_sim.capture(res, _rect_loop_board(), frequency=f0, lines=[f0])
+        self.assertTrue(any("U13" in note and "330 kHz" in note for note in cap.notes), cap.notes)
+        self.assertTrue(any("U14" in note and "250 kHz" in note for note in cap.notes), cap.notes)
+
+    def test_b4_no_tracks_refused_and_other_left_out_note(self) -> None:
+        body_no_tracks = (
+            _pad_fp("U1", "1", 10.0, 10.0, 0.5, 0.5, net='1 "N1"')
+            + _pad_fp("U1", "2", 10.0, 20.0, 0.5, 0.5, net='2 "N2"')
+            + _pad_fp("U2", "1", 30.0, 10.0, 0.5, 0.5, net='1 "N1"')
+            + _pad_fp("U2", "2", 30.0, 20.0, 0.5, 0.5, net='2 "N2"')
+        )
+        board_empty = _wrap_board(body_no_tracks, w=40.0, h=30.0)
+        res = self._loop_result(f0=1e6, amp=1.0, periods=6)
+        cap = emi_sim.capture(res, board_empty, lines=[1e6])
+        mod = emi_sim.model(cap, board_empty, plane="none", settings=Settings(cell=0.5, copper=0.035))
+        ans = mod.answer()
+        self.assertTrue(ans["lines"][0]["refused"])
+        self.assertIn("open", ans["lines"][0]["refused"])
+        self.assertIsNone(ans["lines"][0]["peak"])
+        self.assertTrue(ans["loops"])
+        self.assertTrue(ans["loops"][0]["refused"])
+        self.assertIsNone(ans["loops"][0]["peak"])
+        # compare() puts refused lines into "left" with the reason.
+        board_ok = _rect_loop_board()
+        ans_ok = emi_sim.model(emi_sim.capture(res, board_ok, lines=[1e6]), board_ok, plane="none", settings=Settings(cell=0.5, copper=0.035)).answer()
+        cmp_out = compare(ans_ok, ans)
+        self.assertEqual(cmp_out["lines"], [])
+        self.assertEqual(len(cmp_out["left"]), 1)
+        self.assertIn("open", cmp_out["left"][0]["reason"])
+
+        # More than 6 other left-out nets: at most 6 names plus remaining count.
+        extra_left = {f"X{i}": f"Net X{i} is open." for i in range(9)}
+        fake_bc = emi_sim.BoardCurrents(lines=[[Segment((0, 0, 0), (0.01, 0, 0), 1.0)], [Segment((0, 0, 0), (0.01, 0, 0), 1.0)]], parts=[[], []], left_out=extra_left, rest=[0.0, 0.0], notes=[])
+        with mock.patch.object(emi_sim, "board_segments", return_value=fake_bc):
+            mod_extra = emi_sim.model(emi_sim.capture(res, board_ok, lines=[1e6]), board_ok, plane="none", settings=Settings(cell=0.5, copper=0.035))
+        ans_extra = mod_extra.answer()
+        note = next(n for n in ans_extra["notes"] if "Other nets left out:" in n)
+        self.assertIn("and 3 more", note)
+
+    def test_m2_loop_area_figure_eight_and_rectangle(self) -> None:
+        # Rectangle: 20 mm x 10 mm = 200 mm2.
+        rect = [
+            Segment((0.0, 0.0, 0.0), (0.02, 0.0, 0.0), 1.0),
+            Segment((0.02, 0.0, 0.0), (0.02, 0.01, 0.0), 1.0),
+            Segment((0.02, 0.01, 0.0), (0.0, 0.01, 0.0), 1.0),
+            Segment((0.0, 0.01, 0.0), (0.0, 0.0, 0.0), 1.0),
+        ]
+        self.assertAlmostEqual(loop_area(rect, 1.0) * 1e6, 200.0, delta=0.5)
+
+        # Figure-eight: two equal 10 x 10 mm lobes of opposite sense -> sum = 200 mm2, not 0.
+        fig8 = [
+            Segment((0.0, 0.0, 0.0), (0.0, 0.01, 0.0), 1.0),
+            Segment((0.0, 0.01, 0.0), (0.01, 0.01, 0.0), 1.0),
+            Segment((0.01, 0.01, 0.0), (0.01, 0.0, 0.0), 1.0),
+            Segment((0.01, 0.0, 0.0), (0.0, 0.0, 0.0), 1.0),
+            Segment((0.01, 0.0, 0.0), (0.02, 0.0, 0.0), 1.0),
+            Segment((0.02, 0.0, 0.0), (0.02, 0.01, 0.0), 1.0),
+            Segment((0.02, 0.01, 0.0), (0.01, 0.01, 0.0), 1.0),
+            Segment((0.01, 0.01, 0.0), (0.01, 0.0, 0.0), 1.0),
+        ]
+        self.assertAlmostEqual(loop_area(fig8, 1.0) * 1e6, 200.0, delta=0.5)
+
+    def test_m1_edge_time_steps_singular_and_advice(self) -> None:
+        # Force a loop whose edge spans exactly 1 sample in win_t.
+        ts, vs = _trapezoid_wave(1e6, amp=1.0, periods=6, pts_per_period=20, tr_frac=0.05)
+        design = _design({"U1": [("1", "N1"), ("2", "N2")], "U2": [("1", "N1"), ("2", "N2")]})
+        res = _FakeResult(design, {
+            "U1.1": Wave(ts, [-v for v in vs], "time"),
+            "U1.2": Wave(ts, vs, "time"),
+            "U2.1": Wave(ts, vs, "time"),
+            "U2.2": Wave(ts, [-v for v in vs], "time"),
+        })
+        from kispice.emi.loops import Edge, Loop, LoopReport
+        fake_edge = Edge(time=ts[len(ts) // 2], rise=1e-12, steps={"U1.1": -1.0, "U1.2": 1.0, "U2.1": 1.0, "U2.2": -1.0})
+        fake_loop = Loop(parts=("U1", "U2"), pins=(("U1.1", "U1.2"), ("U2.1", "U2.2")), nets=("N1", "N2"), step=1.0, rise=1e-12, count=6, share=1.0)
+        with mock.patch.object(emi_sim, "find_loops", return_value=LoopReport(loops=[fake_loop], edges=[fake_edge], notes=[])):
+            # Place fake_edge.time exactly on a sample so count == 1.
+            cap = emi_sim.capture(res, _rect_loop_board(), lines=[1e6])
+        self.assertTrue(any(
+            "has only 1 time step. Set a smaller largest step" in n
+            for n in cap.notes
+        ), cap.notes)
 
 
 if __name__ == "__main__":

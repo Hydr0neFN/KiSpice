@@ -16,9 +16,11 @@ from ..emi import (
     SheetGrid,
     cut,
     find_loops,
+    find_other_frequencies,
     find_rhythm,
-    moment,
+    loop_area,
     phasors,
+    pin_crossings,
     sheet_resistance,
 )
 from ..emi.sheet import LOW_FREQUENCY_NOTE
@@ -53,6 +55,8 @@ BENCH_SHARE = 0.1        # share of max pin current above which a bench item get
 
 _C = 299792458.0         # m/s speed of light in vacuum
 _Z_NEED_RE = re.compile(r"use z >= ([0-9.eE+-]+) m")
+_SIN_RE = re.compile(r"\bSIN\s*\(([^)]+)\)", re.IGNORECASE)
+_PULSE_RE = re.compile(r"\bPULSE\s*\(([^)]+)\)", re.IGNORECASE)
 
 ProgressFunc = Callable[[str, float], None]
 
@@ -84,6 +88,7 @@ class Capture:
     _bench_items: Set[str] = field(default_factory=set, repr=False)
     _pad_map: Dict[str, str] = field(default_factory=dict, repr=False)
     _net_line_max: Dict[str, List[float]] = field(default_factory=dict, repr=False)
+    _line_max: List[float] = field(default_factory=list, repr=False)
     _loop_steps: List[int] = field(default_factory=list, repr=False)
 
 
@@ -100,6 +105,210 @@ def _fmt_freq(freq: float) -> str:
     if freq >= 1e3:
         return "%.3g kHz" % (freq / 1e3)
     return "%.3g Hz" % freq
+
+
+def _fmt_time(t: float) -> str:
+    at = abs(t)
+    if at == 0.0:
+        return "0 s"
+    if at >= 1.0:
+        return "%.3g s" % t
+    if at >= 1e-3:
+        return "%.3g ms" % (t * 1e3)
+    if at >= 1e-6:
+        return "%.3g us" % (t * 1e6)
+    return "%.3g ns" % (t * 1e9)
+
+
+def _bench_generator_freqs(result: Any, bench: Optional[Any] = None) -> List[float]:
+    """Return fixed frequencies (Hz) of signal generators found in bench or result.deck."""
+    freqs: List[float] = []
+
+    def add_freq(val: Any) -> None:
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            return
+        if math.isfinite(f) and f > 0.0 and f not in freqs:
+            freqs.append(f)
+
+    if bench is not None:
+        items = bench.get("items", ()) if isinstance(bench, Mapping) else bench
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("type") == "generator" or "frequency" in item:
+                if item.get("shape", "") not in ("dc", "pwl", "csv"):
+                    add_freq(item.get("frequency"))
+
+    deck = getattr(result, "deck", None)
+    if deck is not None:
+        generators = set(getattr(deck, "generators", ()) or ())
+        tags = getattr(deck, "tags", None) or {}
+        lines = getattr(deck, "lines", None) or ()
+        gen_sources = {
+            ("v_%s_set" % str(tags[name])).lower()
+            for name in generators
+            if name in tags
+        }
+        if gen_sources and lines:
+            for line in lines:
+                parts = line.strip().split(None, 1)
+                if not parts or parts[0].lower() not in gen_sources:
+                    continue
+                m_sin = _SIN_RE.search(line)
+                if m_sin:
+                    nums = m_sin.group(1).replace(",", " ").split()
+                    if len(nums) >= 3:
+                        add_freq(nums[2])
+                    continue
+                m_pulse = _PULSE_RE.search(line)
+                if m_pulse:
+                    nums = m_pulse.group(1).replace(",", " ").split()
+                    if len(nums) >= 7:
+                        try:
+                            per = float(nums[6])
+                        except ValueError:
+                            continue
+                        if math.isfinite(per) and per > 0.0:
+                            add_freq(1.0 / per)
+    return freqs
+
+
+def _generator_near(freq: float, result: Any, bench: Optional[Any] = None, share: float = 0.02) -> Optional[float]:
+    """Return the frequency of the bench generator that is nearest to freq, or None when it is more than share away."""
+    best = min(_bench_generator_freqs(result, bench=bench), key=lambda f: abs(freq - f) / f, default=None)
+    return best if best is not None and abs(freq - best) <= share * best else None
+
+
+def _second_freq_notes(others: Sequence[Tuple[str, float]], f0: float) -> List[str]:
+    """Build one note per part whose pin repeats at a frequency not fitting f0."""
+    out: List[str] = []
+    seen_parts: Set[str] = set()
+    for opin, ofreq in others:
+        part = opin.rsplit(".", 1)[0]
+        if part in seen_parts:
+            continue
+        seen_parts.add(part)
+        out.append(
+            "The current of %s repeats at %s, not at a multiple of %s; the map does not show it correctly."
+            % (opin, _fmt_freq(ofreq), _fmt_freq(f0))
+        )
+    return out
+
+
+def _settling_check(
+    pin_waves: Mapping[str, Tuple[List[float], List[float]]],
+    f0: float,
+    periods: int,
+    t_first: float,
+    t_win_end: float,
+) -> Tuple[float, str, float, float, int]:
+    """Check fundamental |I1| across each period of the window and one window length before it."""
+    if not pin_waves or f0 <= 0.0 or periods < 1:
+        return 0.0, "", 0.0, 0.0, 0
+    period = 1.0 / f0
+    t_check_start = max(t_first, t_win_end - 2.0 * periods * period)
+    n_check = int(math.floor((t_win_end - t_check_start) / period + 1e-9))
+    if n_check < 2:
+        return 0.0, "", 0.0, 0.0, 0
+
+    # Rank pins by AC RMS over the checked span.
+    ranked: List[Tuple[float, str, List[float], List[float]]] = []
+    for pid, (tx, vy) in pin_waves.items():
+        th, vh = cut(tx, vy, t_check_start, t_win_end)
+        ranked.append((_ac_rms_wave(th, vh), pid, tx, vy))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    top_rms = ranked[0][0]
+    if top_rms <= 0.0:
+        return 0.0, "", 0.0, 0.0, 0
+
+    checked = [item for item in ranked if item[0] >= 0.1 * top_rms][:5]
+    worst_spread = 0.0
+    worst_pin = ""
+    worst_lo = 0.0
+    worst_hi = 0.0
+    for _rms, pid, tx, vy in checked:
+        mags: List[float] = []
+        for m in range(n_check):
+            tp_b = t_win_end - m * period
+            tp_a = tp_b - period
+            tw, vw = cut(tx, vy, tp_a, tp_b)
+            if len(tw) < 2:
+                continue
+            mags.append(abs(phasors(tw, vw, f0, [1]).amplitudes[1]))
+        if len(mags) < 2:
+            continue
+        hi = max(mags)
+        lo = min(mags)
+        if hi <= 1e-9 * top_rms:
+            continue
+        spread = (hi - lo) / hi
+        if spread > worst_spread:
+            worst_spread = spread
+            worst_pin = pid
+            worst_lo = lo
+            worst_hi = hi
+    return worst_spread, worst_pin, worst_lo, worst_hi, n_check
+
+
+def _refine_f0_and_uncertainty(
+    crossings: Sequence[float],
+    f0: float,
+    t_win_start: float,
+    t_win_end: float,
+    periods: int,
+    harmonics: Sequence[int],
+    cap: float,
+) -> Tuple[float, Dict[int, float]]:
+    """Refine f0 by linear fit of window crossings when phase error exceeds 0.1 cycle."""
+    if f0 <= 0.0 or periods < 1 or not crossings:
+        return f0, {}
+    period = 1.0 / f0
+    win_cross = [
+        t for t in crossings
+        if t_win_start - 0.25 * period <= t <= t_win_end + 0.25 * period
+    ]
+    n = len(win_cross)
+    if n < 3:
+        return f0, {}
+    ks = [round((t - win_cross[0]) / period) for t in win_cross]
+    span_k = ks[-1] - ks[0]
+    if span_k <= 0:
+        return f0, {}
+    k_bar = sum(ks) / n
+    t_bar = sum(win_cross) / n
+    s_kk = sum((k - k_bar) ** 2 for k in ks)
+    if s_kk <= 0.0:
+        return f0, {}
+    b = sum((k - k_bar) * (t - t_bar) for k, t in zip(ks, win_cross)) / s_kk
+    if b <= 0.0:
+        return f0, {}
+    a = t_bar - b * k_bar
+    ss_res = sum((t - (a + b * k)) ** 2 for k, t in zip(ks, win_cross))
+    s = math.sqrt(ss_res / (n - 2))
+
+    active = [h for h in harmonics if h * f0 <= cap]
+    if not active:
+        return f0, {}
+    h_max = max(active)
+    se_end = math.sqrt(2.0) * s / span_k
+    if (se_end / period) * periods * h_max <= 0.1:
+        return f0, {}
+
+    # Refine f0 if the fitted period is within 2 % of the initial period.
+    f_fit = 1.0 / b
+    t_use = b if abs(b - period) <= 0.02 * period else period
+    f_use = f_fit if t_use == b else f0
+    se_fit = math.sqrt(ss_res / ((n - 2) * s_kk))
+    unc: Dict[int, float] = {}
+    for h in active:
+        if h * f_use > cap:
+            continue
+        cycles = (se_fit / t_use) * periods * h
+        if cycles > 0.1:
+            unc[h] = cycles
+    return f_use, unc
 
 
 def _sig4(value: float) -> float:
@@ -184,6 +393,7 @@ def capture(
     lines: Optional[Sequence[float]] = None,
     pads: Optional[Mapping[str, str]] = None,
     cancel: Optional[threading.Event] = None,
+    bench: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Capture:
     """Read currents, switching frequency, spectrum lines and hot loops from a transient result."""
     _check_cancel(cancel)
@@ -253,65 +463,115 @@ def capture(
     t_first = ref_t[0]
     t_end = ref_t[-1]
     notes: List[str] = []
+    t_win_end = t_end
+    pause: Optional[Tuple[float, float]] = None
+    refine = False
+    rhythm_pin = ""
+    drift = 0.0
+
+    pin_interp: Dict[str, List[float]] = {}
+    if pin_waves:
+        pin_interp = {pid: _interp_to(tx, vy, ref_t) for pid, (tx, vy) in pin_waves.items()}
 
     if frequency is not None:
-        f0 = float(frequency)
-        if not math.isfinite(f0) or f0 <= 0.0:
+        f_user = float(frequency)
+        if not math.isfinite(f_user) or f_user <= 0.0:
             raise ValueError("The switching frequency must be positive.")
-        period = 1.0 / f0
-        whole = int(math.floor((t_end - t_first) / period + 1e-9))
-        if whole < 1:
-            raise ValueError("The record is shorter than one switching period.")
-        periods = min(MOST_PERIODS, whole)
-        rhythm_pin = ""
-        drift = 0.0
-        if whole >= 2 and pin_waves:
-            t_half = 0.5 * (t_first + t_end)
-            best_rms = -1.0
-            best_tv: Optional[Tuple[List[float], List[float]]] = None
-            for pid, (tx, vy) in pin_waves.items():
-                th, vh = cut(tx, vy, t_half, tx[-1])
-                rms = _ac_rms_wave(th, vh)
-                if rms > best_rms:
-                    best_rms = rms
-                    best_tv = (tx, vy)
-                    rhythm_pin = pid
-            if best_tv is not None and best_rms > 0.0:
-                tx, vy = best_tv
-                tl, vl = cut(tx, vy, tx[-1] - period, tx[-1])
-                tp, vp = cut(tx, vy, tx[-1] - 2.0 * period, tx[-1] - period)
-                if len(tl) >= 2 and len(tp) >= 2:
-                    i_last = phasors(tl, vl, f0, [1]).amplitudes[1]
-                    i_prev = phasors(tp, vp, f0, [1]).amplitudes[1]
-                    denom = max(abs(i_last), abs(i_prev))
-                    if denom > 1e-9 * best_rms:
-                        drift = abs(i_last - i_prev) / denom
+        f_set = _generator_near(f_user, result, bench)
+        f0 = f_set or f_user
+        if _fmt_freq(f0) != _fmt_freq(f_user):
+            notes.append("The generator of the bench has %s, not the given %s. KiSpice uses %s." % (_fmt_freq(f0), _fmt_freq(f_user), _fmt_freq(f0)))
+        rhythm = None
+        if pin_interp:
+            try:
+                rhythm = find_rhythm(ref_t, pin_interp, least=LEAST_PERIODS)
+            except ValueError:
+                rhythm = None
+        if rhythm is not None:
+            f_found = rhythm.f0
+            # The strongest pin can repeat at a multiple of the given frequency (converter with 2 phases).
+            mult = max(1, round(f_found / f_user))
+            near = abs(f_found - mult * f_user) <= 0.02 * (mult * f_user)
+            if f_set is None and near:
+                f_exact = _generator_near(f_found, result, bench)
+                refine = mult == 1 and f_exact is None
+                f0 = (f_exact or f_found) / mult
+                if _fmt_freq(f0) != _fmt_freq(f_user):
+                    notes.append(
+                        "The currents repeat at %s, not at the given %s. KiSpice uses %s."
+                        % (_fmt_freq(f0), _fmt_freq(f_user), _fmt_freq(f0))
+                    )
+            elif f_set is None:
+                notes.append(
+                    "The currents show a switching frequency of %s, not %s. "
+                    "KiSpice keeps %s as given."
+                    % (_fmt_freq(f_found), _fmt_freq(f_user), _fmt_freq(f_user))
+                )
+            rhythm_pin = rhythm.pin
+            t_win_end = rhythm.end if rhythm.end > t_first else t_end
+            period = 1.0 / f0
+            whole = int(math.floor((t_win_end - t_first) / period + 1e-9))
+            if whole < 1:
+                t_win_end = t_end
+                whole = int(math.floor((t_end - t_first) / period + 1e-9))
+                if whole < 1:
+                    raise ValueError("The record is shorter than one switching period.")
+            periods = min(MOST_PERIODS, whole)
+            pause = rhythm.pause
+        else:
+            period = 1.0 / f0
+            whole = int(math.floor((t_end - t_first) / period + 1e-9))
+            if whole < 1:
+                raise ValueError("The record is shorter than one switching period.")
+            periods = min(MOST_PERIODS, whole)
+        if pin_interp:
+            others = find_other_frequencies(ref_t, pin_interp, f0, least=LEAST_PERIODS)
+            notes.extend(_second_freq_notes(others, f0))
     else:
         if not pin_waves:
             raise ValueError(
                 "KiSpice finds no steady switching period in the currents. "
                 "Give the switching frequency, or simulate longer."
             )
-        pin_interp = {pid: _interp_to(tx, vy, ref_t) for pid, (tx, vy) in pin_waves.items()}
         rhythm = find_rhythm(ref_t, pin_interp, least=LEAST_PERIODS)
         f0 = rhythm.f0
-        period = 1.0 / f0
-        periods = min(MOST_PERIODS, rhythm.periods)
         rhythm_pin = rhythm.pin
-        drift = rhythm.drift
-        for opin, ofreq in rhythm.others[:3]:
-            notes.append(
-                "The current of %s repeats at %s, not at a multiple of %s; the map does not show it correctly."
-                % (opin, _fmt_freq(ofreq), _fmt_freq(f0))
-            )
+        t_win_end = rhythm.end if rhythm.end > t_first else t_end
 
-    if drift > 0.05:
+        # While a circuit settles, its strongest current can repeat some percent beside the generator that drives it.
+        f_exact = _generator_near(f0, result, bench, share=0.1)
+        refine = f_exact is None
+        f0 = f_exact or f0
+
+        period = 1.0 / f0
+        whole = int(math.floor((t_win_end - t_first) / period + 1e-9))
+        if whole < 1:
+            t_win_end = t_end
+            whole = int(math.floor((t_end - t_first) / period + 1e-9))
+        periods = min(MOST_PERIODS, max(1, min(rhythm.periods, whole)))
+        pause = rhythm.pause
+        others = rhythm.others if f_exact is None else find_other_frequencies(ref_t, pin_interp, f0, least=LEAST_PERIODS)
+        notes.extend(_second_freq_notes(others, f0))
+
+    if pause:
         notes.append(
-            "The circuit is not settled: the currents of the last two periods differ by %.0f %%."
-            % (drift * 100.0)
+            "The switching pauses from %s to %s. The map shows the time with switching. "
+            "The emission of a burst also has lines at the repeat rate of the burst: this map does not show them."
+            % (_fmt_time(pause[0]), _fmt_time(pause[1]))
         )
 
-    t_win_start = max(t_first, t_end - periods * period)
+    settle_spread, settle_pin, settle_lo, settle_hi, settle_periods = _settling_check(
+        pin_waves, f0, periods, t_first, t_win_end
+    )
+    drift = settle_spread
+    if drift > 0.05:
+        notes.append(
+            "The circuit is not settled: in the last %d periods, the fundamental current of %s changes between "
+            "%.3g A and %.3g A (%.0f %%). Run the transient longer."
+            % (settle_periods, settle_pin, settle_lo, settle_hi, drift * 100.0)
+        )
+
+    t_win_start = max(t_first, t_win_end - periods * period)
 
     x0, y0, x1, y1 = board_box(board)
     diag_m = math.hypot(x1 - x0, y1 - y0) * 1e-3
@@ -347,7 +607,7 @@ def capture(
             sorted_cands = sorted(cand_set)
             cand_max: Dict[int, float] = {h: 0.0 for h in sorted_cands}
             for tx, vy in pin_waves.values():
-                tw, vw = cut(tx, vy, t_win_start, t_end)
+                tw, vw = cut(tx, vy, t_win_start, t_win_end)
                 if len(tw) < 2:
                     continue
                 ph = phasors(tw, vw, f0, sorted_cands).amplitudes
@@ -361,18 +621,37 @@ def capture(
                     seen_h.add(best_h)
                     harmonics.append(best_h)
 
+    if refine and rhythm_pin in pin_waves:
+        r_tx, r_vy = pin_waves[rhythm_pin]
+        r_cross = pin_crossings(r_tx, r_vy)
+        f_ref, unc_lines = _refine_f0_and_uncertainty(
+            r_cross, f0, t_win_start, t_win_end, periods, harmonics, cap
+        )
+        if f_ref != f0:
+            f0 = f_ref
+            period = 1.0 / f0
+            while periods > 1 and t_win_end - periods * period < t_first - 1e-12 * period:
+                periods -= 1
+            t_win_start = max(t_first, t_win_end - periods * period)
+        for h_unc, cycles in sorted(unc_lines.items()):
+            notes.append(
+                "At %s (harmonic %d), the uncertainty of the switching frequency adds %.2f cycles "
+                "over the window; the level of this line may be wrong."
+                % (_fmt_freq(h_unc * f0), h_unc, cycles)
+            )
+
     _check_cancel(cancel)
 
     # Phasors of all waves at all harmonics, positive INTO THE COPPER.
     pin_phasors: Dict[str, List[complex]] = {}
     for pid, (tx, vy) in pin_waves.items():
-        tw, vw = cut(tx, [-v for v in vy], t_win_start, t_end)
+        tw, vw = cut(tx, [-v for v in vy], t_win_start, t_win_end)
         ph = phasors(tw, vw, f0, harmonics).amplitudes if len(tw) >= 2 else {}
         pin_phasors[pid] = [ph.get(h, 0j) for h in harmonics]
 
     bench_phasors: Dict[str, List[complex]] = {}
     for end, (_item, _net, way, tx, vy) in bench_waves.items():
-        tw, vw = cut(tx, [way * v for v in vy], t_win_start, t_end)
+        tw, vw = cut(tx, [way * v for v in vy], t_win_start, t_win_end)
         ph = phasors(tw, vw, f0, harmonics).amplitudes if len(tw) >= 2 else {}
         bench_phasors[end] = [ph.get(h, 0j) for h in harmonics]
 
@@ -523,7 +802,7 @@ def capture(
             )
 
     # Hot loops on the same window, positive INTO THE PART.
-    win_t, _ = cut(ref_t, [0.0] * len(ref_t), t_win_start, t_end)
+    win_t, _ = cut(ref_t, [0.0] * len(ref_t), t_win_start, t_win_end)
     loops: List[Loop] = []
     loop_steps: List[int] = []
     if len(win_t) >= 2:
@@ -531,13 +810,13 @@ def capture(
         loop_nets: Dict[str, str] = {}
         loop_parts: Dict[str, str] = {}
         for pid, (tx, vy) in pin_waves.items():
-            tw, vw = cut(tx, vy, t_win_start, t_end)
+            tw, vw = cut(tx, vy, t_win_start, t_win_end)
             if len(tw) >= 2:
                 loop_currents[pid] = _interp_to(tw, vw, win_t)
                 loop_nets[pid] = pin_net[pid]
                 loop_parts[pid] = pid.rsplit(".", 1)[0]
         for end, (item, net, way, tx, vy) in bench_waves.items():
-            tw, vw = cut(tx, [-way * v for v in vy], t_win_start, t_end)
+            tw, vw = cut(tx, [-way * v for v in vy], t_win_start, t_win_end)
             if len(tw) >= 2:
                 loop_currents[end] = _interp_to(tw, vw, win_t)
                 loop_nets[end] = net
@@ -561,10 +840,11 @@ def capture(
                 count = 0
             loop_steps.append(count)
             if count < 3:
+                word = "step" if count == 1 else "steps"
                 notes.append(
-                    "The edge of the loop %s has only %d time steps. "
-                    "Set a smaller time step for a better field at high frequencies."
-                    % (" - ".join(lp.parts), count)
+                    "The edge of the loop %s has only %d time %s. "
+                    "Set a smaller largest step for a better field at high frequencies."
+                    % (" - ".join(lp.parts), count, word)
                 )
 
     return Capture(
@@ -582,6 +862,7 @@ def capture(
         _bench_items=bench_items,
         _pad_map=pad_map,
         _net_line_max=net_line_max,
+        _line_max=line_max,
         _loop_steps=loop_steps,
     )
 
@@ -632,6 +913,12 @@ def _close_in_plane(segs: Sequence[Segment], step: float) -> List[Segment]:
     return list(segs) + extra
 
 
+def _format_net_reason(net: str, why: str) -> str:
+    if why.lower().startswith("net %s " % net.lower()):
+        return why
+    return "Net %s: %s" % (net, why)
+
+
 def _left_out_reason(
     bc: BoardCurrents,
     net_currents: Mapping[str, float],
@@ -640,7 +927,7 @@ def _left_out_reason(
     bad = [net for net, why in bc.left_out.items() if why != "small"]
     if bad:
         chosen = max(bad, key=lambda n: net_currents.get(n, 0.0))
-        return "net %s: %s" % (chosen, bc.left_out[chosen])
+        return _format_net_reason(chosen, bc.left_out[chosen])
     return "The copper currents leave %.0f %% open." % (rest * 100.0)
 
 
@@ -682,7 +969,8 @@ class EmiModel:
         self._fmap: Optional[FieldMap] = None
         self._last_answer: Optional[Dict[str, Any]] = None
 
-    def _highest_net_current(self, net: str) -> float:
+    def _highest_net_current(self, net: str) -> Optional[float]:
+        """Return the largest pin current of the net at the highest solved line, or None when no line is solved."""
         vals = self._captured._net_line_max.get(net)
         if not vals:
             return 0.0
@@ -693,7 +981,7 @@ class EmiModel:
                 best_freq = ln.freq
                 best_idx = idx
         if best_idx < 0 or best_idx >= len(vals):
-            return 0.0
+            return None
         return vals[best_idx]
 
     def _call_field(self, fmap: FieldMap, segs: Sequence[Segment], freq: float):
@@ -870,8 +1158,7 @@ class EmiModel:
                 peak = 0.0
 
             closed = _close_in_plane(segs, lp.step) if self.plane is not None else segs
-            _mx, _my, mz = moment(closed)
-            area_mm2 = (abs(mz) / lp.step) * 1e6 if lp.step > 0.0 else 0.0
+            area_mm2 = loop_area(closed, lp.step) * 1e6 if lp.step > 0.0 else 0.0
 
             pieces: List[List[float]] = []
             if lp.step > 0.0:
@@ -906,9 +1193,9 @@ class EmiModel:
                 "length": _sig4(c.length),
                 "detour": _sig4(c.detour) if c.detour is not None else None,
                 "path": [[_sig4(px), _sig4(py)] for px, py in c.path],
-                "current": _sig4(cur),
+                "current": None if cur is None else _sig4(cur),
             })
-        gaps_out.sort(key=lambda g: -g["current"])
+        gaps_out.sort(key=lambda g: -(g["current"] or 0.0))
 
         plane_out: Optional[Dict[str, Any]] = None
         if self.plane is not None:
@@ -1058,26 +1345,80 @@ def model(
     else:
         bc = BoardCurrents(lines=[], parts=[], left_out={}, rest=[], notes=[])
 
-    # Apply REST_BOARD check to lines and loops.
+    # Apply left-out net and REST_BOARD checks to lines and loops.
+    non_small = {net: why for net, why in bc.left_out.items() if why != "small"}
+    refused_nets: Set[str] = set()
     lines_out = list(captured.lines)
     for idx in list(line_cols.keys()):
         col = line_cols[idx]
+        net_cur = {
+            net: (vals[idx] if idx < len(vals) else 0.0)
+            for net, vals in captured._net_line_max.items()
+        }
+        line_max_cur = (
+            captured._line_max[idx]
+            if idx < len(captured._line_max)
+            else max(net_cur.values(), default=0.0)
+        )
+        over = [
+            (net_cur.get(net, 0.0), net)
+            for net in non_small
+            if line_max_cur > 0.0 and net_cur.get(net, 0.0) > REST_BOARD * line_max_cur
+        ]
+        if over:
+            chosen = max(over, key=lambda item: item[0])[1]
+            refused_nets.add(chosen)
+            ln = lines_out[idx]
+            lines_out[idx] = Line(
+                harmonic=ln.harmonic,
+                freq=ln.freq,
+                refused=_format_net_reason(chosen, non_small[chosen]),
+            )
+            del line_cols[idx]
+            continue
         if col < len(bc.rest) and bc.rest[col] > REST_BOARD:
-            net_cur = {
-                net: (vals[idx] if idx < len(vals) else 0.0)
-                for net, vals in captured._net_line_max.items()
-            }
             why = _left_out_reason(bc, net_cur, bc.rest[col])
             ln = lines_out[idx]
             lines_out[idx] = Line(harmonic=ln.harmonic, freq=ln.freq, refused=why)
             del line_cols[idx]
+            continue
+        if line_max_cur > 0.0 and (col >= len(bc.lines) or not bc.lines[col]):
+            ln = lines_out[idx]
+            lines_out[idx] = Line(
+                harmonic=ln.harmonic,
+                freq=ln.freq,
+                refused="No copper current paths were solved for this line.",
+            )
+            del line_cols[idx]
 
     for li, lp in active_loops:
         col = loop_cols[li]
+        bad_loop = [n for n in lp.nets if n in non_small]
+        if bad_loop:
+            chosen = bad_loop[0]
+            refused_nets.add(chosen)
+            loop_refused[li] = _format_net_reason(chosen, non_small[chosen])
+            del loop_cols[li]
+            continue
         if col < len(bc.rest) and bc.rest[col] > REST_BOARD:
             net_cur = {net: lp.step for net in lp.nets}
             loop_refused[li] = _left_out_reason(bc, net_cur, bc.rest[col])
             del loop_cols[li]
+            continue
+        if lp.step > 0.0 and (col >= len(bc.lines) or not bc.lines[col]):
+            loop_refused[li] = "No copper current paths were solved for this loop."
+            del loop_cols[li]
+
+    extra_notes: List[str] = []
+    other_left = sorted(n for n in non_small if n not in refused_nets)
+    if other_left:
+        if len(other_left) <= 6:
+            extra_notes.append("Other nets left out: %s." % ", ".join(other_left))
+        else:
+            extra_notes.append(
+                "Other nets left out: %s, and %d more."
+                % (", ".join(other_left[:6]), len(other_left) - 6)
+            )
 
     heights = layer_heights(
         board,
@@ -1103,7 +1444,7 @@ def model(
     except ThermalCancelled as exc:
         raise Cancelled("cancelled") from exc
 
-    notes = _dedupe(list(captured.notes) + list(bc.notes) + list(gaps.notes))
+    notes = _dedupe(list(captured.notes) + list(bc.notes) + extra_notes + list(gaps.notes))
     if progress is not None:
         progress("Done.", 1.0)
 
