@@ -129,7 +129,7 @@ KiSpice shows each difference in the notes of the part ("Approximate translation
 | `SAMPLEHOLD` at the operating point | follows its input. LTspice shows the start value. |
 | Digital parts of PSpice | An output is 0 V or the value of the parameter `vcc`. An input switches at half of it. The checks of the timing are left out. |
 | A pulse that is shorter than the delay of a gate | It does not come out, as in LTspice. ngspice before version 40 (Debian 12) lets it through. |
-| Noise of an amplifier (`en`, `in`), `white()` | no noise: KiSpice has no noise analysis. |
+| Noise of an amplifier (`en`, `in`), `white()` | The noise analysis does not count them, so it shows too little noise for such a part. In a transient, `white()` gives random numbers. |
 | `rand()`, `random()` | a constant value. For tolerances, use Monte Carlo. |
 | Diode at a high current (`IKF`) | ngspice has its own formula, with up to 0.48·N·Vt more voltage. |
 | BSIM3 before version 3.3 | runs as version 3.3. |

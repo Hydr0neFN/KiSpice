@@ -25,7 +25,7 @@ from ..session import RUN_LIMIT, Job, Session
 from ..sim.analysis import Simulator, failure
 from ..sim.emi import HEIGHT, MARGIN, MOST_LINES, EmiModel, _fmt_freq, capture, model
 from ..sim.emi_compare import GRID_TOL, compare, level
-from ..terminal import PASS, UNVERIFIED, Command, open_project, show, table, unit_text
+from ..terminal import PASS, UNVERIFIED, Command, open_project, show, table, unit_text, write_text_out
 from ..thermal.grid import Settings
 from ..thermal.picture import png
 from .heat import _check_pads, _pads_in
@@ -799,7 +799,7 @@ def emi_cmd(args: argparse.Namespace) -> int:
         if not valid_lines:
             raise ValueError("No magnetic field map to write.")
         csv_line = valid_lines[-1]
-        Path(args.csv).write_text(line_csv(ans, csv_line), encoding="utf-8")
+        write_text_out(args.csv, line_csv(ans, csv_line))
 
     if board.stack:
         viewer_layer = board.stack[0] if side == "front" else board.stack[-1]
@@ -811,6 +811,14 @@ def emi_cmd(args: argparse.Namespace) -> int:
         if change is not None:
             out["change"] = change
         show(out)
+    elif args.csv == "-":
+        if csv_line is not None:
+            print("note: the CSV is the map of %s" % _fmt_freq(csv_line["freq"]), file=sys.stderr)
+        for ln in ans.get("lines") or []:
+            if ln.get("refused"):
+                print("note: %s refused: %s" % (_fmt_freq(ln["freq"]), ln["refused"]), file=sys.stderr)
+        for text in notes:
+            print("note: %s" % text, file=sys.stderr)
     else:
         _print_emi(ans, viewer_layer, change=change)
         if png_info is not None:
@@ -828,7 +836,7 @@ def emi_cmd(args: argparse.Namespace) -> int:
 
 
 def add_commands(command: Command) -> None:
-    p = command("emi", emi_cmd, "Compute the magnetic near-field map of the board from a transient simulation.")
+    p = command("emi", emi_cmd, "Compute the magnetic near-field map of the board from a transient simulation. Exit code: 0 done, 2 error, 3 not complete.")
     p.add_argument("--tran", default="", metavar="STOP", help="transient analysis up to STOP, for example 20u")
     p.add_argument("--step", default=None, metavar="STEP", help="largest time step, for example 2n")
     p.add_argument("--frequency", default=None, metavar="F", help="switching frequency in Hz, for example 500k")
@@ -839,5 +847,5 @@ def add_commands(command: Command) -> None:
     p.add_argument("--pad", action="append", default=None, metavar="END=PAD", help="pad where a bench terminal or net enters the copper")
     p.add_argument("--with", dest="other", default="", metavar="FILE.kicad_pcb", help="compare with another board file of the same circuit")
     p.add_argument("--png", default="", metavar="FILE", help="write the field maps side by side as a PNG file")
-    p.add_argument("--csv", default="", metavar="FILE", help="write the last non-refused map as CSV")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--csv", default="", metavar="FILE", help="write the last non-refused map as CSV, or - for the terminal")
+    p.add_argument("--json", action="store_true", help="print the result as JSON")

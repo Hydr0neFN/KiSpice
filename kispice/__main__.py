@@ -22,7 +22,7 @@ from .session import USER_ERRORS, Session, _text
 from .sim.analysis import Simulator, operating_point
 from .sim.checks import limits_text, preflight
 from .sim.heat_checks import run_all_checks
-from .terminal import ERROR, FAIL, PASS, UNVERIFIED, add_analysis, analysis_in, open_project, show, table, unit_text
+from .terminal import ERROR, FAIL, PASS, UNVERIFIED, add_analysis, analysis_in, check_file_options, open_project, show, table, unit_text, write_text_out
 
 _ENDS = [name for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)]
 
@@ -80,32 +80,46 @@ def op(args: argparse.Namespace) -> int:
         warnings = preflight(project, point)
     finally:
         sim.close()
+    code = ERROR if any(w["level"] == "error" for w in warnings) else 0
     if args.json:
         show(dict(point.answer(), warnings=warnings))
-        return 0
+        for w in warnings:
+            if w["level"] == "error":
+                print("error: %s" % w["text"], file=sys.stderr)
+        return code
     found = point.answer()
-    word = lambda v, unit: "unknown" if v is None else unit_text(v, unit)  # noqa: E731
+    word = lambda v, unit: "unknown" if v is None else "0 V" if unit == "V" and abs(v) < 1e-12 else unit_text(v, unit)  # noqa: E731
     table(["Net", "Voltage"], [[net, "floating" if net in point.floating else word(v, "V")] for net, v in sorted(found["voltages"].items())])
     if found["supplies"]:
         print()
-        table(["Supply", "Voltage", "Current", "Power"], [[n, unit_text(s["volts"], "V"), word(s["amps"], "A"), word(s["watts"], "W")] for n, s in found["supplies"].items()])
+        table(["Supply", "Voltage", "Current", "Power"], [[n, word(s["volts"], "V"), word(s["amps"], "A"), word(s["watts"], "W")] for n, s in found["supplies"].items()])
     hot = sorted(((ref, w) for ref, w in found["powers"].items() if w is not None and abs(w) > 1e-9), key=lambda x: -abs(x[1]))[:15]
     if hot:
         print()
         table(["Part", "Value", "Power"], [[ref, project.design.components[ref].value, unit_text(w, "W")] for ref, w in hot])
     for w in warnings:
         print("%s: %s" % (w["level"], w["text"]), file=sys.stderr)
-    return 0
+    return code
 
 
 def run(args: argparse.Namespace) -> int:
+    given = analysis_in(args)
+    if args.points is not None:
+        if not args.ac:
+            raise ValueError("--points can only be used with --ac.")
+        if not 1 <= args.points <= 1000:
+            raise ValueError("--points must be between 1 and 1000.")
+        given["points"] = args.points
     session = Session(open_project(args), watch=False)
     try:
-        analysis = session.analysis_of(analysis_in(args))
+        analysis = session.analysis_of(given)
         if analysis["type"] == "op":
             raise ValueError("The bench has no analysis with a trace. Use --tran, --ac or --dc, or the command op.")
-        expressions = list(args.measure or []) + list(args.trace or [])
-        session.project.bench["probes"] = expressions or session.project.bench["probes"]
+        own = list(session.project.bench["probes"])
+        names = list(args.trace or own)
+        if args.csv and not names:
+            raise ValueError("The bench has no probes. Use --trace EXPR.")
+        session.project.bench["probes"] = list(args.measure or []) + (names if args.csv else list(args.trace or [])) or own
         job = session.start_run(analysis)
         job.finished.wait()
         if job.status != "done" or not job.result:
@@ -116,17 +130,19 @@ def run(args: argparse.Namespace) -> int:
         rows = session.values(number, args.measure or [])
         warnings = [w for w in preflight(session.project) if w["level"] != "info"]
         if args.csv:
-            names = args.trace or session.project.bench["probes"]
-            text = session.csv(number, names)
-            if args.csv == "-":
-                sys.stdout.write(text)
-            else:
-                Path(args.csv).write_text(text, encoding="utf-8")
+            write_text_out(args.csv, session.csv(number, names))
         if args.json:
             show({"analysis": analysis, "error": job.result["error"], "values": [{"expr": r["expr"], "value": r["values"][0], "unit": r["unit"], "error": r["error"]} for r in rows], "warnings": warnings})
-        else:
             for r in rows:
-                print("%s = %s" % (r["expr"], r["error"] or unit_text(r["values"][0], r["unit"] or "")))
+                if r["error"]:
+                    print("error: %s: %s" % (r["expr"], r["error"]), file=sys.stderr)
+        else:
+            out_stream = sys.stderr if args.csv == "-" else sys.stdout
+            for r in rows:
+                if r["error"]:
+                    print("error: %s: %s" % (r["expr"], r["error"]), file=sys.stderr)
+                else:
+                    print("%s = %s" % (r["expr"], unit_text(r["values"][0], r["unit"] or "")), file=out_stream)
             for w in warnings:
                 print("%s: %s" % (w["level"], w["text"]), file=sys.stderr)
         if job.result["error"]:
@@ -315,28 +331,29 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--idle", type=float, default=0.0, metavar="S", help="stop S seconds after the last page closed")
     p.add_argument("--verbose", action="store_true", help="print each request")
     p = command("op", op, "Print the operating point: voltages, supply currents and power.")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--json", action="store_true", help="print the result as JSON")
     p = command("run", run, "Run an analysis and print measurements.")
     add_analysis(p)
+    p.add_argument("--points", type=int, default=None, metavar="N", help="points per decade for --ac (1 to 1000, default: 50)")
     p.add_argument("--measure", action="append", metavar="EXPR", help='number to print, for example "max(V(OUT))"')
     p.add_argument("--trace", action="append", metavar="EXPR", help="trace for the CSV file (default: the probes of the bench)")
     p.add_argument("--csv", metavar="FILE", help="write the traces to FILE, or - for the terminal")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--json", action="store_true", help="print the result as JSON")
     p = command("check", check, "Run the checks of the bench. Exit code: 0 pass, 1 fail, 2 error, 3 in range but it depends on generic models.")
     p.add_argument("--junit", metavar="FILE", help="write a JUnit report")
     p.add_argument("--allow-generic", action="store_true", help="accept results that depend on generic models")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--json", action="store_true", help="print the result as JSON")
     for feature in _features.FEATURES:
         if hasattr(feature, "add_commands"):
             feature.add_commands(command)
     p = command("parts", parts, "List the parts and their models.")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--json", action="store_true", help="print the result as JSON")
     p = command("deck", deck, "Print the circuit for ngspice.")
     add_analysis(p)
     p = command("search", search, "Search the LTspice library.", project=False)
-    p.add_argument("text")
-    p.add_argument("--limit", type=int, default=50)
-    p.add_argument("--json", action="store_true")
+    p.add_argument("text", help="words to search for")
+    p.add_argument("--limit", type=int, default=50, help="most results to show (default: 50)")
+    p.add_argument("--json", action="store_true", help="print the result as JSON")
     p = commands.add_parser("import", help="Make a KiCad symbol from an LTspice model, a SPICE file or a Touchstone file.",
                             description="Make a KiCad symbol with a simulation model from an LTspice model, a SPICE file or a Touchstone file (.s2p).")
     p.set_defaults(work=add)
@@ -359,6 +376,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         top.print_help()
         return ERROR
     try:
+        check_file_options(args)
         return int(args.work(args))
     except USER_ERRORS as exc:
         print("error: %s" % _text(exc), file=sys.stderr)

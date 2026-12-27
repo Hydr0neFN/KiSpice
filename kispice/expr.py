@@ -429,10 +429,14 @@ def _edge(a: Value, name: str, up: bool, low: float = 0.1, high: float = 0.9) ->
     ends = crossings(w, first + high * span, 1 if up else -1)
     if not ends:
         raise ExprError("the trace does not reach 90 %")
-    starts = [x for x in crossings(w, first + low * span, 1 if up else -1) if x <= ends[0]]
-    if not starts:
-        raise ExprError("the trace has no 10 % point before the 90 % point")
-    return ends[0] - starts[-1]
+    all_starts = crossings(w, first + low * span, 1 if up else -1)
+    prev = -math.inf
+    for end in ends:
+        starts = [x for x in all_starts if prev < x <= end]
+        if starts:
+            return end - starts[-1]
+        prev = end
+    raise ExprError("the trace has no 10 % point before the 90 % point")
 
 
 def _settle(a: Value, band: Value = 0.02) -> float:
@@ -458,12 +462,12 @@ def _overshoot(a: Value) -> float:
     return max(0.0, (peak - w.y[-1]) / span)
 
 
-def _cycles(w: Wave) -> Tuple[List[float], List[float]]:
+def _cycles(w: Wave, middle: Optional[float] = None) -> Tuple[List[float], List[float]]:
     """Return the places where a trace goes up and down through its middle. It counts only when the trace also leaves a band of 5 % around the middle."""
     low, high = min(w.y), max(w.y)
     if high - low <= 1e-6 * max(abs(low), abs(high)):
         raise ExprError("the trace does not change")
-    middle, band = (low + high) / 2, 0.05 * (high - low)
+    middle, band = (low + high) / 2 if middle is None else middle, 0.05 * (high - low)
     places: Dict[bool, List[float]] = {True: [], False: []}
     above: Optional[bool] = None
     at = 0.0
@@ -478,8 +482,19 @@ def _cycles(w: Wave) -> Tuple[List[float], List[float]]:
     return places[True], places[False]
 
 
+def _rings_around_its_end(w: Wave) -> bool:
+    """Return True for a step that rings around its last value. A square wave that ends on its high level is none: it goes back by the whole step."""
+    low, high, first, last = min(w.y), max(w.y), w.y[0], w.y[-1]
+    step, edge = last - first, 0.1 * (high - low)
+    if abs(step) < 0.5 * (high - low) or not low + edge < last < high - edge:
+        return False
+    there = next(i for i, v in enumerate(w.y) if (v - last) * step >= 0)
+    return all(abs(w.y[i] - last) < 0.9 * abs(step) for i in range(there, len(w.y)))
+
+
 def _period(a: Value) -> float:
-    ups, _ = _cycles(_real(a, "period"))
+    w = _real(a, "period")
+    ups, _ = _cycles(w, w.y[-1] if _rings_around_its_end(w) else None)
     if len(ups) < 2:
         raise ExprError("the trace has less than two full periods")
     return (ups[-1] - ups[0]) / (len(ups) - 1)

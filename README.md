@@ -35,11 +35,11 @@ To let an AI draw the schematic and lay out the board, see the sister project [K
 
 ## Versions
 
-This page describes the newest test version, 0.4.0 beta 1. The latest final version is 0.2.0.
+This page describes the newest test version, 0.4.0 beta 2. The latest final version is 0.2.0.
 
 | Version | State | What it added |
 |---|---|---|
-| 0.4 | [test version](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.4.0-beta.1), contains all of 0.3 | [magnetic field](docs/EMI.md): the tab **EMI** and `kispice emi` |
+| 0.4 | [test version](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.4.0-beta.2), contains all of 0.3 | [magnetic field](docs/EMI.md): the tab **EMI** and `kispice emi` |
 | 0.3 | [test version](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.3.0-beta.3) | [heat](docs/HEAT.md), noise, loop gain, spectrum, power and efficiency, the library of LTspice 26.2, problem reports (`kispice report`) |
 | 0.2 | [final](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.2.0) | [S-parameter files](docs/TOUCHSTONE.md) and [IBIS files](docs/IBIS.md) |
 | 0.1 | [final](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.1.0) | measure, give power, tune, LTspice models, debug, check |
@@ -72,7 +72,7 @@ kispice doctor                 # test the installation
 kispice open PROJECT           # PROJECT is a project folder or a .kicad_pro file
 ```
 
-This installs the newest state of `main`. For one version, add its tag: `KiSpice@v0.4.0-beta.1`.
+This installs the newest state of `main`. For one version, add its tag: `KiSpice@v0.4.0-beta.2`.
 
 ## First steps
 
@@ -133,13 +133,14 @@ A project can also name a file on another computer, such as `//server/share/mode
 
 ## Command line
 
-`PROJECT` is a project folder or a `.kicad_pro` file.
+`PROJECT` is a project folder or a `.kicad_pro`, `.kicad_sch` or `.kicad_pcb` file (default: this folder).
 
 ```
 kispice check PROJECT                                    # test the limits of the bench: exit code for CI, --junit FILE for a report
 kispice op PROJECT                                       # print the operating point
 kispice run PROJECT --ac 10 10k --measure "bw(V(/OUT))"
 kispice run PROJECT --set R4=47k --measure "pp(V(/OUT))"
+kispice spectrum PROJECT "V(/OUT)" --tran 50m            # peaks of a signal; --csv FILE writes the whole spectrum
 kispice noise PROJECT OUT --source SIG1 --band 10 100k   # noise at a net, and the parts that make most of it
 kispice loop PROJECT U2.1 --band 10 10M                  # loop gain with phase and gain margin
 kispice power PROJECT                                    # power of each part, and the efficiency
@@ -149,6 +150,8 @@ kispice heat PROJECT --shares --html report.html         # where the heat comes 
 kispice heat-reach PROJECT                               # how warm the air may get (--what LOAD1.ohms: how far a value may move)
 kispice heat-compare PROJECT --rev HEAD~1                # temperatures before and now (--with OTHER.kicad_pro, --png FILE)
 kispice emi PROJECT --tran 20u --with old.kicad_pcb      # magnetic near field and layout change (--png FILE, --csv FILE)
+kispice parts PROJECT                                    # parts and their models
+kispice deck PROJECT                                     # the circuit for ngspice
 kispice search ADP7102                                   # search the LTspice library
 kispice import model.lib PROJECT                         # make a KiCad symbol from a model
 kispice import bead.s2p PROJECT --ref FB                 # make the symbol of a bead from its S-parameters

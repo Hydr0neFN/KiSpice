@@ -1,0 +1,222 @@
+"""Tests for command-line output options, stderr errors, and help texts."""
+
+from __future__ import annotations
+
+import contextlib
+import csv
+import io
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from kispice import __main__ as cli
+from kispice.features import emi as emi_feature
+from tests import ngrun
+from tests.test_emi_feature import _FakeProject, _FakeResult
+
+SENSOR = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
+KICAD = ngrun.installed()
+
+
+def _copy_example(name: str, with_bench: bool = True) -> Path:
+    src = Path(__file__).resolve().parent.parent / "examples" / name
+    folder = Path(tempfile.mkdtemp(prefix="kispice-cli-"))
+    for pattern in ("*.kicad_*", "*.kispice.json") if with_bench else ("*.kicad_*",):
+        for f in src.glob(pattern):
+            shutil.copy(str(f), str(folder))
+    return folder
+
+
+@contextlib.contextmanager
+def _in_dir(folder: Path):
+    old = Path.cwd()
+    os.chdir(str(folder))
+    try:
+        yield
+    finally:
+        os.chdir(str(old))
+
+
+def _run_cli(argv, cwd: Path):
+    out = io.StringIO()
+    err = io.StringIO()
+    with _in_dir(cwd), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = cli.main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+class CliParserAndRefusalTests(unittest.TestCase):
+    def test_every_json_option_has_help_text(self) -> None:
+        top = cli.parser()
+        subparsers = next(a for a in top._actions if a.choices).choices
+        checked = 0
+        for name, sub in subparsers.items():
+            for action in sub._actions:
+                if "--json" in action.option_strings:
+                    checked += 1
+                    self.assertTrue(action.help, "%s --json is missing help text" % name)
+        self.assertGreater(checked, 0)
+
+    def test_help_texts(self) -> None:
+        top = cli.parser()
+        subparsers = next(a for a in top._actions if a.choices).choices
+        self.assertIn("Exit code: 0 done, 2 error, 3 not complete.", subparsers["emi"].description)
+        search_actions = {a.dest: a for a in subparsers["search"]._actions}
+        self.assertEqual(search_actions["text"].help, "words to search for")
+        self.assertEqual(search_actions["limit"].help, "most results to show (default: 50)")
+        for name in ("run", "noise", "loop", "spectrum", "emi"):
+            csv_action = next(a for a in subparsers[name]._actions if "--csv" in a.option_strings)
+            self.assertIn(", or - for the terminal", csv_action.help, "%s --csv help" % name)
+
+    def test_dash_refusals_before_work(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="kispice-cli-refuse-"))
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        csv_json_msg = "error: --csv - and --json both write to the terminal. Give --csv a file name."
+        cases = [
+            (["run", "--tran", "1m", "--csv", "-", "--json"], csv_json_msg),
+            (["noise", "/OUT", "--source", "SIG1", "--band", "10", "100k", "--csv", "-", "--json"], csv_json_msg),
+            (["loop", "U2.1", "--band", "10", "10M", "--csv", "-", "--json"], csv_json_msg),
+            (["spectrum", "V(/OUT)", "--tran", "10m", "--csv", "-", "--json"], csv_json_msg),
+            (["emi", "--tran", "10u", "--csv", "-", "--json"], csv_json_msg),
+            (["check", "--junit", "-"], "error: --junit needs a file name, not -"),
+            (["heat", "--png", "-"], "error: --png needs a file name, not -"),
+            (["heat-compare", "--with", "other.kicad_pro", "--png", "-"], "error: --png needs a file name, not -"),
+            (["emi", "--tran", "10u", "--png", "-"], "error: --png needs a file name, not -"),
+            (["heat", "--html", "-"], "error: --html needs a file name, not -"),
+            (["report", "-o", "-"], "error: --out needs a file name, not -"),
+            (["report", "--out", "-"], "error: --out needs a file name, not -"),
+        ]
+        for argv, want in cases:
+            with self.subTest(argv=argv):
+                code, out, err = _run_cli(argv, tmp)
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn(want, err)
+                self.assertFalse((tmp / "-").exists())
+
+    def test_emi_csv_dash_only_writes_csv(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="kispice-cli-emi-"))
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        proj_dir = Path(tempfile.mkdtemp(prefix="kispice-cli-emiproj-"))
+        self.addCleanup(shutil.rmtree, str(proj_dir), True)
+        project = _FakeProject(proj_dir)
+        fake_sim = SimpleNamespace(
+            run=lambda proj, analysis, expressions: _FakeResult(proj.design, kind="tran"),
+            close=lambda: None,
+        )
+        with (
+            mock.patch.object(emi_feature, "open_project", return_value=project),
+            mock.patch.object(emi_feature, "Simulator", return_value=fake_sim),
+        ):
+            code, out, err = _run_cli(
+                ["emi", str(proj_dir), "--tran", "10u", "--frequency", "500k", "--line", "500k", "--csv", "-"],
+                tmp,
+            )
+        self.assertEqual(code, 0)
+        self.assertNotIn("\r", out)
+        self.assertTrue(out.startswith("x_mm,"))
+        self.assertNotIn("not an EMC test", out)
+        rows = list(csv.reader(io.StringIO(out)))
+        self.assertGreater(len(rows), 1)
+        widths = {len(r) for r in rows}
+        self.assertEqual(len(widths), 1)
+        self.assertFalse((tmp / "-").exists())
+
+
+@unittest.skipUnless(KICAD, "KiCad is not installed")
+class CliIntegrationTests(unittest.TestCase):
+    def _assert_csv(self, text: str, prefix: str) -> None:
+        self.assertNotIn("\r", text)
+        self.assertTrue(text.startswith(prefix), repr(text[:80]))
+        rows = list(csv.reader(io.StringIO(text)))
+        self.assertGreater(len(rows), 1)
+        self.assertEqual(len({len(r) for r in rows}), 1)
+
+    def test_csv_dash_commands(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="kispice-cli-csv-"))
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        cases = [
+            (["noise", str(SENSOR), "/OUT", "--source", "SIG1", "--band", "10", "100k", "--csv", "-"], "frequency,"),
+            (["loop", str(SENSOR), "U2.1", "--band", "10", "10M", "--csv", "-"], "frequency,"),
+            (["spectrum", str(SENSOR), "V(/OUT)", "--tran", "50m", "--csv", "-"], "frequency,"),
+            (["run", str(SENSOR), "--tran", "10m", "--measure", "max(V(/OUT))", "--trace", "V(/OUT)", "--csv", "-"], "time,"),
+        ]
+        for argv, prefix in cases:
+            with self.subTest(cmd=argv[0]):
+                code, out, err = _run_cli(argv, tmp)
+                self.assertEqual(code, 0, err)
+                self._assert_csv(out, prefix)
+                self.assertFalse((tmp / "-").exists())
+                if argv[0] == "run":
+                    self.assertIn("max(V(/OUT)) =", err)
+                    self.assertNotIn("max(V(/OUT)) =", out)
+
+    def test_run_csv_with_measure_has_the_probes_of_the_bench(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="kispice-cli-probes-"))
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        probes = json.loads((SENSOR / "sensor-board.kispice.json").read_text(encoding="utf-8"))["probes"]
+        code, out, err = _run_cli(["run", str(SENSOR), "--tran", "1m", "--measure", "max(V(/OUT))", "--measure", "V(/NO_SUCH_NET)", "--csv", "-"], tmp)
+        self.assertEqual(code, 2)
+        self.assertEqual(out.splitlines()[0], ",".join(["time"] + probes))
+        self.assertIn("max(V(/OUT)) =", err)
+        self.assertIn("error: V(/NO_SUCH_NET): no net", err)
+
+    def test_run_csv_without_probes_is_refused(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="kispice-cli-none-"))
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        board = tmp / "board"
+        shutil.copytree(str(SENSOR), str(board))
+        path = board / "sensor-board.kispice.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text(encoding="utf-8")), probes=[])), encoding="utf-8")
+        for more in ([], ["--measure", "max(V(/OUT))"]):
+            code, out, err = _run_cli(["run", str(board), "--tran", "1m", "--csv", str(tmp / "run.csv")] + more, tmp)
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn("The bench has no probes. Use --trace EXPR.", err)
+            self.assertFalse((tmp / "run.csv").exists())
+
+    def test_run_wrong_net_error_goes_to_stderr(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="kispice-cli-err-"))
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+
+        code, out, err = _run_cli(
+            ["run", str(SENSOR), "--tran", "1m", "--measure", "V(/NO_SUCH_NET)", "--measure", "max(V(/OUT))"],
+            tmp,
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("error: V(/NO_SUCH_NET): no net '/NO_SUCH_NET'", err)
+        self.assertNotIn("V(/NO_SUCH_NET)", out)
+        self.assertIn("max(V(/OUT)) =", out)
+
+        code_j, out_j, err_j = _run_cli(
+            ["run", str(SENSOR), "--tran", "1m", "--measure", "V(/NO_SUCH_NET)", "--measure", "max(V(/OUT))", "--json"],
+            tmp,
+        )
+        self.assertEqual(code_j, 2)
+        self.assertIn("error: V(/NO_SUCH_NET): no net '/NO_SUCH_NET'", err_j)
+        data = json.loads(out_j)
+        self.assertEqual(len(data["values"]), 2)
+
+    def test_op_json_without_source_prints_error_to_stderr(self) -> None:
+        folder = _copy_example("sensor-board", with_bench=True)
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        bench_path = folder / "sensor-board.kispice.json"
+        bench = json.loads(bench_path.read_text(encoding="utf-8"))
+        bench["sources"] = []
+        bench_path.write_text(json.dumps(bench), encoding="utf-8")
+        tmp = Path(tempfile.mkdtemp(prefix="kispice-cli-op-"))
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+
+        code, out, err = _run_cli(["op", str(folder), "--json"], tmp)
+        self.assertEqual(code, 2)
+        self.assertTrue(err.startswith("error:"), repr(err))
+        data = json.loads(out)
+        self.assertTrue(any(w["level"] == "error" for w in data["warnings"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

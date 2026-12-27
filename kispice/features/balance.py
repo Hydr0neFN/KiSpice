@@ -85,4 +85,4 @@ def add_commands(command: Command) -> None:
     p.add_argument("--from", dest="low", default=None, metavar="T", help="start of the averaging window")
     p.add_argument("--to", dest="high", default=None, metavar="T", help="end of the averaging window")
     p.add_argument("--load", action="append", metavar="REF", help="part to count as a load (repeatable)")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--json", action="store_true", help="print the result as JSON")

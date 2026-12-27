@@ -46,23 +46,51 @@ class Spectrum:
         }
 
 
+_WINDOW_COEFFS: Dict[str, Tuple[float, ...]] = {
+    "rect": (1.0,),
+    "hann": (0.5, 0.5),
+    "blackman": (0.42, 0.5, 0.08),
+    "flattop": (0.21557895, 0.41663158, 0.277263158, 0.083578947, 0.006947368),
+}
+
+
 def _window_weights(name: str, n: int) -> List[float]:
-    key = name.lower()
-    if key == "rect":
-        return [1.0] * n
+    coeffs = _WINDOW_COEFFS.get(name.lower())
+    if coeffs is None:
+        raise ExprError("Unknown window %r. Choose one of %s." % (name, ", ".join(WINDOWS)))
+    if len(coeffs) == 1:
+        return [coeffs[0]] * n
     two_pi = 2.0 * math.pi / n
-    if key == "hann":
-        return [0.5 * (1.0 - math.cos(two_pi * k)) for k in range(n)]
-    if key == "blackman":
-        return [0.42 - 0.5 * math.cos(two_pi * k) + 0.08 * math.cos(2.0 * two_pi * k) for k in range(n)]
-    if key == "flattop":
-        a0, a1, a2, a3, a4 = 0.21557895, 0.41663158, 0.277263158, 0.083578947, 0.006947368
-        return [
-            a0 - a1 * math.cos(two_pi * k) + a2 * math.cos(2.0 * two_pi * k)
-            - a3 * math.cos(3.0 * two_pi * k) + a4 * math.cos(4.0 * two_pi * k)
-            for k in range(n)
-        ]
-    raise ExprError("Unknown window %r. Choose one of %s." % (name, ", ".join(WINDOWS)))
+    return [sum((-a if j % 2 else a) * math.cos(j * two_pi * k) for j, a in enumerate(coeffs)) for k in range(n)]
+
+
+def _window_response(coeffs: Sequence[float], d: float) -> float:
+    """Magnitude (up to a common factor) of a cosine-sum window's transform at d bins from the peak."""
+    nearest = round(d)
+    if abs(d - nearest) < 1e-12:
+        idx = abs(nearest)
+        if idx == 0:
+            return abs(math.pi * coeffs[0])
+        return abs(0.5 * math.pi * coeffs[idx]) if idx < len(coeffs) else 0.0
+    total = sum((-a if j % 2 else a) * d / (d * d - j * j) for j, a in enumerate(coeffs))
+    return abs(math.sin(math.pi * d) * total)
+
+
+def _estimate_shift(coeffs: Sequence[float], ratio: float) -> float:
+    """Find d in [0, 0.5] where W(1 - d) / W(d) = ratio, by bisection."""
+    r_low = _window_response(coeffs, 1.0) / _window_response(coeffs, 0.0)
+    if ratio <= r_low:
+        return 0.0
+    if ratio >= 1.0:
+        return 0.5
+    lo, hi = 0.0, 0.5
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        if _window_response(coeffs, 1.0 - mid) / _window_response(coeffs, mid) < ratio:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
 
 
 def _choose_points(x: Sequence[float], points: int) -> int:
@@ -139,20 +167,29 @@ def fft(values: Sequence[complex]) -> List[complex]:
 
 
 def _find_peaks(freqs: Sequence[float], mags: Sequence[float], resolution: float, window: str = "hann", limit: int = 10) -> List[Dict[str, float]]:
+    coeffs = _WINDOW_COEFFS.get(window.lower())
+    if coeffs is None:
+        raise ExprError("Unknown window %r. Choose one of %s." % (window, ", ".join(WINDOWS)))
+    w0 = _window_response(coeffs, 0.0)
+    use_bin_amp = window.lower() == "flattop"
     peaks: List[Dict[str, float]] = []
-    use_bin_amp = window == "flattop"
     for k in range(1, len(mags) - 1):
         m = mags[k]
         if m <= 0.0 or m < mags[k - 1] or m <= mags[k + 1]:
             continue
-        y0 = math.log(max(mags[k - 1], 1e-300))
-        y1 = math.log(max(m, 1e-300))
-        y2 = math.log(max(mags[k + 1], 1e-300))
-        den = y0 - 2.0 * y1 + y2
-        shift = 0.5 * (y0 - y2) / den if den < 0.0 else 0.0
-        shift = max(-0.5, min(0.5, shift))
+        left, right = mags[k - 1], mags[k + 1]
+        if right >= left:
+            d = _estimate_shift(coeffs, right / m)
+            shift = d
+        else:
+            d = _estimate_shift(coeffs, left / m)
+            shift = -d
+        # One line gives a fixed value on the other side too. Another value there means a second line close to it: keep the value of the point.
+        other = _window_response(coeffs, 1.0 + d) / _window_response(coeffs, d)
+        if abs(min(left, right) / m - other) > 0.15:
+            shift = d = 0.0
         f_peak = (k + shift) * resolution
-        val_peak = m if (use_bin_amp or den >= 0.0) else math.exp(y1 - 0.25 * (y0 - y2) * shift)
+        val_peak = m if use_bin_amp else m * (w0 / _window_response(coeffs, d))
         peaks.append({"f": f_peak, "value": val_peak})
     peaks.sort(key=lambda p: -p["value"])
     floor = 1e-6 * max(mags, default=0.0)  # below it is the rounding of the solver
@@ -205,7 +242,7 @@ def spectrum(wave: Wave, low: Optional[float] = None, high: Optional[float] = No
 def spectrum_csv(traces: Sequence[Dict[str, Any]]) -> str:
     """Format one or more spectrum traces as CSV text."""
     buf = io.StringIO()
-    writer = csv.writer(buf)
+    writer = csv.writer(buf, lineterminator="\n")
     head = ["frequency"]
     for i, tr in enumerate(traces):
         name = tr.get("label") or ("step%d" % (i + 1) if len(traces) > 1 else "magnitude")

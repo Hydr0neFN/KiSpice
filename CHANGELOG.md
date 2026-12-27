@@ -3,6 +3,57 @@
 The changes of each version of KiSpice, the newest first. A beta is a test version: KiSpice shows it with the number of the final version, for example 0.4.0.
 The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releases).
 
+## 0.4.0 beta 2 (2026-12-27, test version)
+
+Repairs after a test of each function from the view of a user.
+
+### Added
+
+- **CSV for the next program:** `run`, `noise`, `loop`, `spectrum` and `emi` accept `--csv -` and write only the CSV to stdout. Notes, warnings and the results of `--measure` go to stderr. `emi` tells there which frequency the map is.
+- **AC sweeps:** 50 points per decade by default, and `kispice run --ac` accepts `--points N` (1 to 1000). A saved bench keeps its own number.
+- **Debug, moving nets:** a net or a supply current that moves with a square, triangle, PWL or CSV generator shows "moves with SIG1", not a false fault. Set the generator to DC to compare it.
+- **Debug, open inputs:** an input without a known voltage no longer makes each supply of the board uncertain. Only the nets and supply currents that follow the input do not count, and **First power-on** shows "depends on" with the name of the input.
+- **Debug, the result:** the page lists each reading that is off, unsure or an error, shows which readings a group of faults does not explain, and tells when the time ran out before all faults were calculated.
+
+### Changed
+
+- `kispice op` ends with code 2 when a warning is an error. With `--json`, these warnings also go to stderr.
+- `kispice run` writes errors of an expression to stderr as `error: EXPR: MESSAGE`.
+- `--csv -` together with `--json`, and `-` as the file of `--junit`, `--png`, `--html` or `report --out`, end with code 2 before any work.
+- **First power-on** uses the same tolerances as the fault finder.
+
+### Repaired
+
+Numbers:
+
+- Part values with a space between groups of three digits, such as `1 000` or `4 700 pF`, are one number. `1g` is 1 Gohm.
+- Resistors keep their value down to 1 uohm. A shunt below 1 mohm was simulated as 1 mohm. A link of 0 ohm stays 1 mohm.
+- The peaks of a spectrum are accurate also between two points of the FFT. The dB chart ends 120 dB below the largest peak.
+- `rise()` and `fall()` find the first complete edge when a trace starts above 10 %. `period()` and `freq()` measure the ringing of a step around its final value.
+- `kispice op` shows voltages below 1 pV as `0 V`.
+
+Parts and supplies:
+
+- Symbols of old libraries without a description: KiSpice recognises common transistors, MOSFETs, the regulators `78xx`, `79xx` and `LM340T`, and adjust pins. `LM320` is a negative regulator. `BD67x` and `BD68x` are Darlington transistors.
+- A net behind a transformer and a rectifier gets no warning about missing power and no automatic supply.
+- The fault finder looks for solder bridges between the pads of an SOIC-8.
+
+Command line and files:
+
+- `kispice run --measure EXPR --csv FILE` without `--trace` writes the probes of the bench, as its help says. It wrote the measured number as a constant column. Without probes, `--csv` ends with an error.
+- On Windows, the CSV files of `noise`, `loop` and `spectrum` have no empty line after each row.
+- On Windows, two KiSpice processes can export the same project at the same time. One failed with "Permission denied".
+- `--json`, `--csv -`, the arguments of `search` and the exit codes of `emi` have a help text. The note about the power balance names `--load REF`.
+
+Page:
+
+- **Nets without power:** after a wrong number, one click on **Add** adds the supply.
+- **Parts:** **Use automatic model** is off when the part has no model of your own. A part without a model says "No model. The pins are open.".
+- **Debug:** **Find the fault** starts with the first click after you type a reading. **Clear the readings** also removes the old result and stops an older search from showing.
+- **First power-on:** long names and differences such as "+120 mV" are no longer cut off.
+- **Heat:** the table shows all parts before the first calculation.
+- **Monte Carlo:** the hint says that each value inside the tolerance is equally likely.
+
 ## 0.4.0 beta 1 (2026-12-27, test version)
 
 Contains all of 0.3.0 beta 3.

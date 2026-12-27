@@ -533,7 +533,8 @@ def _finite(v: Any) -> float:
 
 def operating_point(sim: Simulator, project: Project, changes: Optional[Dict[str, Any]] = None, worker: Optional[Worker] = None,
                     models: Optional[Dict[str, Model]] = None, lifted: Sequence[str] = (), bridges: Sequence[Tuple[str, str]] = (),
-                    timeout: float = OP_TIMEOUT, cancel: Optional[threading.Event] = None, causes: bool = False, heat: Optional[Heat] = None) -> Point:
+                    timeout: float = OP_TIMEOUT, cancel: Optional[threading.Event] = None, causes: bool = False, heat: Optional[Heat] = None,
+                    bench: Optional[Dict[str, Any]] = None) -> Point:
     """Calculate the operating point and find the nets without a defined voltage.
 
     The second run puts 1 pA into each net. A net without a DC path then moves by about 1 V (1 pA times the 1 Tohm of rshunt).
@@ -545,8 +546,9 @@ def operating_point(sim: Simulator, project: Project, changes: Optional[Dict[str
         trouble: Optional[EngineError] = None
         end = time.monotonic() + timeout
         with project.lock:
-            bench = benchmod.with_values(project.bench, changes, project.models) if changes else project.bench
-            models = models or (project.choose_models(bench) if changes else project.models)
+            base = project.bench if bench is None else bench
+            bench = benchmod.with_values(base, changes, project.models) if changes else base
+            models = models or (project.choose_models(bench) if changes or base is not project.bench else project.models)
             design, values = project.design, benchmod.values(bench)
         board = {"bench": bench, "models": models, "lifted": lifted, "bridges": bridges, "heat": heat}
         for i, (name, options, start) in enumerate(LADDER):

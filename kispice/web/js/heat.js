@@ -366,7 +366,7 @@ function listParts() {
     return { calculated: true, rows: heat.parts.filter((p) => p.source !== 'none') };
   }
   const selRef = app.sel?.ref || '';
-  const fallback = (app.state?.parts || []).filter((p) => (p.origin && p.origin !== 'open' && p.origin !== 'ideal') || p.ref === selRef);
+  const fallback = (app.state?.parts || []).filter((p) => !p.open || p.ref === selRef).sort((a, b) => Number(a.origin === 'ideal') - Number(b.origin === 'ideal'));
   return { calculated: false, rows: fallback.map((p) => ({ ref: p.ref })) };
 }
 

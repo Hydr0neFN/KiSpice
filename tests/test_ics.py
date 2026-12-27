@@ -7,7 +7,7 @@ from kispice.expr import Wave
 from kispice.kicad.design import Component, Pin
 from kispice.ngspice.deck import OPTIONS, TRAN_OPTIONS, options_line
 from kispice.ngspice.engine import Worker
-from kispice.parts import ics
+from kispice.parts import choose, discrete, ics
 from kispice.parts.model import Writer, sink
 from kispice.sim.checks import _reversed_supplies
 
@@ -89,6 +89,69 @@ class SupplyPins(unittest.TestCase):
         self.assertEqual(find("VCC VIN SW GND", VIN=12.0, VCC=5.0, GND=0.0), [])
         self.assertEqual(find("VCC VIN SW GND", VIN=-12.0, VCC=-5.0, GND=0.0), [["VCC", "GND"]])
         self.assertEqual(find("BW VIN V- OUT V+", **{"VIN": -13.0, "V+": 12.0, "V-": -12.0}), [])  # an input
+
+
+class LegacyLibraryParts(unittest.TestCase):
+    def make(self, ref, value, pin_names, part="", lib="pic_programmer", description=""):
+        pins = {str(i): Pin(ref, str(i), name, "passive", "n%d" % i) for i, name in enumerate(pin_names, 1)}
+        comp = Component(ref, value, lib=lib, part=part or value, description=description, pins=pins)
+        return choose.choose(comp, {}, None)
+
+    def test_bjts_and_mosfets_by_pin_names(self):
+        bc237 = self.make("Q1", "BC237", ("C", "B", "E"))
+        self.assertEqual((bc237.kind, bc237.origin), ("bjt", "generic"))
+        self.assertTrue(bc237.title.startswith("NPN transistor, typical values of BC237"))
+        bc307 = self.make("Q2", "BC307", ("C", "B", "E"))
+        self.assertEqual((bc307.kind, bc307.origin), ("bjt", "generic"))
+        self.assertTrue(bc307.title.startswith("PNP transistor, typical values of BC307"))
+        t3704 = self.make("Q3", "2N3704", ("C", "B", "E"))
+        self.assertTrue(t3704.title.startswith("NPN transistor, generic"))
+        self.assertTrue(any("Generic transistor." in n for n in t3704.notes))
+        t3702 = self.make("Q4", "2N3702", ("C", "B", "E"))
+        self.assertTrue(t3702.title.startswith("PNP transistor, generic"))
+        bd679 = self.make("Q5", "BD679", ("C", "B", "E"))
+        self.assertTrue(bd679.title.startswith("NPN transistor"))
+        self.assertEqual(bd679.p("beta"), 2000)
+        bd680 = self.make("Q6", "BD680", ("C", "B", "E"))
+        self.assertTrue(bd680.title.startswith("PNP transistor"))
+        self.assertEqual(bd680.p("beta"), 2000)
+        for value in ("BC847BPN", "BC846UPN", "BC847BPDW1T1G", "BC847BPDXV6T1G", "BC847BVN", "BC817DPN", "BC847QAPN", "BC817RAPN"):  # one NPN and one PNP
+            self.assertEqual(self.make("Q9", value, ("C1", "B1", "E1", "C2", "B2", "E2")).origin, "open", value)
+        self.assertTrue(self.make("Q9", "BC847BDW1T1G", ("C1", "B1", "E1", "C2", "B2", "E2")).title.startswith("NPN transistor"))  # two NPN
+        m_n = self.make("Q7", "2N7000", ("D", "G", "S"))
+        self.assertEqual((m_n.kind, m_n.origin), ("mosfet", "generic"))
+        self.assertTrue(m_n.title.startswith("N-channel MOSFET"))
+        m_p = self.make("Q8", "BSS84", ("D", "G", "S"))
+        self.assertEqual((m_p.kind, m_p.origin), ("mosfet", "generic"))
+        self.assertTrue(m_p.title.startswith("P-channel MOSFET"))
+
+    def test_fixed_and_adj_regulators(self):
+        r7805 = self.make("U1", "7805", ("VI", "GND", "VO"))
+        self.assertEqual((r7805.kind, r7805.title, r7805.p("Vout"), r7805.p("Imax")), ("regulator", "Linear regulator 5 V", 5.0, 1.5))
+        r78l05 = self.make("U2", "78L05", ("IN", "GND", "OUT"))
+        self.assertEqual((r78l05.p("Vout"), r78l05.p("Imax")), (5.0, 0.1))
+        r78m05 = self.make("U3", "78M05", ("IN", "GND", "OUT"))
+        self.assertEqual((r78m05.p("Vout"), r78m05.p("Imax")), (5.0, 0.5))
+        r78s05 = self.make("U4", "78S05", ("IN", "GND", "OUT"))
+        self.assertEqual((r78s05.p("Vout"), r78s05.p("Imax")), (5.0, 2.0))
+        r7905 = self.make("U5", "7905", ("VI", "GND", "VO"))
+        self.assertEqual((r7905.kind, r7905.title, r7905.p("Vout"), r7905.p("Imax")), ("regulator", "Linear regulator -5 V", 5.0, 1.5))
+        r78_std = self.make("U6", "L7805", ("VI", "GND", "VO"), lib="Regulator_Linear", description="Positive 1A 35V Linear Regulator, Fixed Output 5V")
+        self.assertEqual((r78_std.p("Vout"), r78_std.p("Imax")), (5.0, 1.5))
+        for val, volts in (("LM340T-5", 5.0), ("LM340T-12", 12.0), ("LM340T-15", 15.0)):
+            r = self.make("U7", val, ("IN", "GND", "OUT"))
+            self.assertEqual((r.kind, r.p("Vout"), r.p("Imax")), ("regulator", volts, 1.5), val)
+        self.assertEqual(ics.fixed_voltage("LM320-5", True), -5.0)
+        self.assertEqual(ics.fixed_voltage("LM320-12", True), -12.0)
+        for pin in ("ADJUST", "VADJ"):
+            adj = self.make("U8", "LM317", ("IN", pin, "OUT"))
+            self.assertEqual(adj.kind, "regulator", pin)
+            self.assertIn("Vref", adj.params)
+
+    def test_numbered_pins_only_stay_no_model(self):
+        for ref, val in (("Q1", "BC237"), ("U1", "7805"), ("Q2", "2N7000")):
+            m = self.make(ref, val, ("1", "2", "3"))
+            self.assertEqual((m.origin, m.title), ("open", "No model"), val)
 
 
 if __name__ == "__main__":

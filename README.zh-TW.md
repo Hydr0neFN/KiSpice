@@ -35,11 +35,11 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 
 ## 版本
 
-本頁介紹的是最新測試版 0.4.0 beta 1，目前的正式版是 0.2.0。
+本頁介紹的是最新測試版 0.4.0 beta 2，目前的正式版是 0.2.0。
 
 | 版本 | 狀態 | 新增的功能 |
 |---|---|---|
-| 0.4 | [測試版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.4.0-beta.1)（包含 0.3 的所有功能） | [看磁場](docs/EMI.md)：**EMI** 分頁和 `kispice emi` |
+| 0.4 | [測試版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.4.0-beta.2)（包含 0.3 的所有功能） | [看磁場](docs/EMI.md)：**EMI** 分頁和 `kispice emi` |
 | 0.3 | [測試版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.3.0-beta.3) | [看溫度](docs/HEAT.md)、雜訊、迴路增益、頻譜、功耗和效率、LTspice 26.2 的元件庫、問題回報（`kispice report`） |
 | 0.2 | [正式版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.2.0) | [S 參數檔](docs/TOUCHSTONE.md)和 [IBIS 檔](docs/IBIS.md) |
 | 0.1 | [正式版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.1.0) | 量測、供電、調整參數、LTspice 模型、實體電路板除錯、檢查規格 |
@@ -72,7 +72,7 @@ kispice doctor                 # 檢查有沒有裝好
 kispice open PROJECT           # PROJECT 可以是專案資料夾或 .kicad_pro 檔
 ```
 
-這樣會裝到 `main` 分支上最新的程式碼。要裝特定版本，就在網址後面加上 tag，例如 `KiSpice@v0.4.0-beta.1`。
+這樣會裝到 `main` 分支上最新的程式碼。要裝特定版本，就在網址後面加上 tag，例如 `KiSpice@v0.4.0-beta.2`。
 
 ## 快速上手
 
@@ -133,14 +133,15 @@ SPICE 檔裡可能夾帶指令，讓 ngspice 執行你電腦上的程式。KiSpi
 
 ## 命令列
 
-`PROJECT` 可以是專案資料夾或 `.kicad_pro` 檔。
+`PROJECT` 可以是專案資料夾，也可以是 `.kicad_pro`、`.kicad_sch` 或 `.kicad_pcb` 檔。沒寫的話就用目前的資料夾。
 
 ```
 kispice check PROJECT                                    # 檢查工作台上設的上下限。CI 可以直接看 exit code，加 --junit FILE 會輸出報告
 kispice op PROJECT                                       # 印出工作點
 kispice run PROJECT --ac 10 10k --measure "bw(V(/OUT))"
 kispice run PROJECT --set R4=47k --measure "pp(V(/OUT))"
-kispice noise PROJECT OUT --source SIG1 --band 10 100k   # 算出某條 net 上的雜訊，並列出影響最大的元件
+kispice spectrum PROJECT "V(/OUT)" --tran 50m            # 列出訊號頻譜的峰值（加上 --csv FILE 可把整個頻譜存成檔案）
+kispice noise PROJECT OUT --source SIG1 --band 10 100k   # 算出某條 net 上的雜訊，並列出貢獻最多雜訊的元件
 kispice loop PROJECT U2.1 --band 10 10M                  # 迴路增益、相位裕度和增益裕度
 kispice power PROJECT                                    # 每顆元件的功耗和整體效率
 kispice heat PROJECT --power U1=0.8 --png heat.png       # 算出元件溫度，並畫出板子的溫度分布（--no-traces、--pad PSU1+=J1.1）
@@ -149,6 +150,8 @@ kispice heat PROJECT --shares --html report.html         # 列出熱是哪些元
 kispice heat-reach PROJECT                               # 環境溫度最高可以到幾度（--what LOAD1.ohms：指定的數值最多可以調到多少）
 kispice heat-compare PROJECT --rev HEAD~1                # 改板前後的溫度差多少（--with OTHER.kicad_pro、--png FILE）
 kispice emi PROJECT --tran 20u --with old.kicad_pcb      # 電路板附近的磁場，改 layout 前後差多少（--png FILE、--csv FILE）
+kispice parts PROJECT                                    # 列出每顆元件和它用的模型
+kispice deck PROJECT                                     # 印出交給 ngspice 的電路
 kispice search ADP7102                                   # 搜尋 LTspice 元件庫
 kispice import model.lib PROJECT                         # 用模型產生 KiCad 符號
 kispice import bead.s2p PROJECT --ref FB                 # 用 S 參數檔產生磁珠的符號

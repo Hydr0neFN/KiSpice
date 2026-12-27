@@ -97,6 +97,29 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   await page.keyboard.up('Control');
   await until(() => import('/js/core.js').then((c) => c.app.state.bench.sources.some((s) => s.id === 'SIG1')));
 
+  // Unpowered row: error sits below Add (order: 2) so fixing the number and clicking Add once works.
+  await core((c) => c.editBench((b) => { b.sources = []; }));
+  await until(() => document.querySelector('#tab-power .unpowered-row input.number'));
+  await fill('#tab-power .unpowered-row input.number', 'abc');
+  await page.keyboard.press('Enter');
+  await until(() => document.querySelector('#tab-power .unpowered-row > .number-error'));
+  const errBelow = await page.$eval('#tab-power .unpowered-row', (row) => {
+    const err = row.querySelector('.number-error');
+    const btn = row.querySelector('button.btn');
+    return getComputedStyle(err).order === '2' && err.getBoundingClientRect().top >= btn.getBoundingClientRect().bottom - 1;
+  });
+  assert(errBelow, 'unpowered-row error must appear below the Add button');
+  await fill('#tab-power .unpowered-row input.number', '5');
+  await click('#tab-power .unpowered-row button.btn');
+  await until(() => import('/js/core.js').then((c) => c.app.state.bench.sources.some((s) => s.volts === 5)));
+  await core((c) => c.editBench((b) => {
+    b.sources = [
+      { id: 'PSU1', type: 'psu', plus: '/VIN', minus: '', volts: 12, limit: 0.5, rout: 0.01, ramp: 0, on: true },
+      { id: 'SIG1', type: 'generator', plus: '/SENSE_IN', minus: '', shape: 'sine', offset: 0.2, amplitude: 0.05, frequency: 100, phase: 0, duty: 0.5, edge: 0, delay: 0, rout: 50, points: [], file: '', on: true },
+    ];
+  }));
+  await until(() => document.querySelector('#tab-power .entry[data-id="PSU1"]'));
+
   // Configure transient 50 ms so Tune sweep/solve/Monte Carlo work on max(V(/OUT)).
   await core((c) => c.editBench((b) => {
     b.analysis = { type: 'tran', stop: '50m', step: null, start: 0, max_step: null, uic: false };
@@ -361,6 +384,152 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   // ---- Debug ----
   await page.evaluate(() => document.querySelector('#for-debug').click());
   await until(() => document.querySelector('#tab-debug input[title="Measured V(+5V)"]'));
+  const unclipped = await page.evaluate(() => {
+    const cell = document.querySelector('#tab-debug .bringup-table td:nth-child(1)');
+    const btn = cell.querySelector('.ref');
+    const old = btn.textContent;
+    btn.textContent = 'Debugger/SWD_TRG_VERY_LONG_NET_NAME';
+    const ok = cell.scrollWidth <= cell.clientWidth && btn.scrollWidth <= btn.clientWidth;
+    btn.textContent = old;
+    return ok;
+  });
+  assert(unclipped, 'long net name in First power-on table must wrap without clipping');
+
+  // Point 4: type one reading without Enter, ONE real mouse click holding 150 ms starts the search.
+  await core((c) => c.editBench((b) => { b.readings = {}; }));
+  await until(() => import('/js/core.js').then((c) => Object.keys(c.app.state.bench.readings || {}).length === 0));
+  await click('#tab-debug input[title="Measured V(/AMP_OUT)"]');
+  await page.keyboard.type('0.2');
+  const findBtn = await page.evaluateHandle(() => [...document.querySelectorAll('#tab-debug button')].find((b) => b.textContent === 'Find the fault'));
+  await findBtn.asElement().evaluate((el) => el.scrollIntoView({ block: 'center' }));
+  const findBox = await findBtn.asElement().boundingBox();
+  assert(findBox, 'Find the fault button must be visible');
+  const [fx, fy] = [findBox.x + findBox.width / 2, findBox.y + findBox.height / 2];
+  const hit = await page.evaluate((x, y, el) => el.contains(document.elementFromPoint(x, y)), fx, fy, findBtn);
+  assert(hit, `Find the fault button must be clickable at (${fx}, ${fy})`);
+  await page.mouse.move(fx, fy);
+  await page.mouse.down();
+  await new Promise((r) => setTimeout(r, 150));
+  await page.mouse.up();
+  await findBtn.dispose();
+  await until(() => document.querySelector('#tab-debug .study-result'));
+
+  // Point 7: list off readings under the result note.
+  const offNote = await page.$eval('#tab-debug .reading-notes', (el) => el.textContent);
+  assert(/AMP_OUT:.*instead of.*±/.test(offNote), `expected off reading note for AMP_OUT, got: ${offNote}`);
+
+  // A search that fails does not leave the old result under its error.
+  await page.setRequestInterception(true);
+  const failFind = (request) => (['/api/debug/find', '/api/jobs/find-bad'].includes(new URL(request.url()).pathname)
+    ? request.respond({ status: 200, contentType: 'application/json', body: JSON.stringify({ id: 'find-bad', kind: 'find', title: 'Fault finder', status: 'failed', done: 0, total: 1, text: 'No operating point.', parts: [], log: [] }) })
+    : request.continue());
+  page.on('request', failFind);
+  await page.evaluate(() => [...document.querySelectorAll('#tab-debug button')].find((b) => b.textContent === 'Find the fault').click());
+  await until(() => /No operating point/.test(document.querySelector('#tab-debug .error-inline')?.textContent || ''));
+  assert(!(await page.$('#tab-debug .reading-notes')), 'a failed search must remove the old result');
+  page.off('request', failFind);
+
+  // A search that ran out of time says how much is left.
+  const partFind = (request) => (['/api/debug/find', '/api/jobs/find-part'].includes(new URL(request.url()).pathname)
+    ? request.respond({
+      status: 200, contentType: 'application/json', body: JSON.stringify({
+        id: 'find-part', kind: 'find', title: 'Fault finder', status: 'done', done: 1, total: 1, text: '', parts: [], log: [],
+        result: { readings: [], searched: 40, total: 100, left: 60, failed: [], groups: [], next: [], coverage: { seen: 3, of: 40 }, status: 'healthy', text: '', floating: [] },
+      }),
+    })
+    : request.continue());
+  page.on('request', partFind);
+  await page.evaluate(() => [...document.querySelectorAll('#tab-debug button')].find((b) => b.textContent === 'Find the fault').click());
+  await until(() => /60 of 100 faults are not calculated yet/.test(document.querySelector('#tab-debug .search-left')?.textContent || ''));
+  page.off('request', partFind);
+  await page.setRequestInterception(false);
+  await page.evaluate(() => [...document.querySelectorAll('#tab-debug button')].find((b) => b.textContent === 'Find the fault').click());
+  await until(() => document.querySelector('#tab-debug .reading-notes'));
+
+  // Point 5 (order 1): Clear the readings removes the finished result and error.
+  await page.evaluate(() => [...document.querySelectorAll('#tab-debug button')].find((b) => b.textContent === 'Clear the readings').click());
+  await until(() => document.querySelector('dialog[open]'));
+  await page.evaluate(() => [...document.querySelectorAll('dialog footer button')].find((b) => b.textContent === 'Clear').click());
+  await until(() => !document.querySelector('#tab-debug .study-result') && !document.querySelector('#tab-debug .error-inline'));
+
+  // Point 6: 300 mV off mark fits in td.mark, and 11.77 fits in its input box.
+  await set('#tab-debug input[title="Measured V(+12V)"]', '11.4');
+  await until(() => document.querySelector('#tab-debug input[title="Measured V(+12V)"]').closest('tr').querySelector('td.mark .bad'));
+  const markFits = await page.evaluate(() => {
+    const td = document.querySelector('#tab-debug input[title="Measured V(+12V)"]').closest('tr').querySelector('td.mark');
+    return td.scrollWidth <= td.clientWidth;
+  });
+  assert(markFits, 'td.mark must fit a 300 mV difference without clipping');
+  await set('#tab-debug input[title="Measured V(+12V)"]', '11.77');
+  const boxFits = await page.evaluate(() => {
+    const input = document.querySelector('#tab-debug input[title="Measured V(+12V)"]');
+    return input.value.includes('11.77') && input.scrollWidth <= input.clientWidth;
+  });
+  assert(boxFits, 'input box must show 11.77 in full');
+
+  // Point 8: unexplained group shows "Does not explain: ...".
+  await set('#tab-debug input[title="Measured V(+5V)"]', '5.0');
+  await set('#tab-debug input[title="Measured V(/VIN)"]', '2.0');
+  await set('#tab-debug input[title="Measured V(/AMP_OUT)"]', '0.2');
+  await until(() => import('/js/core.js').then((c) => c.app.state.bench.readings['V(/VIN)'] === 2 && c.app.state.bench.readings['V(/AMP_OUT)'] === 0.2));
+  await page.evaluate(() => [...document.querySelectorAll('#tab-debug button')].find((b) => b.textContent === 'Find the fault').click());
+  await until(() => document.querySelector('#tab-debug .fault-missed'));
+  const missedText = await page.$eval('#tab-debug .fault-missed', (el) => el.textContent);
+  assert(/Does not explain:.*VIN/.test(missedText), `expected missed readings text, got: ${missedText}`);
+
+  // Point 5 (order 2): Clear while a search is running ignores the late result.
+  let releaseFind;
+  const findGate = new Promise((resolve) => { releaseFind = resolve; });
+  let jobPolled;
+  const polledPromise = new Promise((resolve) => { jobPolled = resolve; });
+  let staleDone;
+  const staleDonePromise = new Promise((resolve) => { staleDone = resolve; });
+  const holdFind = (request) => {
+    const pathname = new URL(request.url()).pathname;
+    if (pathname === '/api/debug/find') {
+      request.respond({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ id: 'find-stale', kind: 'find', title: 'Fault finder', status: 'running', done: 0, total: 1, text: '', parts: [], log: [] }),
+      });
+    } else if (pathname === '/api/jobs/find-stale') {
+      jobPolled();
+      findGate.then(() => {
+        request.respond({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            id: 'find-stale', kind: 'find', title: 'Fault finder', status: 'done', done: 1, total: 1, text: '', parts: [],
+            result: {
+              readings: [], searched: 1, total: 1, failed: [], next: [], coverage: null, status: 'found',
+              text: 'Stale fault should not appear', floating: [],
+              groups: [{ text: 'Stale fault', causes: [], faults: [], refs: [], pads: [], nets: [], misses: 0, missed: [], score: 0, fits: true, predicted: {} }],
+            },
+            log: [],
+          }),
+        }).then(staleDone);
+      });
+    } else {
+      request.continue();
+    }
+  };
+  await page.setRequestInterception(true);
+  page.on('request', holdFind);
+  await page.evaluate(() => [...document.querySelectorAll('#tab-debug button')].find((b) => b.textContent === 'Find the fault').click());
+  await polledPromise;
+  await page.evaluate(() => [...document.querySelectorAll('#tab-debug button')].find((b) => b.textContent === 'Clear the readings').click());
+  await until(() => document.querySelector('dialog[open]'));
+  await page.evaluate(() => [...document.querySelectorAll('dialog footer button')].find((b) => b.textContent === 'Clear').click());
+  await until(() => !document.querySelector('#tab-debug .study-result'));
+  releaseFind();
+  await staleDonePromise;
+  await new Promise((r) => setTimeout(r, 150));
+  const staleShown = await page.evaluate(() => (document.querySelector('#tab-debug')?.textContent || '').includes('Stale fault'));
+  assert(!staleShown, 'search started before Clear must not write its result');
+  page.off('request', holdFind);
+  await page.setRequestInterception(false);
+
+  // Restore clean readings for screenshot and subsequent tabs.
   await set('#tab-debug input[title="Measured V(+5V)"]', '5.0');
   await set('#tab-debug input[title="Measured V(/AMP_OUT)"]', '0.2');
   await until(() => import('/js/core.js').then((c) => c.app.state.bench.readings['V(/AMP_OUT)'] === 0.2));

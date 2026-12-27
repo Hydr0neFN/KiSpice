@@ -197,7 +197,7 @@ def loop_gain(sim: Simulator, project: Project, pin: str, start: Any, stop: Any,
 def loop_csv(result: Dict[str, Any]) -> str:
     """Format loop gain magnitude and phase as CSV text."""
     buf = io.StringIO()
-    writer = csv.writer(buf)
+    writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(["frequency", "magnitude_db", "phase_deg"])
     for f, m, p in zip(result["f"], result["db"], result["phase"]):
         writer.writerow(["%.12g" % f, "%.12g" % m, "%.12g" % p])

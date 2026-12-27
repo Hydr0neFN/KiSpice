@@ -297,4 +297,4 @@ def add_commands(command: Command) -> None:
     p.add_argument("--shares", action="store_true", help="show which parts and copper loss heat the hottest parts")
     p.add_argument("--png", metavar="FILE", help="write a picture of the top and the bottom of the board")
     p.add_argument("--html", metavar="FILE", help="write a heat report as one HTML file")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--json", action="store_true", help="print the result as JSON")

@@ -6,6 +6,7 @@ the variables of the bench. KiSpice never changes the schematic for these settin
 
 from __future__ import annotations
 
+from collections import deque
 import copy
 import json
 import os
@@ -15,8 +16,8 @@ from pathlib import Path
 from typing import Any, Container, Dict, Iterable, List, Optional, Set, Tuple
 
 from .expr import ExprError, number, parse, variables
-from .kicad.design import Design, is_ground_name
-from .parts.model import Model
+from .kicad.design import Component, Design, is_ground_name
+from .parts.model import Model, first_pin, norm
 from .safety import read_text
 from .values import check_unit, net_voltage
 
@@ -41,7 +42,7 @@ SHAPES = ("dc", "sine", "square", "triangle", "pwl", "csv")
 ANALYSES: Dict[str, Dict[str, Any]] = {
     "op": {},
     "tran": {"stop": 10e-3, "step": None, "start": 0.0, "max_step": None, "uic": False, "startup": False},
-    "ac": {"start": 10.0, "stop": 1e6, "points": 20, "source": ""},
+    "ac": {"start": 10.0, "stop": 1e6, "points": 50, "source": ""},
     "dc": {"source": "", "start": 0.0, "stop": 5.0, "step": 0.05},
 }
 PRESETS = ("fast", "normal", "precise")
@@ -468,6 +469,115 @@ def unused_variables(bench: Dict[str, Any], words: Container[str] = ()) -> List[
 # ---- first power-up --------------------------------------------------------------------------------------------------------------
 
 _SERIES = {"short", "fuse", "bead", "nettie", "L"}
+_AC_WAVE = re.compile(r"\b(?:pulse|sine?|exp|pwl|sffm|am)\b", re.I)
+_TRANSISTOR_TEXT = re.compile(r"\b(?:transistor|npn|pnp|mosfet|jfet)\b", re.I)
+_BRIDGE_AC = ("", "~", "~1", "~2", "AC", "AC1", "AC2")
+_RECT, _ISO = 1, 2
+_BOTH = _RECT | _ISO
+
+
+def _is_fitted(m: Model) -> bool:
+    return m.kind not in ("dnp", "excluded", "open")
+
+
+def _is_transformer(comp: Component, m: Model) -> bool:
+    if "transformer" in comp.part.lower():
+        return True
+    return comp.prefix in ("T", "TR") and len(comp.pins) >= 4 and m.kind not in ("bjt", "mosfet", "jfet") and not _TRANSISTOR_TEXT.search(comp.part + " " + comp.description)
+
+
+def fed_by_rectification(design: Design, models: Dict[str, Model], bench: Dict[str, Any]) -> Set[str]:
+    """Return the nets reached from an AC source through isolation and rectification."""
+    def non_ground(net: Optional[str]) -> Optional[str]:
+        return net if net and net != design.ground and not is_ground_name(net) else None
+
+    starts: Set[str] = set()
+    for ref, m in models.items():
+        if m.origin == "kicad" and m.element in ("V", "I") and m.write is not None and _is_fitted(m):
+            comp = design.components[ref]
+            if _AC_WAVE.search(m.title.split(": ", 1)[-1]) or _AC_WAVE.search(comp.fields.get("Sim.Params", "")):
+                for p in comp.pins.values():
+                    net = non_ground(p.net)
+                    if net:
+                        starts.add(net)
+    for item in (bench or {}).get("sources", []):
+        if item.get("on", True) and item.get("type") == "generator" and str(item.get("shape", "sine")).lower() != "dc":
+            for end in ("plus", "minus"):
+                raw = item.get(end) or ""
+                if not raw:
+                    continue
+                try:
+                    net = non_ground(design.resolve_net(raw))
+                except KeyError:
+                    continue
+                if net:
+                    starts.add(net)
+    if not starts:
+        return set()
+
+    def walk(negative: bool) -> Set[str]:
+        edges: Dict[str, List[Tuple[str, int]]] = {}
+
+        def add_edge(src: Optional[str], dst: Optional[str], flags: int) -> None:
+            if src and dst and src != dst:
+                edges.setdefault(src, []).append((dst, flags))
+
+        for ref, m in models.items():
+            if not _is_fitted(m):
+                continue
+            comp = design.components[ref]
+            if _is_transformer(comp, m):
+                nets = sorted({n for p in comp.pins.values() for n in (non_ground(p.net),) if n})
+                for a in nets:
+                    for b in nets:
+                        add_edge(a, b, _ISO)
+                continue
+            if m.kind == "bridge":
+                out_pin = first_pin(comp, "-" if negative else "+")
+                dst = non_ground(out_pin.net) if out_pin else None
+                for p in comp.pins.values():
+                    if norm(p.name) in _BRIDGE_AC:
+                        add_edge(non_ground(p.net), dst, _BOTH)
+                continue
+            if m.kind == "diode" and len(comp.pins) == 2:
+                if len(m.pins) == 2 and m.pins[0] in comp.pins and m.pins[1] in comp.pins:
+                    a_pin, k_pin = comp.pins[m.pins[0]], comp.pins[m.pins[1]]
+                else:
+                    a_pin = first_pin(comp, "A", "+", "ANODE")
+                    k_pin = first_pin(comp, "K", "C", "-", "CATHODE")
+                if a_pin and k_pin:
+                    a_net, k_net = non_ground(a_pin.net), non_ground(k_pin.net)
+                    if negative:
+                        add_edge(k_net, a_net, _RECT)
+                    else:
+                        add_edge(a_net, k_net, _RECT)
+                continue
+            closed = m.kind in ("switch", "jumper") and m.state not in ("open", "")
+            if m.write is not None and (m.kind in _SERIES or closed):
+                nets = sorted({n for p in comp.pins.values() for n in (non_ground(p.net),) if n})
+                if len(nets) == 2:
+                    add_edge(nets[0], nets[1], 0)
+                    add_edge(nets[1], nets[0], 0)
+
+        seen: Set[Tuple[str, int]] = set()
+        queue: deque[Tuple[str, int]] = deque()
+        for net in starts:
+            state = (net, 0)
+            if state not in seen:
+                seen.add(state)
+                queue.append(state)
+        while queue:
+            net, flags = queue.popleft()
+            for nxt, add in edges.get(net, ()):
+                state = (nxt, flags | add)
+                if state not in seen:
+                    seen.add(state)
+                    queue.append(state)
+        return {net for net, flags in seen if flags == _BOTH}
+
+    pos = walk(False)
+    neg = walk(True)
+    return {net for net in design.nets if (net in neg if (net_voltage(net) or 0.0) < 0 else net in pos)}
 
 
 def _groups(design: Design, models: Dict[str, Model]) -> Dict[str, str]:
@@ -567,10 +677,11 @@ def suggest_sources(design: Design, models: Dict[str, Model], bench: Dict[str, A
     groups = _groups(design, models)
     held = {groups[n] for n in held_nets(design, models, bench) if n in groups}
     driven = amplifier_nets(design, models)
+    fed = fed_by_rectification(design, models, bench)
     wanted: Dict[str, List[Tuple[str, float]]] = {}
     for net in design.nets:
         volts = net_voltage(net)
-        if volts and net != design.ground and net not in driven and groups[net] not in held and len(design.nets[net]) > 1:
+        if volts and net != design.ground and net not in driven and net not in fed and groups[net] not in held and len(design.nets[net]) > 1:
             wanted.setdefault(groups[net], []).append((net, volts))
     out: List[Dict[str, Any]] = []
     scratch = {"sources": list(bench["sources"]), "loads": bench["loads"], "instruments": bench["instruments"]}
@@ -592,9 +703,10 @@ def unpowered(design: Design, models: Dict[str, Model], bench: Dict[str, Any]) -
     groups = _groups(design, models)
     held = {groups[n] for n in held_nets(design, models, bench) if n in groups}
     driven = amplifier_nets(design, models)
+    fed = fed_by_rectification(design, models, bench)
     out = []
     for net, pins in design.nets.items():
-        if net == design.ground or net in driven or groups[net] in held or is_ground_name(net):
+        if net == design.ground or net in driven or net in fed or groups[net] in held or is_ground_name(net):
             continue
         users = [p.id for p in pins if p.type == "power_in" and models[p.ref].write is not None]
         others = [p.id for p in pins if p.type == "power_in" and models[p.ref].write is None and models[p.ref].kind not in ("dnp", "excluded")]

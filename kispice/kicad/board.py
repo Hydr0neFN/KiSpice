@@ -315,7 +315,7 @@ class Board:
         """Return the net of each pad, keyed by REF.NUMBER."""
         return {"%s.%s" % (p["ref"], p["num"]): self.nets[p["net"]] for p in self.pads if p["net"] >= 0 and p["num"]}
 
-    def neighbours(self, gap: float = 0.6) -> List[Tuple[str, str, str, str, float]]:
+    def neighbours(self, gap: float = 0.7) -> List[Tuple[str, str, str, str, float]]:
         """Return pairs of pads with different nets whose copper is closer than gap mm: (pad, pad, net, net, distance)."""
         cell = 4.0
         grid: Dict[Tuple[int, int], List[int]] = {}

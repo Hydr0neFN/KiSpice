@@ -198,7 +198,26 @@ def comparator(comp: Component, override: Dict[str, Any]) -> Model:
 
 # "-12" is 12 V in the name of one regulator and 1.2 V in the name of another one.
 _UNCLEAR_VOLTS = re.compile(r"-(10|12|15|18|24)(V?)(?!\d)")
-_WHOLE_VOLTS = ("LM29", "LM340", "LM108", "LM25", "L49", "MIC29", "78", "79", "LM78", "LM79", "L78", "L79", "MC78", "MC79", "UA78", "UA79")
+_WHOLE_VOLTS = ("LM29", "LM320", "LM340", "LM108", "LM25", "L49", "MIC29", "78", "79", "LM78", "LM79", "L78", "L79", "MC78", "MC79", "UA78", "UA79")
+_REG_7879 = re.compile(r"^(?:L|LM|MC|UA|KA|NJM|UPC|TA)?7[89]([LMS]?)\d\d(?![0-9])", re.I)
+_REG_340 = re.compile(r"^LM340T-(?:5|12|15)(?![0-9])", re.I)
+
+
+def is_fixed_regulator(name: str) -> bool:
+    """Return True for 78xx, 79xx and LM340T fixed linear regulator names."""
+    s = re.sub(r"[\s_]+", "", name)
+    return bool(_REG_7879.match(s) or _REG_340.match(s))
+
+
+def _7879_imax(names: Sequence[str]) -> Optional[float]:
+    for name in names:
+        clean = re.sub(r"[\s_]+", "", name)
+        if _REG_340.match(clean):
+            return 1.5
+        m = _REG_7879.match(clean)
+        if m:
+            return {"L": 0.1, "M": 0.5, "S": 2.0}.get(m.group(1).upper(), 1.5)
+    return None
 
 
 def fixed_voltage(text: str, is_name: bool) -> Optional[float]:
@@ -212,6 +231,8 @@ def fixed_voltage(text: str, is_name: bool) -> Optional[float]:
                 return float(m.group(1))
         return None
     s = s.upper()
+    neg = bool(re.match(r"LM320(?![0-9])", s))
+    sign = -1.0 if neg else 1.0
     m = re.search(r"78[A-Z]{0,2}(\d\d)(?!\d)", s)
     if m and 3 <= int(m.group(1)) <= 24:
         return 3.3 if m.group(1) == "33" else float(m.group(1))
@@ -220,21 +241,21 @@ def fixed_voltage(text: str, is_name: bool) -> Optional[float]:
         return -float(m.group(1))
     m = re.search(r"(?<!\d)(\d{1,2})[.VP](\d{1,2})(?!\d)", s)
     if m:
-        return float("%s.%s" % (m.group(1), m.group(2)))
+        return sign * float("%s.%s" % (m.group(1), m.group(2)))
     m = _UNCLEAR_VOLTS.search(s)
     if m:
         if m.group(2) or s.startswith(_WHOLE_VOLTS):
-            return float(m.group(1))
-        return int(m.group(1)) / 10.0 if "1117" in s else None
+            return sign * float(m.group(1))
+        return sign * (int(m.group(1)) / 10.0) if "1117" in s else None
     m = re.search(r"[-_](\d)(\d)(?!\d)", s) or re.search(r"[A-Z](\d)(\d)(?:[A-Z]|$)", s)
     if m and 0.8 <= float("%s.%s" % m.groups()) <= 6.0:
-        return float("%s.%s" % m.groups())
+        return sign * float("%s.%s" % m.groups())
     m = re.search(r"-(\d{1,2})(?!\d)", s)
     if m and int(m.group(1)) in (3, 5, 6, 8, 9, 10, 12, 15, 18, 24):
-        return float(m.group(1))
+        return sign * float(m.group(1))
     m = re.search(r"(?<!\d)(\d{2})\d2", s)
     if m and 1.0 <= int(m.group(1)) / 10.0 <= 6.0:
-        return int(m.group(1)) / 10.0
+        return sign * (int(m.group(1)) / 10.0)
     return None
 
 
@@ -267,7 +288,13 @@ def regulator(comp: Component, override: Dict[str, Any], reference: bool = False
         fixed = fixed_voltage(text, False) or next((v for v in (fixed_voltage(n, True) for n in names) if v), None)
     table = partdb.adjustable(names) or (partdb.adjustable([re.sub(r"[-_]?ADJ.*", "", n) for n in names]) if adj else None)
     amps = re.search(r"(\d+(?:\.\d+)?)\s*(m|u)?A\b", text)
-    imax = float(amps.group(1)) * {"m": 1e-3, "u": 1e-6}.get(amps.group(2) or "", 1.0) if amps else (0.02 if reference else 0.5)
+    letter_imax = None if reference else _7879_imax(names)
+    if letter_imax is not None:
+        imax = letter_imax
+    elif amps:
+        imax = float(amps.group(1)) * {"m": 1e-3, "u": 1e-6}.get(amps.group(2) or "", 1.0)
+    else:
+        imax = 0.02 if reference else 0.5
     low_drop = bool(re.search(r"low.?drop|LDO", text, re.I)) or reference
     m = Model(comp.ref, "reference" if reference else "regulator", "generic")
     if adj is not None and adj.net is not None and (table is not None or fixed is None):

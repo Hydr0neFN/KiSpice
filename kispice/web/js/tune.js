@@ -365,7 +365,7 @@ function monteResult() {
       h('p', null, `90 % of the results are between ${value(s.p05)} and ${value(s.p95)}.`),
       h('p', { class: 'chart-name' }, `${s.expr} in ${s.count} runs. Line: the mean. Dotted: one sigma.`),
       monte.values.length > 0 && h('div', { class: 'chart-box' }, histogram(monte.values, { unit: s.unit, stats: s })),
-      h('p', { class: 'hint' }, `Mean ${value(s.mean)}, sigma ${value(s.sigma)}, lowest ${value(s.low)}, highest ${value(s.high)}.`)],
+      h('p', { class: 'hint' }, `Mean ${value(s.mean)}, sigma ${value(s.sigma)}, lowest ${value(s.low)}, highest ${value(s.high)}. Each value is random inside its tolerance, all values equally likely.`)],
     s.failed > 0 && h('p', { class: 'warn' }, `${s.failed} runs without a result: ${s.problem}`),
     fixed.length > 0 && h('p', { class: 'hint' }, `No tolerance known, held at the typical value: ${fixed.join(', ')}.`));
 }

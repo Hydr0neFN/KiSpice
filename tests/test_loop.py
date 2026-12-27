@@ -17,7 +17,7 @@ from kispice.expr import unwrap_degrees
 from kispice.ngspice.deck import Builder, DeckError, _zero_ac
 from kispice.parts.model import Block, Model, Param
 from kispice.sim.analysis import Simulator, operating_point
-from kispice.sim.loop import loop_gain, margins
+from kispice.sim.loop import loop_csv, loop_gain, margins
 from tests import ngrun
 
 
@@ -185,6 +185,11 @@ class MarginTest(unittest.TestCase):
         unity, _, notes = self._margins(-5.0, 10.0)
         self.assertLess(unity[0]["margin"], 0)
         self.assertTrue(any("positive" in n for n in notes))
+
+    def test_loop_csv_uses_lf_line_endings(self) -> None:
+        text = loop_csv({"f": [10.0, 100.0], "db": [20.0, 0.0], "phase": [-45.0, -135.0]})
+        self.assertNotIn("\r", text)
+        self.assertTrue(text.startswith("frequency,magnitude_db,phase_deg\n"))
 
     def test_each_ac_magnitude_becomes_zero(self) -> None:
         for line, want in (("V1 a b DC 1 AC 1 90", "V1 a b DC 1 AC 0 90"), ("V1 a b AC {x} SIN(0 1 1k)", "V1 a b AC 0 SIN(0 1 1k)"), ("V1 a b AC SIN(0 1 1k)", "V1 a b AC 0 SIN(0 1 1k)"),
