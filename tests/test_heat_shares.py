@@ -275,6 +275,7 @@ class HeatSharesTests(unittest.TestCase):
             "window": "at the operating point",
             "unknown": [],
             "blind": [],
+            "doubts": [],
             "parts": [{
                 "ref": "U1",
                 "power": 1.0,

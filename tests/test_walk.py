@@ -19,6 +19,7 @@ from kispice.kicad.design import Component, Pin
 from kispice.ltspice.library import Entry
 from kispice.parts import attach, chip, ibis, touchstone
 from kispice.project import Project
+from tests import ngrun
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "examples" / "sensor-board"
@@ -107,6 +108,7 @@ class UnitCheckTest(unittest.TestCase):
             values.check_unit("R4", "10F", "ohm")
         self.assertEqual(str(raised.exception), "R4=10F: 10F is a capacitance. R4 needs ohm, for example 4.7k.")
 
+    @unittest.skipUnless(ngrun.installed(), "KiCad is not installed")
     def test_bench_set_value_checks_unit_same_as_cli(self):
         project = Project(EXAMPLE)
         with self.assertRaises(bench.BenchError) as raised:
@@ -116,12 +118,14 @@ class UnitCheckTest(unittest.TestCase):
         bench.set_value(project.bench, cap, "10F", project.models)
         self.assertEqual(values.parse_number(project.bench["parts"][cap]["params"][next(iter(project.models[cap].params))]), 10.0)
 
+    @unittest.skipUnless(ngrun.installed(), "KiCad is not installed")
     def test_cli_set_wrong_unit_refused(self):
         rc, _, err = _cli("run", str(EXAMPLE), "--set", "R4=10F", "--measure", "pp(V(/OUT))")
         self.assertEqual(rc, terminal.ERROR)
         self.assertIn("R4=10F: 10F is a capacitance. R4 needs ohm, for example 4.7k.", err)
 
 
+@unittest.skipUnless(ngrun.installed(), "KiCad is not installed")
 class CliValueErrorsTest(unittest.TestCase):
     """F7: plain CLI errors for bad --set values; braces keep expressions."""
 
@@ -246,6 +250,7 @@ class IbisLogicCharsTest(unittest.TestCase):
         self.assertNotIn("no connected signal pin", made.problem)
 
 
+@unittest.skipUnless(ngrun.installed(), "KiCad is not installed")
 class RegulatorSubcktBannerTest(unittest.TestCase):
     """M6: replacing L7805 with a user .subckt hides the false +5V supply suggestion."""
 
