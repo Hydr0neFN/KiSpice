@@ -29,6 +29,7 @@ flowchart TD
 | | `values.py`, `expr.py` | numbers with units, part values, E-series; expressions and measurements |
 | | `safety.py` | the gate for each line, command and file that ngspice gets |
 | | `api.py`, `terminal.py` | what the features share: reading a request; arguments, tables and exit codes of the commands |
+| | `remove.py` | remove KiSpice from the computer; one file that also runs alone, without the package |
 | | `session.py`, `report.py`, `server.py`, `web/` | an open project with its jobs and results; the problem report; the [HTTP API](API.md); the [page](PAGE.md) |
 | `kispice.features` | `studies.py`, `faults.py`, `heat.py`, `heat_reach.py`, `heat_compare.py`, `heat_report.py`, `report.py` | one module for each feature: its part of the HTTP API, its commands and what it keeps for a session |
 | | `spectrum.py`, `noise.py`, `loop.py`, `balance.py` | spectrum, noise, loop gain and power balance routes and commands |
@@ -84,7 +85,7 @@ A module imports only from its own layer and the layers above it in this table, 
 
 | Layer | Modules |
 |---|---|
-| numbers and text | `kispice`, `values`, `safety`, `expr`, `log`, `emi`, `emi.*` |
+| numbers and text | `kispice`, `values`, `safety`, `expr`, `log`, `emi`, `emi.*`, `remove` |
 | files | `kicad`, `kicad.cli`, `kicad.sexpr`, `kicad.design`, `kicad.schematic`, `kicad.board`, `kicad.link`, `kicad.network`, `kicad.revision`, `ltspice`, `ltspice.database`, `ltspice.library`, `ltspice.schematic` |
 | models | `ltspice.translate`, `kicad.spicefile`, `parts`, `parts.*` |
 | engines | `bench`, `ngspice`, `ngspice.*`, `thermal`, `thermal.*`, `layout`, `layout.*`, `layout.planes` |
@@ -155,7 +156,9 @@ text that it would never write, so the module permits only the usual forms of a 
 | `kispice-models/` | model files that you add |
 | `kispice.kicad_sym`, `sym-lib-table` | when you make a symbol |
 | `NAME.kicad_sch` | only with "Write to the schematic": the text of the changed values, after a copy to `kispice-backups/` |
-| the cache folder of the system | exports of KiCad and results. `kispice doctor` shows the place |
+| the cache folder of the system | exports of KiCad, results, and `projects.json`: the projects that you opened, so that the removal can name your files. `kispice doctor` shows the place |
+
+`remove.py` removes KiSpice again. A new place where KiSpice writes a file must also go into `remove.py`; `tests/remove_check.py` compares the computer before the install and after the removal.
 
 ## Tests
 

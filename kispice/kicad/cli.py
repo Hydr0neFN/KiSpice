@@ -112,16 +112,16 @@ class KiCad:
     ngspice: Optional[str] = None
     codemodels: Optional[str] = None
 
-    def run(self, *args: str, timeout: float = 120.0, cache: Optional[Path] = None) -> None:
+    def run(self, *args: str, timeout: float = 120.0, cache: Optional[Path] = None, cwd: Optional[Path] = None) -> None:
         """Run kicad-cli and raise KiCadError when it fails. cache is a folder that KiCad uses in place of its own cache."""
         if not self.cli:
             raise KiCadError("kicad-cli was not found. Install KiCad 9 or later, or set KISPICE_KICAD_CLI.")
         env = dict(os.environ, KICAD_CACHE_HOME=str(cache)) if cache else dict(os.environ)
-        done = self._start(args, timeout, env)
+        done = self._start(args, timeout, env, cwd)
         if done.returncode != 0 and _BAD_LOCK.search(done.stderr):
             own = tempfile.mkdtemp(prefix="kispice-")
             try:
-                done = self._start(args, timeout, dict(env, TMPDIR=own))
+                done = self._start(args, timeout, dict(env, TMPDIR=own), cwd)
             finally:
                 shutil.rmtree(own, ignore_errors=True)
         if done.returncode != 0:
@@ -132,9 +132,9 @@ class KiCad:
                 lines[4:-2] = ["..."]
             raise KiCadError("kicad-cli %s failed (exit %d): %s" % (" ".join(args[:4]), done.returncode, " | ".join(lines)))
 
-    def _start(self, args: Sequence[str], timeout: float, env: Dict[str, str]) -> "subprocess.CompletedProcess[bytes]":
+    def _start(self, args: Sequence[str], timeout: float, env: Dict[str, str], cwd: Optional[Path] = None) -> "subprocess.CompletedProcess[bytes]":
         try:
-            return subprocess.run(self.cli + list(args), capture_output=True, timeout=timeout, env=env)
+            return subprocess.run(self.cli + list(args), capture_output=True, timeout=timeout, env=env, cwd=str(cwd) if cwd is not None else None)
         except subprocess.TimeoutExpired as exc:
             raise KiCadError("kicad-cli did not finish in %g s: %s" % (timeout, " ".join(args[:4]))) from exc
         except OSError as exc:
@@ -227,7 +227,7 @@ class Exports:
             made = work / name
             if is_dir:
                 made.mkdir()
-            self.kicad.run(*args, "-o", str(made), str(self.root), cache=work if own_cache else None)
+            self.kicad.run(*args, "-o", os.path.abspath(str(made)), os.path.abspath(str(self.root)), cache=Path(os.path.abspath(str(work))) if own_cache else None, cwd=self.root.parent)
             if not made.exists():
                 raise KiCadError("kicad-cli wrote no %s for %s" % (name, self.root.name))
             if own_cache:

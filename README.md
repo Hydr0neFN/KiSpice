@@ -67,12 +67,25 @@ A click opens KiSpice in your browser. With the PCB editor open, a part that you
 You need Python 3.9 or later. KiSpice uses no other package.
 
 ```
-pip install git+https://github.com/Hydr0neFN/KiSpice
+pipx install git+https://github.com/Hydr0neFN/KiSpice
 kispice doctor                 # test the installation
 kispice open PROJECT           # PROJECT is a project folder or a .kicad_pro file
 ```
 
-This installs the newest state of `main`. For one version, add its tag: `KiSpice@v0.4.0-beta.2`.
+`pipx` is used because `pip` gives an error on current Debian and Ubuntu. This installs the newest state of `main`. For one version, add its tag: `KiSpice@v0.4.0-beta.2`.
+
+### Remove
+
+In the page, open **Help (?)** and click **Remove KiSpice...**. Or run in a terminal:
+
+```
+kispice uninstall
+pipx uninstall kispice
+```
+
+This removes the plugin with its Python environment, the cache, the temporary files and the entries in the settings of KiCad. Close KiCad first: the page waits until it is closed, the command stops. Your bench files, models and backups stay unless you choose to delete them (models stay while a schematic uses them). Your schematics are never touched. The KiCad API switch stays as it is (**Preferences > Plugins**).
+
+Uninstall in the Plugin and Content Manager alone leaves the Python environment that KiCad made (about 50 MB) and the cache of KiSpice. For browser entries of older versions, clear the site data of `127.0.0.1`.
 
 ## First steps
 

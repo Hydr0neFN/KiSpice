@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import math
+import os
 import queue
 import re
 import shutil
@@ -158,6 +159,7 @@ class Session:
         self._board_mark = kicad.fingerprint([project.board_path])
         self._pending: Dict[str, str] = {}
         self._bad = ""
+        _remember_project(project.root)
         if watch:
             threading.Thread(target=self._watch, daemon=True).start()
 
@@ -1065,6 +1067,36 @@ def _plain(x: Any) -> Any:
     if isinstance(x, complex):
         return [x.real, x.imag]
     return str(x)
+
+
+def _remember_project(root: Path) -> None:
+    """Add the absolute project path to C/projects.json (no doubles, newest first, at most 200)."""
+    try:
+        target = kicad.cache_dir() / "projects.json"
+        path = str(Path(root).resolve())
+        items: List[str] = []
+        if target.is_file():
+            try:
+                loaded = json.loads(target.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    items = [x for x in loaded if isinstance(x, str)]
+            except (OSError, ValueError):
+                items = []
+        updated = [path] + list(dict.fromkeys(x for x in items if x != path))[:199]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".kispice-", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(updated, out, ensure_ascii=False, indent=2)
+            os.replace(tmp, str(target))
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except Exception:
+        pass
 
 
 def _finite(x: Any) -> Any:

@@ -3,6 +3,17 @@
 The changes of each version of KiSpice, the newest first. A beta is a test version: KiSpice shows it with the number of the final version, for example 0.4.0.
 The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releases).
 
+## Unreleased
+
+### Added
+
+- **Remove KiSpice:** the page (**Help (?)**, **Remove KiSpice...**) and the command `kispice uninstall` remove everything of KiSpice in one step: the plugin with its Python environment (about 50 MB), the cache and the entries in the settings of KiCad. Your bench files, backups and models stay, and KiSpice lists them. You can choose to delete them too. Models that a schematic uses always stay.
+
+### Changed
+
+- `kicad-cli` and the KiCad button start in the project folder, so KiCad settings no longer point into the plugin folder.
+- Install in a terminal now uses `pipx install git+https://github.com/Hydr0neFN/KiSpice`.
+
 ## 0.4.0 beta 2 (2026-12-27, test version)
 
 Repairs after a test of each function from the view of a user.

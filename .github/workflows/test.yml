@@ -31,6 +31,20 @@ jobs:
           chown -R kicad .
           su kicad -c "python3 -m kispice doctor && python3 tests/run.py"
 
+  remove:
+    name: Install, use, remove
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container:
+      image: kicad/kicad:10.0
+      options: --user root
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install, use and remove
+        run: |
+          chown -R kicad .
+          su kicad -c "KISPICE_REMOVE_CHECK=1 python3 tests/remove_check.py"
+
   page:
     name: Page in Chromium
     runs-on: ubuntu-latest

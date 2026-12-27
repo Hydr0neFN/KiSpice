@@ -96,6 +96,7 @@ class _FakeProject:
     def __init__(self, folder: Path, has_board: bool = True):
         self.folder = folder
         self.name = "testproj"
+        self.root = folder / "testproj.kicad_sch"
         self.bench_path = folder / "testproj.kispice.json"
         self.board_path = folder / "testproj.kicad_pcb"
         self.lock = threading.RLock()

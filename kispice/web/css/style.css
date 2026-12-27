@@ -221,6 +221,10 @@ dialog form { display: flex; flex-direction: column; max-height: 86vh; }
 dialog header { display: flex; align-items: center; justify-content: space-between; padding: 12px 10px 8px 16px; }
 dialog .body { padding: 2px 16px 12px; overflow: auto; }
 dialog footer { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 16px 14px; }
+.remove-dialog h3 { margin: 12px 0 4px; font-size: 14px; }
+.remove-dialog h3:first-child { margin-top: 0; }
+.remove-list { margin: 0; padding-left: 18px; overflow-wrap: anywhere; }
+.remove-options { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
 
 #toasts { position: fixed; z-index: 50; right: calc(var(--side) + 14px); bottom: 14px; display: flex; flex-direction: column; gap: 8px; width: 340px; max-width: calc(100vw - var(--side) - 28px); }
 body:has(#plot:not([hidden])) #toasts { bottom: calc(var(--plot) + 14px); }

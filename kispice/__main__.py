@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import signal
 import sys
@@ -308,6 +309,34 @@ def doctor(args: argparse.Namespace) -> int:
     return 0 if good else ERROR
 
 
+def uninstall(args: argparse.Namespace) -> int:
+    """Remove KiSpice from this computer."""
+    from . import remove
+
+    p = remove.plan(delete=args.delete or ())
+    print(remove.format_plan(p))
+    if args.dry_run:
+        return 0
+    if p["kicad_running"] and p["has_plugin"]:
+        print("Close KiCad first.", file=sys.stderr)
+        return ERROR
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("error: no terminal. Run with --yes to remove without a question.", file=sys.stderr)
+            return ERROR
+        answer = input("Remove KiSpice? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            print("Cancelled.")
+            return 1
+    if p["prefix_will_go"] or p["plugin_will_go"]:
+        result = remove.run_detached(delete=args.delete or ())
+    else:
+        result = remove.execute(delete=args.delete or ())
+    print()
+    print(remove.format_result(dict(result, notes=[])))  # the plan above has the notes already
+    return 0 if not result["failed"] and not result["change_failed"] else 1
+
+
 # ---- arguments -------------------------------------------------------------------------------------------------------------------
 
 def parser() -> argparse.ArgumentParser:
@@ -363,6 +392,10 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--symbol", default="", metavar="FILE.asy", help="LTspice symbol that gives the pin names")
     p.add_argument("--ref", default="", metavar="LETTERS", help="letters of the reference, for example FB. A Touchstone file of an FB, L or R gets a model that conducts DC")
     command("doctor", doctor, "Test the installation.", project=False)
+    p = command("uninstall", uninstall, "Remove KiSpice from this computer.", project=False)
+    p.add_argument("--dry-run", action="store_true", help="print what would change and change nothing")
+    p.add_argument("--yes", action="store_true", help="remove without asking and keep user files")
+    p.add_argument("--delete", action="append", choices=("bench", "backups", "models"), default=[], metavar="GROUP", help="also delete bench, backups or models (repeatable)")
     return top
 
 
@@ -390,4 +423,5 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    os.environ.pop("PYTHONPATH", None)
     sys.exit(main())

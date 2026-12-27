@@ -294,14 +294,76 @@ const HELP = [
   ['/', 'Open the plot and add a trace.'], ['F', 'Show all.'], ['Space', 'Run the analysis.'], ['Esc', 'Clear the selection.'], ['Ctrl + Z', 'Undo. Ctrl + Shift + Z is redo.'], [`1 to ${TABS.length}`, 'The tabs on the right.'],
 ];
 
+const GROUP_LABELS = {
+  bench: 'Delete bench files (NAME.kispice.json)',
+  backups: 'Delete backup folders (kispice-backups/)',
+  models: 'Delete model files (kispice-models/, kispice.kicad_sym, sym-lib-table entry)',
+};
+
+async function openRemove() {
+  let plan;
+  try {
+    plan = await core.api('GET', '/api/remove');
+  } catch (error) {
+    report(error);
+    return;
+  }
+  const boxes = new Map();
+  const projects = Array.isArray(plan.projects) ? plan.projects : [];
+  const optionRows = [];
+  for (const key of ['bench', 'backups', 'models']) {
+    const withGroup = projects.filter((p) => p.groups && p.groups[key]);
+    if (!withGroup.length) continue;
+    const refused = withGroup.filter((p) => p.groups[key].refused);
+    const allRefused = refused.length === withGroup.length;
+    const input = h('input', { type: 'checkbox', checked: false, disabled: allRefused, data: { group: key } });
+    boxes.set(key, input);
+    const note = refused.length ? h('div', { class: 'hint' }, refused.map((p) => `${p.name}: ${p.groups[key].reason}`).join(' ')) : null;
+    optionRows.push(h('div', null, h('label', { class: 'tick' }, input, GROUP_LABELS[key]), note));
+  }
+
+  const listItems = (items, render) => (items.length ? h('ul', { class: 'remove-list' }, items.map(render)) : h('p', { class: 'hint' }, 'Nothing.'));
+  const goes = [
+    ...(plan.remove || []).map((it) => ({ path: it.path, note: it.is_link ? 'symbolic link' : '' })),
+    ...(plan.change || []).map((ch) => ({ path: ch.path, note: ch.skip_reason || ch.detail || '' })),
+  ];
+  const stays = plan.stays || [];
+  const body = h('div', { class: 'remove-dialog' },
+    h('h3', null, 'What goes'),
+    listItems(goes, (it) => h('li', null, h('code', null, it.path), it.note ? h('span', { class: 'hint' }, ` (${it.note})`) : null)),
+    h('h3', null, 'What stays'),
+    listItems(stays, (it) => h('li', null, h('code', null, it.path), it.reason ? h('span', { class: 'hint' }, ` (${it.reason})`) : null)),
+    optionRows.length > 0 && [h('h3', null, 'Optional project files'), h('div', { class: 'remove-options' }, optionRows)],
+    (plan.notes || []).map((note) => h('p', { class: 'hint', style: { 'margin-top': '8px' } }, note)));
+
+  const ok = await dialog({
+    title: 'Remove KiSpice',
+    wide: true,
+    body,
+    buttons: [{ label: 'Cancel', value: false }, { label: 'Remove', value: true, kind: 'danger' }],
+  });
+  if (!ok) return;
+  const chosen = [...boxes.entries()].filter(([, input]) => input.checked && !input.disabled).map(([key]) => key);
+  try {
+    const answer = await core.api('POST', '/api/remove', { delete: chosen });
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith('kispice.')) localStorage.removeItem(key);
+    }
+    location.href = answer.url;
+  } catch (error) {
+    report(error);
+  }
+}
+
 const help = async () => {
   const answer = await dialog({
     title: 'How to use the bench',
     body: h('div', null, h('div', { class: 'help' }, HELP.map(([key, text]) => [h('kbd', null, key), h('span', null, text)])),
       h('p', { class: 'hint', style: { 'margin-top': '14px' } }, `KiSpice ${app.info.version}. KiCad ${app.state.kicad}. Numbers: 4.7k, 100n, 1M is mega, 1m is milli.`)),
-    buttons: [{ label: 'Report a problem', value: 'report' }, { label: 'Close', value: true, kind: 'primary' }],
+    buttons: [{ label: 'Report a problem', value: 'report' }, { label: 'Remove KiSpice...', value: 'remove' }, { label: 'Close', value: true, kind: 'primary' }],
   });
   if (answer === 'report') openReport();
+  else if (answer === 'remove') openRemove();
 };
 
 function keys(e) {
