@@ -62,6 +62,14 @@ names), refuses absolute paths, `..`, links and archives over 20 MB unpacked,
 and refuses reports whose `deck.cir` or `bench.json` omits models. If models
 are missing, ask for a report made with `--files` or `--models`.
 
+## Release a version
+
+1. Set the version in `kispice/__init__.py`, `docs/API.md` and `.github/ISSUE_TEMPLATE/bug.yml`.
+2. Add the version to [CHANGELOG.md](CHANGELOG.md), and to the section **Versions** in `README.md` and `README.zh-TW.md`: the table and the sentence above it. Mark a new function in the list **What it does** with "new in X.Y".
+3. Merge, and wait until the tests of `main` pass.
+4. Run `python3 plugin/build.py` in a clean checkout of this commit.
+5. Make a GitHub release with the zip. The tag is `vX.Y.Z`. A test version is a pre-release with the tag `vX.Y.Z-beta.N`: rename its zip to `KiSpice-X.Y.Z-beta.N-kicad.zip`.
+
 ## Licence
 
 Contributions are licensed under the [Apache License 2.0](LICENSE). By opening

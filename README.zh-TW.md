@@ -20,18 +20,32 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 - **供電。** 在 net 上接電源供應器（可以設限流）、電池、訊號產生器或負載。電表和示波器探棒跟真的一樣，接上去就會影響電路。
 - **調整參數。** 拉動滑桿，結果馬上跟著變。可以做參數掃描、由目標值反推元件值、換成 E 系列的標準值，再寫回電路圖。
   一個變數可以同時連動好幾個值。用蒙地卡羅分析、靈敏度排序和最差情況分析，可以看出元件公差的影響有多大。
-- **分析電路。** 看訊號的頻譜、雜訊主要來自哪幾顆元件、迴路的增益裕度和相位裕度（不必把迴路斷開），還有每顆元件的功耗和整體效率。
+- **分析電路**（0.3 新增）。看訊號的頻譜、雜訊主要來自哪幾顆元件、迴路的增益裕度和相位裕度（不必把迴路斷開），還有每顆元件的功耗和整體效率。
 - **使用 LTspice 的模型。** 直接搜尋你電腦上的 LTspice 元件庫，IC 也找得到。KiSpice 會把模型轉成 ngspice 看得懂的寫法，再對應到你電路圖上那顆元件的接腳。
 - **使用原廠提供的模型檔。** SPICE 檔可以直接用，PSpice 和 HSPICE 的語法也支援。磁珠、電感、電容和濾波器可以用 [S 參數檔](docs/TOUCHSTONE.md)，數位 IC 可以用 [IBIS 檔](docs/IBIS.md)模擬接腳上的波形。
   SPICE 模型和 S 參數檔還可以拿來產生 KiCad 符號。
 - **實體電路板除錯。** PCB 的銅箔上會標出應該量到的電壓。把三用電表量到的值填進去，KiSpice 就會列出可能的故障，並建議下一步該量哪裡。
-- **看溫度。** 依元件功率和 PCB 鋪銅估算每顆元件有多熱，並在板子上畫出溫度分布。很適合拿來[比較不同的 layout](docs/HEAT.md#how-good-it-is)，但算出來的溫度數值僅供參考。
-- **看磁場。** 先跑暫態模擬，再用算出來的電流畫出電路板附近的磁場分布。適合拿來[比較同一個電路的兩種 layout](docs/EMI.md)，但不能取代 EMC 測試。
+- **看溫度**（0.3 新增）。依元件功率和 PCB 鋪銅估算每顆元件有多熱，並在板子上畫出溫度分布。很適合拿來[比較不同的 layout](docs/HEAT.md#how-good-it-is)，但算出來的溫度數值僅供參考。
+- **看磁場**（0.4 新增）。先跑暫態模擬，再用算出來的電流畫出電路板附近的磁場分布。適合拿來[比較同一個電路的兩種 layout](docs/EMI.md)，但不能取代 EMC 測試。
 - **檢查規格。** 量測值可以設上下限，在網頁上或 CI 裡檢查。元件的電壓、電流或功率太高時，KiSpice 會警告。
 
 ![Tune：C6 用七個值做 AC 掃描，右邊是滑桿](docs/images/tune.png)
 
 ![Debug：板子上有兩個讀值不對，判斷結果是 R3 開路](docs/images/debug.png)
+
+## 版本
+
+本頁介紹的是最新測試版 0.4.0 beta 1，目前的正式版是 0.2.0。
+
+| 版本 | 狀態 | 新增的功能 |
+|---|---|---|
+| 0.4 | [測試版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.4.0-beta.1)（包含 0.3 的所有功能） | [看磁場](docs/EMI.md)：**EMI** 分頁和 `kispice emi` |
+| 0.3 | [測試版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.3.0-beta.3) | [看溫度](docs/HEAT.md)、雜訊、迴路增益、頻譜、功耗和效率、LTspice 26.2 的元件庫、問題回報（`kispice report`） |
+| 0.2 | [正式版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.2.0) | [S 參數檔](docs/TOUCHSTONE.md)和 [IBIS 檔](docs/IBIS.md) |
+| 0.1 | [正式版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.1.0) | 量測、供電、調整參數、LTspice 模型、實體電路板除錯、檢查規格 |
+
+在 Windows 上要打開別人的專案，請用 0.3 以上的版本。用 0.1 或 0.2 打開的話，Windows 可能會把你的帳號和密碼雜湊送到別台電腦（原因見[安全性](#安全性)）。
+每一版改了什麼，都列在 [CHANGELOG](CHANGELOG.md)（英文）。
 
 ## 安裝
 
@@ -39,7 +53,7 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 
 ### 安裝到 KiCad 工具列
 
-1. 到[最新版本](https://github.com/Hydr0neFN/KiSpice/releases/latest)的頁面下載 `KiSpice-VERSION-kicad.zip`。
+1. 到[最新正式版](https://github.com/Hydr0neFN/KiSpice/releases/latest)的頁面下載 `KiSpice-VERSION-kicad.zip`，想試用測試版，請到[所有版本](https://github.com/Hydr0neFN/KiSpice/releases)的頁面下載。裝過舊版的話，要先移除。
 2. 在 KiCad 主視窗打開**擴展內容管理員**（Plugin and Content Manager），按**從檔案安裝...**（Install from File...），選剛才下載的 zip 檔。
 3. 到**設定 > 偏好設定... > 外掛程式**（Preferences > Preferences... > Plugins；macOS 在 **KiCad > 設定...** 裡），勾選**啟用 KiCad API**（Enable KiCad API）。
 4. 重新開啟 KiCad，再打開電路圖或 PCB，按鈕就在上方的工具列。第一次使用時，KiCad 需要連網建立執行環境，大約要一分鐘。
@@ -57,6 +71,8 @@ pip install git+https://github.com/Hydr0neFN/KiSpice
 kispice doctor                 # 檢查有沒有裝好
 kispice open PROJECT           # PROJECT 可以是專案資料夾或 .kicad_pro 檔
 ```
+
+這樣會裝到 `main` 分支上最新的程式碼。要裝特定版本，就在網址後面加上 tag，例如 `KiSpice@v0.4.0-beta.1`。
 
 ## 快速上手
 
@@ -149,6 +165,7 @@ kispice import bead.s2p PROJECT --ref FB                 # 用 S 參數檔產生
 - [S 參數檔](docs/TOUCHSTONE.md)和 [IBIS 檔](docs/IBIS.md)：怎麼用、模型準不準、有哪些限制
 - [溫度](docs/HEAT.md)：怎麼用、怎麼算、和實測電路板的比對結果
 - [磁場](docs/EMI.md)：怎麼用、怎麼算、哪些事不能靠這張圖判斷
+- [CHANGELOG](CHANGELOG.md)：每一版改了什麼
 - [KiSpice 怎麼運作](docs/ARCHITECTURE.md)：有哪些模組、一次模擬從頭到尾的流程、測試
 - [HTTP API](docs/API.md)、[網頁介面](docs/PAGE.md)、[元件資料的來源](docs/PART-DATA.md)
 

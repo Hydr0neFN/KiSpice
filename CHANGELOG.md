@@ -1,0 +1,80 @@
+# Changelog
+
+The changes of each version of KiSpice, the newest first. A beta is a test version: KiSpice shows it with the number of the final version, for example 0.4.0.
+The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releases).
+
+## 0.4.0 beta 1 (2026-12-27, test version)
+
+Contains all of 0.3.0 beta 3.
+
+### Added
+
+- **Magnetic field:** the tab **EMI** and `kispice emi` map the magnetic near field on the board, from the currents of a transient simulation. [How to use it, and its limits](docs/EMI.md)
+- **Compare two layouts:** the change of the field in dB, against a result that you keep as a reference or against a second board file (`--with`).
+- **Hot loops and gaps:** a list with the area and the field of each hot loop, and a list of the tracks that cross a gap in the reference plane.
+- **Example:** `examples/buck-converter`, a buck converter with two layouts.
+
+## 0.3.0 beta 3 (2026-12-27, test version)
+
+### Added
+
+- **Average from:** a field that leaves out the start of a run from the power and the efficiency.
+- **Run again with all currents:** a button for circuits with more than 150 simulated pins, where most parts were "unknown".
+
+### Repaired
+
+- A converter that starts could show an efficiency above 100 %. A note now says that the circuit is not settled and names the part.
+- An answer of KiSpice no longer takes away the text that you type at that moment.
+- A finished result shows at once, also while a box or **More values** is open.
+- Linux: KiCad can hide the reason of an error after a problem with its lock file. KiSpice shows the reason.
+
+## 0.3.0 beta 2 (2026-12-27, test version)
+
+### Changed
+
+- **Heat:** the table of the parts comes first, important notes stand above it, and rare settings are in closed boxes.
+- **Compare:** both temperature maps have a name and one scale.
+- **Numbers:** a wrong number or unit is refused, with the reason below the box.
+- **Models:** KiSpice finds model files in the folder `kispice-models/` of the project. A missing model says what to do next.
+- **Speed:** the heat of a buck converter with a ground plane takes 42 s instead of 65 s.
+
+### Repaired
+
+- A coil or a capacitor counts with the heat in its resistance only, not with the energy that it stores.
+- The copper heat of a switching circuit includes GND and other nets with a small rest of current.
+- When the power still changes at the end of a run, the result is marked "Not complete".
+
+## 0.3.0 beta 1 (2026-12-26, test version)
+
+### Added
+
+- **Heat:** the temperature of each part, with a map on the board. [How it works, and its limits](docs/HEAT.md)
+  It also tells how far the board can go, which part heats which, the change against another board or git revision, and the effect of a heatsink, moving air, a cold plate or a closed box.
+- **Temperature limits** as checks, and a report as one HTML file.
+- **More analyses:** noise, loop gain, spectrum, and power with efficiency.
+- **LTspice 26.2:** KiSpice reads its library, which is now one database file.
+- **Report a problem:** **Help > Report a problem** on the page, or `kispice report PROJECT`, makes a cleaned zip file for an issue. KiSpice sends nothing.
+
+### Security
+
+- Windows: a project of another person could name a model file on another computer. When KiSpice or KiCad opened it, Windows could send your user name and a hash of your password to that computer.
+  Versions 0.1.0 and 0.2.0 have this fault. KiSpice now refuses such a project and tells you the name. [Details](README.md#safety)
+
+## 0.2.0 (2026-12-25)
+
+### Added
+
+- **S-parameter files** (`.s1p` to `.s8p`, `.ts`) as the model of a bead, an inductor, a capacitor, a filter or a connector. [How to use them](docs/TOUCHSTONE.md)
+- **IBIS files** (`.ibs`) as the model of a digital IC. [How to use them](docs/IBIS.md) Parts that use an IBIS file in KiCad run too.
+- `kispice import bead.s2p --ref FB` makes a KiCad symbol from an S-parameter file.
+
+### Repaired
+
+- `kispice run` tells the warnings of the parts. Version 0.1.0 printed 0 V without a message when a part had no model.
+- A model file that is missing gives a short message with its name.
+- When KiCad cannot read the schematic, the message shows the reason.
+- An IBIS file without package values gives a message with KiCad 9 too.
+
+## 0.1.0 (2026-12-25)
+
+The first version: measure, give power, tune, use LTspice models, debug the real board, and check limits.
