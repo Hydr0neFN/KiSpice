@@ -53,6 +53,7 @@ Contains all of 0.3.0 beta 3.
 - **Temperature limits** as checks, and a report as one HTML file.
 - **More analyses:** noise, loop gain, spectrum, and power with efficiency.
 - **LTspice 26.2:** KiSpice reads its library, which is now one database file.
+- **Report a problem:** **Help > Report a problem** on the page, or `kispice report PROJECT`, makes a cleaned zip file for an issue. KiSpice sends nothing.
 
 ### Security
 

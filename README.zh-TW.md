@@ -40,7 +40,7 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 | 版本 | 狀態 | 新增的功能 |
 |---|---|---|
 | 0.4 | [測試版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.4.0-beta.1)（包含 0.3 的所有功能） | [看磁場](docs/EMI.md)：**EMI** 分頁和 `kispice emi` |
-| 0.3 | [測試版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.3.0-beta.3) | [看溫度](docs/HEAT.md)、雜訊、迴路增益、頻譜、功耗和效率、LTspice 26.2 的元件庫 |
+| 0.3 | [測試版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.3.0-beta.3) | [看溫度](docs/HEAT.md)、雜訊、迴路增益、頻譜、功耗和效率、LTspice 26.2 的元件庫、問題回報（`kispice report`） |
 | 0.2 | [正式版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.2.0) | [S 參數檔](docs/TOUCHSTONE.md)和 [IBIS 檔](docs/IBIS.md) |
 | 0.1 | [正式版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.1.0) | 量測、供電、調整參數、LTspice 模型、實體電路板除錯、檢查規格 |
 
@@ -72,7 +72,7 @@ kispice doctor                 # 檢查有沒有裝好
 kispice open PROJECT           # PROJECT 可以是專案資料夾或 .kicad_pro 檔
 ```
 
-這樣會裝到 `main` 分支上最新的程式碼。要裝特定版本，就在網址後面加上 tag，例如 `KiSpice@v0.2.0`。
+這樣會裝到 `main` 分支上最新的程式碼。要裝特定版本，就在網址後面加上 tag，例如 `KiSpice@v0.4.0-beta.1`。
 
 ## 快速上手
 

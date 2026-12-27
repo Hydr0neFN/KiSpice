@@ -40,7 +40,7 @@ This page describes the newest test version, 0.4.0 beta 1. The latest final vers
 | Version | State | What it added |
 |---|---|---|
 | 0.4 | [test version](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.4.0-beta.1), contains all of 0.3 | [magnetic field](docs/EMI.md): the tab **EMI** and `kispice emi` |
-| 0.3 | [test version](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.3.0-beta.3) | [heat](docs/HEAT.md), noise, loop gain, spectrum, power and efficiency, the library of LTspice 26.2 |
+| 0.3 | [test version](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.3.0-beta.3) | [heat](docs/HEAT.md), noise, loop gain, spectrum, power and efficiency, the library of LTspice 26.2, problem reports (`kispice report`) |
 | 0.2 | [final](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.2.0) | [S-parameter files](docs/TOUCHSTONE.md) and [IBIS files](docs/IBIS.md) |
 | 0.1 | [final](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.1.0) | measure, give power, tune, LTspice models, debug, check |
 
@@ -72,7 +72,7 @@ kispice doctor                 # test the installation
 kispice open PROJECT           # PROJECT is a project folder or a .kicad_pro file
 ```
 
-This installs the newest state of `main`. For one version, add its tag: `KiSpice@v0.2.0`.
+This installs the newest state of `main`. For one version, add its tag: `KiSpice@v0.4.0-beta.1`.
 
 ## First steps
 
