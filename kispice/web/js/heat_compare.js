@@ -167,6 +167,7 @@ function renderSummary(data) {
   return [
     h('div', { class: 'heat-summary' },
       h('strong', null, `${data.label_a} (${data.state_a}) vs ${data.label_b} (${data.state_b})`),
+      data.doubts?.length > 0 && h('span', { class: 'badge warn', title: data.doubts.join('; ') }, 'not complete'),
       data.stale && h('span', { class: 'badge warn' }, 'out of date')),
     (data.hottest_a !== null || data.hottest_b !== null) && h('p', { class: 'hint' }, `Hottest cell: ${hotA} before, ${hotB} now.`),
     hasCu && h('p', { class: 'hint' }, `Copper loss: ${cuText(data.copper_loss_a, data.copper_state_a)} before, ${cuText(data.copper_loss_b, data.copper_state_b)} now.`),

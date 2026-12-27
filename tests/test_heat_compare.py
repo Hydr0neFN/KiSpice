@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
-import re
 import shutil
 import struct
 import subprocess
@@ -13,10 +14,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from tests import ngrun
-from kispice import server
 from kispice.__main__ import parser
 from kispice.api import Problem
-from kispice.features.heat_compare import _compare, _missing_library_notes, _outside_files, _revisions, _revision_notes
+from kispice.features.heat_compare import _compare, _compare_table, _missing_library_notes, _outside_files, _revisions, _revision_notes
 from kispice.kicad.revision import export_revision
 from kispice.project import Project
 from kispice.sim.analysis import Simulator
@@ -102,7 +102,16 @@ class CompareLogic(unittest.TestCase):
             "U1": SimpleNamespace(footprint="SOT-23", value="1117-3.3"),
         }
         ans = compare_results(a, b, comps_a, comps_b, label_a="rev1", label_b="now").answer()
-        self.assertEqual((ans["state_a"], ans["state_b"]), ("settled", "too hot"))
+        self.assertEqual((ans["state_a"], ans["state_b"], ans["doubts"]), ("settled", "too hot", []))
+        # "settled" is the normal case and stays out of the text: next to "Not complete" it looks like a contradiction.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            _compare_table(ans)
+        self.assertEqual(out.getvalue().splitlines()[0], "Before: rev1  Now: now (too hot)")
+        self.assertNotIn("settled", out.getvalue())
+        # A doubt of one side is a doubt of the change.
+        a.doubts, b.doubts = ["short", "copper"], ["short"]
+        self.assertEqual(compare_results(a, b, comps_a, comps_b, label_a="rev1", label_b="now").answer()["doubts"], ["short", "copper"])
         # U1 |+70| > Q1 |-17|; then only parts (R_NEW, R_OLD).
         self.assertEqual([r["ref"] for r in ans["rows"]], ["U1", "Q1", "R_NEW", "R_OLD"])
         by_ref = {r["ref"]: r for r in ans["rows"]}

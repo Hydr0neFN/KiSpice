@@ -87,7 +87,13 @@ const unitNeedLabel = (unit) => {
 /** Example texts that fit the unit of a number box. */
 export const numberExamples = (unit = '') => EXAMPLES[canonicalUnit(unit)] || '4.7k, 100n, 1M';
 
+/** Read a number and refuse one that JavaScript cannot hold: 1e999 is Infinity, and the bench would get an empty value. */
 function readNumber(text, unit = '') {
+  const read = readText(text, unit);
+  return Math.abs(read.value) === Infinity ? { value: NaN, error: 'This number is too large.' } : read;
+}
+
+function readText(text, unit) {
   const raw = String(text ?? '').trim();
   const examples = numberExamples(unit);
   if (!raw) return { value: NaN, error: `Enter a number. Examples: ${examples}.` };

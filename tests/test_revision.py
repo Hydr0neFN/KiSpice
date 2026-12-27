@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -27,6 +30,30 @@ from kispice.kicad.revision import (
 GIT = shutil.which("git")
 
 
+@contextlib.contextmanager
+def _tempdir():
+    tmp = tempfile.mkdtemp()
+    try:
+        yield tmp
+    finally:
+        def _on_error(func, path, exc_info):
+            try:
+                os.chmod(path, stat.S_IWRITE)
+            except OSError:
+                pass
+            func(path)
+
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                shutil.rmtree(tmp, onerror=_on_error)
+                break
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+
+
 def _git(repo: Path, *args: str, input_bytes: bytes | None = None) -> bytes:
     env = dict(os.environ)
     env.update({
@@ -36,7 +63,13 @@ def _git(repo: Path, *args: str, input_bytes: bytes | None = None) -> bytes:
         "GIT_COMMITTER_EMAIL": "test@example.com",
     })
     proc = subprocess.run(
-        [GIT, *args],
+        [
+            GIT,
+            "-c", "maintenance.auto=false",
+            "-c", "gc.auto=0",
+            "-c", "core.fsmonitor=false",
+            *args,
+        ],
         cwd=str(repo),
         env=env,
         input=input_bytes,
@@ -150,7 +183,7 @@ class PathValidation(unittest.TestCase):
 
 class FakeGit(unittest.TestCase):
     def test_fake_git_in_project_or_cwd_is_never_started(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tempdir() as tmp:
             proj = Path(tmp) / "proj"
             proj.mkdir()
             marker = proj / "PWNED.txt"
@@ -197,7 +230,7 @@ class GitRevision(unittest.TestCase):
         _git(path, "config", "core.autocrlf", "false")
 
     def test_two_revisions_and_cleanup(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tempdir() as tmp:
             repo = Path(tmp) / "repo"
             self._init_repo(repo)
             pro = _write_min_project(repo, "board", "rev1")
@@ -236,7 +269,7 @@ class GitRevision(unittest.TestCase):
             self.assertTrue(revs[0]["date"])
 
     def test_bad_revisions_and_no_repo(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tempdir() as tmp:
             plain = Path(tmp) / "plain"
             pro_plain = _write_min_project(plain, "board")
             with self.assertRaises(RevisionError) as ctx:
@@ -257,7 +290,7 @@ class GitRevision(unittest.TestCase):
                             pass
 
     def test_dotdot_entry_in_plumbing_tree_is_refused(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tempdir() as tmp:
             repo = Path(tmp) / "repo"
             self._init_repo(repo)
             pro = _write_min_project(repo, "board")
@@ -276,7 +309,7 @@ class GitRevision(unittest.TestCase):
                     pass
 
     def test_symlinks_and_submodules_are_skipped(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tempdir() as tmp:
             repo = Path(tmp) / "repo"
             self._init_repo(repo)
             pro = _write_min_project(repo, "board")
@@ -302,7 +335,7 @@ class GitRevision(unittest.TestCase):
                 self.assertIn("board.kicad_sch", exp.files)
 
     def test_project_in_subfolder_with_spaces_and_zh_tw(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tempdir() as tmp:
             repo = Path(tmp) / "repo"
             self._init_repo(repo)
             sub = repo / "子資料夾 board"
@@ -326,7 +359,7 @@ class GitRevision(unittest.TestCase):
                 self.assertIn("zh-tw-v1", exp.root.read_text(encoding="utf-8"))
 
     def test_outside_files_preserve_relative_layout(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tempdir() as tmp:
             base = Path(tmp)
             proj = base / "proj"
             lib = base / "lib"
@@ -350,7 +383,7 @@ class GitRevision(unittest.TestCase):
             self.assertFalse(tmp_parent.exists())
 
     def test_refuses_core_worktree_pointing_to_other_repo(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tempdir() as tmp:
             repo1 = Path(tmp) / "repo1"
             repo2 = Path(tmp) / "repo2"
             self._init_repo(repo1)
@@ -370,7 +403,7 @@ class GitRevision(unittest.TestCase):
             self.assertEqual(list_revisions(repo1), [])
 
     def test_unstorable_names_and_write_oserror_are_skipped(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tempdir() as tmp:
             repo = Path(tmp) / "repo"
             self._init_repo(repo)
             pro = _write_min_project(repo, "board", "v1")
@@ -420,7 +453,7 @@ class GitRevision(unittest.TestCase):
             self.assertTrue((dest / "board.kicad_pro").is_file())
 
     def test_git_protections_block_hooks_fsmonitor_and_promisor_ext(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tempdir() as tmp:
             repo = Path(tmp) / "repo"
             self._init_repo(repo)
             pro = _write_min_project(repo, "board", "v1")

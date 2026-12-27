@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import re
 import shutil
 import tempfile
@@ -19,7 +18,6 @@ from kispice import bench, terminal, values
 from kispice.kicad.design import Component, Pin
 from kispice.ltspice.library import Entry
 from kispice.parts import attach, chip, ibis, touchstone
-from kispice.parts.choose import choose
 from kispice.project import Project
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -282,9 +280,12 @@ class MissingIncludeAndImportTest(unittest.TestCase):
             folder = Path(tmp)
             lib = folder / "bad.lib"
             lib.write_text(".include missing_helper_cells.lib\n.subckt BADREG 1 2 3\nX1 1 2 3 HELPER_REG\n.ends BADREG\n", encoding="utf-8")
-            found = attach.read_model(lib, "BADREG")
+            found = attach.read_model(lib, "BADREG", [folder / "kispice-models"])
             self.assertIn("kispice-models/", found.problem)
             self.assertIn("Add a file", found.problem)
+            other = attach.read_model(lib, "BADREG")  # this search does not include kispice-models/, so a file there does not help
+            self.assertIn("missing_helper_cells.lib", other.problem)
+            self.assertNotIn("kispice-models/", other.problem)
             comp = Component("U1", "x", pins={n: Pin("U1", n, "", "passive", "n" + n) for n in "123"})
             read = lambda: attach.bind(comp, {"type": "file", "path": "bad.lib", "name": "BADREG"}, folder, attach.LtspiceLibrary())  # noqa: E731
             self.assertIn("kispice-models/", read().issue)

@@ -210,7 +210,10 @@ def _deg(value: Optional[float]) -> str:
 
 
 def _compare_table(answer: Dict[str, Any]) -> None:
-    print("Before: %s (%s)  Now: %s (%s)" % (answer["label_a"], answer["state_a"], answer["label_b"], answer["state_b"]))
+    with_state = lambda text, st: text if st in (None, "settled") else "%s (%s)" % (text, st)  # noqa: E731
+    print("Before: %s  Now: %s" % (with_state(answer["label_a"], answer["state_a"]), with_state(answer["label_b"], answer["state_b"])))
+    if answer["doubts"]:
+        print("Not complete: %s" % "; ".join(answer["doubts"]))
     hot_a = _deg(answer.get("hottest_a"))
     hot_b = _deg(answer.get("hottest_b"))
     if answer.get("hottest_a") is not None or answer.get("hottest_b") is not None:
@@ -218,7 +221,7 @@ def _compare_table(answer: Dict[str, Any]) -> None:
     cu_a = answer.get("copper_loss_a")
     cu_b = answer.get("copper_loss_b")
     if cu_a is not None or cu_b is not None:
-        fmt_cu = lambda v, st: "-" if v is None else "%s (%s)" % (unit_text(v if v >= 1e-9 else 0.0, "W"), st or "settled")  # noqa: E731
+        fmt_cu = lambda v, st: "-" if v is None else with_state(unit_text(v if v >= 1e-9 else 0.0, "W"), st)  # noqa: E731
         print("Copper loss: %s before, %s now" % (fmt_cu(cu_a, answer.get("copper_state_a")), fmt_cu(cu_b, answer.get("copper_state_b"))))
     print()
     rows = []

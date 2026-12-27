@@ -238,6 +238,7 @@ class HeatStudy:
         self.waves: Dict[str, Tuple[List[float], List[float], float]] = {}  # time, power and the start of the mean
         self.window = ""
         self.half = 0.0  # s, the whole periods in one half of the time for the mean. 0: the run has no periods to compare
+        self.short = False  # the run has less than 4 periods, too few to compare
         self.drift: Optional[Tuple[str, float, float]] = None  # the part whose power still changed in the last run, and its power in both halves
         self.acts: Dict[str, str] = {}
         self.slopes = {ref: self._number(p["tc"], 0.0) for ref, p in self.own.items() if p.get("tc") not in (None, "")}
@@ -310,14 +311,14 @@ class HeatStudy:
         """
         m = self.models[ref]
         name = {"C": "ESR", "L": "DCR"}.get(m.kind)
-        if name is None or set(m.params) != {m.kind, name} or ref in self.slopes:
+        if name is None or set(m.params) != {m.kind, name}:
             return result.trace("P(%s)" % ref), None
         r = m.p(name) / m.count
         return result.trace("I(%s)" % ref), r if m.kind == "C" or m.element else max(r, LEAST_DCR)
 
     def _drift(self, result: Result, found: Mapping[str, Optional[float]], start: float, end: float) -> Optional[Tuple[str, float, float]]:
         """Compare the first and the last periods of the time for the mean. Return the part whose power changed the most, when that counts."""
-        watts = {ref: abs(w) for ref, w in found.items() if w is not None and ref not in self.typed}
+        watts = {ref: w for ref, w in found.items() if w is not None and w > 0 and ref not in self.typed}
         least, worst = max(VISIBLE, 0.1 * sum(watts.values())), None
         for ref in (r for r, w in watts.items() if w >= least and self.half):
             wave, r = self._loss(result, ref)
@@ -329,10 +330,13 @@ class HeatStudy:
     def _window(self, first: float, end: float) -> float:
         """Return the start of the time for the mean: the last whole periods when the generators have one period, else the whole run."""
         self.half = 0.0
-        periods = {1 / f for f in (self._number(s.get("frequency"), 0.0) for s in self.bench["sources"] if s.get("on", True) and s["type"] == "generator") if f > 0}
+        self.short = False
+        waves = [s for s in self.bench["sources"] if s.get("on", True) and s["type"] == "generator" and s.get("shape") not in ("dc", "pwl", "csv")]
+        periods = {1 / f for f in (self._number(s.get("frequency"), 0.0) for s in waves) if f > 0}
         if len(periods) == 1:
             period = periods.pop()
             count = math.floor((end - first) / 2 / period + 1e-6)
+            self.short = count < 2
             if count >= 1:
                 self.window = "mean of the last %d periods" % count
                 self.half = count // 2 * period
@@ -737,6 +741,9 @@ class HeatStudy:
             self.notes.append("The circuit did not settle in this run: the power of %s still changed from %s to %s. Make the run longer." % (
                 self.drift[0], with_unit(self.drift[1], "W", 3), with_unit(self.drift[2], "W", 3)))
             doubts.append("the circuit did not settle in the run")
+        elif self.short:
+            self.notes.append("The run has less than 4 periods of the generator, so KiSpice cannot check that the circuit settled. Make the run longer.")
+            doubts.append("the run is too short to check that the circuit settled")
         if grid is not None and base is not None:
             self.notes += [n for n in grid.notes if n not in self.notes]
             if not base.settled or abs(base.balance) > 1e-3:

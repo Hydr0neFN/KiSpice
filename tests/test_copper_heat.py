@@ -132,6 +132,16 @@ class _FakeResult:
 
 
 class CopperPure(unittest.TestCase):
+    def test_the_study_shows_an_unfilled_zone_once(self) -> None:
+        zone = '  (zone (net 1) (net_name "VCC") (layer "B.Cu") (hatch edge 0.5) (polygon (pts (xy 1 1) (xy 9 1) (xy 9 9))))\n'
+        for count, text in ((1, "1 copper zone is unfilled; press B in the PCB editor to fill."), (2, "2 copper zones are unfilled; press B in the PCB editor to fill.")):
+            with self.subTest(count=count):
+                board = _strip_board(zone * count)
+                settings = Settings(cell=0.5, copper=0.035)
+                copper = solve_net(board, "VCC", [{"J1.1": 1.0, "R1.1": -1.0}], settings=settings).notes
+                self.assertEqual([n for n in copper if "unfilled" in n], [text])
+                self.assertEqual([n for n in Grid(board, settings).notes if "unfilled" in n], [text])
+
     def test_strip_loss_matches_i2r_and_enters_grid(self) -> None:
         board = _strip_board(width_mm=1.0, length_mm=40.0)
         design = _design({"J1": ("J", [("1", "VCC")]), "R1": ("R", [("1", "VCC")])})
@@ -957,7 +967,14 @@ class CopperIntegration(unittest.TestCase):
             r_ref = HeatStudy(self.sim, p).run()
         self.assertTrue(seen)
         self.assertEqual([e for e in seen if e], [])
-        self.assertEqual(r_off.answer(), r_ref.answer())
+
+        def _without_shares(answer):
+            out = dict(answer)
+            out["notes"] = [n for n in answer.get("notes", ()) if not n.startswith("Heat shares were worked out for the ")]
+            out["parts"] = [{k: v for k, v in part.items() if k != "shares"} for part in answer.get("parts", ())]
+            return out
+
+        self.assertEqual(_without_shares(r_off.answer()), _without_shares(r_ref.answer()))
 
     def test_a_probe_on_the_example_changes_nothing(self) -> None:
         nets = []

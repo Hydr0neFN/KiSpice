@@ -5,6 +5,7 @@ import { line } from './charts.js';
 import { renderShares } from './shares.js';
 import { renderReachGroup, runHeatStudy } from './heat_reach.js';
 import { initCompare, renderCompareGroup } from './heat_compare.js';
+import { sortNotes } from './heat_notes.js';
 import { coolingGroup, insideLine, partNotes, sinkFields, sinkLine } from './cooling.js';
 
 const running = { row: null, error: '' };
@@ -19,8 +20,6 @@ let moreOpen = false;
 let notesOpen = false;
 const partMoreOpen = new Map();
 let networkErrors = new Map();
-
-const CRITICAL_NOTE = /did not settle|still changed|still moved|Do not use|Partial result|can be too hot|stopped in the loop|Stopped updating|real loss is higher|depends on the cell size|goes above|no board file|has no effect/i;
 
 const STATE_BADGE = {
   ok: ['ok', 'good'],
@@ -162,7 +161,7 @@ function renderRunGroup() {
   }, 'Save report');
 
   const notes = heat.ready && Array.isArray(heat.notes) ? heat.notes : [];
-  const criticalNotes = notes.filter((n) => CRITICAL_NOTE.test(n));
+  const { shown } = sortNotes(notes);
   const summary = heat.ready
     ? [
       h('div', { class: 'heat-summary' },
@@ -170,8 +169,8 @@ function renderRunGroup() {
         heat.stale && h('span', { class: 'badge warn' }, 'out of date')),
       insideLine(heat),
       heat.window && h('p', { class: 'hint heat-window' }, heat.window),
-      criticalNotes.length > 0 && h('div', { class: 'heat-notes' },
-        criticalNotes.map((n) => h('p', { class: 'note' }, degrees(n)))),
+      shown.length > 0 && h('div', { class: 'heat-notes' },
+        shown.map((n) => h('p', { class: 'note' }, degrees(n)))),
     ]
     : [h('p', { class: 'hint', style: { 'margin-top': '6px' } }, 'Run to work out board and part temperatures.')];
 
@@ -243,16 +242,16 @@ function renderBoardGroup() {
 function renderNotesBox() {
   const heat = app.heat || { ready: false };
   if (!heat.ready) return null;
-  const infoNotes = (heat.notes || []).filter((n) => !CRITICAL_NOTE.test(n));
-  if (!infoNotes.length) return null;
-  const label = `${infoNotes.length} ${infoNotes.length === 1 ? 'note' : 'notes'}`;
+  const { boxed } = sortNotes(heat.notes || []);
+  if (!boxed.length) return null;
+  const label = `${boxed.length} ${boxed.length === 1 ? 'note' : 'notes'}`;
   return h('details', {
     class: 'heat-more heat-notes-box',
     open: notesOpen,
     ontoggle: (e) => { notesOpen = e.currentTarget.open; },
   },
   h('summary', null, label),
-  h('div', { class: 'heat-notes' }, infoNotes.map((n) => h('p', { class: 'note' }, degrees(n)))));
+  h('div', { class: 'heat-notes' }, boxed.map((n) => h('p', { class: 'note' }, degrees(n)))));
 }
 
 function renderPartDetails(part) {

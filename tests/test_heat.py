@@ -296,6 +296,7 @@ class Study(unittest.TestCase):
         study = self.study_of_waves({"P(C1)": lambda t: 5.0, "I(C1)": lambda t: 2.0, "P(C2)": lambda t: 5.0})
         study.models = {**study.models, "C1": copy.deepcopy(study.models["C1"])}
         study.models["C1"].params["ESR"] = Param(0.01, "ohm", 0.0, 1.0, False, "")
+        study.slopes = {"C1": 0.0039}  # a typed tc changes only resistors
         r = study.run()
         self.assertAlmostEqual(r.parts["C1"].power, 0.04, places=9)
         self.assertAlmostEqual(r.parts["C1"].peak, 0.04, places=9)
@@ -310,7 +311,23 @@ class Study(unittest.TestCase):
                       {"P(Q1)": lambda t: 0.05 * t, "P(R1)": lambda t: 0.5},  # it has less than 10 % of the power
                       {"P(Q1)": lambda t: 0.01 * t}):  # it is small
             self.assertEqual(self.study_of_waves(waves).run().doubts, [])
-        self.assertEqual(self.study_of_waves({"P(Q1)": lambda t: 10 * t}, periods=2).run().doubts, [])  # one period has nothing to compare with
+        # A part that gives energy back does not hide the change of the others.
+        r = self.study_of_waves({"P(Q1)": lambda t: 10 * t, "P(R1)": lambda t: -20.0}).run()
+        self.assertEqual(r.doubts, ["the circuit did not settle in the run"])
+
+    def test_a_run_that_is_too_short_to_compare_gets_a_note(self):
+        for periods, short in ((2, True), (3, True), (4, False), (10, False)):  # the mean takes the last half: 4 periods give 2 to compare
+            r = self.study_of_waves({"P(Q1)": lambda t: 1.0}, periods=periods).run()
+            self.assertEqual(r.doubts, ["the run is too short to check that the circuit settled"] if short else [], periods)
+            self.assertEqual(any("less than 4 periods" in n for n in r.notes), short, periods)
+
+    def test_a_generator_without_a_period_does_not_count(self):
+        for shape in ("dc", "pwl", "csv"):
+            study = self.study_of_waves({"P(Q1)": lambda t: 10 * t})
+            wave = next(s for s in study.bench["sources"] if s["type"] == "generator")
+            study.bench["sources"].append(dict(wave, id="SIG9", shape=shape, frequency=1e3))
+            r = study.run()
+            self.assertEqual((r.window, r.doubts), ("mean of the last 5 periods", ["the circuit did not settle in the run"]), shape)
 
     def test_the_mean_of_a_part_of_a_wave(self):
         wave = Wave([0.0, 1.0, 3.0], [0.0, 2.0, -2.0])

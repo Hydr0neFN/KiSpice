@@ -305,6 +305,8 @@ const help = async () => {
 };
 
 function keys(e) {
+  // A focused row of a table or a chart uses Space and Enter itself.
+  if (e.defaultPrevented) return;
   if (document.querySelector('dialog[open], .menu') || e.target.closest?.('input:not([type=range]):not([type=checkbox]), textarea, select')) return;
   const key = e.key.toLowerCase();
   const command = e.ctrlKey || e.metaKey;

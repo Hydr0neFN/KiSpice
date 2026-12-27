@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Opt
 
 from ..kicad import cache_dir, fingerprint
 from ..kicad.design import Component, letters_of
-from ..kicad.spicefile import KicadNetlist, KicadPart
+from ..kicad.spicefile import KicadNetlist
 from ..ltspice import library
 from ..ltspice.translate import ANALYSES, LOGIC_SUPPLY, NOTES, needs_device, number, param_name, safe_name, translate
 from ..safety import Refused, first_fault, full_paths, normalize, refuse_network, safe_lines
@@ -292,7 +292,8 @@ def _take(lib: library.LibFile, name: str, path: Path, folders: Sequence[Path], 
         pins = [drawn[i] for i in sorted(drawn)]
     got = library.extract(main.name, files, [path.parent] + list(folders))
     found = finish(got, Found(part.name if part else title, letter, pins, Block(key, "", []), dict((main if source.kind == "subckt" else source).params), notes,
-                              path=str(path), files=[Path(p) for p in got.files], whole=not got.missing))
+                              path=str(path), files=[Path(p) for p in got.files], whole=not got.missing),
+                   own=any(Path(f).name == library.MODEL_FOLDER for f in folders))
     if source.kind == "model":
         found.params = {k: v for k, v in found.params.items() if k not in NOTES and k not in found.idle}
         found.tuned = lambda values: _tuned(got, source, found, values)
@@ -372,8 +373,11 @@ def _tuned(got: library.Extract, source: library.Definition, found: Found, value
     return finish(new, replace(found, notes=[], block=Block("%s|%s" % (found.block.key, sorted(values.items())), "", []))).block
 
 
-def finish(got: library.Extract, found: Found, params: Sequence[str] = ()) -> Found:
-    """Translate the definitions of a model for ngspice, and put them into found. The last definition is the model. params holds .param and .func lines."""
+def finish(got: library.Extract, found: Found, params: Sequence[str] = (), own: bool = True) -> Found:
+    """Translate the definitions of a model for ngspice, and put them into found. The last definition is the model. params holds .param and .func lines.
+
+    own is False when the search for files does not include the model folder of the project.
+    """
     main = got.defs[-1]
     done = translate(got.defs, list(params) + got.globals)
     lines = [full_paths(ln, Path(found.path).parent) for ln in done.lines]
@@ -395,7 +399,8 @@ def finish(got: library.Extract, found: Found, params: Sequence[str] = ()) -> Fo
     if got.missing:
         found.problem = "The model needs %s, which KiSpice cannot find." % ", ".join((got.absent or got.missing)[:4])
         if got.absent:
-            found.problem += " Put the file%s in %s/ or click Add a file." % ("s"[:len(got.absent) > 1], library.MODEL_FOLDER)
+            if own:
+                found.problem += " Put the file%s in %s/ or click Add a file." % ("s"[:len(got.absent) > 1], library.MODEL_FOLDER)
         elif all(re.fullmatch(r"[^\s()]+", name) for name in got.missing):  # the others give their own reason
             found.problem += " Add its .subckt or .model lines, or a line .include with the name of its file."
     elif done.unsupported:
