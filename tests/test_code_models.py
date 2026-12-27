@@ -1,13 +1,14 @@
 """The code models of ngspice are files of their own (*.cm). On some Linux systems they are in another package than the library."""
 import dataclasses
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from tests import ngrun
-from kispice.kicad.cli import _find_codemodels
+from kispice.kicad.cli import KiCad, KiCadError, _find_codemodels
 from kispice.ngspice.engine import EngineError, Worker
 
 
@@ -28,6 +29,17 @@ class Place(unittest.TestCase):
                 self.assertEqual(_find_codemodels(None), str(folder))
                 del os.environ["KISPICE_CODEMODELS"]
                 self.assertEqual(_find_codemodels(str(library)), str(folder))
+
+
+class Refused(unittest.TestCase):
+    def test_a_warning_about_a_lock_file_does_not_hide_the_reason(self):
+        """Two kicad-cli that start together: the warning goes to stderr, the reason to stdout."""
+        fake = "import sys; print('03:41:26: Warning: Invalid lock file \"/tmp/org.kicad.kicad/instances/kicad-cli-10.0\".', file=sys.stderr); print('%s'); sys.exit(2)"
+        for reason, text in (("R_pkg is missing", "R_pkg is missing"), ("", "03:41:26: Warning: Invalid lock file")):
+            with self.subTest(reason), self.assertRaises(KiCadError) as caught:
+                KiCad(cli=[sys.executable, "-c", fake % reason]).run("sch", "export")
+            self.assertIn("failed (exit 2): " + text, str(caught.exception))
+            self.assertEqual("lock file" in str(caught.exception), not reason)
 
 
 @unittest.skipUnless(ngrun.NGLIB, "ngspice is not installed")
