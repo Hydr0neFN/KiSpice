@@ -162,11 +162,12 @@ function renderSummary(data) {
   const hotA = tempCell(data.hottest_a);
   const hotB = tempCell(data.hottest_b);
   const hasCu = data.copper_loss_a !== null || data.copper_loss_b !== null;
+  const nameOf = (label, state) => (state && state !== 'settled' ? `${label} (${state})` : label);
   const cuText = (loss, state) => (typeof loss === 'number' && Number.isFinite(loss) ? `${fmtFlow(loss, 'W', 3)}${state && state !== 'settled' ? ` (${state})` : ''}` : '—');
 
   return [
     h('div', { class: 'heat-summary' },
-      h('strong', null, `${data.label_a} (${data.state_a}) vs ${data.label_b} (${data.state_b})`),
+      h('strong', null, `${nameOf(data.label_a, data.state_a)} vs ${nameOf(data.label_b, data.state_b)}`),
       data.doubts?.length > 0 && h('span', { class: 'badge warn', title: data.doubts.join('; ') }, 'not complete'),
       data.stale && h('span', { class: 'badge warn' }, 'out of date')),
     (data.hottest_a !== null || data.hottest_b !== null) && h('p', { class: 'hint' }, `Hottest cell: ${hotA} before, ${hotB} now.`),

@@ -314,7 +314,7 @@ function keys(e) {
   else if (command && key === 'y') step('redo');
   else if (command && key === 'enter') run();
   else if (command || e.altKey) return;
-  else if (key === ' ' && !e.target.closest?.('button, [role=tab]')) run();
+  else if (key === ' ' && !e.target.closest?.('button, [role=tab], input[type=checkbox], summary')) run();
   else if (key === 'v') setMode('V');
   else if (key === 'd') setMode('dV');
   else if (key === 'i') setMode('I');

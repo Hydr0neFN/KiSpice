@@ -76,6 +76,16 @@ const scenario = (theme) => async ({ page, shot, until, api, click }) => {
   await until(() => document.querySelector('#tab-parts .part-back'));
   await new Promise((r) => setTimeout(r, 300));
   equal(posts.join(), '', 'requests after Space on a row');
+
+  // Space sets a check box and opens a closed box, and does not start a simulation as well
+  await page.evaluate(() => document.getElementById('tab-parts').insertAdjacentHTML('afterbegin', '<div id="space-test"><input type="checkbox"><details><summary>Notes</summary>Text</details></div>'));
+  for (const [selector, state] of [['input', 'checked'], ['summary', 'open']]) {
+    await page.evaluate((s) => document.querySelector(`#space-test ${s}`).focus(), selector);
+    await page.keyboard.press('Space');
+    equal(await page.evaluate((s) => { const el = document.querySelector(`#space-test ${s}`); return el.checked ?? el.parentElement.open; }, selector), true, `${state} after Space on ${selector}`);
+  }
+  await new Promise((r) => setTimeout(r, 300));
+  equal(posts.join(), '', 'requests after Space on a check box and a closed box');
 };
 
 await bench('frame light', scenario('light'));

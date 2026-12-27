@@ -138,5 +138,29 @@ const incompleteAnswer = async ({ page, until, click }) => {
   assert(shown.notes.some((n) => n.includes('Q1')), `Expected notes to name Q1, got: ${JSON.stringify(shown.notes)}`);
 };
 
+// The line above the table names the state of a board only when the board did not settle.
+const compareStates = async ({ page, until, click }) => {
+  await page.evaluateOnNewDocument(() => {
+    const orig = window.fetch;
+    window.fetch = async (url, opts) => {
+      if (typeof url === 'string' && url.includes('/api/heat/compare') && (!opts || !opts.method || opts.method === 'GET')) {
+        return new Response(JSON.stringify({
+          ready: true, stale: false, label_a: 'before', label_b: 'now', state_a: 'not settled', state_b: 'settled', hottest_a: null, hottest_b: null,
+          copper_loss_a: null, copper_loss_b: null, copper_state_a: null, copper_state_b: null, unknown: [], blind: [], notes: [], rows: [],
+          doubts: ['the circuit did not settle in the run'], low: null, high: null, map_a: null, map_b: null,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return orig(url, opts);
+    };
+  });
+  await page.reload(); // the page reads the comparison once, at its start
+  await until(() => document.querySelector('#for-heat'));
+  await click('#for-heat');
+  await until(() => document.querySelector('#tab-heat .heat-compare-group .heat-summary strong'));
+  const line = await page.$eval('#tab-heat .heat-compare-group .heat-summary', (el) => [...el.children].map((c) => c.textContent).join(' | '));
+  assert(line === 'before (not settled) vs now | not complete', `Unexpected line above the comparison: ${line}`);
+};
+
 await bench('reach ambient and cancel', runAmbient, { width: 1440, height: 900 });
 await bench('reach incomplete', incompleteAnswer, { width: 1440, height: 900 });
+await bench('compare states', compareStates, { width: 1440, height: 900 });

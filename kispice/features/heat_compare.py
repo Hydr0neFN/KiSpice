@@ -275,7 +275,7 @@ def heat_compare(args: argparse.Namespace) -> int:
 
 
 def add_commands(command: Command) -> None:
-    p = command("heat-compare", heat_compare, "Compare temperatures of two boards side by side. Exit code: as heat for PROJECT.")
+    p = command("heat-compare", heat_compare, "Compare temperatures of two boards side by side. Exit code: as heat for PROJECT, and 3 also when the older study is not certain.")
     target = p.add_mutually_exclusive_group(required=True)
     target.add_argument("--with", dest="other", metavar="PATH", help="another KiCad project, .kicad_pro, .kicad_pcb or folder")
     target.add_argument("--rev", metavar="REV", help="an older git revision of PROJECT")
