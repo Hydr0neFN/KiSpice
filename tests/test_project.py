@@ -7,13 +7,15 @@ import unittest
 from pathlib import Path
 
 from tests import ngrun
-from kispice.kicad.design import load_xml
+from kispice.kicad.design import Component, Pin, load_xml
 from kispice.kicad.schematic import Schematic, find_root, page_svg
 from kispice.parts.attach import LtspiceLibrary, bind
+from kispice.parts.choose import choose
 from kispice.project import Project, spice_number
 from kispice.session import _text_boxes
 
-EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
+ROOT = Path(__file__).resolve().parent.parent
+EXAMPLE = ROOT / "examples" / "sensor-board"
 
 KICAD = ngrun.installed()
 
@@ -30,6 +32,53 @@ class ExampleFiles(unittest.TestCase):
         for name, newest in (("sensor-board.kicad_sch", 20250114), ("sensor-board.kicad_pcb", 20241229)):
             head = (EXAMPLE / name).read_text(encoding="utf-8")[:200]
             self.assertLessEqual(int(re.search(r"\(version (\d+)\)", head).group(1)), newest, name)
+
+    @unittest.skipUnless(KICAD, "KiCad is not installed")
+    def test_readme_describes_fuse_and_bead_models(self):
+        fuse = Project(EXAMPLE).models["F1"]
+        self.assertEqual((fuse.origin, fuse.p("R")), ("generic", 0.05))
+
+        pins = {n: Pin("FB1", n, "", net=net) for n, net in (("1", "/IN"), ("2", "/OUT"))}
+        specified = choose(Component("FB1", "120 ohm", pins=pins))
+        guessed = choose(Component("FB1", "Ferrite bead", pins=pins))
+        for model, impedance, has_guess in ((specified, 120, False), (guessed, 600, True)):
+            with self.subTest(impedance=impedance):
+                self.assertEqual((model.origin, model.p("DCR"), model.p("Z")), ("generic", 0.1, impedance))
+                self.assertEqual(any("is a guess" in note for note in model.notes), has_guess)
+
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        models = readme.split("## Models\n", 1)[1].split("\n## ", 1)[0]
+        rows = re.findall(r"^\| ([^|\n]+) \| ([^|\n]+) \|$", models, re.M)
+        fuse_details = (f"{fuse.p('R') * 1000:g} mΩ in series",)
+        bead_details = (specified.params["DCR"].label, specified.params["Z"].label, f"{guessed.p('Z'):g} Ω guess")
+        for names, model, details in (({"fuse"}, fuse, fuse_details), ({"ferrite", "ferrite bead"}, guessed, bead_details)):
+            with self.subTest(ref=model.ref):
+                descriptions = [text for parts, text in rows if names.intersection(parts.lower().split(", "))]
+                self.assertEqual(len(descriptions), 1)
+                self.assertRegex(descriptions[0], rf"(?i)^{model.origin}\b.*shown as typical")
+                for detail in details:
+                    self.assertIn(detail.lower(), descriptions[0].lower())
+
+
+class PageDocs(unittest.TestCase):
+    def test_page_docs_match_web_files_and_styles(self):
+        web = ROOT / "kispice" / "web"
+        page = (ROOT / "docs" / "PAGE.md").read_text(encoding="utf-8")
+        files = page.split("## Files\n", 1)[1].split("\n## ", 1)[0]
+        css = (web / "css" / "style.css").read_text(encoding="utf-8")
+
+        with self.subTest("JS files"):
+            self.assertEqual(set(re.findall(r"js/(\w+\.js)", files)), {p.name for p in (web / "js").glob("*.js")})
+        with self.subTest("dark line"):
+            dark_line = re.search(r"--line: light-dark\(#[\da-f]+, (#[\da-f]+)\)", css).group(1)
+            self.assertRegex(page, rf"(?im)^\| Line \| #[\da-f]+ \| {dark_line} \|")
+
+        sizes = page.split("### Type\n", 1)[1].split("\n### ", 1)[0]
+        for selector, role in (("body", "body text"), ("table", "tables and hints"), (".hint", "tables and hints"),
+                               ("h3", "panel titles"), ("#reading", "numeric meter")):
+            with self.subTest(selector=selector):
+                size = re.search(rf"^{re.escape(selector)} \{{[^}}]*?\bfont(?:-size)?:[^;]*?\b(\d+)px", css, re.M).group(1)
+                self.assertRegex(sizes, rf"\b{size} px (?:for the )?{role}\b")
 
 
 class FindRoot(unittest.TestCase):

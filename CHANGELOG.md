@@ -31,6 +31,7 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - Analyze disables spectrum CSV export when a spectrum computation fails.
 - EMI CSV includes the selected frequency. Spectrum CSV from the page names unstepped traces. Heat reports label the temperature margin, and the command line rejects missing output folders. The API guide explains job responses and JSON request headers.
 - `kispice op` reports overloaded parts, supplies in current limit and solver warnings. `kispice open` tries the same ports first so the browser can remember the theme and starred values.
+- The docs now describe the typical fuse and ferrite bead models. The page guide lists the note helpers and current styles. The S9014 rating links to the right data sheet.
 
 ## 0.4.0 beta 2 (2026-12-27, test version)
 

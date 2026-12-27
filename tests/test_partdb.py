@@ -1,6 +1,7 @@
 """Tests for the per-part data sheet corrections in kispice.parts.partdb."""
 
 import unittest
+from pathlib import Path
 
 from kispice.parts import partdb
 
@@ -277,6 +278,12 @@ class TestPartDB(unittest.TestCase):
                     self.assertAlmostEqual(actual, expected, delta=max(abs(expected) * 1e-9, 1e-30))
                 else:
                     self.assertEqual(actual, expected)
+
+    def test_s9014_datasheet_reference(self):
+        path = Path(__file__).resolve().parent.parent / "docs" / "PART-DATA.md"
+        rows = [line.strip("| ").split(" | ")[2:] for line in path.read_text(encoding="utf-8").splitlines()
+                if line.startswith("| S9014 | ic_max | ")]
+        self.assertEqual(rows, [["0.1 A", "p2", "onsemi", "https://www.onsemi.com/download/data-sheet/pdf/ss9014-d.pdf"]])
 
     def test_unchanged_parts(self):
         unchanged = [

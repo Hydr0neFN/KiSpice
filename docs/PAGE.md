@@ -21,9 +21,11 @@ no other host. [API.md](API.md) describes the server.
 | js/plot.js, js/charts.js, css/plot.css | the plot, and small charts for the panels |
 | js/power.js, js/tune.js, js/analyze.js, js/parts.js, js/debug.js, js/heat.js, js/emi.js, js/checks.js, css/panels.css | the tabs |
 | js/cooling.js, js/shares.js, js/heat_reach.js, js/heat_compare.js | groups of the tab Heat, drawn by heat.js: cooling, where the heat comes from, how far it can go, comparison |
+| js/emi_notes.js | sorts and formats notes for EMI |
+| js/heat_notes.js | sorts and formats notes for Heat |
 
-Each module exports `init(root)`. `main.js` calls it once after the first load: `app.info`, `app.state` and `app.op` are set. The module draws into `root` and then follows the events.
-Modules use only `core.js` (and `charts.js`). They do not import each other. A module owns the content of its `root` and its CSS file, and nothing else.
+Each tab module exports `init(root)`. `main.js` calls it once after the first load: `app.info`, `app.state` and `app.op` are set. The module draws into `root` and then follows the events.
+Tabs may import dedicated note-formatting helpers; those helpers do not export `init(root)`. Otherwise, modules use only `core.js` (and `charts.js`). They do not import each other. A module owns the content of its `root` and its CSS file, and nothing else.
 
 ## Events
 
@@ -88,7 +90,7 @@ Idea: the circuit is the interface. The page is only the meter in the hand of th
 | Mask | #E6EBE9 | #101D20 | page background (the green-black of a solder mask, almost neutral) |
 | Panel | #F8FAF9 | #182A2E | panels, bars, inputs |
 | Raised | #FFFFFF | #20363B | menus, dialogs, rows under the pointer |
-| Line | #C5D1CD | #2B4349 | borders, grid |
+| Line | #C5D1CD | #2F484E | borders, grid |
 | Ink | #13262A | #E4ECE9 | text |
 | Ink 2 | #4A6165 | #9BB1B0 | secondary text |
 | Marker | #FFDD33 | #FFDD33 | the highlighter pen: everything that the user marked: the probe mode, the selected net and part, the slider in the hand. Always a fill or a halo with dark ink on it, never a text colour, never a plain button |
@@ -101,7 +103,7 @@ Traces: ten colours with a light and a dark version. No trace is yellow, because
 
 - Barlow Semi Condensed (OFL, in web/fonts) 400, 500, 600 for all text and numbers. Numbers use tabular figures. It has the narrow, open forms of instrument panels, so tables fit in 360 px.
 - The monospace font of the system for code only: expressions, net names, SPICE text.
-- Sizes: 13 px text, 12 px tables and hints, 15 px panel titles, 26 px meter.
+- Base sizes: 14 px body text, 13 px tables and hints, 15 px panel titles, and 27 px for the numeric meter. Individual panels and the empty meter can override these sizes.
 
 ### Layout
 

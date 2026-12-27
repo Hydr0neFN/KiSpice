@@ -112,7 +112,8 @@ Leave KiSpice open while you work in KiCad. When you save the schematic, the PCB
 
 | Part | Model |
 |---|---|
-| R, C, L, fuse, ferrite, jumper, switch | ideal, with the value of the schematic. `10uF 16V` or `4k7 1%` is fine |
+| R, C, L, jumper, switch | ideal, with the value of the schematic. `10uF 16V` or `4k7 1%` is fine |
+| Fuse, ferrite bead | Generic (shown as typical): fuse uses 50 mΩ in series; ferrite bead uses a typical DC resistance and the specified impedance at 100 MHz, or a 600 Ω guess if absent. |
 | Diode, LED, transistor, op-amp, comparator, linear regulator | generic, with typical numbers. For common types the numbers come from [data sheets](docs/PART-DATA.md) |
 | A part with simulation fields in the schematic | the model of these fields |
 | Any part, when you choose it | a model of your LTspice library, a SPICE, S-parameter or IBIS file, your own SPICE text, or a constant supply current |
