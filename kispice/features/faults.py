@@ -28,7 +28,11 @@ def first_power(s: Session) -> List[Dict[str, Any]]:
     with s.project.lock:
         if s.point is None:
             raise EngineError("The list needs an operating point. %s" % s.op.get("error", ""))
-        return bring_up(s.project, s.point)
+    margins = s.part(Finder).finder.margins()
+    with s.project.lock:
+        if s.point is None:
+            raise EngineError("The list needs an operating point. %s" % s.op.get("error", ""))
+        return bring_up(s.project, s.point, margins)
 
 
 # ---- requests --------------------------------------------------------------------------------------------------------------------

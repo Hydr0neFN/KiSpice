@@ -24,6 +24,13 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - In **Nets without power**, a number error stays below the **Add** button so correcting the value and clicking **Add** once adds the supply.
 - In **Parts**, **Use automatic model** is disabled with a hint when no own model is set, and a part with no model and an issue says "No model. The pins are open.".
 - In **First power-on**, long net names wrap instead of being cut off without a sign.
+- In **Debug**, readings whose net or supply current moves with a square, triangle, PWL or CSV generator are marked unsure with a hint to set the generator to DC, and the table shows "moves with <id>" instead of a false fault.
+- The fault finder proposes solder bridges between adjacent SOIC-8 pads (default pad gap 0.7 mm instead of 0.6 mm).
+- In **First power-on**, voltages and supply currents use the same tolerances as the fault finder, cached per bench without blocking on a running search.
+- In **Debug**, clicking **Find the fault** right after typing a reading starts the search on the first click and ignores double clicks.
+- In **Debug**, **Clear the readings** clears the previous result and error, and ignores a search that started before the clear. A search that fails removes the old result.
+- In **First power-on**, the difference column is wider so values such as "+120 mV" are no longer cut off.
+- In **Debug**, the fault finder lists each reading that is off, unsure or an error, shows which readings a partial fault group does not explain, and says "None of the readings counts." when no reading can be used.
 - In **Heat**, the table lists all fitted parts before the first calculation.
 
 ## 0.4.0 beta 1 (2026-12-27, test version)

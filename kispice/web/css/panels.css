@@ -149,22 +149,25 @@
 .bringup-group h4 { margin: 0 0 2px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
 .bringup-table { table-layout: fixed; }
 .bringup-table td { padding: 3px 3px; }
-.bringup-table td:nth-child(1) { width: 32%; white-space: normal; overflow-wrap: anywhere; }
+.bringup-table td:nth-child(1) { width: 27%; white-space: normal; overflow-wrap: anywhere; }
 .bringup-table td:nth-child(1) .ref { white-space: normal; overflow-wrap: anywhere; text-align: left; max-width: 100%; }
 .bringup-table td:nth-child(2) { width: 14%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bringup-table td:nth-child(3) { width: 25%; }
-.bringup-table td:nth-child(4) { width: 22%; }
-.bringup-table td:nth-child(5) { width: 7%; }
+.bringup-table td:nth-child(4) { width: 19%; }
+.bringup-table td:nth-child(5) { width: 15%; }
 .bringup-table td.exp { white-space: nowrap; font-size: 12px; color: var(--ink-2); }
+.bringup-table td.exp.moves { white-space: normal; }
 .bringup-table input.number { width: 100%; min-height: 24px; padding: 1px 4px; font-size: 12px; }
 .bringup-table td.mark { text-align: center; }
 .bringup-table tr.unsure-row td { width: auto; border-top: 0; padding-top: 0; padding-bottom: 4px; font-size: 12px; color: var(--ink-2); white-space: normal; }
 .bringup-pad { padding: 0; border: 0; background: none; color: var(--ink-2); font: 12px var(--code); cursor: pointer; }
 .bringup-pad:hover { color: var(--ink); text-decoration: underline; }
 
+.reading-notes { margin: 4px 0 0; padding-left: 16px; font-size: 12px; }
 .fault-group { padding: 8px 0; border-top: 1px solid var(--line-weak); }
 .fault-group:first-of-type { border-top: 0; }
 .fault-title { font-weight: 600; font-size: 13px; }
+.fault-missed { margin: 2px 0 0; }
 .cause-list { margin: 4px 0 0; padding-left: 16px; font-size: 13px; }
 .fault-links { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 4px; font-size: 12px; }
 .next-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 6px 0; border-top: 1px solid var(--line-weak); }

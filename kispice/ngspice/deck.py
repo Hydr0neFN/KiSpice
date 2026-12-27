@@ -191,6 +191,66 @@ def make_tag(ref: str, used: Set[str]) -> str:
     return tag
 
 
+def _read_number(value: Any, known: Dict[str, float], what: str) -> float:
+    try:
+        return number(value, known)
+    except ExprError as exc:
+        raise DeckError("%s: %s" % (what, exc)) from exc
+
+
+def _read_points(item: Dict[str, Any], known: Dict[str, float], folder: Optional[Path],
+                 warnings: Optional[List[str]] = None) -> List[Tuple[float, float]]:
+    points: List[Tuple[float, float]] = []
+    if item["shape"] == "csv":
+        raw = item.get("file") or ""
+        path = Path(raw)
+        try:
+            refuse_network(raw)
+            path = path if path.is_absolute() else (folder or Path(".")) / path
+            check_file(path)
+            with open(str(path), newline="", encoding="utf-8-sig") as f:
+                for row in csv.reader(f):
+                    try:
+                        points.append((float(row[0]), float(row[1])))
+                    except (ValueError, IndexError):
+                        continue
+        except OSError as exc:
+            raise DeckError("%s: the file %s cannot be read: %s" % (item["id"], path.name, exc.strerror)) from exc
+        except ValueError as exc:
+            raise DeckError("%s: %s" % (item["id"], exc)) from exc
+    else:
+        points = [(_read_number(p[0], known, item["id"]), _read_number(p[1], known, item["id"])) for p in item["points"]]
+    if len(points) < 2:
+        raise DeckError("%s needs at least two points (time, voltage)." % item["id"])
+    if any(b[0] <= a[0] for a, b in zip(points, points[1:])):
+        raise DeckError("%s: the time must go up from point to point." % item["id"])
+    if len(points) < 10000:
+        return points
+    size = len(points) // 2500
+    keep = {0, len(points) - 1}
+    for start in range(0, len(points), size):
+        part = range(start, min(start + size, len(points)))
+        keep |= {min(part, key=lambda i: points[i][1]), max(part, key=lambda i: points[i][1])}
+    if warnings is not None:
+        warnings.append("%s has %d points. KiSpice uses %d of them: the peaks stay, the shape between them can differ." % (item["id"], len(points), len(keep)))
+    return [points[i] for i in sorted(keep)]
+
+
+def generator_levels(item: Dict[str, Any], values: Optional[Dict[str, float]] = None, folder: Optional[Path] = None) -> Tuple[float, float]:
+    """Return the lowest and the highest level of a generator."""
+    known = values or {}
+    shape = item["shape"]
+    if shape in ("pwl", "csv"):
+        volts = [v for _, v in _read_points(item, known, folder)]
+        return min(volts), max(volts)
+    name = item["id"]
+    offset = _read_number(item["offset"], known, "%s offset" % name)
+    if shape == "dc":
+        return offset, offset
+    amp = abs(_read_number(item["amplitude"], known, "%s amplitude" % name))
+    return offset - amp, offset + amp
+
+
 class Builder:
     """Builds one deck."""
 
@@ -213,10 +273,7 @@ class Builder:
         self.loop_inserted = False
 
     def number(self, value: Any, what: str) -> float:
-        try:
-            return number(value, self.known)
-        except ExprError as exc:
-            raise DeckError("%s: %s" % (what, exc)) from exc
+        return _read_number(value, self.known, what)
 
     # ---- parts ---------------------------------------------------------------------------------------------------------------
 
@@ -371,39 +428,7 @@ class Builder:
         return low, "PULSE(%s)" % " ".join(num(v) for v in (low, high, n["delay"], edge, edge, width, period))
 
     def _points(self, item: Dict[str, Any]) -> List[Tuple[float, float]]:
-        points: List[Tuple[float, float]] = []
-        if item["shape"] == "csv":
-            raw = item.get("file") or ""
-            path = Path(raw)
-            try:
-                refuse_network(raw)
-                path = path if path.is_absolute() else (self.folder or Path(".")) / path
-                check_file(path)
-                with open(str(path), newline="", encoding="utf-8-sig") as f:
-                    for row in csv.reader(f):
-                        try:
-                            points.append((float(row[0]), float(row[1])))
-                        except (ValueError, IndexError):
-                            continue
-            except OSError as exc:
-                raise DeckError("%s: the file %s cannot be read: %s" % (item["id"], path.name, exc.strerror)) from exc
-            except ValueError as exc:
-                raise DeckError("%s: %s" % (item["id"], exc)) from exc
-        else:
-            points = [(self.number(p[0], item["id"]), self.number(p[1], item["id"])) for p in item["points"]]
-        if len(points) < 2:
-            raise DeckError("%s needs at least two points (time, voltage)." % item["id"])
-        if any(b[0] <= a[0] for a, b in zip(points, points[1:])):
-            raise DeckError("%s: the time must go up from point to point." % item["id"])
-        if len(points) < 10000:
-            return points
-        size = len(points) // 2500
-        keep = {0, len(points) - 1}
-        for start in range(0, len(points), size):
-            part = range(start, min(start + size, len(points)))
-            keep |= {min(part, key=lambda i: points[i][1]), max(part, key=lambda i: points[i][1])}
-        self.deck.warnings.append("%s has %d points. KiSpice uses %d of them: the peaks stay, the shape between them can differ." % (item["id"], len(points), len(keep)))
-        return [points[i] for i in sorted(keep)]
+        return _read_points(item, self.known, self.folder, self.deck.warnings)
 
     def _source(self, item: Dict[str, Any], analysis: Dict[str, Any]) -> None:
         ends = self._ends(item)

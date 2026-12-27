@@ -1,14 +1,21 @@
 // Debug tab: first power-on bringup table and fault finder.
 
-import { api, app, dialog, editBench, fmt, fmtFlow, h, icon, netLabel, netOfPin, numberBox, on, openTab, panel, report, runStudy, select, showInKiCad, single } from './core.js';
+import { api, app, dialog, editBench, fmt, h, icon, netLabel, netOfPin, numberBox, on, openTab, panel, report, runStudy, select, showInKiCad, single } from './core.js';
 
 let view = null;
 let bringupRows = [];
 let bringupError = '';
 let lastFetch = 0;
 let fetchTimer = null;
+let findRunId = 0;
+let findStarting = false;
 
 const findState = { row: null, error: '', result: null };
+
+function readingLabel(expr) {
+  const m = /^V\(([^()]+)\)$/.exec(expr || '');
+  return m ? netLabel(m[1]) : expr;
+}
 
 function splitPad(pad) {
   const dot = String(pad || '').lastIndexOf('.');
@@ -69,6 +76,40 @@ function markIcon(expected, reading, tol, unit) {
   return h('span', { class: 'bad', title: 'Difference to the simulation' }, `${off > 0 ? '+' : ''}${fmt(off, unit, 2)}`);
 }
 
+function renderBringupRow(row, readings) {
+  const isCurrent = row.expr.startsWith('I(');
+  const unit = isCurrent ? 'A' : 'V';
+  const expected = isCurrent ? row.amps : row.volts;
+  const val = readings[row.expr] ?? null;
+  const moves = Array.isArray(row.moves) && row.moves.length ? row.moves : null;
+  const label = isCurrent ? row.expr.slice(2, -1) : netLabel(row.net);
+  const nameCell = isCurrent
+    ? h('td', { title: row.expr }, label)
+    : h('td', { title: row.net }, h('button', { class: 'ref', type: 'button', onclick: () => select({ kind: 'net', net: row.net }, 'link') }, label));
+  const expText = moves
+    ? `moves with ${moves.join(', ')}`
+    : row.floating ? 'unknown'
+      : typeof expected === 'number' ? `${fmt(expected, unit, 3)} ± ${fmt(row.tolerance, unit, 2)}`
+        : 'no data';
+  const box = numberBox({
+    value: val,
+    unit,
+    empty: '',
+    title: `Measured ${row.expr}`,
+    onChange: (v) => saveReading(row.expr, v),
+  });
+  const rows = [h('tr', null,
+    nameCell,
+    h('td', null, row.pad ? h('button', { class: 'bringup-pad', type: 'button', title: `Select pad ${row.pad}`, onclick: () => selectPad(row.pad) }, row.pad) : ''),
+    h('td', { class: moves ? 'exp moves' : 'exp' }, expText),
+    h('td', null, box),
+    h('td', { class: 'mark' }, moves ? null : markIcon(row.floating ? null : expected, val, row.tolerance ?? (isCurrent ? 1e-3 : 0.02), unit)))];
+  if (row.unsure?.length) {
+    rows.push(h('tr', { class: 'unsure-row' }, h('td', { colspan: 5 }, formatUnsure(row.unsure))));
+  }
+  return rows;
+}
+
 function renderBringup() {
   const readings = app.state.bench.readings || {};
   const byGroup = new Map();
@@ -82,57 +123,11 @@ function renderBringup() {
   for (const [groupName, rows] of byGroup) {
     const tbody = h('tbody');
     for (const row of rows) {
-      const val = readings[row.expr] ?? null;
-      const expText = row.floating ? 'unknown' : typeof row.volts === 'number' ? `${fmt(row.volts, 'V', 3)} ± ${fmt(row.tolerance, 'V', 2)}` : 'no data';
-      const box = numberBox({
-        value: val,
-        unit: 'V',
-        empty: '',
-        title: `Measured ${row.expr}`,
-        onChange: (v) => saveReading(row.expr, v),
-      });
-      tbody.append(h('tr', null,
-        h('td', { title: row.net }, h('button', { class: 'ref', type: 'button', onclick: () => select({ kind: 'net', net: row.net }, 'link') }, netLabel(row.net))),
-        h('td', null, row.pad ? h('button', { class: 'bringup-pad', type: 'button', title: `Select pad ${row.pad}`, onclick: () => selectPad(row.pad) }, row.pad) : ''),
-        h('td', { class: 'exp' }, expText),
-        h('td', null, box),
-        h('td', { class: 'mark' }, markIcon(row.floating ? null : row.volts, val, row.tolerance ?? 0.1, 'V'))));
-      if (row.unsure?.length) {
-        tbody.append(h('tr', { class: 'unsure-row' }, h('td', { colspan: 5 }, formatUnsure(row.unsure))));
-      }
+      tbody.append(...renderBringupRow(row, readings));
     }
     sections.push(h('div', { class: 'bringup-group' },
       h('h4', null, groupName),
       h('table', { class: 'bringup-table' }, tbody)));
-  }
-
-  // Supply current rows.
-  const supplies = app.state.bench.sources || [];
-  const supplyRows = [];
-  for (const s of supplies) {
-    const opS = app.op?.ok ? app.op.supplies?.[s.id] : null;
-    const expr = `I(${s.id})`;
-    const val = readings[expr] ?? null;
-    const expAmps = opS ? opS.amps : undefined;
-    const tol = typeof expAmps === 'number' ? Math.max(Math.abs(expAmps) * 0.1, 1e-4) : 1e-3;
-    const box = numberBox({
-      value: val,
-      unit: 'A',
-      empty: '',
-      title: `Measured ${expr}`,
-      onChange: (v) => saveReading(expr, v),
-    });
-    supplyRows.push(h('tr', null,
-      h('td', { title: expr }, s.id),
-      h('td', null, ''),
-      h('td', { class: 'exp' }, fmtFlow(expAmps, 'A', 3)),
-      h('td', null, box),
-      h('td', { class: 'mark' }, markIcon(expAmps, val, tol, 'A'))));
-  }
-  if (supplyRows.length) {
-    sections.push(h('div', { class: 'bringup-group' },
-      h('h4', null, 'Supply currents'),
-      h('table', { class: 'bringup-table' }, h('tbody', null, supplyRows))));
   }
 
   const hasReadings = Object.keys(readings).length > 0;
@@ -146,6 +141,12 @@ function renderBringup() {
         buttons: [{ label: 'Cancel', value: null }, { label: 'Clear', value: true, kind: 'danger' }],
       });
       if (!ok) return;
+      findRunId += 1;
+      findStarting = false;
+      findState.result = null;
+      findState.error = '';
+      findState.row = null;
+      view.later();
       editBench((bench) => { bench.readings = {}; }).catch(report);
     },
   }, 'Clear the readings');
@@ -182,6 +183,15 @@ function renderFindResult() {
     out.push(h('p', { class: 'hint' }, res.text));
   }
 
+  const badReadings = (res.readings || []).filter((r) => r.status === 'off' || r.status === 'unsure' || r.status === 'error');
+  if (badReadings.length) {
+    out.push(h('ul', { class: 'reading-notes' }, badReadings.map((r) => {
+      const unit = /\bI\(/.test(r.expr) ? 'A' : 'V';
+      const detail = r.status === 'off' && typeof r.tolerance === 'number' ? `${r.text} (± ${fmt(r.tolerance, unit, 2)})` : r.text;
+      return h('li', { class: r.status === 'error' ? 'bad' : '' }, `${readingLabel(r.expr)}: ${detail}`);
+    })));
+  }
+
   if (res.coverage && typeof res.coverage.of === 'number') {
     out.push(h('p', { class: 'hint', style: { 'margin-top': '4px' } }, `These readings can see ${res.coverage.seen} of ${res.coverage.of} faults.`));
   }
@@ -192,6 +202,7 @@ function renderFindResult() {
     out.push(h('div', { style: { 'margin-top': '6px' } },
       shown.map((g) => h('div', { class: 'fault-group' },
         h('div', { class: 'fault-title' }, g.text),
+        !g.fits && g.missed?.length > 0 && h('p', { class: 'hint fault-missed' }, `Does not explain: ${g.missed.map(readingLabel).join(', ')}`),
         g.causes?.length > 0 && h('ul', { class: 'cause-list' }, g.causes.map((c) => h('li', null, c))),
         (g.refs?.length > 0 || g.pads?.length > 0) && h('div', { class: 'fault-links' },
           (g.refs || []).map((ref) => h('button', { class: 'ref', type: 'button', onclick: () => { select({ kind: 'part', ref }, 'link'); openTab('parts', { ref }); } }, ref)),
@@ -225,8 +236,35 @@ function renderFindResult() {
 }
 
 async function runFind() {
-  const job = await runStudy(findState, view.later, '/api/debug/find', { seconds: 60 });
-  if (!job) return;
+  if (findStarting || findState.row) return;
+  findStarting = true;
+  view.later();
+  const gen = ++findRunId;
+  const local = { row: null, error: '' };
+  const sync = () => {
+    if (gen === findRunId) {
+      findState.row = local.row;
+      findState.error = local.error;
+    }
+    view.later();
+  };
+  let job = null;
+  try {
+    await editBench(() => false);
+    if (gen !== findRunId) return;
+    if (!Object.keys(app.state.bench.readings || {}).length) return;
+    findStarting = false;
+    job = await runStudy(local, sync, '/api/debug/find', { seconds: 60 });
+  } finally {
+    if (gen === findRunId) {
+      findStarting = false;
+      findState.row = local.row;
+      findState.error = local.error;
+      if (local.error) findState.result = null; // it belongs to an older bench or older readings
+    }
+    view.later();
+  }
+  if (!job || gen !== findRunId) return;
   findState.result = job.result;
   view.later();
 }
@@ -236,7 +274,7 @@ function renderFindFault() {
   const findBtn = h('button', {
     class: 'btn primary small',
     type: 'button',
-    disabled: !hasReadings || Boolean(findState.row),
+    disabled: Boolean(findState.row) || findStarting,
     onclick: runFind,
   }, 'Find the fault');
 
