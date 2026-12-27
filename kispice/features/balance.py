@@ -43,8 +43,9 @@ ROUTES: List[Route] = [
 
 def power_cmd(args: argparse.Namespace) -> int:
     project = open_project(args)
-    low = number(args.low) if args.low is not None else None
-    high = number(args.high) if args.high is not None else None
+    known = bench_values(project.bench)
+    low = number(args.low, known) if args.low is not None else None
+    high = number(args.high, known) if args.high is not None else None
     sim = Simulator()
     try:
         if args.tran:

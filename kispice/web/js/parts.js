@@ -259,7 +259,7 @@ async function applyPartModel({ ref }, model) {
   sent.set(ref, mine);
   const timer = setTimeout(() => {
     mine.slow = true;
-    view.draw();
+    view.later();
   }, 300);
   let failed = '';
   try {
@@ -272,7 +272,7 @@ async function applyPartModel({ ref }, model) {
   if (failed && detailRef !== ref) toast('error', `${ref}: ${failed}`);
   else if (failed) modelError = failed;
   else if (lastModelRef === ref) lastModelRef = null;
-  view.draw();
+  view.later();
 }
 
 /** Search the LTspice library. Only the list of the results changes, so that the user can go on typing. */
@@ -346,7 +346,7 @@ async function uploadModelFile(file) {
     await loadModelFiles(modelFilesFor);
   } catch (err) {
     modelError = err.message || String(err);
-    view.draw();
+    view.later();
   }
 }
 

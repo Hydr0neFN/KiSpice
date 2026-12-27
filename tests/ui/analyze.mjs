@@ -122,6 +122,25 @@ const scenario = async ({ page, shot, until, click, fill, forgive }) => {
     && !document.querySelector('#tab-analyze [data-group="balance"] header button').disabled);
   await set('#tab-analyze [data-group="balance"] input[title^="Start of the average"]', '0');
 
+  // ---- An answer that comes while the user types does not take the text away ----
+  const trace = '#tab-analyze [data-group="spectrum"] input[title="Trace for the spectrum"]';
+  await scrollGroup(page, 'spectrum');
+  await set(trace, 'V(+5V)');
+  await fill(trace, 'V(/SEN');
+  const reply = page.waitForResponse((r) => /\/balance/.test(r.url()));
+  const tick = () => page.evaluate((s) => {
+    document.querySelector('#tab-analyze [data-group="balance"] table.analyze-table tbody input[type="checkbox"]').click();
+    return document.querySelector(s).value;
+  }, trace);
+  const texts = [await tick()];
+  await reply;
+  await new Promise((r) => setTimeout(r, 200));
+  await page.keyboard.type('SE_IN)');
+  texts.push(await page.$eval(trace, (el) => el.value));
+  assert(texts.join(' ') === 'V(/SEN V(/SENSE_IN)', `The panel took the text of the user away: ${texts.join(' ')}`);
+  await page.keyboard.press('Enter');
+  await click('#tab-analyze [data-group="balance"] table.analyze-table tbody input[type="checkbox"]');
+
   // ---- A run that ends while the balance is on its way is not lost ----
   await page.evaluate(async () => {
     const { runJob, readRuns } = await import('/js/core.js');

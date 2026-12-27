@@ -146,11 +146,11 @@ function fillForms() {
 async function runJobStudy(state, path, body) {
   const seq = ++state.seq;
   const { circuit } = app.state;
-  const job = await runStudy(state, view.draw, path, body);
+  const job = await runStudy(state, view.later, path, body);
   if (seq !== state.seq) return null;
   if (job) {
     Object.assign(state, { result: job.result, circuit });
-    view.draw();
+    view.later();
   }
   return job;
 }
@@ -159,7 +159,7 @@ async function runJobStudy(state, path, body) {
 
 /** Run a transient for a group. The analysis of the bench stays as it is. */
 async function runTransient(state, analysis = app.state.bench.analysis, currents = false) {
-  const job = await runStudy(state, view.draw, '/api/run', {
+  const job = await runStudy(state, view.later, '/api/run', {
     live: false,
     currents,
     analysis: analysis?.type === 'tran' ? analysis : { type: 'tran', ...(app.info?.analyses?.tran || { stop: '10m' }) },
@@ -167,7 +167,7 @@ async function runTransient(state, analysis = app.state.bench.analysis, currents
   if (!job) return;
   if (job.result?.error) state.error = job.result.error;
   await readRuns();
-  view.draw();
+  view.later();
 }
 
 function spectrumBody() {
@@ -199,7 +199,7 @@ async function computeSpectrum() {
   } finally {
     if (seq === spectrum.seq) {
       spectrum.busy = false;
-      view.draw();
+      view.later();
     }
   }
 }
@@ -219,7 +219,7 @@ async function downloadSpectrumCsv() {
   } catch (error) {
     if (seq !== spectrum.seq) return;
     spectrum.error = error.message || String(error);
-    view.draw();
+    view.later();
   }
 }
 
@@ -521,7 +521,7 @@ async function fetchBalance() {
   balance.error = '';
   balance.rerun = false;
   balance.fetchedRunId = run.id;
-  view.draw();
+  view.later(); // a new run starts this too
   const params = new URLSearchParams();
   if (balance.loadRefs.size) params.set('loads', [...balance.loadRefs].sort().join(','));
   if (run.analysis.type === 'tran' && balance.from) params.set('from', balance.from);
@@ -537,7 +537,7 @@ async function fetchBalance() {
   } finally {
     if (seq === balance.seq) {
       balance.busy = false;
-      view.draw();
+      view.later();
       maybeFetchBalance(); // a run that ended during the request
     }
   }
