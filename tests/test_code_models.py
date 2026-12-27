@@ -1,13 +1,14 @@
 """The code models of ngspice are files of their own (*.cm). On some Linux systems they are in another package than the library."""
 import dataclasses
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from tests import ngrun
-from kispice.kicad.cli import _find_codemodels
+from kispice.kicad.cli import KiCad, KiCadError, _find_codemodels
 from kispice.ngspice.engine import EngineError, Worker
 
 
@@ -28,6 +29,31 @@ class Place(unittest.TestCase):
                 self.assertEqual(_find_codemodels(None), str(folder))
                 del os.environ["KISPICE_CODEMODELS"]
                 self.assertEqual(_find_codemodels(str(library)), str(folder))
+
+
+class Refused(unittest.TestCase):
+    FAKE = """if 1:
+        import os, sys
+        print("Checking component X")
+        if os.environ.get("TMPDIR") == %r or %r:
+            sys.exit("03:41:26: Warning: Invalid lock file '/tmp/org.kicad.kicad/instances/kicad-cli-10.0'.")
+        sys.exit("R_pkg of /home/me/kicad-cli-demo/x.ibs is missing")
+    """
+
+    def test_a_bad_lock_file_does_not_hide_the_reason(self):
+        """After the warning, kicad-cli writes none of its errors. It writes them in a temporary folder of its own."""
+        with tempfile.TemporaryDirectory(prefix="kispice-test-") as folder, mock.patch.dict(os.environ, TMPDIR=folder):
+            for always, text in ((False, "R_pkg of /home/me/kicad-cli-demo/x.ibs is missing"), (True, "03:41:26: Warning: Invalid lock file")):
+                with self.subTest(text), self.assertRaises(KiCadError) as caught:
+                    KiCad(cli=[sys.executable, "-c", self.FAKE % (folder, always)]).run("sch", "export")
+                self.assertIn("failed (exit 1): " + text, str(caught.exception))
+
+    def test_warnings_about_fonts_show_only_without_another_reason(self):
+        font = "Fontconfig error: Cannot load default config file"
+        for told, text in ((font, font), (font + "\nFailed to load the schematic", "Failed to load the schematic")):
+            with self.subTest(text), self.assertRaises(KiCadError) as caught:
+                KiCad(cli=[sys.executable, "-c", "import sys; sys.exit(%r)" % told]).run("sch", "export")
+            self.assertTrue(str(caught.exception).endswith("failed (exit 1): " + text), caught.exception)
 
 
 @unittest.skipUnless(ngrun.NGLIB, "ngspice is not installed")

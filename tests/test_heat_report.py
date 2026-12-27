@@ -6,7 +6,6 @@ import contextlib
 import io
 import json
 import re
-import shutil
 import tempfile
 import threading
 import unittest
@@ -560,7 +559,7 @@ class HeatReportCommand(unittest.TestCase):
     def test_cli_html_option(self):
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "board"
-            shutil.copytree(EXAMPLE, target)
+            ngrun.copy_project(EXAMPLE, target)
             report_file = Path(folder) / "heat-report.html"
             out = io.StringIO()
             err = io.StringIO()

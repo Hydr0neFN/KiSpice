@@ -144,7 +144,7 @@ class Study(unittest.TestCase):
     def project(self, heat, analysis=None, bare=False):
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, str(folder), True)
-        shutil.copytree(str(EXAMPLE), str(folder / "b"))
+        ngrun.copy_project(EXAMPLE, folder / "b")
         if bare:
             for f in (folder / "b").glob("*.kicad_pcb"):
                 f.unlink()

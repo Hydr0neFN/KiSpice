@@ -4,6 +4,7 @@ Every .ibs text is made inside this file. Expected values come from the table da
 """
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -12,9 +13,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests import ngrun
 from tests.test_own_text import part
+from kispice import kicad
 from kispice.kicad.spicefile import no_package
 from kispice.parts import buffers, chip, ibis
 from kispice.parts.attach import LtspiceLibrary, bind, list_models, read_model
@@ -1655,9 +1658,16 @@ class KiCadsOwn(Files):
 
     def test_the_reason_when_kicad_refuses_a_file(self):
         self.package = None  # KiCad wants the three values
-        notes = " ".join(Project(self.write_project("a", "2pF NA NA")).notes)
-        self.assertIn("KiCad cannot write the SPICE netlist", notes)
-        self.assertIn("R_pkg", notes)
+        # On Linux, a lock file that kicad-cli cannot read hides its errors. Two kicad-cli that start together can cause this too.
+        lock = self.folder / "org.kicad.kicad" / "instances" / ("kicad-cli-" + ".".join(kicad.find().version.split(".")[:2]))
+        lock.parent.mkdir(parents=True)
+        lock.touch(0o600)
+        for name, env in (("a", {}), ("b", {"TMPDIR": str(self.folder)})):
+            with self.subTest(name), mock.patch.dict(os.environ, env):
+                notes = " ".join(Project(self.write_project(name, "2pF NA NA")).notes)
+                self.assertIn("KiCad cannot write the SPICE netlist", notes)
+                self.assertIn("R_pkg", notes)
+                self.assertNotIn("lock file", notes)
 
     def test_a_file_without_one_package_value(self):
         """KiCad 9 makes a circuit with -1 ohm, -1 H or -1 F from it. The output is then 0 V."""

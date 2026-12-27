@@ -249,7 +249,7 @@ class HeatSharesTests(unittest.TestCase):
     def test_no_shares_when_runaway_or_not_settled(self) -> None:
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, str(folder), True)
-        shutil.copytree(str(EXAMPLE), str(folder / "b"))
+        ngrun.copy_project(EXAMPLE, folder / "b")
         p = Project(folder / "b")
         p.bench["heat"] = {"cell": 2.0, "traces": False, "parts": {"U1": {"power": 1.0, "jb": 5.0}}}
         study = HeatStudy(None, p)  # type: ignore[arg-type]

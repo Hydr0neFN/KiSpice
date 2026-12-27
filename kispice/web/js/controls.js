@@ -30,22 +30,36 @@ export function netMenu(net, x, y) {
 // ---- panels ----------------------------------------------------------------------------------------------------------------------------
 
 const TEXT_FIELD = 'textarea, input:not([type=checkbox], [type=radio], [type=range], [type=file], [type=button])';
+const LIST_OPEN = 5000; // ms, see listOpen()
 let edited = null; // the text field with a text that is not in use yet, or the select that the user opened
+let touched = 0; // the time of the last press or key on a select
 let restoring = false;
 
+function onSelect(select) {
+  edited = select;
+  touched = performance.now();
+}
+
 addEventListener('input', (e) => { if (e.target.matches?.(TEXT_FIELD)) edited = e.target; }, true);
-addEventListener('pointerdown', (e) => { edited = e.target.closest?.('select') || edited; }, true);
+addEventListener('pointerdown', (e) => { const select = e.target.closest?.('select'); if (select) onSelect(select); }, true);
 for (const end of ['change', 'focusout']) addEventListener(end, (e) => { if (e.target === edited) edited = null; }, true);
 addEventListener('keydown', (e) => {
   const el = e.target;
-  if (el.tagName === 'SELECT' && e.key !== 'Tab') edited = el;
+  if (el.tagName === 'SELECT' && e.key !== 'Tab') onSelect(el);
   else if (el.tagName === 'INPUT' && e.key === 'Enter') setTimeout(() => { if (edited === el && !el.classList.contains('wrong')) edited = null; });
 }, true);
 
+/**
+ * True while the list of a select is open. A select tells nothing when the user leaves its list without a change.
+ * An older browser does not know :open. There the list counts as open for some seconds after the last press or key.
+ */
+const listOpen = (select) => (CSS.supports('selector(:open)') ? select.matches(':open') : select === edited && performance.now() - touched < LIST_OPEN);
+
 /** True while the user types in root or has a list open there: a redraw would take the text away. */
-export function isEditing(root) {
+function isEditing(root) {
   const el = document.activeElement;
-  return Boolean(el && root.contains(el) && (el === edited || el.getAttribute('aria-expanded') === 'true'));
+  if (!el || !root.contains(el)) return false;
+  return el.tagName === 'SELECT' ? listOpen(el) : el === edited || el.matches('[role=combobox][aria-expanded=true]');
 }
 
 const nameOf = (el) => el.dataset.key || el.getAttribute('aria-label') || el.title || el.textContent;
@@ -70,37 +84,35 @@ export function keepPlace(root, work) {
 
 /**
  * The drawing of a panel. render() returns its content.
- * draw() draws now. later() waits while the user types in the panel or holds a mouse button on it: a click needs the same button at both ends.
+ * draw() draws now: for an action of the user. later() waits while the user types in the panel or holds a mouse button on it: a click needs the same
+ * button at both ends. An answer of the server uses later().
  * A button that changes its name needs data-key.
  */
 export function panel(root, render) {
-  let wanted = false;
+  let timer = 0; // the next look at a user who is busy, while a drawing waits
   let presses = 0;
   let held = 0; // the number of the press that holds the panel, or 0
   const draw = () => {
-    wanted = false;
+    clearTimeout(timer);
     keepPlace(root, () => root.replaceChildren(...[render()].flat(Infinity).filter(Boolean)));
     pruneFloatingErrors();
   };
+  // Look again and again: there are many ways to end the typing, and some fields keep their events for themselves.
   const later = () => {
-    if (held || isEditing(root)) wanted = true;
+    clearTimeout(timer);
+    if (held || isEditing(root)) timer = setTimeout(later, 100);
     else draw();
   };
-  const check = () => setTimeout(() => wanted && later());
   const release = () => {
     const ended = held;
     setTimeout(() => {
       if (held === ended) held = 0; // on a busy page the next press comes before this timer
-      check();
     });
   };
   root.addEventListener('pointerdown', () => {
     held = ++presses;
     for (const name of ['pointerup', 'pointercancel', 'dragend']) addEventListener(name, release, { once: true });
   });
-  root.addEventListener('focusout', check);
-  root.addEventListener('change', check);
-  root.addEventListener('keydown', (e) => e.key === 'Enter' && check());
   return { draw, later };
 }
 
@@ -118,7 +130,7 @@ function jobRow() {
   return row;
 }
 
-/** Run a study of a panel. state.row is its line while it runs, state.error the text of a failure. Resolves to the job, or to null. */
+/** Run a study of a panel. state.row is its line while it runs, state.error the text of a failure. draw: later() of the panel, because the user can type when the study ends. Resolves to the job, or to null. */
 export async function runStudy(state, draw, path, body) {
   state.error = '';
   state.row = jobRow();
@@ -346,9 +358,13 @@ export function picker({ value = '', options, onChange, title = '', placeholder 
     input.setAttribute('aria-expanded', 'false');
     input.removeAttribute('aria-activedescendant');
   };
-  const choose = (option) => {
+  const settle = (text) => { // the focus can stay here, but the user types no more
     close();
-    input.value = option.label;
+    if (edited === input) edited = null;
+    input.value = text;
+  };
+  const choose = (option) => {
+    settle(option.label);
     input.classList.remove('wrong');
     if (option.value !== present) onChange((present = option.value));
   };
@@ -404,10 +420,8 @@ export function picker({ value = '', options, onChange, title = '', placeholder 
         close();
         if (text !== present) onChange((present = text));
       }
-    } else if (e.key === 'Escape' && list) {
-      input.value = labelOf(present);
-      close();
-    } else return;
+    } else if (e.key === 'Escape' && list) settle(labelOf(present));
+    else return;
     e.preventDefault();
     e.stopPropagation();
   });

@@ -101,7 +101,7 @@ def _supplies(s: Session, m: Any, q: Query, b: Any) -> Any:
 
 def _run(s: Session, m: Any, q: Query, b: Any) -> Any:
     b = as_object(b)
-    return s.start_run(analysis_in(b), bool(b.get("live"))).view()
+    return s.start_run(analysis_in(b), bool(b.get("live")), bool(b.get("currents"))).view()
 
 
 def _checks(s: Session, m: Any, q: Query, b: Any) -> Any:

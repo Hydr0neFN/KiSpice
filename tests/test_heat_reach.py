@@ -32,7 +32,7 @@ def _make_bare_project(cleanup, heat, analysis=None, loads=None):
     folder = Path(tempfile.mkdtemp())
     cleanup(shutil.rmtree, str(folder), True)
     dst = folder / "b"
-    shutil.copytree(str(EXAMPLE), str(dst))
+    ngrun.copy_project(EXAMPLE, dst)
     for pcb in dst.glob("*.kicad_pcb"):
         pcb.unlink()
     p = Project(dst)

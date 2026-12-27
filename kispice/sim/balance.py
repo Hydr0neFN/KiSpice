@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..expr import ExprError, Wave, _window, integral
-from .analysis import Result
+from .analysis import NotMeasured, Result
 from .heat import SILENT
 
 MIN_INPUT = 1e-6  # 1 uW: below this, efficiency is not defined
@@ -56,6 +57,37 @@ def _mean_value(value: Any, low: Optional[float], high: Optional[float]) -> floa
     return float(value)
 
 
+def _stored(result: Result, ref: str, watts: float, low: float, high: float) -> float:
+    """Return the power that goes into the store of a coil or a capacitor (negative: it gives energy back). Its resistance takes the rest.
+
+    A capacitor: the charge that stays in it, times its mean voltage. A coil: the same with its flux and its current. In a settled circuit both are 0.
+    """
+    model, comp = result.models[ref], result.design.components[ref]
+    kind = model.kind if model.kind in ("C", "L") else comp.prefix if len(comp.pins) == 2 else ""  # a model of the user has another kind
+    if kind not in ("C", "L") or "R" in (model.kind, model.element):
+        return 0.0
+    pins = [p.id for p in comp.pins.values() if p.net]
+    measured = [p for p in pins if p in result.deck.currents]
+    if len(pins) != 2 or not measured:
+        return min(watts, 0.0)
+    one, other = measured[0], pins[1 - pins.index(measured[0])]
+    volts, amps = result.trace("V(%s, %s)" % (one, other)), result.trace("I(%s)" % one)
+    name = "ESR" if kind == "C" else "DCR"
+    ohms = model.p(name) / model.count if name in model.params else 0.0
+    if kind == "C":
+        leak = model.count * _mean_value(volts, low, high) / model.p("Rpar") if "Rpar" in model.params and model.p("Rpar") else 0.0  # amperes
+        return (_mean_value(amps, low, high) - leak) * (_middle(volts, low, high) - ohms * _middle(amps, low, high))
+    if name not in model.params and model.element != "L":  # the coil of a user model can have any resistance
+        return min(watts, 0.0)
+    return (_mean_value(volts, low, high) - ohms * _mean_value(amps, low, high)) * _middle(amps, low, high)
+
+
+def _middle(wave: Wave, low: float, high: float) -> float:
+    """Return the value in the middle between the start and the end of the window."""
+    part = _window(wave, low, high)
+    return 0.5 * (float(part.y[0]) + float(part.y[-1]))
+
+
 def power_balance(result: Result, load_refs: Iterable[str] = (),
                   low: Optional[float] = None, high: Optional[float] = None) -> BalanceResult:
     """Compute the power balance from an operating point or transient Result.
@@ -64,6 +96,8 @@ def power_balance(result: Result, load_refs: Iterable[str] = (),
     """
     if result.kind not in ("op", "tran"):
         raise ExprError("Power balance needs an operating point or a transient result.")
+    if result.deck.sense is not None:
+        raise NotMeasured("The circuit is large, so this run holds only the currents that its traces need. The power balance needs the currents of all parts.")
     if result.kind == "tran" and (low is not None or high is not None):
         _, x = result.axis()
         first, last = float(x[0]), float(x[-1])
@@ -72,6 +106,8 @@ def power_balance(result: Result, load_refs: Iterable[str] = (),
         if ends[0] < first - slack or ends[1] > last + slack or not ends[0] < ends[1]:  # else each part looks unknown and the sums are 0
             raise ExprError("The window %g s to %g s is outside the run (%g s to %g s) or empty." % (ends[0], ends[1], first, last))
         low, high = max(ends[0], first), min(ends[1], last)
+        if not low < high:
+            raise ExprError("The window starts at the end of the run (%g s)." % last)
         win: Optional[List[float]] = [low, high]
     elif result.kind == "tran":
         _, x = result.axis()
@@ -91,6 +127,7 @@ def power_balance(result: Result, load_refs: Iterable[str] = (),
     input_power = 0.0
     load_power = 0.0
     all_taken = 0.0
+    stored: Dict[str, float] = {}
 
     for name in result.deck.supplies:
         if name in result.deck.loads:
@@ -141,6 +178,8 @@ def power_balance(result: Result, load_refs: Iterable[str] = (),
         if is_load:
             load_power += watts
         all_taken += watts
+        if win is not None and abs(watts) >= MIN_INPUT:
+            stored[ref] = _stored(result, ref, watts, win[0], win[1])
         parts.append({"ref": ref, "watts": watts, "load": is_load})
 
     marked = bool(bench_loads) or any(p["load"] for p in parts) or charged
@@ -155,7 +194,13 @@ def power_balance(result: Result, load_refs: Iterable[str] = (),
     efficiency: Optional[float] = None if input_power < MIN_INPUT or not marked else load_power / input_power
 
     if result.kind == "tran" and input_power >= MIN_INPUT and abs(error) > 0.02 * input_power:
-        notes.append("The balance error is above 2 % of input: the window is not a whole number of periods or the circuit is still settling.")
+        notes.append("The balance error is above 2 %% of input: %s." % ("the power of some parts is unknown" if unknown else "set a smaller largest time step"))
+    net = sum(stored.values())
+    if abs(net) > 0.02 * max(input_power, load_power, MIN_INPUT):
+        most = max(stored, key=lambda ref: math.copysign(1.0, net) * stored[ref])
+        notes.append(
+            "The coils and capacitors %s %.3g W on average, the most %s %s: the circuit is not settled, or the average does not cover whole periods. "
+            "So the losses and the efficiency are wrong. Run the transient longer, and start the average later." % (("take", net, "in", most) if net > 0.0 else ("give", -net, "from", most)))
 
     return BalanceResult(
         input=input_power,

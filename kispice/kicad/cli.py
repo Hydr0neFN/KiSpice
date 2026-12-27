@@ -24,6 +24,11 @@ class KiCadError(RuntimeError):
     """KiCad is missing or a kicad-cli command failed."""
 
 
+# On Linux, kicad-cli has a lock file in the temporary folder: org.kicad.kicad/instances/kicad-cli-10.0. When it cannot read this file (a second kicad-cli
+# starts at the same moment, or the file is damaged), it gives a warning and then writes none of its errors. In another temporary folder it writes them.
+_BAD_LOCK = re.compile(rb"[/\\]instances[/\\]kicad-cli-")
+
+
 def cache_dir() -> Path:
     """Return the cache folder of KiSpice."""
     env = os.environ.get("KISPICE_CACHE")
@@ -110,19 +115,29 @@ class KiCad:
         """Run kicad-cli and raise KiCadError when it fails. cache is a folder that KiCad uses in place of its own cache."""
         if not self.cli:
             raise KiCadError("kicad-cli was not found. Install KiCad 9 or later, or set KISPICE_KICAD_CLI.")
-        env = dict(os.environ, KICAD_CACHE_HOME=str(cache)) if cache else None
+        env = dict(os.environ, KICAD_CACHE_HOME=str(cache)) if cache else dict(os.environ)
+        done = self._start(args, timeout, env)
+        if done.returncode != 0 and _BAD_LOCK.search(done.stderr):
+            own = tempfile.mkdtemp(prefix="kispice-")
+            try:
+                done = self._start(args, timeout, dict(env, TMPDIR=own))
+            finally:
+                shutil.rmtree(own, ignore_errors=True)
+        if done.returncode != 0:
+            told = [[ln.strip() for ln in out.decode("utf-8", "replace").splitlines() if ln.strip()] for out in (done.stderr, done.stdout)]
+            found = [[ln for ln in lines if "ontconfig" not in ln] for lines in told]
+            lines = list(dict.fromkeys(found[0] or found[1] or told[0] + told[1]))
+            if len(lines) > 6:  # the first lines tell the reason, the last ones what came of it
+                lines[4:-2] = ["..."]
+            raise KiCadError("kicad-cli %s failed (exit %d): %s" % (" ".join(args[:4]), done.returncode, " | ".join(lines)))
+
+    def _start(self, args: Sequence[str], timeout: float, env: Dict[str, str]) -> "subprocess.CompletedProcess[bytes]":
         try:
-            done = subprocess.run(self.cli + list(args), capture_output=True, timeout=timeout, env=env)
+            return subprocess.run(self.cli + list(args), capture_output=True, timeout=timeout, env=env)
         except subprocess.TimeoutExpired as exc:
             raise KiCadError("kicad-cli did not finish in %g s: %s" % (timeout, " ".join(args[:4]))) from exc
         except OSError as exc:
             raise KiCadError("kicad-cli did not start: %s" % exc) from exc
-        if done.returncode != 0:
-            found = [[ln.strip() for ln in out.decode("utf-8", "replace").splitlines() if ln.strip() and "ontconfig" not in ln] for out in (done.stderr, done.stdout)]
-            lines = list(dict.fromkeys(found[0] or found[1]))
-            if len(lines) > 6:  # the first lines tell the reason, the last ones what came of it
-                lines[4:-2] = ["..."]
-            raise KiCadError("kicad-cli %s failed (exit %d): %s" % (" ".join(args[:4]), done.returncode, " | ".join(lines)))
 
 
 _found: Dict[str, KiCad] = {}
