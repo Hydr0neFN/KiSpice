@@ -9,9 +9,9 @@ Repairs after a test of each function from the view of a user.
 
 ### Added
 
-- **CSV for the next program:** `run`, `noise`, `loop`, `spectrum` and `emi` accept `--csv -` and write only the CSV to stdout. Notes and warnings go to stderr. `emi` tells there which frequency the map is.
+- **CSV for the next program:** `run`, `noise`, `loop`, `spectrum` and `emi` accept `--csv -` and write only the CSV to stdout. Notes, warnings and the results of `--measure` go to stderr. `emi` tells there which frequency the map is.
 - **AC sweeps:** 50 points per decade by default, and `kispice run --ac` accepts `--points N` (1 to 1000). A saved bench keeps its own number.
-- **Debug, moving nets:** a net or a supply current that moves with a generator shows "moves with SIG1", not a false fault. Set the generator to DC to compare it.
+- **Debug, moving nets:** a net or a supply current that moves with a square, triangle, PWL or CSV generator shows "moves with SIG1", not a false fault. Set the generator to DC to compare it.
 - **Debug, open inputs:** an input without a known voltage no longer makes each supply of the board uncertain. Only the nets and supply currents that follow the input do not count, and **First power-on** shows "depends on" with the name of the input.
 - **Debug, the result:** the page lists each reading that is off, unsure or an error, shows which readings a group of faults does not explain, and tells when the time ran out before all faults were calculated.
 
@@ -43,7 +43,7 @@ Command line and files:
 - `kispice run --measure EXPR --csv FILE` without `--trace` writes the probes of the bench, as its help says. It wrote the measured number as a constant column. Without probes, `--csv` ends with an error.
 - On Windows, the CSV files of `noise`, `loop` and `spectrum` have no empty line after each row.
 - On Windows, two KiSpice processes can export the same project at the same time. One failed with "Permission denied".
-- `--json`, `--csv -`, the arguments of `search` and the exit codes of `emi` have a help text.
+- `--json`, `--csv -`, the arguments of `search` and the exit codes of `emi` have a help text. The note about the power balance names `--load REF`.
 
 Page:
 
