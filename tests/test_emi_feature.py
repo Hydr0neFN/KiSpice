@@ -532,14 +532,16 @@ class TestEmiRoutes(unittest.TestCase):
             kept = emi_feature._reference(self.session, None, {}, {"keep": True})
             self.assertNotIn(emi_feature._CIRCUIT_NOTE, kept["change"]["notes"])
 
-            base = [".options temp=27 reltol=1e-4", "L_l1 l1_e vout 1e-05", ".save v(vout)", ".nodeset v(vout)=3"]
+            base = [".options temp=27 reltol=1e-4", "L_l1 l1_e vout 1e-05", ".save v(vout)", ".nodeset v(vout)=3", "V_s1 s1_e 0 DC 12"]
             self._set_deck(base)
             self._calculate_and_keep()
             for number, (lines, note) in enumerate((
-                ([".save v(vout) v(sw)", ".nodeset v(vout)=3.3", base[1], ".options temp=27 reltol=1e-5 itl4=99"], False),
-                ([base[0], "L_l1 l1_e vout 2.2e-06"], True),
-                ([".options temp=60 reltol=1e-4", base[1]], True),
-                (base[:2] + ["R_r9 vout 0 10"], True),
+                ([".save v(vout) v(sw)", ".nodeset v(vout)=3.3", base[1], ".options temp=27 reltol=1e-5 itl4=99", base[4]], False),
+                ([base[0], "L_l1 l1_e vout 2.2e-06"] + base[2:], True),
+                ([".options temp=60 reltol=1e-4"] + base[1:], True),
+                (base + ["R_r9 vout 0 10"], True),
+                (base[:4] + ["V_s1 s1_e 0 DC 12 PWL(0 0 20u 12)"], False),  # the run setting "startup"
+                (base[:4] + ["V_s1 s1_e 0 DC 13 PWL(0 0 20u 13)"], True),
             )):
                 with self.subTest(number=number):
                     self._set_deck(lines)

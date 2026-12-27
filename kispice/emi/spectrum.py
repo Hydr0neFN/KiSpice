@@ -260,6 +260,7 @@ def _quiet_times(times: Sequence[float], values: Sequence[float], flat: float, l
     low: Deque[int] = deque()
     new = a = b = 0
     last = len(times) - 2
+    quiet = False  # the window before this one
     for start in sorted({t for t in times if t <= end - least} | {t - least for t in times if t >= first + least}):
         stop = start + least
         while new < len(times) and times[new] <= stop:
@@ -281,11 +282,12 @@ def _quiet_times(times: Sequence[float], values: Sequence[float], flat: float, l
         ends = at(start, a), at(stop, b)
         top = max(ends + ((values[high[0]],) if high else ()))
         bottom = min(ends + ((values[low[0]],) if low else ()))
-        if top - bottom >= flat:
-            continue
-        if out and start <= out[-1][1]:
+        before, quiet = quiet, top - bottom < flat
+        if quiet and before:  # no sample comes or goes between the two windows, so all windows between them are quiet too
             out[-1] = out[-1][0], stop
-        else:
+        elif quiet and out and start <= out[-1][1]:
+            out[-1] = out[-1][0], stop
+        elif quiet:
             out.append((start, stop))
     return out
 
@@ -574,13 +576,24 @@ def find_rhythm(
     if ft[-1] <= ft[0]:
         raise ValueError(_NO_RHYTHM)
 
-    whole, strong, cross, period = _steady_rhythm(ft, currents, least)
-    values = [float(v) for v in currents[strong]]
+    whole: Optional[Rhythm] = None
+    try:
+        whole, strong, cross, period = _steady_rhythm(ft, currents, least)
+        values = [float(v) for v in currents[strong]]
+    except ValueError:
+        # The record can end less than `least` periods after a pause. Then the usual distance of the edges is the period.
+        _rms, strong, values, _th, _vh = _rank_pins(ft, currents, 0.5 * (ft[0] + ft[-1]))[0]
+        cross = pin_crossings(ft, values)
+        if len(cross) <= least:
+            raise
+        period = statistics.median(b - a for a, b in zip(cross, cross[1:]))
     t_end = ft[-1]
     near_end = 1e-6 * period
     # The first half does not count, because a converter that starts can stop for some time.
     pauses = _pauses(ft, values, cross, period)
     if not pauses or pauses[-1][1] <= 0.5 * (ft[0] + t_end):
+        if whole is None:
+            raise ValueError(_NO_RHYTHM)
         return whole
 
     # The times with switching between the pauses, the last one first.
@@ -605,6 +618,8 @@ def find_rhythm(
         shown = before[-1] if before and pause[0] - before[-1] <= period else pause[0]
         count = _walk_back(before, 1)[1] if pause[1] <= start + near_end and before and shown == before[-1] else 0
         return replace(part, end=done, drift=_last_drift(t_piece, piece[pin], part.f0, done, _ac_rms(t_piece, piece[pin])), pause=(shown, pause[1]), before=count)
+    if whole is None:
+        raise ValueError(_NO_RHYTHM)
     return whole
 
 

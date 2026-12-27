@@ -7,6 +7,7 @@ import copy
 import csv
 import io
 import math
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +19,7 @@ from ..bench import values as bench_values
 from ..expr import number
 from ..kicad.board import Board
 from ..layout.planes import board_box
+from ..parts.model import rise
 from ..ngspice.engine import Cancelled
 from ..session import RUN_LIMIT, Job, Session
 from ..sim.analysis import Simulator, failure
@@ -36,10 +38,14 @@ _BOX_NOTE = "The two boards do not have the same outline or place. Compare the l
 _CIRCUIT_NOTE = "The circuit, or a name in it, changed after the reference was kept. So the change can have another cause than the layout."
 
 
+_STARTUP = re.compile(r"\s+%s$" % re.escape(rise("#")).replace(re.escape("#"), r"\S+"))
+
+
 def _circuit_key(lines: Sequence[str]) -> str:
     """Return a text that changes with the simulated circuit.
 
     The lines of the deck hold the values, the models and the nets of the schematic and the bench. What is saved and the settings of ngspice are not the circuit.
+    The run setting "startup" is no change of the circuit either: it only adds a rise from 0 to each DC source.
     """
     kept: List[str] = []
     for line in lines:
@@ -49,7 +55,7 @@ def _circuit_key(lines: Sequence[str]) -> str:
             continue
         if word == ".options":
             line = " ".join(w for w in words if w.lower().startswith("temp="))
-        kept.append(line)
+        kept.append(_STARTUP.sub("", line))
     return "\n".join(sorted(kept))
 
 

@@ -619,7 +619,7 @@ class TestEmiSim(unittest.TestCase):
         cap_p = emi_sim.capture(res_p, board, lines=[f0])
         cap_c = emi_sim.capture(res_c, board, lines=[f0])
         self.assertTrue(any(
-            "The switching pauses from 20 us to 50 us." in n  # the rising edge at 10 periods, and the end of the run
+            "The switching pauses from 20 us to 50 us:" in n  # the rising edge at 10 periods, and the end of the run
             and "The map shows the time with switching." in n
             and "repeat rate of the burst" in n
             for n in cap_p.notes
@@ -699,6 +699,9 @@ class TestEmiSim(unittest.TestCase):
             cap_moved = emi_sim.capture(res, board, frequency=495e3, lines=[500e3], **kw)
             self.assertEqual(cap_moved.f0, 500e3)
             self.assertTrue(any("has 500 kHz, not the given 495 kHz" in n for n in cap_moved.notes), cap_moved.notes)
+            cap_far = emi_sim.capture(res, board, frequency=430e3, lines=[430e3], **kw)
+            self.assertEqual(cap_far.f0, 430e3)
+            self.assertFalse(any("KiSpice uses the 500 kHz" in n for n in cap_far.notes), cap_far.notes)
 
     @staticmethod
     def _loop_waves(ts, vs, a="U1", b="U2"):

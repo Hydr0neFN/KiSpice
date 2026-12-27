@@ -258,6 +258,34 @@ class TestRhythm(unittest.TestCase):
         self.assertAlmostEqual(r_low.f0, f_true, delta=0.01 * f_true)
         self.assertIsNone(r_low.pause)
 
+    def test_a_long_pause_with_samples_only_at_the_edges(self) -> None:
+        # ngspice takes long steps in a pause. No sample then shows that the current stays flat between two of them.
+        period, size = 2e-6, {}
+        for k in range(50):
+            for part in (0.0, 0.01, 0.3, 0.31):  # 35 pulses of 1 A, 5 periods without a pulse, 10 pulses of 0.3 A
+                size[(k + part) * period] = (1.0 if k < 35 else 0.0 if k < 40 else 0.3) if part in (0.01, 0.3) else 0.0
+        for k in range(35, 40):
+            for part in (0.0, 0.01, 0.3, 0.31):
+                del size[(k + part) * period]
+        size[100e-6] = 0.0
+        ts = sorted(size)
+        found = find_rhythm(ts, {"Q1.1": [size[t] for t in ts]})
+        self.assertAlmostEqual(found.pause[0], 68e-6, delta=0.1e-6)
+        self.assertAlmostEqual(found.pause[1], 80e-6, delta=0.1e-6)
+        self.assertGreater(found.before, 3)
+
+    def test_a_steady_burst_can_end_soon_after_a_pause(self) -> None:
+        period = 2e-6
+        for more in range(8):  # periods with switching after the last pause: 8 on, 4 off
+            count = 12 * 4 + more
+            ts = [i * period / 40 for i in range(40 * count + 1)]
+            vs = [1.0 if (i // 40) % 12 < 8 and i % 40 < 12 else 0.0 for i in range(len(ts))]
+            with self.subTest(more=more):
+                found = find_rhythm(ts, {"Q1.1": vs})
+                self.assertAlmostEqual(found.f0, 500e3, delta=1.0)
+                self.assertIsNotNone(found.pause)
+                self.assertGreaterEqual(found.periods, 3)
+
     def test_b3_more_than_12_pins_and_longer_period_does_not_fit(self) -> None:
         f0 = 500e3
         t_end = 20.0 / f0

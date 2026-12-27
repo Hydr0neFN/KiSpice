@@ -520,12 +520,12 @@ def capture(
             if 0.25 < ratio <= 0.8:
                 exact = _settling_check(pin_waves, f_gen, min(MOST_PERIODS, steady), t_run, t_win_end)[0] > SETTLED
             if exact:
-                if abs(f0 - f_gen) > 0.001 * f_gen:
-                    notes.append("The currents repeat near %s, but not exactly. KiSpice uses the %s of the generator." % (_fmt_freq(f0, 5), _fmt_freq(f_gen, 5)))
                 f_edges, f0 = f0, f_gen
         refine = mult == 1 and not exact
         if f_user is not None and abs(f0 - f_user) > 0.02 * f_user:
             f0 = 0.0
+        elif f_gen is not None and exact and abs(f_edges - f_gen) > 0.001 * f_gen:
+            notes.append("The currents repeat near %s, but not exactly. KiSpice uses the %s of the generator." % (_fmt_freq(f_edges, 5), _fmt_freq(f_gen, 5)))
         elif f_gen is not None and not exact and "%.5g" % f_gen != "%.5g" % f0:
             notes.append(
                 "The bench has a generator of %s, but the strongest currents repeat at %s. "
@@ -567,7 +567,7 @@ def capture(
 
     if pause:
         notes.append(
-            "The switching pauses from %s to %s. The map shows the time with switching. "
+            "The switching pauses from %s to %s: the current moves by less than 5 %%. The map shows the time with switching. "
             "The emission of a burst also has lines at the repeat rate of the burst: this map does not show them."
             % (_fmt_time(pause[0]), _fmt_time(pause[1]))
         )
