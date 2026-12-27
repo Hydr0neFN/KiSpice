@@ -15,6 +15,7 @@ from kispice.kicad.design import Component, Design, Pin
 from kispice.kicad.spicefile import KicadNetlist
 from kispice.expr import unwrap_degrees
 from kispice.ngspice.deck import Builder, DeckError, _zero_ac
+from kispice.parts import attach
 from kispice.parts.model import Block, Model, Param
 from kispice.sim.analysis import Simulator, operating_point
 from kispice.sim.loop import loop_csv, loop_gain, margins
@@ -200,6 +201,34 @@ class MarginTest(unittest.TestCase):
         lines = ["V1 a b DC 1", "+ AC 1", "R1 a b 1", "+ ac 1"]
         _zero_ac(lines, ())
         self.assertEqual(lines, ["V1 a b DC 1", "+ AC 0", "R1 a b 1", "+ ac 1"])
+
+
+class LoopProbeTest(unittest.TestCase):
+    def test_probe_at_a_model_inverting_input(self) -> None:
+        design = Design("loop")
+        amp = Component("U1", "OPAMP", part="OPAMP")
+        amp.pins = {
+            "1": Pin("U1", "1", "OUT", "output", "OUT"),
+            "2": Pin("U1", "2", "IN-", "input", "FB"),
+            "3": Pin("U1", "3", "IN+", "input", "IN"),
+            "4": Pin("U1", "4", "V-", "power_in", "GND"),
+            "5": Pin("U1", "5", "V+", "power_in", "VCC"),
+        }
+        feedback = Component("R1", "1k", part="R")
+        feedback.pins = {"1": Pin("R1", "1", "1", net="OUT"), "2": Pin("R1", "2", "2", net="FB")}
+        design.components = {"U1": amp, "R1": feedback}
+        _wire_nets(design)
+        design.set_ground("GND")
+        b = benchmod.normalize({"sources": [{"id": "PSU1", "type": "psu", "plus": "VCC", "volts": 5.0}]})
+        ltspice = attach.LtspiceLibrary()
+        for minus in ("inm", "in_m"):
+            with self.subTest(minus=minus):
+                text = (f".subckt amp inp {minus} out vcc vee\n"
+                        f"E1 out vee inp {minus} 1000\nR1 vcc vee 100k\n.ends amp\n")
+                model = attach.bind(amp, {"type": "spice", "text": text}, Path("."), ltspice)
+                self.assertEqual(model.mapping["rows"], [["3", "2", "1", "5", "4"]])
+                deck = Builder(design, {"U1": model, "R1": _res("R1", 1000)}, b).build({"type": "op"}, sense=set(), loop_pin="U1.2")
+                self.assertIn(f"V__loop {deck.loop_node} {deck.nodes['FB']} DC 0 AC 0", deck.lines)
 
 
 @unittest.skipUnless(ngrun.available(), "ngspice is not installed")

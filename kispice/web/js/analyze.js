@@ -121,8 +121,7 @@ function defaultPin() {
     const out = (part.pins || []).find((p) => p.type === 'output' && p.net);
     if (out) return `${part.ref}.${out.num}`;
   }
-  const first = pinOptions()[0];
-  return first ? first.value : '';
+  return '';
 }
 
 function fillForms() {
@@ -488,6 +487,17 @@ function loopResult() {
 }
 
 function loopGroup() {
+  const disabled = () => !loop.pin || Boolean(loop.row);
+  const measure = h('button', {
+    class: 'btn primary small',
+    type: 'button',
+    disabled: disabled(),
+    onclick: () => {
+      if (disabled()) return;
+      measure.disabled = true;
+      runJobStudy(loop, '/api/loop', { pin: loop.pin, start: loop.start, stop: loop.stop });
+    },
+  }, 'Measure loop gain');
   return h('div', { class: 'group', data: { group: 'loop' } },
     h('header', null, h('h3', null, 'Loop gain')),
     h('p', { class: 'hint analyze-intro' }, 'Choose the output of the amplifier or its feedback input.'),
@@ -498,23 +508,13 @@ function loopGroup() {
         options: pinOptions,
         title: 'Pin for loop gain',
         placeholder: 'choose a pin',
-        onChange: (v) => { loop.pin = v; },
+        onChange: (v) => { loop.pin = v; measure.disabled = disabled(); },
       }),
       h('label', null, 'From'),
       numberBox({ value: loop.start, unit: 'Hz', title: 'Loop gain band start', min: 1e-6, onChange: (v) => { loop.start = v; } }),
       h('label', null, 'To'),
       numberBox({ value: loop.stop, unit: 'Hz', title: 'Loop gain band stop', min: 1e-6, onChange: (v) => { loop.stop = v; } })),
-    h('div', { class: 'panel-run' },
-      h('button', {
-        class: 'btn primary small',
-        type: 'button',
-        disabled: Boolean(loop.row),
-        onclick: () => runJobStudy(loop, '/api/loop', {
-          pin: loop.pin,
-          start: loop.start,
-          stop: loop.stop,
-        }),
-      }, 'Measure loop gain')),
+    h('div', { class: 'panel-run' }, measure),
     studyState(loop),
     !loop.error && loopResult());
 }

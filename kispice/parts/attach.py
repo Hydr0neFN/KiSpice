@@ -29,7 +29,7 @@ _MODEL_PINS = {"D": ["A", "K"], "Q": ["C", "B", "E"], "M": ["D", "G", "S"], "J":
 # Names with the same meaning. The first group that holds the name of the model pin and the name of the KiCad pin joins them.
 _SAME = [
     {"+", "IN+", "+IN", "INP", "IN_P", "NONINV", "NON-INV", "VIN+", "INPLUS", "PLUS", "P", "VP_IN", "INPOS", "+INA", "INA+"},
-    {"-", "IN-", "-IN", "INN", "IN_N", "INV", "VIN-", "INMINUS", "MINUS", "N", "VN_IN", "INNEG", "-INA", "INA-"},
+    {"-", "IN-", "-IN", "INN", "IN_N", "INM", "IN_M", "INV", "VIN-", "INMINUS", "MINUS", "N", "VN_IN", "INNEG", "-INA", "INA-"},
     {"V+", "VCC", "VDD", "VS+", "+VS", "VS", "VCC+", "VPOS", "VPLUS", "AVDD", "VP", "+V", "VPWR", "99"},
     {"V-", "VEE", "VSS", "VS-", "-VS", "VCC-", "VNEG", "VMINUS", "VN", "-V", "GND", "50"},
     {"OUT", "VOUT", "O", "OUTPUT", "VO", "OUTA", "Q", "OUT1"},
@@ -218,6 +218,12 @@ def list_models(path: Path, comp: Optional[Component] = None) -> List[Dict[str, 
         rows = [{"name": c.name, "kind": "chip", "mtype": "", "pins": [p.signal for p in c.pins.values()], "best": c.name in best} for c in file.chips.values()]
         return sorted(rows, key=lambda row: not row["best"])
     lib = library.load(path)
+    if lib.status in ("encrypted", "binary"):
+        raise LookupError("This model file is %s and KiSpice cannot use it." % lib.status)
+    if lib.status != "text":
+        raise LookupError("This model file is missing.")
+    if not lib.defs:
+        raise LookupError("This file holds no SPICE model (.model or .subckt).")
     return [{"name": d.name, "kind": d.kind, "mtype": d.mtype, "pins": d.pins} for d in lib.defs.values()]
 
 

@@ -37,6 +37,7 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - `kispice report --show` prints the report even when the folder given with `--out` does not exist.
 - Spectrum CSV from the page keeps expression headers that look like formulas as text in spreadsheets.
 - Power balance warns when stored energy changes even if coils and capacitors cancel out. The bench rejects unknown source and load settings and inverted Tune bounds. Heat errors name the setting and list allowed keys when a part key is unknown.
+- **Loop gain:** KiSpice matches INM and IN_M to the inverting input. If there is no amplifier output to use by default, choose a pin before measuring. **Parts:** From a file explains why an uploaded file offers no model.
 
 ## 0.4.0 beta 2 (2026-12-27, test version)
 

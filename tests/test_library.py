@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from kispice.ltspice import library
 from kispice.ltspice.symgen import add_part
-from kispice.parts.attach import LtspiceLibrary, Part, read_model
+from kispice.parts.attach import LtspiceLibrary, Part, list_models, read_model
 from tests import ngrun
 
 TEXT = """* amplifier\n.param gain=5\n.subckt amp in+ in- out params: k=2\nR1 in+ in-\n+ 10k ; load\nX1 out stage\nD1 out 0 dd\n.ends amp
@@ -60,6 +60,24 @@ class LibraryTest(unittest.TestCase):
         path = self.root / "b.lib"
         path.write_bytes(bytes(range(256)) * 20)
         self.assertNotEqual(library.load(path).status, "text")
+
+    def test_list_models_explains_unusable_files(self):
+        for name, text, reason in (
+            ("vendor.lib", "* Synthetic encrypted model\n", "This model file is encrypted and KiSpice cannot use it."),
+            ("page.lib", "<!doctype html><p>No download available.</p>\n", "This file holds no SPICE model (.model or .subckt)."),
+            ("binary.lib", "<Binary File>\n", "This model file is binary and KiSpice cannot use it."),
+            ("missing.lib", None, "This model file is missing."),
+        ):
+            with self.subTest(name=name):
+                path = self.root / name
+                if text is not None:
+                    path.write_text(text)
+                with self.assertRaises(LookupError) as caught:
+                    list_models(path)
+                self.assertEqual(str(caught.exception), reason)
+        good = self.root / "good.lib"
+        good.write_text(".model test_diode D(Is=1e-14)\n")
+        self.assertEqual(list_models(good), [{"name": "test_diode", "kind": "model", "mtype": "D", "pins": []}])
 
     def test_symbol(self):
         symbol = library.read_asy(self.root / "sym" / "AMP.asy")

@@ -62,6 +62,7 @@ Tabs may import dedicated note-formatting helpers; those helpers do not export `
   reason. `fmtVolts()` and `fmt()` write the correct words. Never show 0 for them.
 - Text comes from users and from model files: use `h()` with strings, never `innerHTML`.
 - Colours: only the variables of css/style.css. Canvas code uses `cssVar('--ink')` and `voltColor(volts)`.
+- In Analyze, Loop gain defaults to a recognized amplifier output; when there is no such default, choose a pin before Measure loop gain is enabled.
 
 ## Controls of core.js
 

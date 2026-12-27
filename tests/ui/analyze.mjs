@@ -263,3 +263,23 @@ const scenario = async ({ page, shot, until, click, fill, forgive }) => {
 };
 
 await bench('analyze light', scenario, { width: 1440, height: 900, keepBench: true });
+
+await bench('buck loop pin selection', async ({ page, click, fill }) => {
+  let loopRequests = 0;
+  page.on('request', (r) => { if (new URL(r.url()).pathname === '/api/loop') loopRequests++; });
+  await click('#for-analyze');
+  const group = '#tab-analyze [data-group="loop"]';
+  const pin = `${group} input[title="Pin for loop gain"]`;
+  const measure = `${group} .panel-run button`;
+  const disabled = () => page.$eval(measure, (b) => b.disabled);
+  await page.waitForSelector(pin, { visible: true });
+  assert(await page.$eval(pin, (el) => el.value === '' && el.placeholder === 'choose a pin'), 'Expected the buck loop picker to start empty');
+  assert(await disabled(), 'Measure loop gain should be disabled without a pin');
+  await clickInGroup(page, 'loop', 'Measure loop gain');
+  await fill(pin, 'L1.1');
+  assert(await disabled(), 'Typing without choosing a pin should not enable Measure loop gain');
+  await page.keyboard.press('Enter');
+  assert(await page.$eval(pin, (el) => el.value.startsWith('L1.1 (')), 'Expected the connected pin L1.1 to be selected');
+  assert(!await disabled(), 'Choosing a pin should enable Measure loop gain immediately');
+  assert(loopRequests === 0, 'Clicking Measure loop gain without a pin sent a request');
+}, { project: 'examples/buck-converter', keepBench: true });
