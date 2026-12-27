@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import json
 import re
-import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -147,7 +146,7 @@ class CliValueErrorsTest(unittest.TestCase):
     def test_expression_in_braces_kept(self):
         self.assertEqual(terminal.changes_in(["R4={10k*K}"]), {"R4": "{10k*K}"})
         with tempfile.TemporaryDirectory() as folder:
-            copy = Path(shutil.copytree(str(EXAMPLE), str(Path(folder) / "board")))
+            copy = Path(ngrun.copy_project(EXAMPLE, Path(folder) / "board"))
             file = next(copy.glob("*.kispice.json"))
             data = json.loads(file.read_text(encoding="utf-8"))
             data["vars"] = [{"name": "K", "value": 2}]
@@ -257,7 +256,7 @@ class RegulatorSubcktBannerTest(unittest.TestCase):
     def test_user_subckt_on_regulator_holds_power_out(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "board"
-            shutil.copytree(EXAMPLE, folder)
+            ngrun.copy_project(EXAMPLE, folder)
             models_dir = folder / "kispice-models"
             models_dir.mkdir(exist_ok=True)
             (models_dir / "reg.lib").write_text(
@@ -301,7 +300,7 @@ class MissingIncludeAndImportTest(unittest.TestCase):
     def test_import_prints_next_steps_and_ref_prefix_and_rdc_place(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "board"
-            shutil.copytree(EXAMPLE, folder)
+            ngrun.copy_project(EXAMPLE, folder)
             bead = Path(tmp) / "bead.s2p"
             bead.write_text(_bead_s2p(), encoding="utf-8")
             reg = Path(tmp) / "reg.lib"

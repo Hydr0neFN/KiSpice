@@ -40,7 +40,7 @@ function chrome() {
 /** Start kispice on a copy of a project. Returns {url, folder, stop}. */
 export async function serve(project = join(ROOT, 'examples/sensor-board'), keepBench = false) {
   const folder = mkdtempSync(join(tmpdir(), 'kispice-ui-'));
-  cpSync(project, folder, { recursive: true });
+  cpSync(project, folder, { recursive: true, filter: (path) => !path.endsWith('.lck') });
   if (!keepBench) for (const name of readdirSync(folder).filter((n) => n.endsWith('.kispice.json'))) rmSync(join(folder, name));
   const root = readdirSync(folder).find((n) => n.endsWith('.kicad_pro')).replace('.kicad_pro', '.kicad_sch');
   const child = spawn(process.env.KISPICE_PYTHON || 'python3', ['-m', 'kispice', 'open', join(folder, root), '--no-browser', '--no-link', '--idle', '120'], { cwd: ROOT, env: { ...process.env, PYTHONPATH: ROOT } });

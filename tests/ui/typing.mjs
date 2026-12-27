@@ -25,6 +25,7 @@ await bench('typing', async ({ page }) => {
         numberBox({ value: T.values.number, unit: 'Hz', title: 'number', onChange: keep('number') }),
         select, area,
         make('button', 'button', { textContent: 'Press', onclick: () => { T.values.clicks = (T.values.clicks || 0) + 1; } }),
+        make('button', 'more', { textContent: 'More', ariaExpanded: 'true' }),
       ];
     });
     T.panel.draw();
@@ -39,6 +40,9 @@ await bench('typing', async ({ page }) => {
     const box = await (await page.$(at(title))).boundingBox();
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   };
+
+  // The next cases run as in a browser that does not know :open.
+  const older = async () => { await page.evaluate(() => { CSS.supports = () => false; }); await sleep(100); };
 
   // name, field, what the user does before the answer, how the user ends it, the value then, the field that keeps the focus
   const cases = [
@@ -58,6 +62,9 @@ await bench('typing', async ({ page }) => {
     ['a select, the same choice', 'select', null, () => press('Enter'), ['select', 'x'], 'select'],
     ['a select, Escape', 'select', null, () => press('Escape'), ['select', 'x'], 'select'],
     ['a select, another choice', 'select', () => press('ArrowDown'), () => press('Enter'), ['select', 'y'], 'select'],
+    ['older browser: a select, the same choice', 'select', older, () => press('Enter'), ['select', 'y'], 'select'],
+    ['older browser: a select, Escape', 'select', older, () => press('Escape'), ['select', 'y'], 'select'],
+    ['older browser: a select, another choice', 'select', async () => { await older(); await press('ArrowUp'); }, () => press('Enter'), ['select', 'x'], 'select'],
   ];
   const wrong = [];
   for (const [name, field, before, end, [key, value], focus] of cases) {
@@ -68,7 +75,7 @@ await bench('typing', async ({ page }) => {
     const during = await page.evaluate(() => T.draws);
     await end();
     let drawn = true;
-    await page.waitForFunction((n) => T.draws > n, { timeout: 2000 }, during).catch(() => { drawn = false; });
+    await page.waitForFunction((n) => T.draws > n, { timeout: name.startsWith('older') ? 7000 : 2000 }, during).catch(() => { drawn = false; });
     const now = await page.evaluate((k) => ({ value: T.values[k], focus: document.activeElement.title || null, open: Boolean(document.querySelector('.picker-list')) }), key);
     if (during !== asked) wrong.push(`${name}: the panel drew while the user was busy`);
     if (!drawn) wrong.push(`${name}: the panel did not draw when the user was ready`);
@@ -78,5 +85,9 @@ await bench('typing', async ({ page }) => {
     await out();
     await sleep(150);
   }
+  // A button that shows more keeps the focus after the click. That is not typing.
+  await page.click(at('more'));
+  await sleep(50);
+  if (!(await page.evaluate(() => { const n = T.draws; T.panel.later(); return T.draws > n; }))) wrong.push('an open button "More" holds the panel');
   if (wrong.length) throw new Error(wrong.join('\n'));
 });

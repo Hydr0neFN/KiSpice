@@ -32,14 +32,21 @@ class Place(unittest.TestCase):
 
 
 class Refused(unittest.TestCase):
-    def test_a_warning_about_a_lock_file_does_not_hide_the_reason(self):
-        """Two kicad-cli that start together: the warning goes to stderr, the reason to stdout."""
-        fake = "import sys; print('03:41:26: Warning: Invalid lock file \"/tmp/org.kicad.kicad/instances/kicad-cli-10.0\".', file=sys.stderr); print('%s'); sys.exit(2)"
-        for reason, text in (("R_pkg is missing", "R_pkg is missing"), ("", "03:41:26: Warning: Invalid lock file")):
-            with self.subTest(reason), self.assertRaises(KiCadError) as caught:
-                KiCad(cli=[sys.executable, "-c", fake % reason]).run("sch", "export")
-            self.assertIn("failed (exit 2): " + text, str(caught.exception))
-            self.assertEqual("lock file" in str(caught.exception), not reason)
+    FAKE = """if 1:
+        import os, sys
+        print("Checking component X")
+        if os.environ.get("TMPDIR") == %r or %r:
+            sys.exit("03:41:26: Warning: Invalid lock file '/tmp/org.kicad.kicad/instances/kicad-cli-10.0'.")
+        sys.exit("R_pkg of /home/me/kicad-cli-demo/x.ibs is missing")
+    """
+
+    def test_a_bad_lock_file_does_not_hide_the_reason(self):
+        """After the warning, kicad-cli writes none of its errors. It writes them in a temporary folder of its own."""
+        with tempfile.TemporaryDirectory(prefix="kispice-test-") as folder, mock.patch.dict(os.environ, TMPDIR=folder):
+            for always, text in ((False, "R_pkg of /home/me/kicad-cli-demo/x.ibs is missing"), (True, "03:41:26: Warning: Invalid lock file")):
+                with self.subTest(text), self.assertRaises(KiCadError) as caught:
+                    KiCad(cli=[sys.executable, "-c", self.FAKE % (folder, always)]).run("sch", "export")
+                self.assertIn("failed (exit 1): " + text, str(caught.exception))
 
 
 @unittest.skipUnless(ngrun.NGLIB, "ngspice is not installed")
