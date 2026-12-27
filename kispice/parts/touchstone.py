@@ -615,6 +615,8 @@ def build(path: Path, how: str = "", pins: int = 0, store: Optional[Path] = None
     kept = store / (hashlib.sha256(key.encode("utf-8", "replace")).hexdigest() + ".json") if store else None
     old = _load(kept) if kept else None
     if old:
+        if old.problem:
+            old.notes = []
         return old
     net = parse(text, _ports_of_name(path))
     if how == "two":
@@ -631,7 +633,9 @@ def build(path: Path, how: str = "", pins: int = 0, store: Optional[Path] = None
     made.notes = net.notes + made.notes
     if off > GOOD:
         made.notes.append("The file has more than %s. The model leaves out up to %s of a signal. Use the file as: %s." % (WAYS[how], _percent(off), WAYS["ports"]))
-    if made.top < 0.98 * net.omega[-1] and not made.problem:
+    if made.problem:
+        made.notes = []
+    elif made.top < 0.98 * net.omega[-1]:
         made.notes.append("The model follows the file up to %s. The file ends at %s." % (_frequency(made.top), _frequency(net.omega[-1])))
     if kept:
         _save(kept, made)
