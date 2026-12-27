@@ -108,7 +108,7 @@ class _FakeProject:
 
 
 class _FakeResult:
-    def __init__(self, design: Design, kind: str = "tran", currents=None):
+    def __init__(self, design: Design, kind: str = "tran", currents=None, lines=()):
         self.design = design
         self.kind = kind
         self._currents = dict(currents if currents is not None else _square_wave_currents())
@@ -118,6 +118,7 @@ class _FakeResult:
             loads=[],
             generators=[],
             instruments={},
+            lines=list(lines),
         )
         self.models = {}
         self.run = SimpleNamespace(delete=lambda: None)
@@ -504,11 +505,31 @@ class TestEmiRoutes(unittest.TestCase):
             kept = emi_feature._reference(self.session, None, {}, {"keep": True})
             self.assertNotIn(emi_feature._CIRCUIT_NOTE, kept["change"]["notes"])
 
-            self.project.bench["loads"] = [{"id": "LOAD1", "type": "r", "ohms": 10}]
-            jv2 = emi_feature._post_emi(self.session, None, {}, {"run": 1})
-            self.assertEqual(_wait_job(self.session, jv2)["status"], "done")
-            ans2 = emi_feature._get_emi(self.session, None, {}, None)
-            self.assertIn(emi_feature._CIRCUIT_NOTE, ans2["change"]["notes"])
+            base = [".options temp=27 reltol=1e-4", "L_l1 l1_e vout 1e-05", ".save v(vout)", ".nodeset v(vout)=3"]
+            self._set_deck(base)
+            self._calculate_and_keep()
+            for number, (lines, note) in enumerate((
+                ([".save v(vout) v(sw)", ".nodeset v(vout)=3.3", base[1], ".options temp=27 reltol=1e-5 itl4=99"], False),
+                ([base[0], "L_l1 l1_e vout 2.2e-06"], True),
+                ([".options temp=60 reltol=1e-4", base[1]], True),
+                (base[:2] + ["R_r9 vout 0 10"], True),
+            )):
+                with self.subTest(number=number):
+                    self._set_deck(lines)
+                    ans = self._calculate()
+                    self.assertEqual(emi_feature._CIRCUIT_NOTE in ans["change"]["notes"], note)
+
+    def _set_deck(self, lines):
+        self.session.runs[1].steps[0].result.deck.lines = list(lines)
+
+    def _calculate(self):
+        job = emi_feature._post_emi(self.session, None, {}, {"run": 1})
+        self.assertEqual(_wait_job(self.session, job)["status"], "done")
+        return emi_feature._get_emi(self.session, None, {}, None)
+
+    def _calculate_and_keep(self):
+        self._calculate()
+        emi_feature._reference(self.session, None, {}, {"keep": True})
 
 
 class TestEmiCommand(unittest.TestCase):

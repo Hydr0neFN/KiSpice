@@ -201,6 +201,11 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
   const leftUnder = await page.$eval('#tab-emi .emi-left', (el) => el.textContent.trim());
   assert(leftUnder.includes('Only in the before layout.'), `Expected before-only left reason under table, got: ${leftUnder}`);
 
+  // The label "older run" goes when the newer run is deleted.
+  state = { ...state, newer_run: false };
+  await page.evaluate(async () => (await import('/js/core.js')).emit('runs'));
+  await until(() => !document.querySelector('#tab-emi .emi-summary')?.textContent.includes('older run'));
+
   // m4: keyboard navigation on Frequencies, Hot loops, and Tracks over a gap.
   // page.focus() finds the row and gives it the focus in two steps. A new drawing between them takes the row away.
   const focusRow = (row) => until((s) => {
@@ -217,8 +222,12 @@ const scenario = (theme) => async ({ page, shot, until, click, fill }) => {
   await until(() => import('/js/core.js').then((c) => c.app.emiLine === 1));
   assert((await page.$eval(secondLineRow, (el) => el.getAttribute('aria-selected'))) === 'true', 'Expected aria-selected=true on second line row');
   await focusRow(firstLineRow);
+  const runPosts = [];
+  page.on('request', (r) => r.method() === 'POST' && runPosts.push(r.url()));
   await page.keyboard.press(' ');
   await until(() => import('/js/core.js').then((c) => c.app.emiLine === 0));
+  await new Promise((r) => setTimeout(r, 300));
+  assert(runPosts.length === 0, `Expected Space on a row to start nothing, got ${runPosts}`);
 
   const firstLoopRow = '#tab-emi .emi-loops-table tbody tr:first-child';
   assert((await page.$eval(firstLoopRow, (el) => el.getAttribute('tabindex'))) === '0', 'Expected tabindex=0 on loop row');

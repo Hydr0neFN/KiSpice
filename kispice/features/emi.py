@@ -6,7 +6,6 @@ import argparse
 import copy
 import csv
 import io
-import json
 import math
 import sys
 from datetime import datetime
@@ -35,24 +34,23 @@ _DISCLAIMER = "The map compares two layouts of one circuit. It is not an EMC tes
 _BOX_TOL = 2.0
 _BOX_NOTE = "The two boards do not have the same outline or place. Compare the largest values: the change map compares the same place on both boards."
 _CIRCUIT_NOTE = "The circuit changed after the reference was kept, so the change does not come from the layout alone."
-_CIRCUIT_KEYS = (
-    ("ground", None),
-    ("temperature", 27.0),
-    ("sources", []),
-    ("loads", []),
-    ("instruments", []),
-    ("parts", {}),
-    ("models", []),
-    ("vars", []),
-)
 
 
-def _circuit_key(bench: Mapping[str, Any]) -> str:
-    data = {
-        k: copy.deepcopy(bench[k]) if k in bench and bench[k] is not None else copy.deepcopy(default)
-        for k, default in _CIRCUIT_KEYS
-    }
-    return json.dumps(data, sort_keys=True, default=str)
+def _circuit_key(lines: Sequence[str]) -> str:
+    """Return a text that changes with the simulated circuit.
+
+    The lines of the deck hold the values, the models and the nets of the schematic and the bench. What is saved and the settings of ngspice are not the circuit.
+    """
+    kept: List[str] = []
+    for line in lines:
+        words = line.split()
+        word = words[0].lower() if words else ""
+        if word in ("", ".save", ".nodeset"):
+            continue
+        if word == ".options":
+            line = " ".join(w for w in words if w.lower().startswith("temp="))
+        kept.append(line)
+    return "\n".join(sorted(kept))
 
 
 def _boxes_differ(a: Optional[Sequence[float]], b: Optional[Sequence[float]]) -> bool:
@@ -311,7 +309,7 @@ class Emi:
                         lines = ref_lines
 
             bench = copy.deepcopy(p.bench)
-            circuit_key = _circuit_key(bench)
+            circuit_key = _circuit_key(result.deck.lines)
             mark = self._stale_mark()
             board_fp = mark[2]
             board_name = p.board_path.name

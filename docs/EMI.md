@@ -11,7 +11,7 @@ On the page:
 1. Run a transient simulation that covers several steady switching periods. The **EMI** tab uses the transient run currently shown in the plot (there is no separate run picker). If you run a newer transient later, the badge **older run** appears beside the summary.
 2. Open the **EMI** tab and set the side (`Front` or `Back`), height (1 to 50 mm), reference plane (`Automatic`, `None` or a layer), and optional switching frequency or frequencies list.
 3. If a bench terminal has no pad yet, pick its pad directly in the **EMI** tab under `Where does ... enter the board?`. Chosen pads appear under `Other pads` so you can change them too. Your choice is saved in `bench.heat.pads` (the same setting as for copper heat).
-4. Keep the result as a reference, save the changed board in KiCad, calculate again, and read the change in dB. Remove the reference before changing height or side.
+4. Keep the result as a reference, save the changed board in KiCad, calculate again, and read the change in dB. Remove the reference before changing height or side. KiSpice does not save the result and the reference: they are gone when you close it.
 5. With a heat map or a magnetic field map turned on, the colours of the voltages on the board are hidden. Turn the map off to see the voltages again.
 
 On the command line:
@@ -34,15 +34,16 @@ Exit code: `0` done, `2` error, `3` not complete (a line was refused or could no
 - A negative change means the field is smaller in the new layout; a positive change means it is larger.
 - Hot loops report the current step, rise time, loop area (mm^2) and largest field at the knee frequency `min(1 / (pi * rise), cap)`. The area of a hot loop is the sum of its lobes, looked at from above.
 - Gap crossings list tracks that cross a gap in their reference plane (up to 10 shown in text output), with the net current at the highest solved line.
-- KiSpice takes the switching frequency from the currents. When the bench has a generator within 10 % of it, KiSpice uses the exact frequency of the generator. A given `--frequency` that is less than 2 % away from the generator or from the currents moves to their frequency, and a note says so. Any other given frequency stays.
+- KiSpice takes the switching frequency from the currents. When the bench has a generator within 10 % of it and the edges of the currents follow this generator, KiSpice uses the exact frequency of the generator. A converter with its own frequency beside the generator keeps its frequency, and a note names both. A given `--frequency` that is less than 2 % away from the frequency of the currents moves to it, and a note says so. Any other given frequency stays.
 - A requested frequency that is not a multiple of the switching frequency (more than 1 % away) is moved to the nearest harmonic and gets the note `"<asked> is not a multiple of <f0>. The map shows <shown>."`.
 - If the two boards do not share the same outline or position (more than 2 mm difference on any side), KiSpice compares on the union grid and adds the note `"The two boards do not have the same outline or place. Compare the largest values: the change map compares the same place on both boards."`.
-- If the bench circuit changed after the reference was kept (loads, sources, models), KiSpice adds the note `"The circuit changed after the reference was kept, so the change does not come from the layout alone."`.
+- If the two boards are far apart on the sheet, one map of both can need a larger height than each board alone. KiSpice then refuses the map and names the smallest height.
+- If the simulated circuit changed after the reference was kept (a value, a model or a net of the schematic, or a source, a load or the temperature of the bench), KiSpice adds the note `"The circuit changed after the reference was kept, so the change does not come from the layout alone."`.
 
 ## Method in short steps
 
 1. Read pin and bench currents from the last steady switching periods of the transient (at least 3 periods when `--frequency` is omitted, up to 10).
-2. Extract exact piecewise-linear phasors at the chosen harmonics (by default the fundamental and up to two target lines near 5 MHz and 30 MHz below the board-size frequency cap `c / (10 * diag)`).
+2. Extract exact piecewise-linear phasors at the chosen harmonics (by default the fundamental and up to two target lines near 5 MHz and 30 MHz below the board-size frequency cap `c / (10 * diag)`). When a multiple of the fundamental, up to the 8th, has the largest current of the board, it is a line too: this occurs with a second, slower converter and with two phases.
 3. Check KCL on every net; adjust only tiny residuals and refuse lines whose residual exceeds 2 % of the largest current.
 4. Distribute each harmonic and hot-loop step current through the copper of tracks, vias and zones by DC resistance.
 5. Evaluate the magnetic near field on a 2D grid above the viewer copper using Biot-Savart and a thin conductive sheet FFT solver for the reference plane.
@@ -65,7 +66,7 @@ switching converter was found with its board files, so this case is not checked.
 
 ## What the map is not
 
-- The circuit must be settled when the map runs. KiSpice compares the periods of the map and as many periods before them. When the fundamental current of a strong pin changes by more than 5 %, it adds a note with both values: make the run longer.
+- The circuit must be settled when the map runs. KiSpice compares the periods of the map and as many periods before them. When the fundamental current of a pin changes by more than 5 % of the largest one, it adds a note with both values: make the run longer. After a load step, the map shows the last periods of the run.
 - A converter in burst mode or with pulse skipping also has lines at the repeat rate of the bursts. The map shows only the time with switching, and a note gives the start and the end of the last pause. A pause in the first half of the run does not count: a converter that starts can stop for some time.
 - A line or a hot loop is refused when a net that carries more than 5 % of its current has no complete copper path. The reason names the net.
 - A second converter switching at another frequency is not in the map and gets the note `"The current of <pin> repeats at <f1>, not at a multiple of <f0>; the map does not show it correctly."`.

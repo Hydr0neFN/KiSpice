@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from typing import List, Sequence, Tuple
 from unittest import mock
 
-from kispice.emi import Segment, loop_area
+from kispice.emi import Segment, find_rhythm, loop_area
 from kispice.expr import ExprError, Wave
 from kispice.kicad.board import Board
 from kispice.kicad.design import Component, Design, Pin
@@ -536,8 +536,12 @@ class TestEmiSim(unittest.TestCase):
         # Area too large for height -> ValueError naming minimum height in mm.
         with self.assertRaises(ValueError) as ctx:
             mod.answer(height=1.0, area=(0.0, 0.0, 2000.0, 2000.0))
-        self.assertIn("at least", str(ctx.exception))
-        self.assertIn("mm", str(ctx.exception))
+        self.assertRegex(str(ctx.exception), r"^The two boards are far apart on the sheet, so one map of both needs a height of at least [\d.]+ mm\. ")
+
+        # The height is not enough for the board alone -> the text names the board.
+        with mock.patch.object(mod, "_box", return_value=(0.0, 0.0, 2000.0, 2000.0)), self.assertRaises(ValueError) as ctx:
+            mod.answer(height=1.0)
+        self.assertRegex(str(ctx.exception), r"^For this board the height must be at least [\d.]+ mm\.$")
 
         # Non-transient result -> ValueError.
         op_res = _FakeResult(res.design, res._currents, kind="op")
@@ -647,59 +651,95 @@ class TestEmiSim(unittest.TestCase):
 
     def test_b2_generator_frequency_exact_from_deck_and_bench(self) -> None:
         board = _rect_loop_board()
-        f_wave = 500.5e3  # 0.1 % away from 500 kHz generator
-        ts, vs = _trapezoid_wave(f_wave, amp=1.0, periods=8, tr_frac=0.05)
+        # The current of a circuit that settles: a triangle of 500 kHz on a slow ramp. The ramp moves each crossing, so the
+        # crossings repeat at 524 kHz, but the edges stay on the generator.
+        period = 2e-6
+        ts = [i * period / 40.0 for i in range(40 * 10 + 1)]
+        vs = []
+        for i, t in enumerate(ts):
+            p = (i % 40) / 40.0
+            vs.append((p / 0.9 if p < 0.9 else (1.0 - p) / 0.1) + 0.05 * t / period)
+        found = find_rhythm(ts, {"U1.1": vs})
+        self.assertAlmostEqual(found.f0, 523.6e3, delta=3e3)
+        waves = self._loop_waves(ts, vs)
         design = _design({"U1": [("1", "N1"), ("2", "N2")], "U2": [("1", "N1"), ("2", "N2")]})
-        waves = {
-            "U1.1": Wave(ts, [-v for v in vs], "time"),
-            "U1.2": Wave(ts, vs, "time"),
-            "U2.1": Wave(ts, vs, "time"),
-            "U2.2": Wave(ts, [-v for v in vs], "time"),
-        }
-        # From deck SIN line.
-        res_deck = _FakeResult(
-            design,
-            waves,
-            generators=("G1",),
-            tags={"G1": "g1"},
-            lines=["V_g1_set g1_set 0 DC 0 SIN(0 1 500000 0 0 0)"],
-        )
-        cap_deck = emi_sim.capture(res_deck, board, lines=[500e3])
-        self.assertEqual(cap_deck.f0, 500e3)
+        deck = dict(generators=("G1",), tags={"G1": "g1"}, lines=["V_g1_set g1_set 0 DC 0 SIN(0 1 500000 0 0 0)"])
+        bench = [{"type": "generator", "shape": "sine", "frequency": 500e3}]
+        for res, kw in ((_FakeResult(design, waves, **deck), {}), (_FakeResult(design, waves), {"bench": bench})):
+            cap = emi_sim.capture(res, board, lines=[500e3], **kw)
+            self.assertEqual(cap.f0, 500e3)
+            self.assertFalse(any("repeats at" in n or "generator" in n for n in cap.notes), cap.notes)
+            cap_moved = emi_sim.capture(res, board, frequency=495e3, lines=[500e3], **kw)
+            self.assertEqual(cap_moved.f0, 500e3)
+            self.assertTrue(any("has 500 kHz, not the given 495 kHz" in n for n in cap_moved.notes), cap_moved.notes)
 
-        # The circuit settles: the strongest pins repeat at 525 kHz, 5 % beside the generator that drives U3.
-        ts5, vs5 = _trapezoid_wave(525e3, amp=1.0, periods=10, tr_frac=0.05)
-        gate = [0.1 * math.sin(2.0 * math.pi * 500e3 * t) for t in ts5]
-        near = _FakeResult(
-            _design({"U1": [("1", "N1"), ("2", "N2")], "U2": [("1", "N1"), ("2", "N2")], "U3": [("1", "N1"), ("2", "N2")]}),
-            {
-                "U1.1": Wave(ts5, [-v for v in vs5], "time"),
-                "U1.2": Wave(ts5, vs5, "time"),
-                "U2.1": Wave(ts5, vs5, "time"),
-                "U2.2": Wave(ts5, [-v for v in vs5], "time"),
-                "U3.1": Wave(ts5, gate, "time"),
-                "U3.2": Wave(ts5, [-v for v in gate], "time"),
-            },
-            generators=("G1",),
-            tags={"G1": "g1"},
-            lines=["V_g1_set g1_set 0 DC 0 SIN(0 1 500000 0 0 0)"],
-        )
-        for given, moved in ((None, False), (495e3, True)):
-            cap_near = emi_sim.capture(near, board, frequency=given, lines=[500e3])
-            self.assertEqual(cap_near.f0, 500e3)
-            self.assertTrue(any("repeats at 525 kHz, not at a multiple of 500 kHz" in n for n in cap_near.notes), cap_near.notes)
-            self.assertFalse(any("U3" in n for n in cap_near.notes), cap_near.notes)
-            self.assertEqual(any("has 500 kHz, not the given 495 kHz" in n for n in cap_near.notes), moved)
+    @staticmethod
+    def _loop_waves(ts, vs, a="U1", b="U2"):
+        down = [-v for v in vs]
+        return {a + ".1": Wave(ts, down, "time"), a + ".2": Wave(ts, vs, "time"), b + ".1": Wave(ts, vs, "time"), b + ".2": Wave(ts, down, "time")}
 
-        # From optional bench argument.
-        res_plain = _FakeResult(design, waves)
-        cap_bench = emi_sim.capture(
-            res_plain,
-            board,
-            lines=[500e3],
-            bench=[{"type": "generator", "shape": "sine", "frequency": 500e3}],
-        )
-        self.assertEqual(cap_bench.f0, 500e3)
+    def test_n2_converter_beside_a_generator_keeps_its_own_frequency(self) -> None:
+        bench = [{"type": "generator", "shape": "sine", "frequency": 500e3}]
+        design = _design({ref: [("1", "N1"), ("2", "N2")] for ref in ("U1", "U2")} | {ref: [("1", "M1"), ("2", "M2")] for ref in ("R1", "J2")})
+        for f_own, given in ((499e3, None), (495e3, None), (495e3, 495e3), (495e3, 500e3), (520e3, None)):
+            ts, vs = _trapezoid_wave(f_own, amp=1.0, periods=40, tr_frac=0.05)
+            load = [0.1 * math.sin(2.0 * math.pi * 500e3 * t) for t in ts]
+            res = _FakeResult(design, {**self._loop_waves(ts, vs), **self._loop_waves(ts, load, "R1", "J2")})
+            cap = emi_sim.capture(res, _rect_loop_board(), frequency=given, bench=bench)
+            alone = emi_sim.capture(_FakeResult(design, self._loop_waves(ts, vs)), _rect_loop_board())
+            self.assertAlmostEqual(cap.f0, f_own, delta=1.0, msg="%g %s" % (f_own, given))
+            for k in range(len(cap.lines)):
+                self.assertAlmostEqual(cap._line_max[k], alone._line_max[k], delta=0.01 * alone._line_max[k])
+            self.assertTrue(any("generator of 500 kHz, but the strongest currents repeat at %.3g kHz" % (f_own / 1e3) in n for n in cap.notes), cap.notes)
+            self.assertFalse(any("not settled" in n for n in cap.notes), cap.notes)
+            self.assertEqual(any("not at the given 500 kHz" in n for n in cap.notes), given == 500e3)
+
+    def test_n3_load_step_down_late_in_the_run(self) -> None:
+        # The pulses after the step stay below the thresholds, so the last crossing is at the step.
+        design = _design({"U1": [("1", "N1"), ("2", "N2")], "U2": [("1", "N1"), ("2", "N2")]})
+        ts, vs = _trapezoid_wave(500e3, amp=1.0, periods=50, tr_frac=0.05)
+        full = emi_sim.capture(_FakeResult(design, self._loop_waves(ts, vs)), _rect_loop_board())._line_max[0]
+        for step, low, level, noted in ((30, 0.5, 0.5, False), (37, 0.3, 0.3, True), (45, 0.3, None, True)):
+            after = [v if t < step * 2e-6 else low * v for t, v in zip(ts, vs)]
+            cap = emi_sim.capture(_FakeResult(design, self._loop_waves(ts, after)), _rect_loop_board())
+            if level is not None:
+                self.assertAlmostEqual(cap._line_max[0], level * full, delta=0.01 * full)
+            self.assertEqual(any("not settled" in n for n in cap.notes), noted, cap.notes)
+            self.assertFalse(any("pauses" in n for n in cap.notes), cap.notes)
+
+    def test_n1_no_settling_note_for_a_small_change(self) -> None:
+        design = _design({ref: [("1", "N1"), ("2", "N2")] for ref in ("U1", "U2")} | {ref: [("1", "M1"), ("2", "M2")] for ref in ("R1", "J2")})
+        ts, vs = _trapezoid_wave(500e3, amp=1.0, periods=50, tr_frac=0.05)
+        # A slow load current of 1 A: its share of 500 kHz changes by 20 %, but it is 200 times smaller than the converter.
+        slow = [1.0 + math.sin(2.0 * math.pi * 1e3 * t) for t in ts]
+        cap = emi_sim.capture(_FakeResult(design, {**self._loop_waves(ts, vs), **self._loop_waves(ts, slow, "R1", "J2")}), _rect_loop_board())
+        self.assertFalse(any("not settled" in n for n in cap.notes), cap.notes)
+        # The slow current must not hide a converter that is not settled.
+        grow = [v * (0.5 + 0.5 * t / ts[-1]) for t, v in zip(ts, vs)]
+        fast = [20.0 * v for v in slow]
+        cap = emi_sim.capture(_FakeResult(design, {**self._loop_waves(ts, grow), **self._loop_waves(ts, fast, "R1", "J2")}), _rect_loop_board())
+        self.assertTrue(any("not settled" in n and "current of U" in n for n in cap.notes), cap.notes)
+        # A converter in steady bursts: only the note about the pause.
+        burst = [v if int(t / 2e-6 + 1e-9) % 15 < 8 else 0.0 for t, v in zip(ts, vs)]
+        cap = emi_sim.capture(_FakeResult(design, self._loop_waves(ts, burst)), _rect_loop_board())
+        self.assertTrue(any("switching pauses" in n for n in cap.notes), cap.notes)
+        self.assertFalse(any("not settled" in n for n in cap.notes), cap.notes)
+        # Bursts with a growing current: the note also says that bursts are a reason.
+        ts, vs = _trapezoid_wave(500e3, amp=1.0, periods=53, tr_frac=0.05)
+        rise = [v * (0.7 + 0.3 * (t / 2e-6 % 15) / 8.0) if int(t / 2e-6 + 1e-9) % 15 < 8 else 0.0 for t, v in zip(ts, vs)]
+        cap = emi_sim.capture(_FakeResult(design, self._loop_waves(ts, rise)), _rect_loop_board())
+        self.assertTrue(any("periods with switching" in n and "works in bursts" in n for n in cap.notes), cap.notes)
+
+    def test_n4_the_strongest_line_is_in_the_map(self) -> None:
+        design = _design({ref: [("1", "N1"), ("2", "N2")] for ref in ("U1", "U2")} | {ref: [("1", "M1"), ("2", "M2")] for ref in ("R1", "J2")})
+        ts, vs = _trapezoid_wave(500e3, amp=1.0, periods=50, tr_frac=0.05)
+        for f_slow in (250e3, 100e3):
+            t2, v2 = _trapezoid_wave(f_slow, amp=0.4, periods=int(f_slow * 100e-6 + 0.5), tr_frac=0.05)
+            cap = emi_sim.capture(_FakeResult(design, {**self._loop_waves(ts, vs), **self._loop_waves(t2, v2, "R1", "J2")}), _rect_loop_board())
+            self.assertAlmostEqual(cap.f0, f_slow, delta=1.0)
+            self.assertEqual([round(ln.freq / 1e3) for ln in cap.lines[:2]], [round(f_slow / 1e3), 500])
+        one = emi_sim.capture(_FakeResult(design, self._loop_waves(ts, vs)), _rect_loop_board())
+        self.assertGreater(one.lines[1].freq, 3e6)
 
     def test_b2_crossing_fit_refinement_and_uncertainty_note(self) -> None:
         # Hand calculation: crossings at k*T + (-1)^k * 0.01*T, n=11 (k=0..10).

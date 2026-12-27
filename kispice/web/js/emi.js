@@ -567,9 +567,9 @@ export async function init(root) {
   on('emi', p.later);
   on('state', p.later);
   on('runs', () => {
-    if (app.emi?.ready && app.emi.run != null && !app.emi.newer_run) {
-      const newer = app.runs.some((r) => r.id > app.emi.run && r.analysis?.type === 'tran' && Array.isArray(r.steps) && r.steps.some((s) => s.ok));
-      if (newer) readEmi().catch(report);
+    if (app.emi?.ready && app.emi.run != null) {
+      const newer = app.runs.some((r) => r.id > app.emi.run && r.analysis?.type === 'tran' && r.steps?.[0]?.ok);
+      if (Boolean(newer) !== Boolean(app.emi.newer_run)) readEmi().catch(report);
     }
     p.later();
   });

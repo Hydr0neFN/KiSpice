@@ -24,6 +24,7 @@ from .spectrum import (
     find_other_frequencies,
     find_rhythm,
     kirchhoff_error,
+    mismatch_ratio,
     phasors,
     pin_crossings,
 )
@@ -53,6 +54,7 @@ __all__ = [
     "loop_area",
     "loop_average",
     "make_grid",
+    "mismatch_ratio",
     "moment",
     "phasors",
     "pin_crossings",

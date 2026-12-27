@@ -24,7 +24,8 @@ class Rhythm:
     pin: str        # the pin that shows it
     drift: float    # |I1 of the last period - I1 of the period before| / the larger one, at the strongest pin
     others: Tuple[Tuple[str, float], ...]  # (pin, Hz) of pins with a frequency that does not fit f0
-    end: float = 0.0       # time of the last rising crossing of the strongest pin (0 if unset)
+    end: float = 0.0       # end of the time that the map can use: the end of the record, or the last edge before a pause (0 if unset)
+    last: float = 0.0      # time of the last rising crossing of `pin` (0 if unset)
     pause: Optional[Tuple[float, float]] = None  # start and end of a pause of the switching in the second half of the record
 
 
@@ -321,6 +322,60 @@ def pin_crossings(times: Sequence[float], values: Sequence[float]) -> List[float
     return cross
 
 
+def _mismatch(times: Sequence[float], values: Sequence[float], lag: float, start: float, stop: float) -> float:
+    """Return the variance of values(t) - values(t - lag) from start to stop. A constant difference (a slow ramp) does not count."""
+    ta, va = cut(times, values, start, stop)
+    tb, vb = cut(times, values, start - lag, stop - lag)
+    tb = [t + lag for t in tb]
+    if len(ta) < 2 or len(tb) < 2:
+        return 0.0
+    grid = sorted(set(ta) | set(tb))
+    diff: List[float] = []
+    ia = ib = 0
+    for t in grid:
+        while ia < len(ta) - 2 and ta[ia + 1] < t:
+            ia += 1
+        while ib < len(tb) - 2 and tb[ib + 1] < t:
+            ib += 1
+        pair = []
+        for tx, vx, i in ((ta, va, ia), (tb, vb, ib)):
+            wide = tx[i + 1] - tx[i]
+            part = min(1.0, max(0.0, (t - tx[i]) / wide)) if wide > 0.0 else 1.0
+            pair.append(vx[i] + part * (vx[i + 1] - vx[i]))
+        diff.append(pair[0] - pair[1])
+    return _ac_rms(grid, diff) ** 2
+
+
+def mismatch_ratio(
+    times: Sequence[float],
+    values: Sequence[float],
+    found: float,
+    other: float,
+    periods: int,
+    end: float,
+) -> float:
+    """Return how badly a current repeats at the frequency found, as a share of how badly it repeats at the frequency other.
+
+    While a circuit settles, its current can cross a threshold some percent beside the frequency that drives it, but its
+    edges keep the driving frequency. So compare the wave with itself some periods earlier, once for each frequency.
+    Near 0: the current repeats at found. 1 or more: it repeats at other, or the two are too close to tell.
+    periods is the number of steady periods before end.
+    """
+    if found <= 0.0 or other <= 0.0 or periods < 2 or found == other:
+        return 1.0
+    p_found, p_other = 1.0 / found, 1.0 / other
+    apart = abs(p_found - p_other) / min(p_found, p_other)
+    # More than half a period apart, the two would meet again.
+    lag = max(1, min(periods // 2, int(0.5 / apart)))
+    first = max(times[0] + lag * max(p_found, p_other), end - min(10, periods - lag) * p_found)
+    if first >= end:
+        return 1.0
+    size = _ac_rms(*cut(times, values, first, end)) ** 2
+    miss_found = _mismatch(times, values, lag * p_found, first, end)
+    miss_other = _mismatch(times, values, lag * p_other, first, end)
+    return miss_found / miss_other if miss_other > 1e-4 * size else 1.0
+
+
 def _fits_frequency(f_pin: float, f0: float) -> bool:
     """Return True if f_pin is k * f0 with whole k >= 1 and |f_pin / f0 - k| <= 0.02."""
     if f_pin <= 0.0 or f0 <= 0.0:
@@ -328,6 +383,17 @@ def _fits_frequency(f_pin: float, f0: float) -> bool:
     ratio = f_pin / f0
     k = round(ratio)
     return k >= 1 and abs(ratio - k) <= 0.02
+
+
+def _is_other(times: Sequence[float], values: Sequence[float], period: float, count: int, last: float, f0: float) -> bool:
+    """Return True when a pin that shows this period does not repeat at a multiple of f0.
+
+    Slow changes of a current move its crossings, so the period alone is no proof: its edges can still follow f0.
+    """
+    f_pin = 1.0 / period
+    if _fits_frequency(f_pin, f0):
+        return False
+    return mismatch_ratio(times, values, f_pin, max(1, round(f_pin / f0)) * f0, count, last) <= 0.8
 
 
 def _rank_pins(
@@ -375,11 +441,9 @@ def find_other_frequencies(
     for rms, pin, fv, th, vh in ranked:
         if rms < 0.01 * top_rms:
             break
-        period, count, _cross = _pin_period_and_crossings(ft, fv, t_half, least, th=th, vh=vh)
-        if period > 0.0 and count >= least:
-            f_pin = 1.0 / period
-            if not _fits_frequency(f_pin, f0):
-                others.append((pin, f_pin))
+        period, count, cross = _pin_period_and_crossings(ft, fv, t_half, least, th=th, vh=vh)
+        if period > 0.0 and count >= least and _is_other(ft, fv, period, count, cross[-1], f0):
+            others.append((pin, 1.0 / period))
     return tuple(others)
 
 
@@ -416,7 +480,8 @@ def find_rhythm(
 
     strong_rms, strong_pin, strong_vals, best_period, best_count, strong_cross = found[0]
     best_pin = strong_pin
-    for rms, pin, _fv, period, count, _cross in found[1:]:
+    best_cross = strong_cross
+    for rms, pin, _fv, period, count, cross in found[1:]:
         if period <= best_period or rms < 0.2 * strong_rms:
             continue
         ratio = period / best_period
@@ -425,19 +490,22 @@ def find_rhythm(
             best_period = period
             best_count = count
             best_pin = pin
+            best_cross = cross
 
     f0 = 1.0 / best_period
     others: List[Tuple[str, float]] = []
-    for _rms, pin, _fv, period, _count, _cross in found:
-        f_pin = 1.0 / period
-        if not _fits_frequency(f_pin, f0):
-            others.append((pin, f_pin))
+    for _rms, pin, fv, period, count, cross in found:
+        if _is_other(ft, fv, period, count, cross[-1], f0):
+            others.append((pin, 1.0 / period))
 
     t_end = ft[-1]
-    win_end = strong_cross[-1] if strong_cross else t_end
     # Check pause using the strongest pin's crossings against its own switching period (or best_period if same).
     strong_period = found[0][3]
     pause = _find_pause(ft, strong_vals, strong_cross, strong_period)
+    # Without a pause the record ends with switching, also when the last pulses are too small for a crossing (a load step down).
+    win_end = t_end
+    if pause and (pause[1] >= t_end or t_end - strong_cross[-1] <= 1.5 * strong_period):
+        win_end = strong_cross[-1]
 
     drift = 0.0
     if win_end - 2.0 * best_period >= ft[0] - 1e-12 * best_period:
@@ -457,6 +525,7 @@ def find_rhythm(
         drift=drift,
         others=tuple(others),
         end=win_end,
+        last=best_cross[-1],
         pause=pause,
     )
 

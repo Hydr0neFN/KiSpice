@@ -19,6 +19,7 @@ from ..emi import (
     find_other_frequencies,
     find_rhythm,
     loop_area,
+    mismatch_ratio,
     phasors,
     pin_crossings,
     sheet_resistance,
@@ -50,7 +51,9 @@ HEIGHT = 5.0             # mm default height above the viewer copper
 LOOPS = 3                # most hot loops kept in the result
 TARGETS = (5e6, 30e6)    # Hz target frequencies above 3 * f0 when lines is None
 MOST_LINES = 6           # most spectrum lines allowed
+STRONGEST = 8            # highest multiple of f0 checked for the strongest line of the board
 WIRING = 50e-9           # H, a smaller inductor in the circuit is the wiring of a loop
+SETTLED = 0.05           # largest change of a fundamental current / the largest one before the circuit is "not settled"
 BENCH_SHARE = 0.1        # share of max pin current above which a bench item gets a note
 
 _C = 299792458.0         # m/s speed of light in vacuum
@@ -97,14 +100,11 @@ def _check_cancel(cancel: Optional[threading.Event]) -> None:
         raise Cancelled("cancelled")
 
 
-def _fmt_freq(freq: float) -> str:
-    if freq >= 1e9:
-        return "%.3g GHz" % (freq / 1e9)
-    if freq >= 1e6:
-        return "%.3g MHz" % (freq / 1e6)
-    if freq >= 1e3:
-        return "%.3g kHz" % (freq / 1e3)
-    return "%.3g Hz" % freq
+def _fmt_freq(freq: float, digits: int = 3) -> str:
+    for size, unit in ((1e9, "GHz"), (1e6, "MHz"), (1e3, "kHz")):
+        if freq >= size:
+            return "%.*g %s" % (digits, freq / size, unit)
+    return "%.*g Hz" % (digits, freq)
 
 
 def _fmt_time(t: float) -> str:
@@ -203,53 +203,53 @@ def _settling_check(
     periods: int,
     t_first: float,
     t_win_end: float,
+    skip: Sequence[str] = (),
 ) -> Tuple[float, str, float, float, int]:
-    """Check fundamental |I1| across each period of the window and one window length before it."""
-    if not pin_waves or f0 <= 0.0 or periods < 1:
-        return 0.0, "", 0.0, 0.0, 0
+    """Check fundamental |I1| across each period of the window and one window length before it.
+
+    Return (change / largest |I1| of all checked pins, pin, lowest |I1|, highest |I1|, periods checked) for the pin with
+    the largest change. skip has the pins that repeat at another frequency.
+    """
+    nothing = (0.0, "", 0.0, 0.0, 0)
+    if f0 <= 0.0 or periods < 1:
+        return nothing
     period = 1.0 / f0
     t_check_start = max(t_first, t_win_end - 2.0 * periods * period)
     n_check = int(math.floor((t_win_end - t_check_start) / period + 1e-9))
     if n_check < 2:
-        return 0.0, "", 0.0, 0.0, 0
+        return nothing
 
-    # Rank pins by AC RMS over the checked span.
+    # Rank pins by AC RMS in the first and the last checked period, so that a slow load current does not hide the switching.
     ranked: List[Tuple[float, str, List[float], List[float]]] = []
     for pid, (tx, vy) in pin_waves.items():
-        th, vh = cut(tx, vy, t_check_start, t_win_end)
-        ranked.append((_ac_rms_wave(th, vh), pid, tx, vy))
+        if pid in skip:
+            continue
+        th, vh = cut(tx, vy, t_win_end - n_check * period, t_win_end)
+        if len(th) >= 2:
+            ends = (t_win_end, t_win_end - (n_check - 1) * period)
+            rms = max(_ac_rms_wave(*cut(th, vh, tp_b - period, tp_b)) for tp_b in ends)
+            ranked.append((rms, pid, th, vh))
     ranked.sort(key=lambda item: (-item[0], item[1]))
-    top_rms = ranked[0][0]
-    if top_rms <= 0.0:
-        return 0.0, "", 0.0, 0.0, 0
+    if not ranked or ranked[0][0] <= 0.0:
+        return nothing
 
-    checked = [item for item in ranked if item[0] >= 0.1 * top_rms][:5]
-    worst_spread = 0.0
-    worst_pin = ""
-    worst_lo = 0.0
-    worst_hi = 0.0
-    for _rms, pid, tx, vy in checked:
+    found: List[Tuple[float, str, float, float]] = []
+    for rms, pid, tx, vy in ranked:
+        if rms < 0.1 * ranked[0][0]:
+            break
         mags: List[float] = []
         for m in range(n_check):
             tp_b = t_win_end - m * period
-            tp_a = tp_b - period
-            tw, vw = cut(tx, vy, tp_a, tp_b)
-            if len(tw) < 2:
-                continue
-            mags.append(abs(phasors(tw, vw, f0, [1]).amplitudes[1]))
-        if len(mags) < 2:
-            continue
-        hi = max(mags)
-        lo = min(mags)
-        if hi <= 1e-9 * top_rms:
-            continue
-        spread = (hi - lo) / hi
-        if spread > worst_spread:
-            worst_spread = spread
-            worst_pin = pid
-            worst_lo = lo
-            worst_hi = hi
-    return worst_spread, worst_pin, worst_lo, worst_hi, n_check
+            tw, vw = cut(tx, vy, tp_b - period, tp_b)
+            if len(tw) >= 2:
+                mags.append(abs(phasors(tw, vw, f0, [1]).amplitudes[1]))
+        if len(mags) >= 2:
+            found.append((max(mags) - min(mags), pid, min(mags), max(mags)))
+    largest = max((item[3] for item in found), default=0.0)
+    if largest <= 1e-9 * ranked[0][0]:
+        return nothing
+    change, worst_pin, lo, hi = max(found, key=lambda item: item[0])
+    return change / largest, worst_pin, lo, hi, n_check
 
 
 def _refine_f0_and_uncertainty(
@@ -473,84 +473,87 @@ def capture(
     if pin_waves:
         pin_interp = {pid: _interp_to(tx, vy, ref_t) for pid, (tx, vy) in pin_waves.items()}
 
+    if frequency is None and not pin_waves:
+        raise ValueError(
+            "KiSpice finds no steady switching period in the currents. "
+            "Give the switching frequency, or simulate longer."
+        )
+    f_user = None
     if frequency is not None:
         f_user = float(frequency)
         if not math.isfinite(f_user) or f_user <= 0.0:
             raise ValueError("The switching frequency must be positive.")
-        f_set = _generator_near(f_user, result, bench)
-        f0 = f_set or f_user
-        if _fmt_freq(f0) != _fmt_freq(f_user):
-            notes.append("The generator of the bench has %s, not the given %s. KiSpice uses %s." % (_fmt_freq(f0), _fmt_freq(f_user), _fmt_freq(f0)))
-        rhythm = None
-        if pin_interp:
-            try:
-                rhythm = find_rhythm(ref_t, pin_interp, least=LEAST_PERIODS)
-            except ValueError:
-                rhythm = None
-        if rhythm is not None:
-            f_found = rhythm.f0
-            # The strongest pin can repeat at a multiple of the given frequency (converter with 2 phases).
-            mult = max(1, round(f_found / f_user))
-            near = abs(f_found - mult * f_user) <= 0.02 * (mult * f_user)
-            if f_set is None and near:
-                f_exact = _generator_near(f_found, result, bench)
-                refine = mult == 1 and f_exact is None
-                f0 = (f_exact or f_found) / mult
-                if _fmt_freq(f0) != _fmt_freq(f_user):
-                    notes.append(
-                        "The currents repeat at %s, not at the given %s. KiSpice uses %s."
-                        % (_fmt_freq(f0), _fmt_freq(f_user), _fmt_freq(f0))
-                    )
-            elif f_set is None:
-                notes.append(
-                    "The currents show a switching frequency of %s, not %s. "
-                    "KiSpice keeps %s as given."
-                    % (_fmt_freq(f_found), _fmt_freq(f_user), _fmt_freq(f_user))
-                )
-            rhythm_pin = rhythm.pin
-            t_win_end = rhythm.end if rhythm.end > t_first else t_end
-            period = 1.0 / f0
-            whole = int(math.floor((t_win_end - t_first) / period + 1e-9))
-            if whole < 1:
-                t_win_end = t_end
-                whole = int(math.floor((t_end - t_first) / period + 1e-9))
-                if whole < 1:
-                    raise ValueError("The record is shorter than one switching period.")
-            periods = min(MOST_PERIODS, whole)
-            pause = rhythm.pause
-        else:
-            period = 1.0 / f0
-            whole = int(math.floor((t_end - t_first) / period + 1e-9))
-            if whole < 1:
-                raise ValueError("The record is shorter than one switching period.")
-            periods = min(MOST_PERIODS, whole)
-        if pin_interp:
-            others = find_other_frequencies(ref_t, pin_interp, f0, least=LEAST_PERIODS)
-            notes.extend(_second_freq_notes(others, f0))
-    else:
-        if not pin_waves:
-            raise ValueError(
-                "KiSpice finds no steady switching period in the currents. "
-                "Give the switching frequency, or simulate longer."
-            )
-        rhythm = find_rhythm(ref_t, pin_interp, least=LEAST_PERIODS)
-        f0 = rhythm.f0
+
+    rhythm = None
+    if pin_interp:
+        try:
+            rhythm = find_rhythm(ref_t, pin_interp, least=LEAST_PERIODS)
+        except ValueError:
+            if f_user is None:
+                raise
+
+    f0 = 0.0
+    exact = False  # f0 is the frequency of a generator of the bench
+    t_run = t_first  # start of the time with switching that the map can use
+    if rhythm is not None:
         rhythm_pin = rhythm.pin
-        t_win_end = rhythm.end if rhythm.end > t_first else t_end
-
-        # While a circuit settles, its strongest current can repeat some percent beside the generator that drives it.
-        f_exact = _generator_near(f0, result, bench, share=0.1)
-        refine = f_exact is None
-        f0 = f_exact or f0
-
-        period = 1.0 / f0
-        whole = int(math.floor((t_win_end - t_first) / period + 1e-9))
-        if whole < 1:
-            t_win_end = t_end
-            whole = int(math.floor((t_end - t_first) / period + 1e-9))
-        periods = min(MOST_PERIODS, max(1, min(rhythm.periods, whole)))
         pause = rhythm.pause
-        others = rhythm.others if f_exact is None else find_other_frequencies(ref_t, pin_interp, f0, least=LEAST_PERIODS)
+        t_win_end = rhythm.end if rhythm.end > t_first else t_end
+        if pause:
+            t_run = max(t_first, rhythm.last - (rhythm.periods + 0.1) / rhythm.f0)
+        # The strongest pin can repeat at a multiple of the given frequency (converter with 2 phases).
+        mult = max(1, round(rhythm.f0 / f_user)) if f_user else 1
+        f0 = rhythm.f0 / mult
+        # While a circuit settles, its strongest current can repeat some percent beside the generator that drives it.
+        f_gen = _generator_near(f0, result, bench, share=0.1)
+        if f_gen is not None:
+            steady = rhythm.periods // mult
+            ratio = mismatch_ratio(ref_t, pin_interp[rhythm.pin], f0, f_gen, steady, rhythm.last)
+            exact = ratio > 0.8
+            if 0.25 < ratio <= 0.8:
+                exact = _settling_check(pin_waves, f_gen, min(MOST_PERIODS, steady), t_run, t_win_end)[0] > SETTLED
+            if exact:
+                f0 = f_gen
+        refine = mult == 1 and not exact
+        if f_user is not None and abs(f0 - f_user) > 0.02 * f_user:
+            f0 = 0.0
+        elif f_gen is not None and not exact and "%.5g" % f_gen != "%.5g" % f0:
+            notes.append(
+                "The bench has a generator of %s, but the strongest currents repeat at %s. "
+                "KiSpice uses %s. The map does not show the currents of this generator correctly."
+                % (_fmt_freq(f_gen, 5), _fmt_freq(f0, 5), _fmt_freq(f0, 5))
+            )
+    if f0 == 0.0:
+        # The user gave a frequency, and the currents do not show it.
+        refine = False
+        f_gen = _generator_near(f_user, result, bench)
+        exact = f_gen is not None
+        f0 = f_gen or f_user
+        if rhythm is not None:
+            notes.append(
+                "The currents show a switching frequency of %s, not %s. "
+                "KiSpice keeps %s as given."
+                % (_fmt_freq(rhythm.f0), _fmt_freq(f_user), _fmt_freq(f_user))
+            )
+    if f_user is not None and _fmt_freq(f0) != _fmt_freq(f_user):
+        text = "The generator of the bench has %s, not the given %s. KiSpice uses %s." if exact else "The currents repeat at %s, not at the given %s. KiSpice uses %s."
+        notes.append(text % (_fmt_freq(f0), _fmt_freq(f_user), _fmt_freq(f0)))
+
+    period = 1.0 / f0
+    whole = int(math.floor((t_win_end - t_run) / period + 1e-9))
+    if whole < 1:
+        t_win_end = t_end
+        t_run = t_first
+        whole = int(math.floor((t_end - t_first) / period + 1e-9))
+        if whole < 1:
+            raise ValueError("The record is shorter than one switching period.")
+    periods = min(MOST_PERIODS, whole)
+    if f_user is None:
+        periods = max(1, min(periods, rhythm.periods))
+
+    others: Sequence[Tuple[str, float]] = ()
+    if pin_interp:
+        others = find_other_frequencies(ref_t, pin_interp, f0, least=LEAST_PERIODS)
         notes.extend(_second_freq_notes(others, f0))
 
     if pause:
@@ -560,15 +563,22 @@ def capture(
             % (_fmt_time(pause[0]), _fmt_time(pause[1]))
         )
 
-    settle_spread, settle_pin, settle_lo, settle_hi, settle_periods = _settling_check(
-        pin_waves, f0, periods, t_first, t_win_end
+    drift, settle_pin, settle_lo, settle_hi, settle_periods = _settling_check(
+        pin_waves, f0, periods, t_run, t_win_end, [pin for pin, _freq in others]
     )
-    drift = settle_spread
-    if drift > 0.05:
+    if drift > SETTLED:
         notes.append(
-            "The circuit is not settled: in the last %d periods, the fundamental current of %s changes between "
-            "%.3g A and %.3g A (%.0f %%). Run the transient longer."
-            % (settle_periods, settle_pin, settle_lo, settle_hi, drift * 100.0)
+            "The circuit is not settled: in the last %d periods%s, the fundamental current of %s changes between "
+            "%.3g A and %.3g A (%.0f %%). Run the transient longer%s."
+            % (
+                settle_periods,
+                " with switching" if pause else "",
+                settle_pin,
+                settle_lo,
+                settle_hi,
+                100.0 * (settle_hi - settle_lo) / settle_hi,
+                ", or ignore this note when the converter works in bursts" if pause else "",
+            )
         )
 
     t_win_start = max(t_first, t_win_end - periods * period)
@@ -594,6 +604,19 @@ def capture(
     else:
         harmonics = [1]
         seen_h = {1}
+        # With a second, slower converter, the strongest current of the board can be at a multiple of f0.
+        low = [h for h in range(1, STRONGEST + 1) if h * f0 <= cap]
+        if len(low) > 1:
+            tops = {h: 0.0 for h in low}
+            for tx, vy in pin_waves.values():
+                tw, vw = cut(tx, vy, t_win_start, t_win_end)
+                if len(tw) >= 2:
+                    ph = phasors(tw, vw, f0, low).amplitudes
+                    tops = {h: max(tops[h], abs(ph[h])) for h in low}
+            strongest = max(low, key=lambda h: tops[h])
+            if tops[strongest] > 1.1 * tops[1]:
+                seen_h.add(strongest)
+                harmonics.append(strongest)
         cand_set: Set[int] = set()
         target_groups: List[List[int]] = []
         for target in TARGETS:
@@ -984,6 +1007,28 @@ class EmiModel:
             return None
         return vals[best_idx]
 
+    def _box(self) -> Tuple[float, float, float, float]:
+        """Return the map area of this board alone."""
+        x0, y0, x1, y1 = board_box(self._board)
+        return x0 - MARGIN, y0 - MARGIN, x1 + MARGIN, y1 + MARGIN
+
+    def _points(self, box: Tuple[float, float, float, float]) -> SheetGrid:
+        """Return the points of the map over a box of the board file, in the axes of the solver."""
+        nx, ny, dx, dy = _grid_dims(box)
+        x0 = -box[2] if self.side == "back" else box[0]
+        return SheetGrid(nx=nx, ny=ny, dx=dx * 1e-3, dy=dy * 1e-3, x0=x0 * 1e-3, y0=-box[3] * 1e-3)
+
+    def _fits_alone(self, fmap: FieldMap, segs: Sequence[Segment], freq: float) -> bool:
+        """Return True when this height is enough for a map of this board alone."""
+        own = self._points(self._box())
+        if own == fmap.points:
+            return False
+        try:
+            FieldMap(own, fmap.z, fmap.rs).field(segs, freq)
+        except ValueError:
+            return False
+        return True
+
     def _call_field(self, fmap: FieldMap, segs: Sequence[Segment], freq: float):
         try:
             return fmap.field(segs, freq)
@@ -993,6 +1038,9 @@ class EmiModel:
                 z_need = float(match.group(1))
                 h_mm = max(0.1, (z_need - self._z_viewer) * 1e3)
                 h_up = math.ceil(h_mm * 10.0 - 1e-9) / 10.0
+                if self._fits_alone(fmap, segs, freq):
+                    raise ValueError("The two boards are far apart on the sheet, so one map of both needs a height of at least %.1f mm. "
+                                     "Put both boards at the same place on the sheet, or calculate both with a larger height." % h_up) from exc
                 raise ValueError("For this board the height must be at least %.1f mm." % h_up) from exc
             raise
 
@@ -1010,8 +1058,7 @@ class EmiModel:
             raise ValueError("Height must be between 1 and 50 mm.")
 
         if area is None:
-            bx0, by0, bx1, by1 = board_box(self._board)
-            box = (bx0 - MARGIN, by0 - MARGIN, bx1 + MARGIN, by1 + MARGIN)
+            box = self._box()
         else:
             box = (float(area[0]), float(area[1]), float(area[2]), float(area[3]))
         nx, ny, dx, dy = _grid_dims(box)
@@ -1024,11 +1071,8 @@ class EmiModel:
             return copy.deepcopy(self._last_answer)
 
         if self._map_key != key or self._fmap is None:
-            sg_x0 = (-x1 if self.side == "back" else x0) * 1e-3
-            sg_y0 = -y1 * 1e-3
-            sg = SheetGrid(nx=nx, ny=ny, dx=dx * 1e-3, dy=dy * 1e-3, x0=sg_x0, y0=sg_y0)
             z_map = self._z_viewer + h_val * 1e-3
-            self._fmap = FieldMap(sg, z_map, self._rs)
+            self._fmap = FieldMap(self._points(box), z_map, self._rs)
             self._map_key = key
 
         fmap = self._fmap
