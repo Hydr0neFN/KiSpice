@@ -29,6 +29,7 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - The KiCad mark at the top goes away about 5 seconds after KiCad closes, not 20.
 - A screen reader says "Run finished." at the end of a run.
 - Analyze disables spectrum CSV export when a spectrum computation fails.
+- EMI CSV includes the selected frequency. Spectrum CSV from the page names unstepped traces. Heat reports label the temperature margin, and the command line rejects missing output folders. The API guide explains job responses and JSON request headers.
 - `kispice op` reports overloaded parts, supplies in current limit and solver warnings. `kispice open` tries the same ports first so the browser can remember the theme and starred values.
 
 ## 0.4.0 beta 2 (2026-12-27, test version)

@@ -222,9 +222,9 @@ The table lists each part with its temperature before and now, and the signed ch
 
 ## Report
 
-Click **Save report** in the **Heat** tab, run `kispice heat --html report.html`, or call `GET /api/heat/report`. KiSpice writes one HTML5 file with inline CSS and data-URI PNG maps. It has no scripts, no external links, no computer paths and no user name, so it opens and prints offline without KiSpice.
+Click **Save report** in the **Heat** tab, run `kispice heat --html report.html`, or call `GET /api/heat/report`. For `--html`, the output folder must already exist. KiSpice writes one HTML5 file with inline CSS and data-URI PNG maps. It has no scripts, no computer paths and no user name, and it loads nothing from the network (its one link goes to this page on GitHub), so it opens and prints offline without KiSpice.
 
-The report contains the title and state, a summary, the top and bottom copper maps with the 10 hottest part references, the table of parts (with parts without power in one line at the end), the copper current table, and **What this is based on** (assumptions, cooling, per-part power, thermal resistance, limit, any extra `bench.heat` keys, and the notes). **Where the heat comes from** gives the shares of the hottest parts. The settings are those of the study, also when the bench changed after it.
+The report contains the title and state, a summary, and the top and bottom copper maps with the 10 hottest part references. It shows the table of parts, including Margin (K). Parts without power are in one line at the end of that table. **Where the heat comes from** gives the shares of the hottest parts. The report also shows the copper current table and **What this is based on** (assumptions, cooling, per-part power, thermal resistance, limit, any extra `bench.heat` keys, and the notes). The settings are those of the study, also when the bench changed after it.
 
 ## Limits
 

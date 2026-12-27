@@ -7,6 +7,7 @@ import ctypes
 import http.client
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
@@ -37,6 +39,7 @@ from kispice.project import Project
 from kispice.server import Server
 from kispice.session import Session
 from kispice.sim import checks
+from kispice.sim.faults import list_faults
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 LONG_DECK = [
@@ -104,6 +107,12 @@ def _request(server: Server, method: str, path: str, body: object = None, token:
         return resp.status, json.loads(resp.read().decode("utf-8"))
     finally:
         conn.close()
+
+
+def _api_section(heading: str) -> str:
+    docs = (EXAMPLE.parents[1] / "docs" / "API.md").read_text(encoding="utf-8")
+    return next((section for section in re.split(r"^#{2,3} ", docs, flags=re.M)[1:]
+                 if section.startswith((heading + "\n", heading + " "))), "")
 
 
 def _call(address: str, path: str, body: object = None) -> None:
@@ -289,6 +298,181 @@ class ServerAndSessionTests(unittest.TestCase):
         thread.start()
         self.addCleanup(lambda: (server.quit(), thread.join(5.0)))
         return server
+
+    def _start_example_server(self) -> Server:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name) / "sensor-board"
+        ngrun.copy_project(EXAMPLE, folder)
+        session = Session(Project(folder), watch=False)
+        self.addCleanup(session.close)
+        return self._start_server(session)
+
+    def _poll_job(self, server: Server, job_id: str, timeout: float = 15.0) -> dict:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            status, job = _request(server, "GET", "/api/jobs/" + job_id)
+            self.assertEqual(status, 200, job)
+            if job["status"] != "running":
+                self.assertEqual(job["status"], "done", job)
+                return job
+            time.sleep(0.05)
+        self.fail("Job %s did not finish" % job_id)
+
+    def test_checks_job_and_current_rows(self) -> None:
+        server = self._start_example_server()
+        status, started = _request(server, "POST", "/api/checks", {})
+        self.assertEqual(status, 200, started)
+        self.assertIsInstance(started, dict)
+        self.assertEqual(started["kind"], "checks")
+        self.assertTrue(started["id"])
+        result = self._poll_job(server, started["id"])["result"]
+        self.assertIsInstance(result, list)
+        self.assertEqual(len(result), 5)
+
+        status, rows = _request(server, "GET", "/api/checks")
+        self.assertEqual(status, 200, rows)
+        self.assertIsInstance(rows, list)
+        self.assertEqual([(row["name"], row["status"]) for row in rows],
+                         [(row["name"], row["status"]) for row in result])
+        for row in rows:
+            self.assertIs(row["stale"], False)
+
+        post_doc = _api_section("POST /api/checks")
+        get_doc = _api_section("GET /api/checks")
+        self.assertIn("`GET /api/jobs/ID`", post_doc)
+        self.assertNotIn("```json\n[", post_doc)
+        self.assertIn("```json\n[", get_doc)
+        self.assertIn("`stale`", get_doc)
+
+    def test_json_body_needs_length_but_bodyless_post_does_not(self) -> None:
+        server = self._start_example_server()
+        body = b'{"changes": {"R4": "47k"}}'
+        headers = {"Content-Type": "application/json", "X-KiSpice-Token": server.token}
+        conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+        try:
+            conn.request("POST", "/api/set", body, {**headers, "Content-Length": str(len(body))})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200, resp.read())
+
+            chunked = (
+                "POST /api/set HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nX-KiSpice-Token: %s\r\n"
+                "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n"
+                % (server.port, server.token, len(body))
+            ).encode("ascii") + body + b"\r\n0\r\n\r\n"
+            # Send it at once: the server can refuse the headers before reading the chunks.
+            with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
+                sock.sendall(chunked)
+                with http.client.HTTPResponse(sock) as refused:
+                    refused.begin()
+                    self.assertEqual(refused.status, 400)
+                    self.assertEqual(json.loads(refused.read())["error"], "the request needs a Content-Length")
+
+            # request() would add Content-Length: 0 even without a body.
+            conn.putrequest("POST", "/api/checks")
+            conn.putheader("X-KiSpice-Token", server.token)
+            conn.endheaders()
+            resp = conn.getresponse()
+            data = json.loads(resp.read())
+            self.assertEqual(resp.status, 200, data)
+            self.assertEqual(data["kind"], "checks")
+            self.assertTrue(data["id"])
+        finally:
+            conn.close()
+        self._poll_job(server, data["id"])
+
+        access = _api_section("Access")
+        self.assertIn("`Content-Length` in bytes", access)
+        self.assertIn("Chunked transfer is not supported.", access)
+        self.assertIn("Bodyless calls do not need these headers.", access)
+
+    def test_fault_finder_example_counts(self) -> None:
+        server = self._start_example_server()
+        session = server.session
+        bench = copy.deepcopy(session.project.bench)
+        bench["readings"] = {"V(+5V)": 5.0, "V(/AMP_OUT)": 0.2}
+        status, state = _request(server, "PUT", "/api/bench", {"rev": session.rev, "bench": bench})
+        self.assertEqual(status, 200, state)
+        faults = list_faults(session.project)
+        self.assertEqual(Counter(fault.kind for fault in faults),
+                         {"dead": 5, "open": 38, "short": 27, "supply": 1, "turned": 3, "value": 20})
+        self.assertEqual(len(faults), 94)
+
+        status, started = _request(server, "POST", "/api/debug/find", {"seconds": 60})
+        self.assertEqual(status, 200, started)
+        job = self._poll_job(server, started["id"], timeout=75.0)
+        self.assertEqual(job["kind"], "find")
+        result = job["result"]
+        counts = (job["done"], job["total"], result["searched"], result["total"])
+        self.assertEqual(counts, (len(faults),) * 4)
+        self.assertEqual(result["left"], 0)
+        self.assertEqual(result["failed"], [])
+
+        docs = _api_section("POST /api/debug/find")
+        example = json.loads(docs.split("```json\n", 1)[1].split("\n```", 1)[0])
+        self.assertEqual((example["done"], example["total"], example["result"]["searched"], example["result"]["total"]), counts)
+        self.assertIn("shipped sensor-board example", docs)
+
+    def test_op_refresh_does_not_save_a_run(self) -> None:
+        server = self._start_example_server()
+        body = {"analysis": {"type": "tran", "stop": "1m"}, "live": False, "currents": True}
+        status, runs = _request(server, "GET", "/api/runs")
+        self.assertEqual(status, 200, runs)
+        before = {run["id"] for run in runs}
+
+        status, started = _request(server, "POST", "/api/op", body)
+        self.assertEqual(status, 200, started)
+        job = self._poll_job(server, started["id"])
+        self.assertEqual(job["kind"], "op")
+        self.assertNotIn("run", job["result"] or {})
+        status, op = _request(server, "GET", "/api/op")
+        self.assertEqual(status, 200, op)
+        self.assertIs(op["ok"], True, op)
+        self.assertAlmostEqual(op["voltages"]["+5V"], 5.0, delta=0.05)
+        status, runs = _request(server, "GET", "/api/runs")
+        self.assertEqual(status, 200, runs)
+        self.assertEqual({run["id"] for run in runs}, before)
+
+        status, started = _request(server, "POST", "/api/run", body)
+        self.assertEqual(status, 200, started)
+        job = self._poll_job(server, started["id"])
+        self.assertEqual(job["kind"], "run")
+        status, runs = _request(server, "GET", "/api/runs")
+        self.assertEqual(status, 200, runs)
+        new_runs = [(run["id"], run["analysis"]["type"]) for run in runs if run["id"] not in before]
+        self.assertEqual(new_runs, [(job["result"]["run"], "tran")])
+
+        op_doc = _api_section("POST /api/op")
+        run_doc = _api_section("POST /api/run")
+        self.assertIn("`GET /api/op`", op_doc)
+        for field in ('"analysis"', '"live"', '"currents"', '"result": {"run":'):
+            self.assertNotIn(field, op_doc)
+            self.assertIn(field, run_doc)
+
+    def test_spectrum_csv_names_unstepped_trace(self) -> None:
+        server = self._start_example_server()
+        status, started = _request(server, "POST", "/api/run", {"analysis": {"type": "tran", "stop": "1m"}})
+        self.assertEqual(status, 200, started)
+        run_id = self._poll_job(server, started["id"])["result"]["run"]
+        path = "/api/runs/%d/spectrum" % run_id
+        body = {"expr": "V(/OUT)"}
+        status, spectrum = _request(server, "POST", path, body)
+        self.assertEqual(status, 200, spectrum)
+        self.assertEqual([trace["label"] for trace in spectrum["traces"]], [""])
+
+        conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+        try:
+            headers = {"Content-Type": "application/json", "X-KiSpice-Token": server.token}
+            conn.request("POST", path + "/csv", json.dumps(body).encode("utf-8"), headers)
+            resp = conn.getresponse()
+            text = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200, text)
+            self.assertEqual(resp.getheader("Content-Type"), "text/csv; charset=utf-8")
+            head, *rows = text.splitlines()
+            self.assertEqual(head, "frequency,V(/OUT)")
+            self.assertAlmostEqual(max(float(row.split(",")[1]) for row in rows), max(spectrum["traces"][0]["y"]))
+        finally:
+            conn.close()
 
     def test_m2_checks_stop_when_cancelled(self) -> None:
         _, session = self._make_session()

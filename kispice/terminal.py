@@ -64,12 +64,18 @@ def write_text_out(path: str, text: str) -> None:
 
 
 def check_file_options(args: argparse.Namespace) -> None:
-    """Refuse output options that would write something unsuitable to the terminal."""
+    """Check output options before running a command."""
     if getattr(args, "csv", None) == "-" and getattr(args, "json", False):
         raise ValueError("--csv - and --json both write to the terminal. Give --csv a file name.")
     for name in ("junit", "png", "html", "out"):
         if getattr(args, name, None) == "-":
             raise ValueError("--%s needs a file name, not -" % name)
+    for name in ("junit", "png", "html", "csv", "out"):
+        value = getattr(args, name, None)
+        if value and value != "-":
+            parent = Path(value).parent
+            if not parent.is_dir():
+                raise ValueError("%s does not exist" % parent)
 
 
 def table(head: Sequence[str], rows: Sequence[Sequence[str]]) -> None:

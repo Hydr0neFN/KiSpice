@@ -382,11 +382,12 @@ class TestEmiRoutes(unittest.TestCase):
             raw_csv = emi_feature._emi_csv(self.session, None, {"line": ["1"]}, None)
             self.assertIsInstance(raw_csv, Raw)
             rows = list(csv.reader(io.StringIO(raw_csv.data.decode("utf-8"))))
-            self.assertEqual(rows[0], ["x_mm", "y_mm", "h_a_per_m", "hz_a_per_m", "level_dbua_per_m"])
+            self.assertEqual(rows[0], ["x_mm", "y_mm", "h_a_per_m", "hz_a_per_m", "level_dbua_per_m", "freq_hz"])
             self.assertEqual(len(rows), 5)  # header + 2x2 grid
             self.assertAlmostEqual(float(rows[1][2]), 2.0, places=6)
             self.assertAlmostEqual(float(rows[1][4]), level(2.0), places=2)
             self.assertEqual(rows[4][4], "")  # 0 A/m -> empty level
+            self.assertEqual([float(row[-1]) for row in rows[1:]], [ans3["lines"][0]["freq"]] * 4)
 
             # CSV error cases
             with self.assertRaises(Problem) as ctx:
@@ -430,7 +431,10 @@ class TestEmiRoutes(unittest.TestCase):
 
     def test_http_server_roundtrip(self):
         _add_run(self.session, 1, kind="tran", ok=True, circuit=1)
-        scale_ref = {"scale": 1.0}
+        model = _fake_model({"scale": 1.0})
+        answer = model.answer()
+        answer["lines"].append(dict(answer["lines"][0], harmonic=2, freq=1e6,
+                                    h=[[1.0, 0.5], [0.5, None]], hz=[[0.5, 0.0], [0.0, None]]))
         srv = Server(self.session, port=0)
         t = threading.Thread(target=srv.run, daemon=True)
         t.start()
@@ -441,20 +445,24 @@ class TestEmiRoutes(unittest.TestCase):
 
             with mock.patch.object(
                 emi_feature, "capture", return_value=SimpleNamespace(f0=500e3)
-            ), mock.patch.object(emi_feature, "model", return_value=_fake_model(scale_ref)):
+            ), mock.patch.object(emi_feature, "model", return_value=model), mock.patch.object(model, "answer", return_value=answer):
                 status, _, raw = _http(srv, "POST", "/api/emi", {"run": 1})
                 self.assertEqual(status, 200)
                 jv = json.loads(raw.decode("utf-8"))
-                _wait_job(self.session, jv)
+                result = _wait_job(self.session, jv)["result"]
+                frequency = next(line["freq"] for line in result["lines"] if line["harmonic"] == 2)
 
             status, _, raw = _http(srv, "POST", "/api/emi/reference", {"keep": True})
             self.assertEqual(status, 200)
             self.assertIsNotNone(json.loads(raw.decode("utf-8"))["reference"])
 
-            status, ctype, raw = _http(srv, "GET", "/api/emi/csv?line=1")
+            status, ctype, raw = _http(srv, "GET", "/api/emi/csv?line=2")
             self.assertEqual(status, 200)
             self.assertIn("text/csv", ctype or "")
-            self.assertTrue(raw.decode("utf-8").startswith("x_mm,y_mm,h_a_per_m,hz_a_per_m,level_dbua_per_m\n"))
+            rows = list(csv.reader(io.StringIO(raw.decode("utf-8"))))
+            self.assertEqual(rows[0], ["x_mm", "y_mm", "h_a_per_m", "hz_a_per_m", "level_dbua_per_m", "freq_hz"])
+            self.assertEqual([float(row[-1]) for row in rows[1:]], [frequency] * 4)
+            self.assertEqual(rows[-1][2:5], ["", "", ""])
         finally:
             srv.quit()
             t.join(timeout=2.0)
@@ -633,7 +641,7 @@ class TestEmiCommand(unittest.TestCase):
         png_bytes = png_path.read_bytes()
         self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
         csv_text = csv_path.read_text(encoding="utf-8")
-        self.assertTrue(csv_text.startswith("x_mm,y_mm,h_a_per_m,hz_a_per_m,level_dbua_per_m\n"))
+        self.assertTrue(csv_text.startswith("x_mm,y_mm,h_a_per_m,hz_a_per_m,level_dbua_per_m,freq_hz\n"))
         rows = list(csv.reader(io.StringIO(csv_text)))
         self.assertGreater(len(rows), 10)
 
@@ -654,6 +662,7 @@ class TestEmiCommand(unittest.TestCase):
         self.assertEqual(code_j, 0)
         data = json.loads(out_j)
         self.assertEqual(data["frequency"], 500e3)
+        self.assertEqual({float(row[-1]) for row in rows[1:]}, {data["lines"][0]["freq"]})
         self.assertIn("change", data)
         self.assertEqual(data["change"]["lines"][0]["harmonic"], 1)
 
@@ -670,6 +679,9 @@ class TestEmiCommand(unittest.TestCase):
         ])
         self.assertEqual(code, 3)
         self.assertTrue(out.startswith("x_mm,y_mm,"))
+        rows = list(csv.reader(io.StringIO(out)))
+        self.assertEqual(rows[0][-1], "freq_hz")
+        self.assertEqual({float(row[-1]) for row in rows[1:]}, {500e3})
         self.assertNotIn("note:", out)
         self.assertIn("note: the CSV is the map of 500 kHz", err)
         self.assertIn("note: 2 GHz refused: ", err)

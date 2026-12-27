@@ -79,7 +79,8 @@ def _spectrum_csv(s: Session, m: Any, q: Query, b: Any) -> Any:
     run_id = int(m.group(1))
     p = _params(b)
     out = _compute(s, run_id, p["expr"], p["low"], p["high"], p["window"], p["points"])
-    return Raw(spectrum_csv(out["traces"]).encode("utf-8"), "text/csv; charset=utf-8",
+    traces = [dict(t, label=t["label"] or p["expr"]) for t in out["traces"]]
+    return Raw(spectrum_csv(traces).encode("utf-8"), "text/csv; charset=utf-8",
                "%s-run%d-spectrum.csv" % (s.project.name, run_id))
 
 

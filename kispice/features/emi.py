@@ -176,7 +176,7 @@ def line_csv(answer: Mapping[str, Any], line: Mapping[str, Any]) -> str:
     hz_rows = line["hz"]
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(["x_mm", "y_mm", "h_a_per_m", "hz_a_per_m", "level_dbua_per_m"])
+    writer.writerow(["x_mm", "y_mm", "h_a_per_m", "hz_a_per_m", "level_dbua_per_m", "freq_hz"])
     for iy in range(ny):
         y_mm = y0 + iy * dy
         rh = h_rows[iy]
@@ -192,6 +192,7 @@ def line_csv(answer: Mapping[str, Any], line: Mapping[str, Any]) -> str:
                 "" if hv is None else hv,
                 "" if hzv is None else hzv,
                 "" if lvl is None else "%.2f" % lvl,
+                line["freq"],
             ])
     return buf.getvalue()
 
