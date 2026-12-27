@@ -19,10 +19,12 @@ from kispice.expr import ExprError, Wave, evaluate, parse
 from kispice.kicad import cli as kicad_cli
 from kispice.kicad.design import Component, Design, Pin
 from kispice.ngspice.deck import Builder, Deck
+from kispice.ngspice.engine import Run
 from kispice.parts import discrete, ics
 from kispice.parts.model import Model, Param, Writer, smooth_positive
 from kispice.project import Project
 from kispice.sim import checks, studies
+from kispice.sim.analysis import Point, Result
 from kispice.terminal import ERROR
 from tests import ngrun
 
@@ -627,15 +629,100 @@ class ResistorFloorAndCliTest(unittest.TestCase):
         key = "v(a)" if "v(a)" in vec else "a"
         self.assertAlmostEqual(vec[key][-1], 5e-3, delta=1e-5)
 
+    def _op_point(self, volts, attempt="", log=()):
+        design = _simple_design()
+        design.components["R1"].value = "1"
+        models = {"R1": _resistor_model("R1", 1.0)}
+        b = bench.normalize({"sources": [{"id": "PSU1", "type": "psu", "plus": "/VIN", "volts": volts, "limit": 40.0}]})
+        project = _fake_project(design, models, b)
+        project.notes, project.other_numbers, project.imported = [], lambda: [], None
+        deck = Builder(design, models, b).build({"type": "op"})
+        # A 1 ohm load draws the same number of amps as volts.
+        vectors = {deck.nodes["/VIN"]: volts, deck.supplies["PSU1"][0]: volts}
+        for pin, (name, sign) in deck.currents.items():
+            vectors[name] = volts * sign * (1 if pin == "R1.1" else -1)
+        run = Run(Path("."), {"ok": True, "log": log})
+        plot = mock.MagicMock()
+        plot.__contains__.side_effect = vectors.__contains__
+        plot.read.side_effect = lambda name: [vectors[name]]
+        run.plots = [plot]
+        result = Result(design, models, deck, run, {})
+        result.attempt = attempt
+        return project, Point(result, result)
+
+    def _op_output(self, project, point, *options):
+        args = cli_main.parser().parse_args(["op", "proj", *options])
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli_main, "open_project", return_value=project), \
+             mock.patch.object(cli_main, "Simulator"), \
+             mock.patch.object(cli_main, "operating_point", return_value=point) as op, \
+             mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            rc = cli_main.op(args)
+        op.assert_called_once()
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_op_reports_stress_and_solver_diagnostics(self) -> None:
+        message = "Warning: test warning from accepted run"
+        project, point = self._op_point(40.0, "more iterations", [
+            "stdout No. of Data Rows : 1", "stderr Warning: rshunt ignored", "stderr " + message, "stdout " + message,
+        ])
+        project.notes.append("Check the schematic note")
+        resistor = "R1 power: 1.6 kW, limit 250 mW"
+        supply = "PSU1 is in current limit: 40 A. A net is overloaded or shorted"
+        rc, out, err = self._op_output(project, point)
+        self.assertEqual(rc, 0)
+        self.assertCountEqual(err.splitlines(), [
+            "warning: Check the schematic note", "warning: " + resistor, "warning: " + supply,
+            "warning: ngspice stopped with the normal settings. It ran with more iterations.",
+            "warning: ngspice: test warning from accepted run",
+        ])
+        rows = [line.split() for line in out.splitlines()]
+        self.assertIn(["/VIN", "40", "V"], rows)
+        self.assertIn(["PSU1", "40", "V", "40", "A", "1.6", "kW"], rows)
+        self.assertIn(["R1", "1", "1.6", "kW"], rows)
+
+        rc, out, err = self._op_output(project, point, "--json")
+        self.assertEqual((rc, err), (0, ""))
+        data = json.loads(out)
+        self.assertEqual(data["warnings"], [{"level": "warning", "code": "schematic", "text": "Check the schematic note", "refs": [], "nets": []}])
+        self.assertCountEqual(data["stress"], [
+            {"ref": "R1", "what": "power", "value": 1600.0, "limit": 0.25, "unit": "W", "level": "bad", "text": resistor},
+            {"ref": "PSU1", "what": "current limit", "value": 40.0, "limit": 40.0, "unit": "A", "level": "bad", "text": supply},
+        ])
+        self.assertEqual(data["attempt"], "more iterations")
+        self.assertEqual(data["log"], [message])
+        self.assertEqual(data["voltages"]["/VIN"], 40.0)
+        self.assertEqual(data["supplies"]["PSU1"], {"volts": 40.0, "amps": 40.0, "watts": 1600.0})
+        self.assertEqual(data["powers"]["R1"], 1600.0)
+
+    def test_op_reports_advisory_stress_without_retry(self) -> None:
+        project, point = self._op_point(0.44, log=["stderr test solver warning"])
+        rc, _, err = self._op_output(project, point)
+        self.assertEqual(rc, 0)
+        self.assertCountEqual(err.splitlines(), [
+            "warning: R1 power: 194 mW, limit 250 mW", "warning: ngspice: test solver warning",
+        ])
+
+    def test_op_without_diagnostics_is_quiet(self) -> None:
+        project, point = self._op_point(0.1)
+        rc, out, err = self._op_output(project, point)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn(["/VIN", "100", "mV"], [line.split() for line in out.splitlines()])
+        rc, out, err = self._op_output(project, point, "--json")
+        self.assertEqual((rc, err), (0, ""))
+        data = json.loads(out)
+        self.assertEqual((data["warnings"], data["stress"], data["attempt"], data["log"]), ([], [], "", []))
+
     def test_op_error_exit_code_and_small_voltage_format(self) -> None:
         answer = {
             "voltages": {"/ZERO": 1.738e-18, "/NEG": -0.0, "/TINY": 5e-13, "/POS": 1e-12},
             "supplies": {"PSU1": {"volts": 1e-15, "amps": 0.0, "watts": 0.0}},
             "powers": {},
         }
-        point = SimpleNamespace(floating=set(), answer=lambda: answer)
         warnings = [{"level": "error", "text": "No power source"}]
-        proj = SimpleNamespace(design=SimpleNamespace(components={}))
+        proj = SimpleNamespace(design=SimpleNamespace(components={}), bench=bench.normalize({}))
+        result = SimpleNamespace(kind="op", design=proj.design, models={}, values={}, deck=Deck(), attempt="", run=Run(Path("."), {"ok": True}))
+        point = SimpleNamespace(floating=set(), lost=set(), result=result, answer=lambda: answer)
         args_text = cli_main.parser().parse_args(["op", "proj"])
         args_json = cli_main.parser().parse_args(["op", "proj", "--json"])
         with mock.patch.object(cli_main, "open_project", return_value=proj), \

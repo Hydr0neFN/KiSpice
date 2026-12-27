@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import errno
 import io
 import json
 import os
@@ -15,6 +16,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from kispice import __main__ as cli
+from kispice import server as servermod
 from kispice.features import emi as emi_feature
 from tests import ngrun
 from tests.test_emi_feature import _FakeProject, _FakeResult
@@ -68,6 +70,8 @@ class CliParserAndRefusalTests(unittest.TestCase):
         self.assertIn("Exit code: 0 done, 2 error, 3 not complete.", subparsers["emi"].description)
         search_actions = {a.dest: a for a in subparsers["search"]._actions}
         self.assertEqual(search_actions["text"].help, "words to search for")
+        port = next(a for a in subparsers["open"]._actions if "--port" in a.option_strings)
+        self.assertEqual(port.help, "port on 127.0.0.1 (0: try 17431–17440, then a free port)")
         self.assertEqual(search_actions["limit"].help, "most results to show (default: 50)")
         for name in ("run", "noise", "loop", "spectrum", "emi"):
             csv_action = next(a for a in subparsers[name]._actions if "--csv" in a.option_strings)
@@ -126,6 +130,47 @@ class CliParserAndRefusalTests(unittest.TestCase):
         widths = {len(r) for r in rows}
         self.assertEqual(len(widths), 1)
         self.assertFalse((tmp / "-").exists())
+
+
+class CliOpenTests(unittest.TestCase):
+    def test_open_tries_preferred_ports_and_reports_bind_failures(self) -> None:
+        occupied = OSError(errno.EADDRINUSE, "address in use")
+        denied = OSError(errno.EACCES, "permission denied")
+        winsock_occupied = OSError(10048, "address in use")
+        winsock_denied = OSError(10013, "permission denied")
+        unexpected = OSError(errno.EIO, "bind failed")
+        preferred = list(range(17431, 17441))
+        cases = [
+            ("first", [], [], [17431], ""),
+            ("skip occupied", ["--port", "0"], [occupied], [17431, 17432], ""),
+            ("fallback", [], [denied, winsock_occupied, winsock_denied] + [occupied] * 7, preferred + [0], ""),
+            ("explicit", ["--port", "18000"], [occupied], [18000], "address in use"),
+            ("unexpected", [], [unexpected], [17431], "bind failed"),
+            ("fallback fails", [], [occupied] * 10 + [denied], preferred + [0], "permission denied"),
+        ]
+        for name, options, failures, ports, error in cases:
+            with self.subTest(name=name):
+                session = mock.Mock(project=SimpleNamespace(name="board"))
+                place = mock.Mock(**{"find.return_value": ""})
+                server = mock.Mock(url="http://127.0.0.1:17431/")
+                with mock.patch.object(cli, "find_root", return_value=Path("board.kicad_sch")), \
+                     mock.patch.object(cli, "_ENDS", ()), \
+                     mock.patch.object(cli, "Project"), \
+                     mock.patch.object(cli, "Session", return_value=session), \
+                     mock.patch.object(servermod, "OpenProject", return_value=place), \
+                     mock.patch.object(servermod, "Server", side_effect=[*failures, server]) as bind:
+                    code, out, err = _run_cli(["open", "board", "--no-browser", "--no-link", *options], Path.cwd())
+                self.assertEqual(bind.call_args_list, [mock.call(session, p, False, 0.0) for p in ports])
+                place.find.assert_called_once()
+                session.close.assert_called_once()
+                if error:
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertEqual(err, "error: KiSpice cannot use port %d: %s\n" % (ports[-1], error))
+                    server.run.assert_not_called()
+                else:
+                    self.assertEqual((code, err), (0, ""))
+                    self.assertIn(server.url, out)
+                    server.run.assert_called_once()
 
 
 @unittest.skipUnless(KICAD, "KiCad is not installed")

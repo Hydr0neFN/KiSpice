@@ -120,6 +120,8 @@ A module imports only from its own layer and the layers above it in this table, 
 5. When ngspice stops, the run starts again with more robust settings: `LADDER` and `TRAN_LADDER` in `analysis.py`. A result that needs more capacitance
    inside the models has a warning.
 
+The operating-point command prints part stress and solver diagnostics on stderr; with --json it records them in stress, attempt and log.
+
 ## When a file changes
 
 An open project looks at its files once a second (`Session.check_files()`): the schematic, the PCB, the bench, and each other file that the circuit comes from (`Project.other_files()`),
@@ -142,6 +144,7 @@ ngspice can give a number for a value that it does not know. KiSpice looks for t
 A project of a stranger must not start a program. ngspice can do that from a circuit (`.control`, some models), so `safety.py` holds a list of the forms that
 KiSpice knows, and refuses all others. On macOS and Linux the worker process also cannot start another process (except as root on Linux).
 The server listens on 127.0.0.1 only, needs a token, and refuses other host names and pages.
+By default, open tries ports 17431–17440 in order before using a free port, so a project reopened on the same origin can keep its theme and starred values.
 
 On Windows, a file name such as `//server/share/a.lib` sends the login of the user to that server. `safety.refuse_network()` tests each name before KiSpice opens it. `kicad/network.py` tests, before the first run of kicad-cli,
 each name that kicad-cli opens: the sheets, the model files and the files that they include, the drawing sheet and the symbol library tables. KiCad has many ways to write a name (variables, fields, escapes) and reads

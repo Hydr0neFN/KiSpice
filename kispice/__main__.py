@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 import re
 import signal
@@ -21,7 +22,7 @@ from .parts.attach import MODEL_ENDINGS
 from .project import LTSPICE, Project
 from .session import USER_ERRORS, Session, _text
 from .sim.analysis import Simulator, operating_point
-from .sim.checks import limits_text, preflight
+from .sim.checks import limits_text, preflight, stress
 from .sim.heat_checks import run_all_checks
 from .terminal import ERROR, FAIL, PASS, UNVERIFIED, add_analysis, analysis_in, check_file_options, open_project, show, table, unit_text, write_text_out
 
@@ -59,10 +60,15 @@ def open_page(args: argparse.Namespace) -> int:
     try:
         if not args.no_link:
             session.link = Link(session).start()
-        try:
-            server = Server(session, args.port, args.verbose, args.idle)
-        except OSError as exc:
-            raise EngineError("KiSpice cannot use port %d: %s" % (args.port, exc.strerror or exc)) from exc
+        unavailable = (errno.EADDRINUSE, errno.EACCES, 10048, 10013)
+        for port in (args.port,) if args.port else (*range(17431, 17441), 0):
+            try:
+                server = Server(session, port, args.verbose, args.idle)
+                break
+            except OSError as exc:
+                if not args.port and port and (exc.errno in unavailable or getattr(exc, "winerror", None) in unavailable):
+                    continue
+                raise EngineError("KiSpice cannot use port %d: %s" % (port, exc.strerror or exc)) from exc
         session.refresh()
         place.note(server.url)
         print("KiSpice shows %s at %s" % (session.project.name, server.url), flush=True)
@@ -83,11 +89,14 @@ def op(args: argparse.Namespace) -> int:
     try:
         point = operating_point(sim, project, causes=True)
         warnings = preflight(project, point)
+        stressed = stress(project, point.result, point.lost)
+        attempt = point.result.attempt
+        messages = point.result.run.messages()
     finally:
         sim.close()
     code = ERROR if any(w["level"] == "error" for w in warnings) else 0
     if args.json:
-        show(dict(point.answer(), warnings=warnings))
+        show(dict(point.answer(), warnings=warnings, stress=stressed, attempt=attempt, log=messages))
         for w in warnings:
             if w["level"] == "error":
                 print("error: %s" % w["text"], file=sys.stderr)
@@ -104,6 +113,12 @@ def op(args: argparse.Namespace) -> int:
         table(["Part", "Value", "Power"], [[ref, project.design.components[ref].value, unit_text(w, "W")] for ref, w in hot])
     for w in warnings:
         print("%s: %s" % (w["level"], w["text"]), file=sys.stderr)
+    for row in stressed:
+        print("warning: %s" % row["text"], file=sys.stderr)
+    if attempt:
+        print("warning: ngspice stopped with the normal settings. It ran with %s." % attempt, file=sys.stderr)
+    for message in dict.fromkeys(m.removeprefix("Warning: ") for m in messages):
+        print("warning: ngspice: %s" % message, file=sys.stderr)
     return code
 
 
@@ -362,7 +377,7 @@ def parser() -> argparse.ArgumentParser:
         return p
 
     p = command("open", open_page, "Open a project in the browser.", tune=False)
-    p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: a free port)")
+    p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (0: try 17431–17440, then a free port)")
     p.add_argument("--no-browser", action="store_true", help="print the address only")
     p.add_argument("--no-link", action="store_true", help="do not connect to the PCB editor")
     p.add_argument("--idle", type=float, default=0.0, metavar="S", help="stop S seconds after the last page closed")
