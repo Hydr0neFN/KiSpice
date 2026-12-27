@@ -26,7 +26,10 @@ from kispice.server import Server
 from kispice.session import RunSet, Session
 from kispice.sim.emi_compare import level
 from kispice.sim.studies import Step
+from tests import ngrun
 from tests.test_currents import _pad_fp, _rect_edge
+
+BUCK = Path(__file__).resolve().parent.parent / "examples" / "buck-converter"
 
 
 def _board_text(pad_x: float = 10.0, pad_y: float = 10.0, trace_end_x: float = 20.0, shift_x: float = 0.0, shift_y: float = 0.0) -> str:
@@ -780,6 +783,26 @@ class TestEmiCommand(unittest.TestCase):
         self.assertIn("--pad END=PAD", text)
         self.assertIn("PSU1+ (+5V): U1.3", text)
         self.assertIn("PSU1- (GND): J1.2", text)
+
+
+@unittest.skipUnless(ngrun.installed(), "KiCad is not installed")
+class TestBuckExample(unittest.TestCase):
+    def test_the_wide_layout_has_the_larger_field(self):
+        # The example of docs/EMI.md: one circuit, two layouts. 400 us is long enough for a settled output.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = emi_feature.emi_cmd(parser().parse_args([
+                "emi", str(BUCK), "--tran", "400u", "--line", "500k", "--with", str(BUCK / "buck-converter-wide.kicad_pcb"), "--json",
+            ]))
+        self.assertEqual(code, 0)
+        data = json.loads(out.getvalue())
+        self.assertEqual(data["frequency"], 500e3)
+        self.assertFalse([n for n in data["notes"] if "not settled" in n], data["notes"])
+        self.assertEqual(data["open"], [])
+        self.assertAlmostEqual(data["change"]["lines"][0]["change"], -6.4, delta=1.0)
+        hot = data["change"]["loops"][0]
+        self.assertEqual(hot["parts"], ["C1", "D1", "Q1"])
+        self.assertGreater(hot["area_before"], 2.0 * hot["area_now"])
 
 
 if __name__ == "__main__":

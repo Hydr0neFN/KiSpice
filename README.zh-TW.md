@@ -26,6 +26,7 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
   SPICE 模型和 S 參數檔還可以拿來產生 KiCad 符號。
 - **實體電路板除錯。** PCB 的銅箔上會標出應該量到的電壓。把三用電表量到的值填進去，KiSpice 就會列出可能的故障，並建議下一步該量哪裡。
 - **看溫度。** 依元件功率和 PCB 鋪銅估算每顆元件有多熱，並在板子上畫出溫度分布。很適合拿來[比較不同的 layout](docs/HEAT.md#how-good-it-is)，但算出來的溫度數值僅供參考。
+- **看磁場。** 先跑暫態模擬，再用算出來的電流畫出電路板附近的磁場分布。適合拿來[比較同一個電路的兩種 layout](docs/EMI.md)，但不能取代 EMC 測試。
 - **檢查規格。** 量測值可以設上下限，在網頁上或 CI 裡檢查。元件的電壓、電流或功率太高時，KiSpice 會警告。
 
 ![Tune：C6 用七個值做 AC 掃描，右邊是滑桿](docs/images/tune.png)
@@ -54,7 +55,7 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 ```
 pip install git+https://github.com/Hydr0neFN/KiSpice
 kispice doctor                 # 檢查有沒有裝好
-kispice open path/to/project
+kispice open PROJECT           # PROJECT 可以是專案資料夾或 .kicad_pro 檔
 ```
 
 ## 快速上手
@@ -71,6 +72,8 @@ python3 -m kispice open examples/sensor-board
 2. 按 **I** 鍵，滑鼠移到元件上就會顯示電流。按 **V** 鍵切回電壓。
 3. 打開 **Tune**，開啟 **Live**，然後拉動 R4。放大器的增益會即時跟著變。
 4. 打開 **Debug** 和 PCB，在 `AMP_OUT` 和 `OUT` 都填 0.2 V，再按 **Find the fault**。
+
+另一個範例 `examples/buck-converter` 是降壓轉換器，同一個電路做了兩種 layout，可以[比比看哪一種磁場比較小](docs/EMI.md#an-example)。
 
 換成自己的專案，在 net 上按右鍵就能接電源。按 **?** 鍵會列出所有快速鍵。
 用 KiCad 的時候，KiSpice 可以一直開著。電路圖、PCB 或模型檔只要有更新，KiSpice 幾秒內就會重新讀取，並把之前的結果標成過時。
@@ -114,22 +117,25 @@ SPICE 檔裡可能夾帶指令，讓 ngspice 執行你電腦上的程式。KiSpi
 
 ## 命令列
 
+`PROJECT` 可以是專案資料夾或 `.kicad_pro` 檔。
+
 ```
-kispice check                                    # 檢查工作台設定的上下限，exit code 可以給 CI 用，--junit FILE 會產生報告
-kispice op                                       # 印出工作點
-kispice run --ac 10 10k --measure "bw(V(/OUT))"
-kispice run --set R4=47k --measure "pp(V(/OUT))"
-kispice noise OUT --source SIG1 --band 10 100k   # 算出某條 net 上的雜訊，並列出影響最大的元件
-kispice loop U2.1 --band 10 10M                  # 迴路增益、相位裕度和增益裕度
-kispice power                                    # 每顆元件的功耗和整體效率
-kispice heat --power U1=0.8 --png heat.png       # 算出元件溫度，並畫出板子的溫度分布（--no-traces、--pad PSU1+=J1.1）
-kispice heat --air 2 --sink U1=10 --box 0.06     # 加上送風、10 K/W 的散熱片、密閉機殼（--plate 25：冷板）
-kispice heat --shares --html report.html         # 列出熱量來自哪些元件，並存成單一檔案的報告
-kispice heat-reach                               # 環境溫度最高可以到幾度（--what LOAD1.ohms：某個值能改到多少）
-kispice heat-compare --rev HEAD~1                # 改板前後的溫度差多少（--with OTHER.kicad_pro、--png FILE）
-kispice search ADP7102                           # 搜尋 LTspice 元件庫
-kispice import model.lib                         # 用模型產生 KiCad 符號
-kispice import bead.s2p --ref FB                 # 用 S 參數檔產生磁珠的符號
+kispice check PROJECT                                    # 檢查工作台上設的上下限。CI 可以直接看 exit code，加 --junit FILE 會輸出報告
+kispice op PROJECT                                       # 印出工作點
+kispice run PROJECT --ac 10 10k --measure "bw(V(/OUT))"
+kispice run PROJECT --set R4=47k --measure "pp(V(/OUT))"
+kispice noise PROJECT OUT --source SIG1 --band 10 100k   # 算出某條 net 上的雜訊，並列出影響最大的元件
+kispice loop PROJECT U2.1 --band 10 10M                  # 迴路增益、相位裕度和增益裕度
+kispice power PROJECT                                    # 每顆元件的功耗和整體效率
+kispice heat PROJECT --power U1=0.8 --png heat.png       # 算出元件溫度，並畫出板子的溫度分布（--no-traces、--pad PSU1+=J1.1）
+kispice heat PROJECT --air 2 --sink U1=10 --box 0.06     # 模擬吹風扇、裝 10 K/W 散熱片、放進密閉機殼（--plate 25：接冷板）
+kispice heat PROJECT --shares --html report.html         # 列出熱是哪些元件造成的，並把報告存成一個檔案
+kispice heat-reach PROJECT                               # 環境溫度最高可以到幾度（--what LOAD1.ohms：指定的數值最多可以調到多少）
+kispice heat-compare PROJECT --rev HEAD~1                # 改板前後的溫度差多少（--with OTHER.kicad_pro、--png FILE）
+kispice emi PROJECT --tran 20u --with old.kicad_pcb      # 電路板附近的磁場，改 layout 前後差多少（--png FILE、--csv FILE）
+kispice search ADP7102                                   # 搜尋 LTspice 元件庫
+kispice import model.lib PROJECT                         # 用模型產生 KiCad 符號
+kispice import bead.s2p PROJECT --ref FB                 # 用 S 參數檔產生磁珠的符號
 ```
 
 ## 回報問題
@@ -142,6 +148,7 @@ kispice import bead.s2p --ref FB                 # 用 S 參數檔產生磁珠�
 - [LTspice 和其他 SPICE 檔](docs/LTSPICE.md)：哪些能用、怎麼匯入電路圖、跟 LTspice 比對的結果
 - [S 參數檔](docs/TOUCHSTONE.md)和 [IBIS 檔](docs/IBIS.md)：怎麼用、模型準不準、有哪些限制
 - [溫度](docs/HEAT.md)：怎麼用、怎麼算、和實測電路板的比對結果
+- [磁場](docs/EMI.md)：怎麼用、怎麼算、哪些事不能靠這張圖判斷
 - [KiSpice 怎麼運作](docs/ARCHITECTURE.md)：有哪些模組、一次模擬從頭到尾的流程、測試
 - [HTTP API](docs/API.md)、[網頁介面](docs/PAGE.md)、[元件資料的來源](docs/PART-DATA.md)
 

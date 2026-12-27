@@ -4,6 +4,8 @@ KiSpice maps the magnetic near field of a board from the currents of a transient
 
 **Use it to compare two layouts of one circuit. It is not an EMC test.**
 
+![The tab EMI: the field of a buck converter at 500 kHz, and the change against another layout](images/emi.png)
+
 ## How to use it
 
 On the page:
@@ -22,9 +24,33 @@ kispice emi PROJECT --tran 20u --line 500k --line 5M --with before.kicad_pcb --c
 kispice emi PROJECT --tran 20u --pad PSU1+=J1.1 --side back --plane In1.Cu --json
 ```
 
+The source has an example for this: see [An example](#an-example).
+
 `--step STEP` sets the largest time step of the transient analysis (for example `2n`). `--with` reuses the currents from the one simulation on `OTHER.kicad_pcb` with a shared grid covering both boards, and prints the change from `OTHER` to the project board. Lines that could not be compared are printed under `Not compared:` with the reason. The command also prints the pad chosen for each bench terminal, one line each, with the hint `--pad END=PAD`. `--png` draws the maps side by side on a 40 dB scale below the largest value of all lines. `--csv` writes the last map that was not refused. The folders of `--png` and `--csv` must already exist before the simulation starts.
 
 Exit code: `0` done, `2` error, `3` not complete (a line was refused or could not be compared, or a bench terminal has no pad).
+
+## An example
+
+`examples/buck-converter` is a buck converter for 12 V at the input, with a switching frequency of 500 kHz. It has two layouts of one circuit:
+
+- `buck-converter.kicad_pcb`: the input capacitor C1 is beside the switch Q1 and the diode D1.
+- `buck-converter-wide.kicad_pcb`: C1 is at the opposite edge of the board.
+
+The bench is ready: the supply, the drive of the gate, the load and the pads. This command compares the two:
+
+```sh
+kispice emi examples/buck-converter --tran 400u --with examples/buck-converter/buck-converter-wide.kicad_pcb
+```
+
+| 5 mm above the front | C1 beside the switch | C1 at the opposite edge | Change |
+|---|---|---|---|
+| Largest field at 500 kHz | 134.9 dBuA/m | 141.2 dBuA/m | -6.4 dB |
+| Largest field at 4.5 MHz | 115.2 dBuA/m | 122.3 dBuA/m | -7.2 dB |
+| Largest field at 30 MHz | 100.1 dBuA/m | 107.0 dBuA/m | -6.9 dB |
+| Area of the loop C1 - D1 - Q1 | 92 mm^2 | 270 mm^2 | |
+
+A run of 200 us is too short: the output is not settled, and a note says so. A note also tells that the edges have only 1 time step. With `--step 2n`, the values in the table change by less than 0.2 dB. This board was never built, so the example shows how to use the map, not how exact it is.
 
 ## What the numbers mean
 
