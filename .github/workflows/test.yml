@@ -39,6 +39,8 @@ jobs:
       image: kicad/kicad:10.0
       options: --user root
     steps:
+      - name: Get the module venv
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-venv > /dev/null
       - uses: actions/checkout@v7
       - name: Install, use and remove
         run: |
