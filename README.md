@@ -73,6 +73,8 @@ The example is a small sensor board. Its bench has 12 V at the input and a 100 H
 3. Open **Tune**, switch on **Live** and move R4. The gain of the amplifier changes while you move.
 4. Open **Debug** and the PCB. Type 0.2 V for `AMP_OUT` and for `OUT`, and click **Find the fault**.
 
+A second example, `KiSpice/examples/buck-converter`, is a buck converter with two layouts of one circuit. [Compare their magnetic fields](docs/EMI.md#an-example).
+
 In your own project, right-click a net to attach a supply. The key **?** shows all keys.
 Leave KiSpice open while you work in KiCad. When you save the schematic, the PCB or a model file, KiSpice reads it again in a few seconds and marks the older results as out of date.
 

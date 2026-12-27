@@ -1,8 +1,9 @@
 // Makes the pictures of the README: node docs/images/make.mjs. It needs the same programs as the page tests.
 // button.png is a crop of a picture of KiCad 10 and is not made here.
+import { copyFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bench } from '../../tests/ui/harness.mjs';
+import { bench, ROOT } from '../../tests/ui/harness.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const size = { width: 1360, height: 850, keepBench: true };
@@ -67,3 +68,27 @@ await bench('picture 4: the temperature', async (t) => {
   await inPage(t.page, (c) => c.setHeatMap(true));
   await save(t, 'heat');
 }, size);
+
+const BUCK = join(ROOT, 'examples/buck-converter');
+await bench('picture 5: the magnetic field of two layouts', async (t) => {
+  const board = join(t.server.folder, 'buck-converter.kicad_pcb');
+  const press = (text) => t.page.evaluate((s) => [...document.querySelectorAll('#tab-emi button')].find((b) => b.textContent === s).click(), text);
+  const slow = (fn) => t.page.waitForFunction(fn, { timeout: 300000, polling: 200 });
+  const calculate = async () => {
+    await press('Calculate the field');
+    await slow(() => import('/js/core.js').then((c) => !c.app.job && c.app.emi.ready && !c.app.emi.stale));
+  };
+  copyFileSync(join(BUCK, 'buck-converter-wide.kicad_pcb'), board);
+  await t.page.reload();
+  await t.until(() => document.body.dataset.ready === 'true');
+  await inPage(t.page, (c) => { c.setView('pcb'); c.openTab('emi'); });
+  await t.click('#run');
+  await slow(() => import('/js/core.js').then((c) => !c.app.job && c.app.runs.some((r) => r.steps.some((s) => s.ok))));
+  await calculate();
+  await press('Keep as reference');
+  await t.until(() => /Reference:/.test(document.querySelector('#tab-emi .emi-compare-group')?.textContent));
+  copyFileSync(join(BUCK, 'buck-converter.kicad_pcb'), board);
+  await slow(() => import('/js/core.js').then((c) => c.app.emi.stale));
+  await calculate();
+  await save(t, 'emi');
+}, { ...size, project: BUCK });

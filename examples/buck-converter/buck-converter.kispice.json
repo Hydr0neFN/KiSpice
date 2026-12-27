@@ -1,0 +1,72 @@
+{
+  "kispice": 1,
+  "ground": null,
+  "temperature": 27,
+  "sources": [
+    {
+      "id": "PSU1",
+      "type": "psu",
+      "plus": "/VIN",
+      "minus": "",
+      "volts": 12,
+      "limit": 3,
+      "rout": 0.1,
+      "ramp": 0,
+      "on": true
+    },
+    {
+      "id": "SIG1",
+      "type": "generator",
+      "plus": "/DRIVE",
+      "minus": "",
+      "shape": "square",
+      "offset": 6,
+      "amplitude": 6,
+      "frequency": 500000,
+      "phase": 0,
+      "duty": 0.6,
+      "edge": 2e-8,
+      "delay": 0,
+      "rout": 10,
+      "points": [],
+      "file": "",
+      "on": true
+    }
+  ],
+  "loads": [
+    {
+      "id": "LOAD1",
+      "type": "r",
+      "plus": "/VOUT",
+      "minus": "",
+      "ohms": 3.3,
+      "on": true
+    }
+  ],
+  "instruments": [],
+  "parts": {},
+  "models": [],
+  "vars": [],
+  "analysis": {
+    "type": "tran",
+    "stop": "400u"
+  },
+  "probes": [
+    "V(/SW)",
+    "V(/VOUT)",
+    "I(L1)"
+  ],
+  "checks": [],
+  "readings": {},
+  "options": {
+    "preset": "normal",
+    "fit_dnp": false
+  },
+  "heat": {
+    "pads": {
+      "PSU1-": "J1.2",
+      "LOAD1-": "J2.2",
+      "SIG1-": "J3.2"
+    }
+  }
+}

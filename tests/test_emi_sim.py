@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import cmath
 import json
 import math
 import tempfile
@@ -25,6 +26,7 @@ from kispice.sim import emi as emi_sim
 from kispice.sim.emi_compare import compare
 from kispice.thermal.grid import Settings
 from tests.test_currents import _pad_fp, _wrap_board, _zone_poly
+from tests.test_emi_core import _exact_line_total_1d
 
 
 def _board_from_text(text: str) -> Board:
@@ -139,6 +141,21 @@ def _trapezoid_wave(
         else:
             vs.append(0.0)
     return ts, vs
+
+
+def _wave_line(ts: Sequence[float], vs: Sequence[float], freq: float, period: float) -> float:
+    """Peak of one harmonic of the last period, by a fine midpoint sum over the samples."""
+    end = ts[-1]
+    n = 20000
+    total = 0j
+    at = 0
+    for i in range(n):
+        t = end - period + (i + 0.5) * period / n
+        while at + 2 < len(ts) and ts[at + 1] < t:
+            at += 1
+        v = vs[at] + (vs[at + 1] - vs[at]) * (t - ts[at]) / (ts[at + 1] - ts[at])
+        total += v * cmath.exp(-2j * math.pi * freq * t)
+    return 2.0 * abs(total) / n
 
 
 def _rect_loop_board(layer: str = "F.Cu", x0: float = 10.0, y0: float = 10.0, w: float = 20.0, h: float = 10.0, board_w: float = 40.0, board_h: float = 30.0) -> Board:
@@ -912,6 +929,52 @@ class TestEmiSim(unittest.TestCase):
             "has only 1 time step. Set a smaller largest step" in n
             for n in cap.notes
         ), cap.notes)
+
+
+class TestStraightTrackEndToEnd(unittest.TestCase):
+    def test_track_over_a_plane_matches_the_exact_line(self) -> None:
+        # The whole chain (board file, transient, copper, field) against the exact line over a thin sheet: 2 %.
+        # The track is 120 mm long, so its ends change the field in the middle by less than 0.4 %.
+        f0 = 1e6
+        ts, vs = _trapezoid_wave(f0, amp=1.0, periods=6, tr_frac=0.05)
+        w_pos = Wave(ts, vs, "time")
+        w_neg = Wave(ts, [-v for v in vs], "time")
+        bw, bh, y0 = 130.0, 24.0, 12.0
+        body = _zone_poly("B.Cu", [(1.0, 1.0), (bw - 1.0, 1.0), (bw - 1.0, bh - 1.0), (1.0, bh - 1.0)], net=2, net_name="GND")
+        for ref, x in (("U1", 5.0), ("U2", 125.0)):
+            body += _pad_fp(ref, "1", x, y0, 0.3, 0.3, net='1 "SIG"')
+            body += _pad_fp(ref, "2", x, y0, 0.8, 0.8, shape="circle", layers='"*.Cu"', net='2 "GND"', drill="0.4")
+        body += '  (segment (start 5 12) (end 125 12) (width 0.3) (layer "F.Cu") (net 1))\n'
+        stackup = (
+            '  (setup (stackup\n'
+            '    (layer "F.Cu" (type "copper") (thickness 0.035))\n'
+            '    (layer "dielectric 1" (type "core") (thickness 1.5))\n'
+            '    (layer "B.Cu" (type "copper") (thickness 0.035))\n'
+            '  ))\n'
+        )
+        board = _wrap_board(body, w=bw, h=bh, stackup=stackup, nets='  (net 0 "")\n  (net 1 "SIG")\n  (net 2 "GND")\n')
+        design = _design({"U1": [("1", "SIG"), ("2", "GND")], "U2": [("1", "SIG"), ("2", "GND")]})
+        res = _FakeResult(design, {"U1.1": w_neg, "U1.2": w_pos, "U2.1": w_pos, "U2.2": w_neg})
+        cap = emi_sim.capture(res, board, lines=[f0, 5e6])
+        mod = emi_sim.model(cap, board, plane="auto", side="front", settings=Settings(cell=0.5, copper=0.035))
+        ans = mod.answer(height=2.0)
+        g = ans["grid"]
+        self.assertEqual([ln["refused"] for ln in ans["lines"]], ["", ""])
+
+        ix = round((65.0 - g["x0"]) / g["dx"])
+        ys = [(g["y0"] + iy * g["dy"] - y0) * 1e-3 for iy in range(len(ans["lines"][0]["h"]))]
+        h_track = max(max(s.start[2], s.end[2]) for s in mod._bc.lines[0])
+        z_probe = mod._z_viewer + 2.0e-3
+        for ln in ans["lines"]:
+            k = ln["harmonic"]
+            # Fourier coefficient of the wave of the test, straight from its samples.
+            amp = _wave_line(ts, vs, k * f0, 1.0 / f0)
+            exact = [amp * math.hypot(abs(a), abs(b)) for a, b in _exact_line_total_1d(ys, h_track, mod._rs, k * f0, z_probe)]
+            got = [row[ix] for row in ln["h"]]
+            top = max(exact)
+            worst = max(abs(a - b) / b for a, b in zip(got, exact) if b >= 0.1 * top)
+            self.assertGreater(sum(b >= 0.1 * top for b in exact), 15)
+            self.assertLess(worst, 0.02, "harmonic %d: %.2f %%" % (k, worst * 100.0))
 
 
 if __name__ == "__main__":
