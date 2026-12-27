@@ -50,6 +50,7 @@ MARGIN = 5.0             # mm added on each side of board_box for the default ma
 HEIGHT = 5.0             # mm default height above the viewer copper
 LOOPS = 3                # most hot loops kept in the result
 TARGETS = (5e6, 30e6)    # Hz target frequencies above 3 * f0 when lines is None
+MOST_TARGET_H = 3000     # highest harmonic for automatic targets: a 100 Hz circuit has only error at 5 MHz
 MOST_LINES = 6           # most spectrum lines allowed
 STRONGEST = 8            # highest multiple of f0 checked for the strongest line of the board
 WIRING = 50e-9           # H, a smaller inductor in the circuit is the wiring of a loop
@@ -555,7 +556,10 @@ def capture(
         t_run = t_first
         whole = int(math.floor((t_end - t_first) / period + 1e-9))
         if whole < 1:
-            raise ValueError("The record is shorter than one switching period.")
+            msg = "The run of %s is shorter than one period of %s." % (_fmt_time(t_end - t_first), _fmt_freq(f0))
+            if f_user is not None:
+                msg += " Is a k or M missing in the switching frequency?"
+            raise ValueError(msg)
     periods = min(MOST_PERIODS, whole)
     if f_user is None:
         periods = max(1, min(periods, rhythm.periods))
@@ -640,7 +644,9 @@ def capture(
         for target in TARGETS:
             if target > 3.0 * f0 and target <= cap:
                 hc = max(1, round(target / f0))
-                group = [h for h in (hc - 1, hc, hc + 1) if h >= 1 and h * f0 <= cap]
+                if hc > MOST_TARGET_H:
+                    continue
+                group = [h for h in (hc - 1, hc, hc + 1) if h >= 1 and h <= MOST_TARGET_H and h * f0 <= cap]
                 if group:
                     target_groups.append(group)
                     cand_set.update(group)
@@ -884,7 +890,7 @@ def capture(
                 word = "step" if count == 1 else "steps"
                 notes.append(
                     "The edge of the loop %s has only %d time %s. "
-                    "Set a smaller largest step for a better field at high frequencies."
+                    "Set a smaller Longest step (settings of the run, or --step) for a better field at high frequencies."
                     % (" - ".join(lp.parts), count, word)
                 )
 
@@ -969,7 +975,7 @@ def _left_out_reason(
     if bad:
         chosen = max(bad, key=lambda n: net_currents.get(n, 0.0))
         return _format_net_reason(chosen, bc.left_out[chosen])
-    return "The copper currents leave %.0f %% open." % (rest * 100.0)
+    return "The currents of the copper do not add up (%.0f %% is missing), so there is no map for this frequency." % (rest * 100.0)
 
 
 class EmiModel:

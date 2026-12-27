@@ -300,6 +300,21 @@ class TestRhythm(unittest.TestCase):
                     self.assertAlmostEqual(found.f0, 500e3, delta=500.0)
                     self.assertIsNotNone(found.pause)
 
+    def test_a_burst_with_another_current_gives_no_older_state(self) -> None:
+        period = 2e-6
+        for load, same in ((1.0, True), (1.02, True), (1.08, True), (0.92, True), (1.3, False), (0.7, False)):  # current of the last burst
+            edges = [(12 * n + (k + 0.08 if k else 0.0)) * period for n in range(5) for k in range(8)][:36]  # 4 pulses after the last pause
+            ts, vs = [], []
+            for n, edge in enumerate(edges):
+                high = load if n >= 32 else 1.0
+                ts += [edge, edge + 0.02e-6, edge + 0.6e-6, edge + 0.62e-6]
+                vs += [0.0, high, high, 0.0]
+            with self.subTest(load=load):
+                if same:
+                    self.assertAlmostEqual(find_rhythm(ts, {"Q1.1": vs}).f0, 500e3, delta=500.0)
+                else:
+                    self.assertRaisesRegex(ValueError, "no steady switching period", find_rhythm, ts, {"Q1.1": vs})
+
     def test_an_unsteady_end_after_a_pause_gives_no_older_state(self) -> None:
         period = 2e-6
         shake = random.Random(1)

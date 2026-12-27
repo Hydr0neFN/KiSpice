@@ -125,7 +125,13 @@ function jobRow() {
   row.show = (next) => {
     job = next;
     stop.disabled = false;
-    text.textContent = job.total ? `${Math.round(job.done)} of ${Math.round(job.total)}` : job.text || 'Running...';
+    const label = (job.text || '').replace(/\.$/, '');
+    if (job.total === 1) { // a share from 0 to 1, not a number of steps
+      text.textContent = `${label ? `${label}, ` : ''}${Math.round(100 * job.done)}\u00a0%`;
+      return;
+    }
+    const count = job.total ? `${Math.round(job.done)} of ${Math.round(job.total)}` : '';
+    text.textContent = label && count && !/\d/.test(label) ? `${label} (${count})` : label || count || 'Running...';
   };
   return row;
 }
@@ -181,11 +187,11 @@ addEventListener('scroll', pruneFloatingErrors, true);
  * A box for a number with a unit. onChange gets a number, or a text such as "{2*K}".
  * value: a number or such a text. empty: the text for no value (then onChange can get null).
  */
-export function numberBox({ value = null, unit = '', title = '', onChange, empty = null, digits = 5, min = undefined, max = Infinity }) {
+export function numberBox({ value = null, unit = '', title = '', onChange, empty = null, digits = 5, min = undefined, max = Infinity, showUnit = true }) {
   const floor = min === undefined ? (NON_NEGATIVE.has(canonicalUnit(unit)) ? 0 : -Infinity) : min;
   const plain = typeof value === 'string' ? parseNumber(value, unit) : NaN; // a bench file can hold "50m"
   let present = Number.isNaN(plain) ? value : plain;
-  const show = () => (typeof present === 'string' ? present : present === null || present === undefined ? '' : fmt(present, unit, digits));
+  const show = () => (typeof present === 'string' ? present : present === null || present === undefined ? '' : fmt(present, showUnit ? unit : '', digits));
   const input = h('input', { class: 'number', type: 'text', inputmode: 'text', spellcheck: 'false', autocomplete: 'off', title, 'aria-label': title, value: show(), placeholder: empty ?? '' });
   let errEl = null;
   const placeError = () => {

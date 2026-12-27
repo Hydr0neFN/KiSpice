@@ -134,10 +134,14 @@ export function fmtField(h) {
   if (typeof h !== 'number' || !Number.isFinite(h) || h <= 0) return 'no data';
   const db = hToDbua(h);
   const a = h >= 1e-2 && h < 1e3 ? `${Number(h.toPrecision(2))}\u00a0A/m` : fmt(h, 'A/m', 2);
-  return `${Math.round(db).toString().replace('-', '−')}\u00a0dBµA/m (${a})`;
+  return `${Math.round(db).toString().replace('-', '−')}\u00a0dBµA/m RMS (${a} peak)`;
 }
 
-export const fmtDbChange = (d) => (typeof d !== 'number' || !Number.isFinite(d) ? '—' : `${d > 0 ? '+' : d < 0 ? '−' : ''}${Math.abs(d).toFixed(1)}\u00a0dB`);
+export const fmtDbChange = (d) => {
+  if (typeof d !== 'number' || !Number.isFinite(d)) return '—';
+  if (Math.abs(d) < 0.05) return '0.0\u00a0dB';
+  return `${d > 0 ? '+' : '−'}${Math.abs(d).toFixed(1)}\u00a0dB`;
+};
 
 export const hasEmiChange = (emi) => Boolean(emi?.change && !emi.change.refused && Array.isArray(emi.change.lines) && emi.change.lines.some((l) => Array.isArray(l.map)));
 

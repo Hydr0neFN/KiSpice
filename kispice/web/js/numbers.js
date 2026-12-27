@@ -2,7 +2,7 @@
 
 const PREFIX = [[1e12, 'T'], [1e9, 'G'], [1e6, 'M'], [1e3, 'k'], [1, ''], [1e-3, 'm'], [1e-6, 'µ'], [1e-9, 'n'], [1e-12, 'p'], [1e-15, 'f']];
 const UNITS = { ohm: 'Ω', ohms: 'Ω', degC: '°C', deg: '°', 'V/us': 'V/µs' };
-const PLAIN = new Set(['°C', '°', '%', 'dB', 'V/µs']); // no prefix with these units
+const PLAIN = new Set(['°C', '°', '%', 'dB', 'V/µs', 'mm']); // no prefix with these units
 const NOISE = { V: 1e-10, A: 1e-13, W: 1e-13 }; // smaller values are 0 for the reader
 
 export const unitText = (unit) => UNITS[unit] ?? unit ?? '';
@@ -47,6 +47,7 @@ const EXAMPLES = {
   W: '0.5, 250m',
   V: '3.3, 500m',
   A: '20m, 1.5',
+  mm: '5, 10',
 };
 
 const QUANTITY = {
@@ -100,6 +101,7 @@ function readText(text, unit) {
   let t = raw.replace(/[\s\u00a0\u202f]/g, '').replace(/[−–]/g, '-');
   if (/^[^.,]*,[^.,]*$/.test(t)) t = t.replace(',', '.');
   const expected = canonicalUnit(unit);
+  if (expected === 'mm') t = t.replace(/mm$/, '');
   const wrongUnit = (found) => `${raw} is ${QUANTITY[found]}. This box needs ${unitNeedLabel(expected)}.`;
 
   let m = /^([+-]?\d+)([TGMKkmuµμnp]|R|V|Ω)(\d+)([a-zA-ZΩ]*)$/.exec(t);

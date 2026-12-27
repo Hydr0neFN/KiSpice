@@ -8,12 +8,14 @@ KiSpice maps the magnetic near field of a board from the currents of a transient
 
 ## How to use it
 
+The levels are in dBuA/m: the size of the magnetic field on a logarithmic scale; 6 dB more is twice the field.
+
 On the page:
 
-1. Run a transient simulation that covers several steady switching periods. The **EMI** tab uses the transient run currently shown in the plot (there is no separate run picker). If you run a newer transient later, the badge **older run** appears beside the summary.
+1. Run a transient simulation that covers several steady switching periods. The run is long enough when the output no longer changes in the plot; when it is too short, a note says that the circuit is not settled. The **EMI** tab uses the transient run currently shown in the plot (there is no separate run picker). If you run a newer transient later, the badge **older run** appears beside the summary.
 2. Open the **EMI** tab and set the side (`Front` or `Back`), height (1 to 50 mm), reference plane (`Automatic`, `None` or a layer), and optional switching frequency or frequencies list.
 3. If a bench terminal has no pad yet, pick its pad directly in the **EMI** tab under `Where does ... enter the board?`. Chosen pads appear under `Other pads` so you can change them too. Your choice is saved in `bench.heat.pads` (the same setting as for copper heat).
-4. Keep the result as a reference, save the changed board in KiCad, calculate again, and read the change in dB. Remove the reference before changing height or side. KiSpice does not save the result and the reference: they are gone when you close it.
+4. Keep the result as a reference, save the changed board in KiCad, calculate again, and read the change in dB. A negative change means a smaller field. Remove the reference before changing height or side. KiSpice does not save the result and the reference: they are gone when you close it.
 5. With a heat map or a magnetic field map turned on, the colours of the voltages on the board are hidden. Turn the map off to see the voltages again.
 
 On the command line:
