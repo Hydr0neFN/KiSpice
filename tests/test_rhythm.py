@@ -286,6 +286,20 @@ class TestRhythm(unittest.TestCase):
                 self.assertIsNotNone(found.pause)
                 self.assertGreaterEqual(found.periods, 3)
 
+    def test_a_burst_with_another_first_period_can_be_cut_too(self) -> None:
+        period = 2e-6
+        for first in (1.08, 1.0, 0.9):  # length of the first period of each burst
+            for more in range(1, 9):  # pulses after the last pause: 8 on, 4 off
+                edges = [(12 * n + (k + first - 1.0 if k else 0.0)) * period for n in range(5) for k in range(8)][:32 + more]
+                ts, vs = [], []
+                for edge in edges:
+                    ts += [edge, edge + 0.02e-6, edge + 0.6e-6, edge + 0.62e-6]
+                    vs += [0.0, 1.0, 1.0, 0.0]
+                with self.subTest(first=first, more=more):
+                    found = find_rhythm(ts, {"Q1.1": vs})
+                    self.assertAlmostEqual(found.f0, 500e3, delta=500.0)
+                    self.assertIsNotNone(found.pause)
+
     def test_an_unsteady_end_after_a_pause_gives_no_older_state(self) -> None:
         period = 2e-6
         shake = random.Random(1)

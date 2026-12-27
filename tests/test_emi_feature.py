@@ -21,6 +21,7 @@ from kispice.expr import Wave
 from kispice.features import emi as emi_feature
 from kispice.kicad.board import Board
 from kispice.kicad.design import Component, Design, Pin
+from kispice.parts.model import rise
 from kispice.server import Server
 from kispice.session import RunSet, Session
 from kispice.sim.emi_compare import level
@@ -548,6 +549,13 @@ class TestEmiRoutes(unittest.TestCase):
                     self._set_deck(lines)
                     ans = self._calculate()
                     self.assertEqual(emi_feature._CIRCUIT_NOTE in ans["change"]["notes"], note)
+
+    def test_the_run_setting_startup_is_no_other_circuit(self):
+        for source, value in (("DC 12", "12"), ("12", "12"), ("DC 12 AC 1", "12"), ("dc=12 ac=1", "12"), ("{vin} AC 1 0", "{vin}"), ("DC {2 * v} AC {k}", "{2 * v}")):
+            with self.subTest(source):
+                line = "V_s1 s1_e 0 " + source
+                self.assertEqual(emi_feature._circuit_key([line + " " + rise(value)]), emi_feature._circuit_key([line]))
+                self.assertNotEqual(emi_feature._circuit_key([line + " " + rise("5")]), emi_feature._circuit_key([line]))
 
     def _set_deck(self, lines):
         run = _add_run(self.session, max(self.session.runs) + 1)  # another circuit needs another run
