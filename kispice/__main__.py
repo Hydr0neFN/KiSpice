@@ -147,7 +147,7 @@ def run(args: argparse.Namespace) -> int:
                 print("%s: %s" % (w["level"], w["text"]), file=sys.stderr)
         if job.result["error"]:
             print("error: %s" % job.result["error"], file=sys.stderr)
-        return ERROR if job.result["error"] or any(r["error"] for r in rows) else 0
+        return ERROR if job.result["error"] or any(r["error"] for r in rows) or any(w["level"] == "error" for w in warnings) else 0
     finally:
         session.close()
 

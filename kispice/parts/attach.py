@@ -630,7 +630,7 @@ def connect(comp: Component, found: Found, rows: List[List[str]], kind: str, gue
         unit, label = found.labels.get(name, ("", name.upper()))
         m.params[name] = Param(v, unit, v / 10 if v > 0 else None, v * 10 if v > 0 else None, v > 0, label)
     if len(rows) == 1 and len(found.pins) == 2:
-        m.two_pin, m.pins = True, tuple(rows[0])
+        m.two_pin, m.leaks, m.pins = True, found.letter == "X", tuple(rows[0])
     original = {k: p.value for k, p in m.params.items()}
 
     def write(w: Writer, mm: Model) -> None:

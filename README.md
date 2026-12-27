@@ -57,6 +57,7 @@ You need KiCad 9.0.1 or later. LTspice is optional. On Ubuntu 24.04 and Debian 1
 2. In the first window of KiCad, open **Plugin and Content Manager**, click **Install from File...** and choose the zip file.
 3. In **Preferences > Preferences... > Plugins** (macOS: **KiCad > Settings... > Plugins**), switch on **Enable KiCad API**.
 4. Start KiCad again and open your schematic or your PCB. The button is in the toolbar at the top. The first time, KiCad needs an internet connection and about a minute to prepare it.
+   In KiCad 10.0.9 on Linux, the button can be missing or do nothing after KiCad opens another editor. Close KiCad completely, start it again and open the editor at once, or run `kispice open` in a terminal.
 
 ![The button in the PCB editor of KiCad 10](docs/images/button.png)
 
@@ -109,7 +110,7 @@ not decrypt them. On LTspice 26.2 for Windows, KiSpice reads `LTspiceLib.db` dir
 
 ## How good are the results
 
-- A result is as good as its models. KiSpice shows where each model comes from. A check that depends on a generic model says "unverified", not "pass".
+- A result is as good as its models. KiSpice shows where each model comes from. A check that depends on a generic model is not a pass: the page says "in range" and "Not proved", and the command line says "UNVERIFIED".
 - The same circuits ran in LTspice 26 and in KiSpice: 387 of 390 operating points and 95 of 101 transients are the same within 2 %.
   Of 198 example schematics of LTspice, 176 have the same operating point after the import, and 18 in the simulator of KiCad. [The comparison](docs/LTSPICE.md#compared-with-ltspice) names the
   others.
@@ -159,7 +160,7 @@ kispice import bead.s2p PROJECT --ref FB                 # make the symbol of a 
 
 ## Report a problem
 
-Open **Help > Report a problem** on the page, or run `kispice report path/to/project` to make a cleaned zip file.
+Click **?** at the top right of the page and then **Report a problem**, or run `kispice report path/to/project` to make a cleaned zip file.
 KiSpice removes your home folder, project folder, user name, host name and token, and sends nothing. Read it before you attach it to an issue.
 
 ## Documents

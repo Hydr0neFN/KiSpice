@@ -332,6 +332,21 @@ const mainScenario = async ({ page, shot, until, api, click, forgive }) => {
   await until(() => document.querySelector('dialog[open] svg.chart'));
   await shot('plot-charts');
   await page.keyboard.press('Escape');
+
+  // A trace that the new run does not have: the curve of the earlier run goes away
+  await page.evaluate(async () => {
+    const c = await import('/js/core.js');
+    await c.startRun();
+    await c.probe('I(SIG1)', { add: true });
+  });
+  await until(async () => (await import('/js/plot.js')).debugState().curves === 4);
+  await page.evaluate(async () => {
+    const c = await import('/js/core.js');
+    await c.editBench((b) => { b.sources = b.sources.filter((s) => s.id !== 'SIG1'); });
+    await c.startRun();
+  });
+  await until(async () => (await import('/js/plot.js')).debugState().curves === 3);
+  forgive(/422|Failed to load resource/);
 };
 
 const darkScenario = async ({ page, shot, until, api }) => {

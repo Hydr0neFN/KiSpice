@@ -522,7 +522,8 @@ function requestAllTraces({ fullOnly = false } = {}) {
   for (const t of app.traces) {
     fetchTrace(run.id, t.expr, from, to, n, {
       isPrimary: true,
-      onDone: (data) => {
+      onDone: (data, error) => {
+        if (!data && !error?.rerun && displayed.get(t.expr)?.runId !== run.id) displayed.delete(t.expr); // not the curve of an earlier run
         if (data) {
           displayed.set(t.expr, { runId: run.id, data });
           if (from === null && to === null) {

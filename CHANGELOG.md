@@ -3,6 +3,23 @@
 The changes of each version of KiSpice, the newest first. A beta is a test version: KiSpice shows it with the number of the final version, for example 0.4.0.
 The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releases).
 
+## Unreleased
+
+### Changed
+
+- `kispice run` ends with code 2 when a warning is an error, for example "No power source is connected", as `kispice op` does.
+- **Parts:** a click on a row also selects the part in the schematic and on the board, and **Show in KiCad** takes this part.
+- **Debug, First power-on:** more space for the expected value in a narrow window. The text colors for good and warning have more contrast.
+
+### Repaired
+
+- A SPICE block with two pins and a connection to ground inside (LTspice library, SPICE text, model of the schematic) gets the right power and the right current at the second pin. KiSpice took the current of the first pin for both.
+- **Plot:** when a new run does not have the net of a trace, for example after a new name for the net, the curve of the earlier run goes away. It was drawn as the new result.
+- In a small window with a long reading, **Attach**, **Plot** and **Measure** stay in view. The side panel covered them.
+- **Parts:** the pin table of a model with five pins shows all its columns.
+- The KiCad mark at the top goes away about 5 seconds after KiCad closes, not 20.
+- A screen reader says "Run finished." at the end of a run.
+
 ## 0.4.0 beta 2 (2026-12-27, test version)
 
 Repairs after a test of each function from the view of a user.

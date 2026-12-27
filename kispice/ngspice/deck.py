@@ -344,7 +344,7 @@ class Builder:
                 base = x
             if pin_number not in ends:
                 ends.append(pin_number)
-            other = model.two_pin and len(ends) == 2 and pin_number == ends[1]
+            other = model.two_pin and not model.leaks and len(ends) == 2 and pin_number == ends[1]
             wanted = sense is None or pin.id in sense or comp.ref in sense or model.two_pin and any("%s.%s" % (comp.ref, n) in sense for n in comp.pins)
             if other:
                 sensed[pin_number] = base

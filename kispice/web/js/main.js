@@ -101,9 +101,12 @@ const step = (name) => core.api('POST', `/api/${name}`, {}).catch(report);
 /** Run the analysis. A failure shows the parts and the messages of the simulator. */
 export async function run() {
   if ([...app.jobs.values()].some((j) => j.kind === 'run')) return;
+  const said = document.querySelector('#said'); // for a screen reader: the curves tell it nothing
+  said.textContent = '';
   try {
     const job = await startRun();
     if (job.result?.error) toast('warning', `The run stopped early. ${job.result.error}`);
+    else said.textContent = 'Run finished.';
   } catch (error) {
     if (!error.stopped) toast('error', error.message, error.log?.length ? { label: 'Details', action: () => showLog(error) } : null);
   }

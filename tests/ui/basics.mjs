@@ -285,6 +285,21 @@ const scenario = async ({ page, shot, until, api, click, fill, forgive }) => {
   await shot('basics-F6');
   forgive();
 
+  // A small laptop (1366 x 768 at 150 %): a long reading does not push the buttons of the meter under the side panel
+  await page.setViewport({ width: 911, height: 512, deviceScaleFactor: 1.5 });
+  await core((c) => c.select({ kind: 'net', net: '/AMP_OUT' }, 'link'));
+  await until(() => document.querySelector('#subject code'));
+  const covered = await page.evaluate(() => [...document.querySelectorAll('#meter button')].filter((b) => b.offsetParent).filter((b) => {
+    const r = b.getBoundingClientRect();
+    return !b.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+  }).map((b) => b.textContent || b.title));
+  assert(covered.length === 0, `covered buttons of the meter: ${covered}`);
+  await page.setViewport({ width: 1100, height: 700, deviceScaleFactor: 2 });
+
+  // A screen reader hears the end of a run
+  await click('#run');
+  await until(() => document.querySelector('#said').textContent === 'Run finished.');
+
   // Narrow viewport toast stays at right: 14px
   await core((c) => c.toast('ok', 'Narrow check.'));
   await until(() => document.querySelector('#toasts .toast'));

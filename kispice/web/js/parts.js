@@ -203,6 +203,7 @@ function openDetail(ref) {
   detailRef = ref && partOf(ref) ? ref : null;
   modelError = '';
   view.draw();
+  if (detailRef) select({ kind: 'part', ref: detailRef }, 'link'); // the drawings show the part, and "Show in KiCad" takes this one
   if (detailRef === from) return;
   rootEl.scrollTop = detailRef ? 0 : listTop;
   const next = detailRef ? rootEl.querySelector('.part-back') : [...rootEl.querySelectorAll('tr[data-ref]')].find((row) => row.dataset.ref === from);
@@ -617,11 +618,11 @@ function renderModelSection(part) {
   return group;
 }
 
-/** A check that depends on a guess is "unverified". The user can compare the model with the data sheet and trust it. */
+/** A check that depends on a guess is "unverified" (the page says "Not proved"). The user can compare the model with the data sheet and trust it. */
 function renderTrust(part) {
   if (part.open || part.origin === 'open') return null;
   if (!part.entry?.accept && !part.issue && part.origin !== 'generic' && part.origin !== 'stub') return null;
-  return h('label', { class: 'tick', title: `Without it, a check that depends on ${part.ref} is "unverified".` },
+  return h('label', { class: 'tick', title: `Without it, a check that depends on ${part.ref} is "Not proved".` },
     h('input', { type: 'checkbox', checked: Boolean(part.entry?.accept), onchange: (e) => setPart(part.ref, { accept: e.target.checked || null }).catch(report) }),
     'I compared this model with the data sheet: checks can pass with it');
 }

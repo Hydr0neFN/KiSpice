@@ -166,6 +166,15 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertIn("max(V(/OUT)) =", err)
         self.assertIn("error: V(/NO_SUCH_NET): no net", err)
 
+    def test_run_without_a_source_ends_with_an_error(self) -> None:
+        folder = _copy_example("sensor-board")
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        path = folder / "sensor-board.kispice.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text(encoding="utf-8")), sources=[])), encoding="utf-8")
+        code, _out, err = _run_cli(["run", str(folder), "--tran", "1m", "--measure", "max(V(/OUT))"], folder)
+        self.assertIn("error: No power source is connected", err)
+        self.assertEqual(code, 2)
+
     def test_run_csv_without_probes_is_refused(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="kispice-cli-none-"))
         self.addCleanup(shutil.rmtree, str(tmp), True)

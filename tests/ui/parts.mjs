@@ -151,6 +151,22 @@ await bench('parts', async ({ page, until, api, click }) => {
   await page.evaluate(() => import('/js/core.js').then((c) => c.readState()));
   await until(() => import('/js/core.js').then((c) => c.app.state.parts.find((p) => p.ref === 'R1')?.origin === 'ideal'));
 
+  // The pin table of an op amp with five pins shows all its columns in the panel.
+  await api('POST', '/api/part', { ref: 'U2', changes: { model: { type: 'spice', text: '.subckt op 1 2 3 4 5\nE1 5 0 value={limit(1e4*v(1,2),v(4),v(3))}\n.ends' } } });
+  await page.evaluate(() => import('/js/core.js').then((c) => c.readState()));
+  await openPart('U2');
+  await until(() => document.querySelectorAll('#tab-parts .pin-map tr:last-child select').length === 5);
+  const cut = await page.$eval('#tab-parts .pin-map', (e) => e.scrollWidth - e.clientWidth);
+  assert(cut <= 1, `the pin table is cut by ${cut} px`);
+  await api('POST', '/api/part', { ref: 'U2', changes: { model: null } });
+  await page.evaluate(() => import('/js/core.js').then((c) => c.readState()));
+
+  // A click on a row selects the part, also for the drawings and for "Show in KiCad". The list marks it on the way back.
+  await openPart('R4');
+  await until(() => import('/js/core.js').then((c) => c.app.sel?.kind === 'part' && c.app.sel.ref === 'R4'));
+  await click('#tab-parts .part-back');
+  await until(() => document.querySelector('#tab-parts tr[data-ref="R4"].marked') && document.querySelectorAll('#tab-parts tr.marked').length === 1);
+
   // Heat tab before first calculation lists all fitted parts (including ideal passives).
   await page.evaluate(() => document.querySelector('#for-heat').click());
   await until(() => document.querySelector('#tab-heat .heat-table'));

@@ -15,6 +15,7 @@ from kispice.expr import ExprError
 from kispice.kicad.design import Component, Design, Pin
 from kispice.kicad.spicefile import KicadNetlist
 from kispice.ngspice.deck import Builder
+from kispice.parts.attach import LtspiceLibrary, bind
 from kispice.parts.model import Model, Param
 from kispice.sim.analysis import NotMeasured, Simulator, operating_point
 from kispice.sim import balance, heat
@@ -359,6 +360,27 @@ class BalanceTest(unittest.TestCase):
         b["loads"][0]["on"] = False
         b["sources"].clear()
         self.assertEqual(power_balance(point.result).answer(), before)
+
+    def test_a_block_with_two_pins_and_an_inner_ground(self) -> None:
+        # 1 kohm from the first pin to the second, and 1 kohm from the second pin to ground inside the block: the two currents are not the same.
+        design = Design("halver", nodes={"GND": "0", "IN": "in", "OUT": "out"}, ground="GND")
+        for ref, nets in (("X1", ("IN", "OUT")), ("R1", ("OUT", "GND"))):
+            design.components[ref] = Component(ref=ref, value="", pins={str(i): Pin(ref, str(i), "", "passive", net) for i, net in enumerate(nets, 1)})
+        _wire_nets(design)
+        text = ".subckt halver a b\nR1 a b 1k\nR2 b 0 1k\n.ends"
+        models = {"X1": bind(design.components["X1"], {"type": "spice", "text": text}, Path("."), LtspiceLibrary()), "R1": _res("R1", 10e3)}
+        self.assertTrue(models["X1"].two_pin and models["X1"].leaks)
+        bench = benchmod.normalize({"sources": [{"id": "PSU1", "type": "psu", "plus": "IN", "minus": "GND", "volts": 10.0, "rout": 0}]})
+        proj = _fake_project(design, models, bench)
+        point = operating_point(self.sim, proj)
+        self.assertAlmostEqual(point.powers["X1"], 50.11e-3, delta=2e-5)
+        for signals in (None, ["I(X1.2)", "P(X1)"], ["I(X1)", "P(X1)"]):
+            run = self.sim.run(proj, {"type": "tran", "stop": "1m"}, signals)
+            with self.subTest(signals=signals):
+                self.assertAlmostEqual(run.trace("I(X1.2)").y[-1], -0.4762e-3, delta=1e-6)
+                self.assertAlmostEqual(run.trace("I(X1)").y[-1], 5.2381e-3, delta=1e-6)
+                self.assertAlmostEqual(run.trace("P(X1)").y[-1], 50.11e-3, delta=2e-5)
+            run.run.delete()
 
     def test_a_large_circuit_needs_the_currents_of_all_parts(self) -> None:
         design = Design("large", nodes={"GND": "0", "IN": "in"}, ground="GND")

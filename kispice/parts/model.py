@@ -55,6 +55,7 @@ class Model:
     states: List[str] = field(default_factory=list)
     state: str = ""
     two_pin: bool = False
+    leaks: bool = False  # a block with two pins can have a third way inside, to ground: the current of one pin is not that of the other
     capacitor: bool = False  # the whole current of the part flows through the capacitor C_<tag>
     pins: Tuple[str, ...] = ()
     outputs: Tuple[str, ...] = ()

@@ -31,6 +31,7 @@ def _kicad_model(comp: Component, part: KicadPart) -> Model:
     m = Model(comp.ref, "kicad", "kicad", "SPICE model of the schematic: %s" % " ".join(part.tail.split())[:80], two_pin=len(part.pins) == 2)
     m.pins = tuple(part.pins)
     m.element = part.element[:1].upper()
+    m.leaks = m.element == "X"
     if m.element == "V":
         m.outputs = m.stiff = tuple(p for p in part.pins if p)
     m.capacitor = m.two_pin and m.element == "C" and bool(_PLAIN_C.fullmatch(part.tail.strip()))

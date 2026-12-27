@@ -53,10 +53,11 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 
 ### 安裝到 KiCad 工具列
 
-1. 到[最新正式版](https://github.com/Hydr0neFN/KiSpice/releases/latest)的頁面下載 `KiSpice-VERSION-kicad.zip`，想試用測試版，請到[所有版本](https://github.com/Hydr0neFN/KiSpice/releases)的頁面下載。裝過舊版的話，要先移除。
+1. 到[最新正式版](https://github.com/Hydr0neFN/KiSpice/releases/latest)頁面下載 `KiSpice-VERSION-kicad.zip`。想試用測試版的話，改到[所有版本](https://github.com/Hydr0neFN/KiSpice/releases)的頁面下載。裝過舊版的話，要先移除。
 2. 在 KiCad 主視窗打開**擴展內容管理員**（Plugin and Content Manager），按**從檔案安裝...**（Install from File...），選剛才下載的 zip 檔。
 3. 到**設定 > 偏好設定... > 外掛程式**（Preferences > Preferences... > Plugins；macOS 在 **KiCad > 設定...** 裡），勾選**啟用 KiCad API**（Enable KiCad API）。
 4. 重新開啟 KiCad，再打開電路圖或 PCB，按鈕就在上方的工具列。第一次使用時，KiCad 需要連網建立執行環境，大約要一分鐘。
+   在 Linux 版的 KiCad 10.0.9 上，打開另一個編輯器之後，按鈕有時候會不見，或是按了沒反應。這時候把 KiCad 整個關掉重開，一開起來就直接打開要用的編輯器；也可以直接在終端機執行 `kispice open`。
 
 ![KiCad 10 的 PCB 編輯器裡的按鈕](docs/images/button.png)
 
@@ -79,7 +80,7 @@ kispice open PROJECT           # PROJECT 可以是專案資料夾或 .kicad_pro 
 ```
 git clone https://github.com/Hydr0neFN/KiSpice
 cd KiSpice
-python3 -m kispice open examples/sensor-board
+kispice open examples/sensor-board
 ```
 
 這個範例是一塊小的感測器板。工作台上已經接好 12 V 輸入，感測器接頭也餵了 100 Hz 的訊號。介面目前只有英文。
@@ -110,7 +111,7 @@ LTspice 的電路圖（`.asc`）也能跑：[先匯入 KiCad](docs/LTSPICE.md#an
 
 ## 結果準不準
 
-- 模型有多準，結果就有多準。KiSpice 會標出每個模型的來源。檢查規格時，只要用到通用模型，就會顯示「unverified」，不會顯示「pass」。
+- 結果準不準，要看模型準不準。KiSpice 會標出每個模型的來源。檢查規格時，只要用到通用模型，就不算通過：網頁會顯示「in range」，並註明「Not proved」；命令列則顯示「UNVERIFIED」。
 - 同樣的電路用 LTspice 26 和 KiSpice 各跑一次：工作點 390 個裡有 387 個、暫態分析 101 個裡有 95 個，兩邊差距不到 2%。
   另外把 LTspice 內附的 198 張範例電路圖匯入 KiCad 比對工作點，KiSpice 有 176 張和 LTspice 一致，KiCad 的模擬器則是 18 張。不一致的都列在[比對結果](docs/LTSPICE.md#compared-with-ltspice)裡。
 - 浮接的 net 沒有確定的電壓，KiSpice 就不顯示數字。ngspice 算出來的電壓如果有效位數不足，KiSpice 也會警告。這兩種狀況 ngspice 本身都不會提醒你。
@@ -159,8 +160,8 @@ kispice import bead.s2p PROJECT --ref FB                 # 用 S 參數檔產生
 
 ## 回報問題
 
-在網頁上點 **Help > Report a problem**，或執行 `kispice report path/to/project`，就會打包出一個 zip 回報檔。
-打包時，KiSpice 會先清掉家目錄和專案資料夾的路徑、使用者名稱、電腦名稱和 token，也不會自己把資料傳出去。把回報檔附到 issue 之前，請先打開檢查一遍。
+按網頁右上角的 **?**，選 **Report a problem**，或執行 `kispice report path/to/project`，就會打包出一個 zip 回報檔。
+打包時，KiSpice 會先清掉家目錄和專案資料夾的路徑、使用者名稱、電腦名稱和 token，也不會自動上傳任何資料。把回報檔附到 issue 之前，請先打開檢查一遍。
 
 ## 文件（英文）
 

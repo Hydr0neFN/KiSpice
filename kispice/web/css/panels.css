@@ -125,8 +125,8 @@
 .model-item strong { font-weight: 600; font-size: 13px; }
 .model-item small { color: var(--ink-2); font-size: 12px; }
 .model-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.pin-map { margin-top: 6px; }
-.pin-map select { width: 100%; min-width: 72px; min-height: 24px; padding: 1px 4px; font-size: 12px; }
+.pin-map { margin-top: 6px; overflow-x: auto; }
+.pin-map select { width: 100%; min-width: 56px; min-height: 24px; padding: 1px 4px; font-size: 12px; }
 .pin-map th, .pin-map td { padding: 3px 4px; }
 .over { text-decoration: overline; }
 .chip-table { margin-top: 6px; }
@@ -149,10 +149,10 @@
 .bringup-group h4 { margin: 0 0 2px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
 .bringup-table { table-layout: fixed; }
 .bringup-table td { padding: 3px 3px; }
-.bringup-table td:nth-child(1) { width: 27%; white-space: normal; overflow-wrap: anywhere; }
+.bringup-table td:nth-child(1) { width: 25%; white-space: normal; overflow-wrap: anywhere; }
 .bringup-table td:nth-child(1) .ref { white-space: normal; overflow-wrap: anywhere; text-align: left; max-width: 100%; }
 .bringup-table td:nth-child(2) { width: 14%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bringup-table td:nth-child(3) { width: 25%; }
+.bringup-table td:nth-child(3) { width: 27%; }
 .bringup-table td:nth-child(4) { width: 19%; }
 .bringup-table td:nth-child(5) { width: 15%; }
 .bringup-table td.exp { white-space: nowrap; font-size: 12px; color: var(--ink-2); }

@@ -907,7 +907,7 @@ class _SheetSetting:
         text = "%s1 %s %s" % (letter, " ".join(nodes), line.tail)
         found, nets, sources = self._compile(re.sub(r"\W+", "_", "%s_%s" % (letter, line.tail))[:24].strip("_"), names, [text], line.file)
         m = Model(comp.ref, "kicad", "kicad", "LTspice part %s" % " ".join(line.tail.split())[:70], notes=list(found.notes),
-                  two_pin=len(pins) == 2 and len(comp.pins) == 2, pins=tuple(pins))
+                  two_pin=len(pins) == 2 and len(comp.pins) == 2, leaks=letter == "X", pins=tuple(pins))
         if found.problem:
             m.issue = found.problem
             return m
