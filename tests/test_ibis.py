@@ -1684,8 +1684,9 @@ class KiCadsOwn(Files):
         for more in ([], ["--json"]):
             done = subprocess.run([sys.executable, "-m", "kispice", "run", str(folder), "--tran", "20n", "--measure", "max(V(FAR))"] + more, cwd=str(Path(__file__).resolve().parents[1]),
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace", timeout=120)
-            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(done.returncode, 2, done.stderr)  # the driver was the only source
             told = " ".join(w["text"] for w in json.loads(done.stdout)["warnings"]) if more else done.stderr
+            self.assertIn("No power source is connected", told)
             self.assertIn("R_pkg", told)
             self.assertIn("U1: KiSpice has no model for this part. Its pins are open.", told)
 
