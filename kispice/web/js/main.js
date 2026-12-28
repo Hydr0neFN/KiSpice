@@ -61,8 +61,15 @@ async function moreSettings() {
     row('DC sources', h('label', { class: 'tick' }, h('input', { type: 'checkbox', checked: a.startup, onchange: (e) => setAnalysis({ startup: e.target.checked }) }), 'rise from 0 in the first 20 µs'));
   }
   if (a.type === 'ac') row('Points per decade', numberBox({ value: a.points, title: 'Points per decade', min: 1, max: 1000, onChange: (v) => setAnalysis({ points: v }) }));
+  const fastHint = h('p', { class: 'hint', style: { margin: '4px 0 0' }, hidden: options.preset !== 'fast' }, 'Fast: check ripple and losses with Precise or a smaller longest step.');
   const setOption = (changes) => editBench((b) => Object.assign(b.options, changes) && undefined).catch(report);
-  row('Accuracy', h('select', { onchange: (e) => setOption({ preset: e.target.value }) }, app.info.presets.map((p) => h('option', { value: p, selected: p === options.preset }, { fast: 'Fast', normal: 'Normal', precise: 'Precise' }[p] || p))));
+  const presetSelect = h('select', {
+    onchange: (e) => {
+      fastHint.hidden = e.target.value !== 'fast';
+      setOption({ preset: e.target.value });
+    },
+  }, app.info.presets.map((p) => h('option', { value: p, selected: p === options.preset }, { fast: 'Fast', normal: 'Normal', precise: 'Precise' }[p] || p)));
+  row('Accuracy', h('div', null, presetSelect, fastHint));
   row('Parts marked DNP', h('label', { class: 'tick' }, h('input', { type: 'checkbox', checked: options.fit_dnp, onchange: (e) => setOption({ fit_dnp: e.target.checked }) }), 'simulate them too'));
   await dialog({ title: 'Settings of the run', body: h('div', { class: 'fields' }, rows), buttons: [{ label: 'Done', value: true, kind: 'primary' }] });
 }

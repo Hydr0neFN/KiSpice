@@ -495,6 +495,21 @@ const scenario = async ({ page, shot, until, api, click, fill, forgive }) => {
   assert(checkedBoxes === 0, `expected all remove checkboxes unchecked, got ${checkedBoxes}`);
   await page.evaluate(() => [...document.querySelectorAll('dialog[open] footer button')].find((b) => b.textContent === 'Cancel').click());
   await until(() => !document.querySelector('dialog[open]'));
+
+  // ---- CSV file field hint explains first two columns and hold behavior ----
+  const stCsv = await api('GET', '/api/state');
+  const nextCsv = structuredClone(stCsv.bench);
+  const sig = nextCsv.sources.find((s) => s.id === 'SIG1');
+  if (sig) sig.shape = 'csv';
+  await api('PUT', '/api/bench', { rev: stCsv.rev, bench: nextCsv });
+  await core((c) => c.readState());
+  await click('#for-power');
+  await until(() => document.querySelector('#tab-power input[aria-label="SIG1 CSV file"]'));
+  const csvHint = await page.evaluate(() => document.querySelector('#tab-power input[aria-label="SIG1 CSV file"]')?.closest('.field')?.textContent || '');
+  assert(csvHint.includes('Reads the first two columns: time, voltage; holds the last value.'), `CSV hint missing: ${csvHint}`);
+  const stRestore = await api('GET', '/api/state');
+  await api('PUT', '/api/bench', { rev: stRestore.rev, bench: stCsv.bench });
+  await core((c) => c.readState());
 };
 
 await bench('basics', async (context) => {

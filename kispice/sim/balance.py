@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ..expr import ExprError, Wave, _window, integral
 from .analysis import NotMeasured, Result
@@ -85,6 +85,31 @@ def _middle(wave: Wave, low: float, high: float) -> float:
     """Return the value in the middle between the start and the end of the window."""
     part = _window(wave, low, high)
     return 0.5 * (float(part.y[0]) + float(part.y[-1]))
+
+
+def _instrument_power(result: Result, plus: str, minus: str, ohms: float, farads: float,
+                      low: Optional[float], high: Optional[float]) -> Tuple[float, float]:
+    """Return (resistive, stored) watts for a bench instrument across (plus, minus)."""
+    vp = result.node_voltage(plus)
+    vm = result.node_voltage(minus)
+    if isinstance(vp, Wave) or isinstance(vm, Wave):
+        wave = vp if isinstance(vp, Wave) else vm
+        if len(wave) < 2:
+            v0 = float(vp.y[0] if isinstance(vp, Wave) else vp) - float(vm.y[0] if isinstance(vm, Wave) else vm)
+            return ((v0 * v0) / ohms if ohms else 0.0), 0.0
+        vp_y = [float(y) for y in vp.y] if isinstance(vp, Wave) else [float(vp)] * len(wave)
+        vm_y = [float(y) for y in vm.y] if isinstance(vm, Wave) else [float(vm)] * len(wave)
+        dv = Wave(wave.x, [a - b for a, b in zip(vp_y, vm_y)], wave.axis)
+        part = _window(dv, low, high) if low is not None or high is not None else dv
+        span = part.x[-1] - part.x[0]
+        if span <= 0.0:
+            raise ExprError("The window must be wider than 0.")
+        ys = [float(y) for y in part.y]
+        resistive = integral(part.x, [y * y for y in ys]) / (span * ohms) if ohms else 0.0
+        cap = 0.5 * farads * (ys[-1] * ys[-1] - ys[0] * ys[0]) / span if farads else 0.0
+        return resistive, cap
+    v0 = float(vp) - float(vm)
+    return ((v0 * v0) / ohms if ohms else 0.0), 0.0
 
 
 def power_balance(result: Result, load_refs: Iterable[str] = (),
@@ -180,6 +205,18 @@ def power_balance(result: Result, load_refs: Iterable[str] = (),
         if win is not None and abs(watts) >= MIN_INPUT:
             stored[ref] = _stored(result, ref, watts, win[0], win[1])
         parts.append({"ref": ref, "watts": watts, "load": is_load})
+
+    for name, (plus, minus, ohms, farads) in getattr(result.deck, "instruments", {}).items():
+        try:
+            resistive, cap = _instrument_power(result, plus, minus, ohms, farads, low, high)
+        except ExprError:
+            unknown.append(name)
+            continue
+        watts = resistive + cap
+        all_taken += watts
+        if win is not None and cap:
+            stored[name] = cap
+        parts.append({"ref": name, "watts": watts, "load": False})
 
     marked = bool(bench_loads) or any(p["load"] for p in parts) or charged
     for ref in sorted(load_set - {p["ref"] for p in parts}):

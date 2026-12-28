@@ -430,6 +430,87 @@ class BalanceTest(unittest.TestCase):
         self.assertEqual((args.work.__module__, args.tran, args.low, args.high, args.load, args.json),
                          ("kispice.features.balance", "5m", "1m", "5m", ["R1", "R2"], True))
 
+    def test_power_help_mentions_solver_shunts(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as cm:
+                parser().parse_args(["power", "--help"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("Error is unaccounted power. It can include 1 TΩ solver shunts that give nodes a DC path.", " ".join(buf.getvalue().split()))
+
+    def test_meters_accounted_at_op(self) -> None:
+        design = Design("low_iq")
+        r1 = Component("R1", "1M", part="R")
+        r1.pins = {"1": Pin("R1", "1", "1", net="VBAT"), "2": Pin("R1", "2", "2", net="MID1")}
+        r2 = Component("R2", "1M", part="R")
+        r2.pins = {"1": Pin("R2", "1", "1", net="MID1"), "2": Pin("R2", "2", "2", net="GND")}
+        r3 = Component("R3", "2M", part="R")
+        r3.pins = {"1": Pin("R3", "1", "1", net="VBAT"), "2": Pin("R3", "2", "2", net="MID2")}
+        r4 = Component("R4", "1M", part="R")
+        r4.pins = {"1": Pin("R4", "1", "1", net="MID2"), "2": Pin("R4", "2", "2", net="GND")}
+        design.components = {"R1": r1, "R2": r2, "R3": r3, "R4": r4}
+        _wire_nets(design)
+        design.set_ground("GND")
+        b = benchmod.normalize({
+            "sources": [{"id": "PSU1", "type": "psu", "plus": "VBAT", "volts": 3.0, "rout": 1e-6}],
+            "instruments": [
+                {"id": "M1", "type": "dmm", "plus": "MID1", "minus": "GND"},
+                {"id": "M2", "type": "dmm", "plus": "MID2", "minus": "GND"},
+            ],
+        })
+        proj = _fake_project(design, {r: _res(r, ohms) for r, ohms in (("R1", 1e6), ("R2", 1e6), ("R3", 2e6), ("R4", 1e6))}, b)
+        point = operating_point(self.sim, proj)
+        bal = power_balance(point.result, load_refs=["R2", "R4"])
+        by_ref = {p["ref"]: p for p in bal.parts}
+        self.assertIn("M1", by_ref)
+        self.assertIn("M2", by_ref)
+        self.assertFalse(by_ref["M1"]["load"])
+        self.assertFalse(by_ref["M2"]["load"])
+        expected_m1 = point.voltages["MID1"] ** 2 / 10e6
+        expected_m2 = point.voltages["MID2"] ** 2 / 10e6
+        self.assertAlmostEqual(by_ref["M1"]["watts"], expected_m1, delta=1e-12)
+        self.assertAlmostEqual(by_ref["M2"]["watts"], expected_m2, delta=1e-12)
+        self.assertLess(abs(bal.error), 1e-9)
+        self.assertAlmostEqual(bal.losses, bal.input - bal.loads, delta=1e-15)
+
+    def test_capacitive_probe_in_transient(self) -> None:
+        design = Design("probe_tran")
+        r1 = Component("R1", "100", part="R")
+        r1.pins = {"1": Pin("R1", "1", "1", net="IN"), "2": Pin("R1", "2", "2", net="OUT")}
+        r2 = Component("R2", "1k", part="R")
+        r2.pins = {"1": Pin("R2", "1", "1", net="OUT"), "2": Pin("R2", "2", "2", net="GND")}
+        design.components = {"R1": r1, "R2": r2}
+        _wire_nets(design)
+        design.set_ground("GND")
+        b = benchmod.normalize({
+            "sources": [{"id": "SIG1", "type": "generator", "plus": "IN", "shape": "sine", "offset": 0, "amplitude": 5.0, "frequency": 250000.0, "rout": 1e-3}],
+            "instruments": [
+                {"id": "P1", "type": "scope1", "plus": "OUT", "minus": "GND"},
+            ],
+        })
+        proj = _fake_project(design, {"R1": _res("R1", 100.0), "R2": _res("R2", 1000.0)}, b)
+        res = self.sim.run(proj, {"type": "tran", "stop": "2u", "step": "10n"})
+        self.addCleanup(res.run.delete)
+        # Window 0 to 1 us: sine goes from 0 V to peak (~4.55 V), unequal endpoints
+        bal = power_balance(res, load_refs=["R2"], low=0.0, high=1e-6)
+        by_ref = {p["ref"]: p for p in bal.parts}
+        self.assertIn("P1", by_ref)
+        self.assertFalse(by_ref["P1"]["load"])
+        # Compute expected mean(V^2/R) and C*(V_end^2 - V_start^2)/(2*dt)
+        from kispice.expr import _window, integral
+        part = _window(res.trace("V(OUT)"), 0.0, 1e-6)
+        span = part.x[-1] - part.x[0]
+        ys = [float(y) for y in part.y]
+        exp_r = integral(part.x, [y * y for y in ys]) / (span * 1e6)
+        exp_c = 0.5 * 100e-12 * (ys[-1] ** 2 - ys[0] ** 2) / span
+        self.assertAlmostEqual(by_ref["P1"]["watts"], exp_r + exp_c, delta=1e-6)
+        self.assertGreater(abs(exp_c), 1e-4)  # ensure capacitive term is non-trivial
+        self.assertLess(abs(bal.error), 1e-3 * bal.input)
+        self.assertAlmostEqual(bal.losses, bal.input - bal.loads, delta=1e-12)
+        self.assertTrue(any("P1" in n and "Stored energy changed;" in n for n in bal.notes), bal.notes)
+
 
 if __name__ == "__main__":
     unittest.main()

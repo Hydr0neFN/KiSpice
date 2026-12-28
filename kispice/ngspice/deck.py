@@ -198,32 +198,115 @@ def _read_number(value: Any, known: Dict[str, float], what: str) -> float:
         raise DeckError("%s: %s" % (what, exc)) from exc
 
 
+_TIME_UNITS = {"s": 1.0, "ms": 1e-3, "us": 1e-6, "\u00b5s": 1e-6, "\u03bcs": 1e-6, "ns": 1e-9}
+_VOLT_UNITS = {"V": 1.0, "mV": 1e-3, "uV": 1e-6, "\u00b5V": 1e-6, "\u03bcV": 1e-6, "kV": 1e3}
+_TIME_UNIT_RE = re.compile(r"[\(\[]\s*(s|ms|us|[\u00b5\u03bc]s|ns)\s*[\)\]]")
+_VOLT_UNIT_RE = re.compile(r"[\(\[]\s*(V|mV|uV|[\u00b5\u03bc]V|kV)\s*[\)\]]")
+
+
+def _header_scales(line: str, delim: str) -> Tuple[float, float]:
+    """Return (time_scale, value_scale) from a CSV header line."""
+    if not line:
+        return 1.0, 1.0
+    cells = next(csv.reader([line], delimiter=delim), [])
+    t_scale = 1.0
+    v_scale = 1.0
+    if len(cells) >= 1:
+        m = _TIME_UNIT_RE.search(cells[0])
+        if m:
+            t_scale = _TIME_UNITS[m.group(1)]
+    if len(cells) >= 2:
+        m = _VOLT_UNIT_RE.search(cells[1])
+        if m:
+            v_scale = _VOLT_UNITS[m.group(1)]
+    return t_scale, v_scale
+
+
+def _parse_csv_pair(line: str, delim: str, dec_comma: bool) -> Tuple[float, float]:
+    row = next(csv.reader([line], delimiter=delim))
+    a, b = row[0].strip(), row[1].strip()
+    if dec_comma:
+        a, b = a.replace(",", "."), b.replace(",", ".")
+    return float(a), float(b)
+
+
+def _value_at_zero(points: List[Tuple[float, float]]) -> float:
+    """Return the PWL value at t = 0 by linear interpolation, clamping outside the range."""
+    if points[0][0] >= 0.0:
+        return points[0][1]
+    if points[-1][0] <= 0.0:
+        return points[-1][1]
+    for (t0, v0), (t1, v1) in zip(points, points[1:]):
+        if t0 <= 0.0 <= t1:
+            if t1 == t0:
+                return v1
+            return v0 + (v1 - v0) * (-t0 / (t1 - t0))
+    return points[-1][1]
+
+
 def _read_points(item: Dict[str, Any], known: Dict[str, float], folder: Optional[Path],
                  warnings: Optional[List[str]] = None) -> List[Tuple[float, float]]:
     points: List[Tuple[float, float]] = []
+    line_nos: List[int] = []
     if item["shape"] == "csv":
         raw = item.get("file") or ""
         path = Path(raw)
+        skipped = 0
+        first_skipped = 0
         try:
             refuse_network(raw)
             path = path if path.is_absolute() else (folder or Path(".")) / path
             check_file(path)
+            delim: Optional[str] = None
+            dec_comma = False
+            header_raw = ""
+            t_scale, v_scale = 1.0, 1.0
             with open(str(path), newline="", encoding="utf-8-sig") as f:
-                for row in csv.reader(f):
-                    try:
-                        points.append((float(row[0]), float(row[1])))
-                    except (ValueError, IndexError):
+                for lineno, raw_line in enumerate(f, 1):
+                    if not raw_line.strip():
                         continue
+                    if delim is None:
+                        if ";" in raw_line:
+                            cand_delim, cand_dec = ";", True
+                        elif "\t" in raw_line:
+                            cand_delim, cand_dec = "\t", False
+                        else:
+                            cand_delim, cand_dec = ",", False
+                        try:
+                            t, v = _parse_csv_pair(raw_line, cand_delim, cand_dec)
+                        except (ValueError, IndexError):
+                            header_raw = raw_line
+                            continue
+                        delim, dec_comma = cand_delim, cand_dec
+                        t_scale, v_scale = _header_scales(header_raw, delim)
+                        points.append((t * t_scale, v * v_scale))
+                        line_nos.append(lineno)
+                    else:
+                        try:
+                            t, v = _parse_csv_pair(raw_line, delim, dec_comma)
+                        except (ValueError, IndexError):
+                            if not skipped:
+                                first_skipped = lineno
+                            skipped += 1
+                            continue
+                        points.append((t * t_scale, v * v_scale))
+                        line_nos.append(lineno)
         except OSError as exc:
             raise DeckError("%s: the file %s cannot be read: %s" % (item["id"], path.name, exc.strerror)) from exc
         except ValueError as exc:
             raise DeckError("%s: %s" % (item["id"], exc)) from exc
+        if not points:
+            raise DeckError("%s: no line with two numbers in %s (comma, semicolon or tab; decimal point or comma)" % (item["id"], path.name))
+        if skipped and warnings is not None:
+            warnings.append("%s: %d rows of the file were skipped (first: line %d)" % (item["id"], skipped, first_skipped))
     else:
         points = [(_read_number(p[0], known, item["id"]), _read_number(p[1], known, item["id"])) for p in item["points"]]
+        line_nos = list(range(1, len(points) + 1))
     if len(points) < 2:
         raise DeckError("%s needs at least two points (time, voltage)." % item["id"])
-    if any(b[0] <= a[0] for a, b in zip(points, points[1:])):
-        raise DeckError("%s: the time must go up from point to point." % item["id"])
+    for idx in range(1, len(points)):
+        if points[idx][0] <= points[idx - 1][0]:
+            raise DeckError("%s: line %d: time %s is not after the line before." % (item["id"], line_nos[idx], num(points[idx][0])))
     if len(points) < 10000:
         return points
     size = len(points) // 2500
@@ -414,7 +497,10 @@ class Builder:
             return n["offset"], ""
         if shape in ("pwl", "csv"):
             points = self._points(item)
-            return points[0][1], "PWL(%s)" % " ".join("%s %s" % (num(t), num(v)) for t, v in points)
+            delay = n["delay"]
+            if delay:
+                points = [(t + delay, v) for t, v in points]
+            return _value_at_zero(points), "PWL(%s)" % " ".join("%s %s" % (num(t), num(v)) for t, v in points)
         if n["frequency"] <= 0:
             raise DeckError("%s: the frequency must be more than 0." % name)
         period = 1 / n["frequency"]
@@ -592,7 +678,8 @@ class Builder:
             if stop <= start or start < 0:
                 raise DeckError("The stop time must be more than the start time.")
             step = n("step") if analysis.get("step") else (stop - start) / 1000
-            top = self._pace(stop, n("max_step") if analysis.get("max_step") else max((stop - start) / 500, step))
+            sine_steps = max(16, int(analysis["sine_steps"])) if analysis.get("sine_steps") else 16
+            top = self._pace(stop, n("max_step") if analysis.get("max_step") else max((stop - start) / 500, step), sine_steps)
             if stop / top > 1e8:
                 raise DeckError("This run has more than 100 million time steps. Make it shorter or its longest step larger.")
             self._delays(stop)
@@ -635,7 +722,7 @@ class Builder:
             deck.commands = ["dc %s %s %s %s" % (name.lower(), num(low), num(high), num(step))]  # ngspice keeps the names in lower case
             deck.sweep = source
 
-    def _pace(self, stop: float, top: float) -> float:
+    def _pace(self, stop: float, top: float, sine_steps: int = 16) -> float:
         """Return the longest time step that shows each period of the sources. LTspice looks at their periods, ngspice does not."""
         def number(text: str) -> float:
             value = spice_number(text)  # the text of an element has the numbers of SPICE: M is milli
@@ -652,7 +739,7 @@ class Builder:
                 elif sine and number(sine.group(1)) * stop > PERIODS:
                     missed = True
                 elif sine and number(sine.group(1)) > 0:
-                    top = min(top, 1 / (16 * number(sine.group(1))))
+                    top = min(top, 1 / (sine_steps * number(sine.group(1))))
                 elif curve:  # ngspice has no time point at the start of the two curves
                     times = [number(t) for t in curve.group(1).replace(",", " ").split()[2:]]
                     points |= {t for pair in zip(times[::2], times[1::2]) for t in (pair[0], sum(pair)) if 0 < t < stop}

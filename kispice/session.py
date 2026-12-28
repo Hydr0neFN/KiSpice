@@ -937,7 +937,7 @@ class Session:
 _UNITS = {"volts": "V", "limit": "A", "rout": "ohm", "ramp": "s", "offset": "V", "amplitude": "V", "frequency": "Hz", "phase": "deg", "duty": "", "edge": "s", "delay": "s",
           "ohms": "ohm", "amps": "A", "low": "A", "high": "A", "width": "s", "period": "s"}
 _SHAPE_KEYS = {"dc": ("offset", "rout"), "sine": ("offset", "amplitude", "frequency", "phase", "delay", "rout"), "square": ("offset", "amplitude", "frequency", "duty", "edge", "delay", "rout"),
-               "triangle": ("offset", "amplitude", "frequency", "duty", "delay", "rout"), "pwl": ("rout",), "csv": ("rout",)}
+               "triangle": ("offset", "amplitude", "frequency", "duty", "delay", "rout"), "pwl": ("delay", "rout"), "csv": ("delay", "rout")}
 
 
 def _safe(value: Any, known: Dict[str, float]) -> float:

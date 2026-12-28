@@ -108,7 +108,7 @@ def spectrum_cmd(args: argparse.Namespace) -> int:
     high = number(args.high) if args.high is not None else None
     sim = Simulator()
     try:
-        result = sim.run(project, {"type": "tran", "stop": args.tran}, [args.expr])
+        result = sim.run(project, {"type": "tran", "stop": args.tran, "sine_steps": 64}, [args.expr])
         try:
             if not result.ok:
                 raise failure("ngspice stopped before the end", project, result.deck, result.run)

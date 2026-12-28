@@ -294,7 +294,10 @@ function renderSource(item) {
           value: item.file || '',
           onchange: (e) => patchEntry('sources', item.id, { file: e.target.value.trim() }),
         });
-        list.push(h('div', { class: 'field', style: { flex: '1 1 100%' } }, h('label', null, 'File'), fileIn));
+        list.push(h('div', { class: 'field', style: { flex: '1 1 100%' } },
+          h('label', null, 'File'),
+          fileIn,
+          h('span', { class: 'hint', style: { flex: '1 0 100%' } }, 'Reads the first two columns: time, voltage; holds the last value.')));
       } else list.push(fieldBox('sources', item, key, FIELD_LIMITS[key]));
     }
   }

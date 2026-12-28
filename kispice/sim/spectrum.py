@@ -236,6 +236,8 @@ def spectrum(wave: Wave, low: Optional[float] = None, high: Optional[float] = No
         high_band = max((m for f, m in zip(freqs, mags) if f >= cutoff), default=0.0)
         if largest > 0.0 and high_band > 0.01 * largest:
             notes.append("The largest value in the top tenth of the band is above 1 % of the largest peak: the time steps are too coarse.")
+        if peaks[0]["f"] * steps > 1.0 / 32.0:
+            notes.append("Fewer than 32 transient samples per cycle of the strongest peak. Small peaks may be sampling artifacts. Reduce Longest step and rerun.")
     return Spectrum(freqs, amps, resolution, top, peaks, notes, key)
 
 

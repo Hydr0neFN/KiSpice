@@ -86,6 +86,29 @@ const scenario = (theme) => async ({ page, shot, until, api, click }) => {
   }
   await new Promise((r) => setTimeout(r, 300));
   equal(posts.join(), '', 'requests after Space on a check box and a closed box');
+
+  // Accuracy "Fast" shows the ripple/losses hint inside Settings of the run
+  if (theme === 'light') {
+    await click('button[title="More settings of the run"]');
+    await until(() => document.querySelector('dialog[open] select'));
+    const hiddenBefore = await page.evaluate(() => {
+      const p = [...document.querySelectorAll('dialog p.hint')].find((el) => el.textContent.includes('check ripple and losses'));
+      return p ? p.hidden : null;
+    });
+    equal(hiddenBefore, true, 'Fast hint hidden on Normal');
+    await page.select('dialog select', 'fast');
+    await until(() => {
+      const p = [...document.querySelectorAll('dialog p.hint')].find((el) => el.textContent.includes('check ripple and losses'));
+      return p && !p.hidden;
+    });
+    await page.select('dialog select', 'normal');
+    await until(() => {
+      const p = [...document.querySelectorAll('dialog p.hint')].find((el) => el.textContent.includes('check ripple and losses'));
+      return p && p.hidden;
+    });
+    await click('dialog footer button.primary');
+    await until(() => !document.querySelector('dialog'));
+  }
 };
 
 await bench('frame light', scenario('light'));

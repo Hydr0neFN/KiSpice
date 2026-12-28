@@ -328,5 +328,139 @@ class InTheProject(unittest.TestCase):
         self.assertEqual([r["ref"] for r in session.state()["parts"] if r["rule"]], [])
 
 
+class ScopeCsvTest(unittest.TestCase):
+    def _build_source(self, folder: Path, item: dict) -> tuple:
+        from kispice.kicad.design import Design
+        from kispice.ngspice.deck import Builder
+        design = Design(name="scope", components={}, nets={"IN": [], "GND": []}, ground="GND", nodes={"IN": "in", "GND": "0"})
+        b = bench.normalize({"sources": [item]})
+        deck = Builder(design, {}, b, folder=folder).build({"type": "op"})
+        return deck, next(line for line in deck.lines if line.startswith("V_") and "_set " in line)
+
+    def test_header_units_scale_points(self):
+        import math
+        from kispice.ngspice.deck import _read_points
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            # Time (ms), Voltage (mV): 1 V 1 kHz sine over 0..5 ms
+            f = folder / "sine_ms_mv.csv"
+            lines = ["Oscilloscope capture", "Time (ms),Voltage (mV)"]
+            for i in range(101):
+                t_ms = i * 0.05
+                v_mv = 1000.0 * math.sin(2.0 * math.pi * 1.0 * t_ms)
+                lines.append("%.4f,%.4f" % (t_ms, v_mv))
+            f.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            pts = _read_points({"id": "SIG1", "shape": "csv", "file": "sine_ms_mv.csv"}, {}, folder)
+            self.assertAlmostEqual(pts[-1][0], 0.005, places=9)
+            self.assertAlmostEqual(max(v for _, v in pts), 1.0, delta=0.01)
+
+            # Square brackets + micro sign + kV
+            f2 = folder / "us_uv.csv"
+            f2.write_text("Time [µs],CH1 [µV]\n0,0\n100,500000\n", encoding="utf-8")
+            pts2 = _read_points({"id": "SIG1", "shape": "csv", "file": "us_uv.csv"}, {}, folder)
+            self.assertAlmostEqual(pts2[1][0], 1e-4, places=12)
+            self.assertAlmostEqual(pts2[1][1], 0.5, places=9)
+
+            # Plain Time(s),Volt(V) unchanged
+            f3 = folder / "sv.csv"
+            f3.write_text("Time(s),Volt(V)\n0,0\n0.001,2.5\n", encoding="utf-8")
+            pts3 = _read_points({"id": "SIG1", "shape": "csv", "file": "sv.csv"}, {}, folder)
+            self.assertEqual(pts3, [(0.0, 0.0), (0.001, 2.5)])
+
+    def test_op_dc_value_interpolates_at_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            # Negative start crossing zero
+            (folder / "cross.csv").write_text("Time(ms),Volt(V)\n-2,4\n0,0\n2,2\n", encoding="utf-8")
+            _, line = self._build_source(folder, {"id": "SIG1", "type": "generator", "plus": "IN", "shape": "csv", "file": "cross.csv"})
+            self.assertIn("DC 0 ", line)
+
+            # Interpolates between -1 ms (0 V) and +1 ms (4 V) -> 2 V
+            (folder / "mid.csv").write_text("Time(ms),Volt(V)\n-1,0\n1,4\n", encoding="utf-8")
+            _, line_mid = self._build_source(folder, {"id": "SIG1", "type": "generator", "plus": "IN", "shape": "csv", "file": "mid.csv"})
+            self.assertIn("DC 2 ", line_mid)
+
+            # All-negative file uses its last value
+            (folder / "neg.csv").write_text("Time(ms),Volt(V)\n-3,1\n-1,5\n", encoding="utf-8")
+            _, line_neg = self._build_source(folder, {"id": "SIG1", "type": "generator", "plus": "IN", "shape": "csv", "file": "neg.csv"})
+            self.assertIn("DC 5 ", line_neg)
+
+    def test_semicolon_tab_and_bad_file_message(self):
+        from kispice.ngspice.deck import DeckError, _read_points
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            # Semicolon with decimal comma
+            (folder / "de.csv").write_text("Time (ms);Volt (mV)\n0,0;0,0\n1,5;500,5\n", encoding="utf-8")
+            pts_de = _read_points({"id": "SIG1", "shape": "csv", "file": "de.csv"}, {}, folder)
+            self.assertAlmostEqual(pts_de[1][0], 0.0015, places=9)
+            self.assertAlmostEqual(pts_de[1][1], 0.5005, places=9)
+
+            # Semicolon with decimal dot
+            (folder / "semi.csv").write_text("0.0;0.0\n0.002;3.3\n", encoding="utf-8")
+            pts_semi = _read_points({"id": "SIG1", "shape": "csv", "file": "semi.csv"}, {}, folder)
+            self.assertEqual(pts_semi, [(0.0, 0.0), (0.002, 3.3)])
+
+            # Tab-separated
+            (folder / "tab.csv").write_text("Time (s)\tCH1 (V)\n0.0\t1.0\n0.001\t2.0\n", encoding="utf-8")
+            pts_tab = _read_points({"id": "SIG1", "shape": "csv", "file": "tab.csv"}, {}, folder)
+            self.assertEqual(pts_tab, [(0.0, 1.0), (0.001, 2.0)])
+
+            # No numeric row: clear message
+            (folder / "bad.csv").write_text("foo,bar\nbaz,qux\n", encoding="utf-8")
+            with self.assertRaisesRegex(DeckError, r"SIG1: no line with two numbers in bad\.csv \(comma, semicolon or tab; decimal point or comma\)"):
+                _read_points({"id": "SIG1", "shape": "csv", "file": "bad.csv"}, {}, folder)
+
+    def test_pwl_and_csv_delay(self):
+        from kispice.session import _SHAPE_KEYS
+        self.assertIn("delay", _SHAPE_KEYS["pwl"])
+        self.assertIn("delay", _SHAPE_KEYS["csv"])
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            # PWL knots 0/1m/2m with delay 2m -> shifted to 2m/3m/4m (peak at 3 ms), DC value holds first knot (0 V)
+            _, pwl_line = self._build_source(folder, {
+                "id": "SIG1", "type": "generator", "plus": "IN", "shape": "pwl",
+                "points": [[0, 0], [1e-3, 5], [2e-3, 0]], "delay": 2e-3,
+            })
+            self.assertIn("DC 0 ", pwl_line)
+            self.assertIn("PWL(0.002 0 0.003 5 0.004 0)", pwl_line)
+            # CSV with same knots and delay 2m
+            (folder / "pulse.csv").write_text("Time(ms),Volt(V)\n0,1\n1,5\n2,1\n", encoding="utf-8")
+            _, csv_line = self._build_source(folder, {
+                "id": "SIG1", "type": "generator", "plus": "IN", "shape": "csv",
+                "file": "pulse.csv", "delay": 2e-3,
+            })
+            self.assertIn("DC 1 ", csv_line)
+            self.assertIn("PWL(0.002 1 0.003 5 0.004 1)", csv_line)
+
+    def test_skipped_rows_warning(self):
+        from kispice.ngspice.deck import _read_points
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            # Header lines must NOT trigger warning; blank cell mid-file MUST warn
+            (folder / "gap.csv").write_text("Scope export\nTime(s),Volt(V)\n0,0\n0.001,\n0.002,2\n0.003,bad\n0.004,4\n", encoding="utf-8")
+            warnings = []
+            pts = _read_points({"id": "SIG1", "shape": "csv", "file": "gap.csv"}, {}, folder, warnings)
+            self.assertEqual(len(pts), 3)
+            self.assertEqual(warnings, ["SIG1: 2 rows of the file were skipped (first: line 4)"])
+
+            # Clean file with headers stays silent
+            (folder / "clean.csv").write_text("Scope export\nTime(s),Volt(V)\n0,0\n0.001,1\n", encoding="utf-8")
+            clean_warnings = []
+            _read_points({"id": "SIG1", "shape": "csv", "file": "clean.csv"}, {}, folder, clean_warnings)
+            self.assertEqual(clean_warnings, [])
+
+    def test_unsorted_time_reports_line_and_value(self):
+        from kispice.ngspice.deck import DeckError, _read_points
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "unsorted.csv").write_text("Time(s),Volt(V)\n0,0\n0.002,1\n0.001,2\n", encoding="utf-8")
+            with self.assertRaisesRegex(DeckError, r"SIG1: line 4: time 0\.001 is not after the line before\."):
+                _read_points({"id": "SIG1", "shape": "csv", "file": "unsorted.csv"}, {}, folder)
+
+            (folder / "repeat.csv").write_text("0,0\n0.002,1\n0.002,2\n", encoding="utf-8")
+            with self.assertRaisesRegex(DeckError, r"SIG1: line 3: time 0\.002 is not after the line before\."):
+                _read_points({"id": "SIG1", "shape": "csv", "file": "repeat.csv"}, {}, folder)
+
+
 if __name__ == "__main__":
     unittest.main()

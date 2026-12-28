@@ -286,7 +286,7 @@ Returns `{"unit", "resolution", "top", "notes", "peaks": [{"f", "value"}], "trac
 
 ### GET /api/runs/ID/balance?from=&to=&loads=R1,R2
 
-Returns the power balance of a finished transient run (or operating point): `{"input", "loads", "losses", "efficiency", "error", "parts": [{"ref", "watts", "load"}], "supplies": [{"id", "watts", "charging"}], "bench_loads": [{"id", "watts"}], "unknown", "notes", "window"}`. `input` counts the supplies of the bench and the sources of the schematic. The loads are the bench loads and the parts in `loads`. Parts without a model are listed in `unknown`. `efficiency` is `null` when no load is known or `input` is below 1 uW. `from` and `to` give the window of the average (a number in seconds or an expression with the variables of the bench); without them it is the whole run. A note names the largest signed change when the sum of the magnitudes of the estimated storage powers exceeds 2% of the greater of input and load power (with a 1 µW floor); for losses, use a settled window covering whole cycles. Of a coil with a model of the user, only the energy that it gives back counts. The leak of a capacitor with a model of the user counts as stored. A run that does not hold the currents of all parts gives status 422 with `"rerun": true`: run again with `currents`.
+Returns the power balance of a finished transient run (or operating point): `{"input", "loads", "losses", "efficiency", "error", "parts": [{"ref", "watts", "load"}], "supplies": [{"id", "watts", "charging"}], "bench_loads": [{"id", "watts"}], "unknown", "notes", "window"}`. `input` counts the supplies of the bench and the sources of the schematic. The loads are the bench loads and the parts in `loads`. Bench meters and probes have their own non-load rows and do not inflate `losses`. Parts without a model are listed in `unknown`. Error is unaccounted power. It can include 1 TΩ solver shunts that give nodes a DC path. `efficiency` is `null` when no load is known or `input` is below 1 uW. `from` and `to` give the window of the average (a number in seconds or an expression with the variables of the bench); without them it is the whole run. A note names the largest signed change when the sum of the magnitudes of the estimated storage powers exceeds 2% of the greater of input and load power (with a 1 µW floor); for losses, use a settled window covering whole cycles. Of a coil with a model of the user, only the energy that it gives back counts. The leak of a capacitor with a model of the user counts as stored. A run that does not hold the currents of all parts gives status 422 with `"rerun": true`: run again with `currents`.
 
 ### Others
 
@@ -357,7 +357,7 @@ Other entries:
 - A variable `{"name": "K", "value": 2, "low": 1, "high": 10, "label": "", "unit": ""}`. When both variable bounds are set, Low must not exceed High.
 - A reading of the real board `"readings": {"V(+5V)": 4.98}`.
 
-An empty `minus` is the ground net.
+An empty `minus` is the ground net. With `options.preset` set to `fast`, check ripple and losses with `precise` or a smaller longest step.
 
 ## Simulate
 

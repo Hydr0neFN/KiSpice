@@ -174,6 +174,73 @@ class SpectrumTest(unittest.TestCase):
         self.assertEqual(_estimate_shift(_WINDOW_COEFFS["hann"], 0.1), 0.0)
         self.assertEqual(_estimate_shift(_WINDOW_COEFFS["hann"], 1.5), 0.5)
 
+    def test_few_samples_per_cycle_note(self) -> None:
+        duration = 0.05
+        f0 = 1000.0
+        # 16 samples/cycle (auto pacing): warns
+        dt_auto = 1.0 / (16.0 * f0)
+        times_auto = [i * dt_auto for i in range(int(round(duration / dt_auto)) + 1)]
+        ys_auto = [math.sin(2.0 * math.pi * f0 * t) for t in times_auto]
+        notes_auto = spectrum(Wave(times_auto, ys_auto, "time"), window="hann").notes
+        self.assertTrue(
+            any("Fewer than 32 transient samples per cycle of the strongest peak." in n for n in notes_auto),
+            "expected <32 samples/cycle note, got %r" % (notes_auto,),
+        )
+        # 1 us step (1000 samples/cycle): stays silent
+        dt_fine = 1e-6
+        times_fine = [i * dt_fine for i in range(int(round(duration / dt_fine)) + 1)]
+        ys_fine = [math.sin(2.0 * math.pi * f0 * t) for t in times_fine]
+        notes_fine = spectrum(Wave(times_fine, ys_fine, "time"), window="hann").notes
+        self.assertEqual(notes_fine, [])
+        # 64 samples/cycle: stays silent
+        dt_64 = 1.0 / (64.0 * f0)
+        times_64 = [i * dt_64 for i in range(int(round(duration / dt_64)) + 1)]
+        ys_64 = [math.sin(2.0 * math.pi * f0 * t) for t in times_64]
+        notes_64 = spectrum(Wave(times_64, ys_64, "time"), window="hann").notes
+        self.assertEqual(notes_64, [])
+
+
+    def test_spectrum_cmd_requests_64_steps_per_period(self) -> None:
+        import argparse
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import MagicMock, patch
+        from kispice.features import spectrum as spec_feat
+
+        captured = {}
+        duration = 0.05
+        f0 = 1000.0
+        dt = 1.0 / (64.0 * f0)
+        times = [i * dt for i in range(int(round(duration / dt)) + 1)]
+        wave = Wave(times, [math.sin(2.0 * math.pi * f0 * t) for t in times], "time")
+        fake_result = MagicMock(ok=True)
+        fake_result.trace.return_value = wave
+        fake_sim = MagicMock()
+
+        def fake_run(project, analysis, exprs):
+            captured["analysis"] = dict(analysis)
+            return fake_result
+
+        fake_sim.run.side_effect = fake_run
+        args = argparse.Namespace(project="proj", expr="V(/OUT)", tran="50m", low=None, high=None, window="hann", csv="", json=True)
+        with patch.object(spec_feat, "open_project", return_value=MagicMock()), patch.object(spec_feat, "Simulator", return_value=fake_sim):
+            with redirect_stdout(io.StringIO()):
+                spec_feat.spectrum_cmd(args)
+        self.assertEqual(captured["analysis"].get("sine_steps"), 64)
+
+        from kispice.ngspice.deck import Builder
+        from kispice.bench import empty, normalize
+        from kispice.kicad.design import Design
+        design = Design(name="test", components={}, nets={"IN": [], "GND": []}, ground="GND", nodes={"IN": "in", "GND": "0"})
+        bench = empty()
+        bench["sources"] = [{"id": "SIG1", "type": "generator", "plus": "IN", "minus": "", "on": True,
+                             "shape": "sine", "offset": 0, "amplitude": 1, "frequency": 1000, "delay": 0, "phase": 0}]
+        bench = normalize(bench)
+        deck_default = Builder(design, {}, bench).build({"type": "tran", "stop": 0.05, "start": 0.0, "step": None, "max_step": None, "uic": False})
+        deck_64 = Builder(design, {}, bench).build({"type": "tran", "stop": 0.05, "start": 0.0, "step": None, "max_step": None, "uic": False, "sine_steps": 64})
+        self.assertIn("6.25e-05", deck_default.commands[0])
+        self.assertIn("1.5625e-05", deck_64.commands[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -81,6 +81,7 @@ def power_cmd(args: argparse.Namespace) -> int:
 
 def add_commands(command: Command) -> None:
     p = command("power", power_cmd, "Show the power balance, losses and efficiency.")
+    p.description = "Show the power balance, losses and efficiency. Error is unaccounted power. It can include 1 TΩ solver shunts that give nodes a DC path."
     p.add_argument("--tran", default="", metavar="STOP", help="transient analysis up to STOP, for example 10m")
     p.add_argument("--from", dest="low", default=None, metavar="T", help="start of the averaging window")
     p.add_argument("--to", dest="high", default=None, metavar="T", help="end of the averaging window")
