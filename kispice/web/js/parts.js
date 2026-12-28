@@ -491,11 +491,15 @@ function renderModelSection(part) {
   const body = [];
   if (modelMode === 'auto') {
     const hasOwnModel = Boolean(part.entry?.model);
+    const valueExamples = { R: '10kΩ', C: '100nF', L: '10µH' };
+    const badValue = part.open && part.issue && part.two_pin && valueExamples[part.kind];
     body.push(h('div', { class: 'model-actions' },
       h('button', { class: 'btn small', type: 'button', disabled: !hasOwnModel, onclick: () => applyPartModel(part, null) }, 'Use automatic model')),
-    !hasOwnModel && h('p', { class: 'hint' }, part.open && part.issue
-      ? 'KiSpice has no automatic model for this part. Choose From a file or SPICE text.'
-      : 'This part already uses the automatic model.'));
+    !hasOwnModel && h('p', { class: 'hint' }, badValue
+      ? `Correct the part value (for example, ${valueExamples[part.kind]}).`
+      : part.open && part.issue
+        ? 'KiSpice has no automatic model for this part. Choose From a file or SPICE text.'
+        : 'This part already uses the automatic model.'));
   } else if (modelMode === 'ltspice') {
     if (!app.state.ltspice) {
       body.push(h('p', { class: 'hint' }, 'KiSpice did not find LTspice on this computer. Choose From a file or SPICE text, or set KISPICE_LTSPICE to its folder.'));

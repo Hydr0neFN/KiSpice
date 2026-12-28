@@ -606,6 +606,68 @@ class ServerAndSessionTests(unittest.TestCase):
         self.assertEqual(project.bench, bench_before)
         self.assertEqual(list(folder.glob(".kispice-*")), [])
 
+    def test_writeback_refuses_legacy_root_with_child_sheet(self) -> None:
+        # oldfiles P1: KiCad 6 symbol_instances on root disables child write-back and refuses apply without backup.
+        folder, session = self._make_session()
+        project = session.project
+        main_sch = project.root
+        legacy_root = '(kicad_sch (version 20211123) (symbol_instances (path "/")))\n'
+        main_sch.write_text(legacy_root, encoding="utf-8")
+        sub_sch = folder / "channel.kicad_sch"
+        sub_uid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        sub_text = '(kicad_sch (version 20231120) (symbol (uuid "%s") (property "Value" "10k")))\n' % sub_uid
+        sub_sch.write_text(sub_text, encoding="utf-8")
+        project.schematic.pages.append(Page("/ch1/", "/ch1", sub_sch, "2", symbols=[PlacedSymbol("R101", 1, sub_uid, "Device:R", "10k", 0, 0, (0, 0, 1, 1))]))
+        project.schematic.files.append(sub_sch)
+        project._mark = project.mark()
+        project.design.components["R101"] = SimpleNamespace(ref="R101", value="10k")  # type: ignore[assignment]
+        project.models["R101"] = Model("R101", "R", "resistor", "test", params={"R": Param(22000.0, "ohm")})
+        project.bench["parts"]["R101"] = {"params": {"R": 22000.0}}
+
+        rows = writeback.plan(project, ["R101"])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["problem"], "This schematic has the file format of KiCad 6. Open it in KiCad and save it once.")
+        with self.assertRaises(writeback.WriteBackError) as ctx:
+            writeback.apply(project, ["R101"])
+        self.assertIn("KiCad 6", str(ctx.exception))
+        self.assertEqual(main_sch.read_text(encoding="utf-8"), legacy_root)
+        self.assertEqual(sub_sch.read_text(encoding="utf-8"), sub_text)
+        self.assertFalse((folder / writeback.BACKUPS).exists())
+
+    def test_writeback_shared_sheet_conflict_and_also(self) -> None:
+        # oldfiles N1 & P2: conflicting edits on one shared UUID are rejected; identical edits succeed; also lists sibling refs.
+        folder, session = self._make_session()
+        project = session.project
+        sub_sch = folder / "channel.kicad_sch"
+        sub_uid = "12345678-1234-1234-1234-1234567890ab"
+        sub_text = '(kicad_sch (version 20231120) (symbol (uuid "%s") (property "Value" "10k")))\n' % sub_uid
+        sub_sch.write_text(sub_text, encoding="utf-8")
+        project.schematic.pages.append(Page("/ch1/", "/ch1", sub_sch, "2", symbols=[PlacedSymbol("R101", 1, sub_uid, "Device:R", "10k", 0, 0, (0, 0, 1, 1))]))
+        project.schematic.pages.append(Page("/ch2/", "/ch2", sub_sch, "3", symbols=[PlacedSymbol("R201", 1, sub_uid, "Device:R", "10k", 0, 0, (0, 0, 1, 1))]))
+        project.schematic.files.append(sub_sch)
+        project._mark = project.mark()
+        for ref, val in (("R101", 33000.0), ("R201", 47000.0)):
+            project.design.components[ref] = SimpleNamespace(ref=ref, value="10k")  # type: ignore[assignment]
+            project.models[ref] = Model(ref, "R", "resistor", "test", params={"R": Param(val, "ohm")})
+            project.bench["parts"][ref] = {"params": {"R": val}}
+        bench_before = copy.deepcopy(project.bench)
+
+        single = writeback.plan(project, ["R101"])
+        self.assertEqual(single[0]["also"], ["R201"])
+        with self.assertRaises(writeback.WriteBackError) as ctx:
+            writeback.apply(project, ["R101", "R201"])
+        self.assertEqual(str(ctx.exception), "R101 and R201 share one schematic Value. Choose one value to write.")
+        self.assertEqual(sub_sch.read_text(encoding="utf-8"), sub_text)
+        self.assertEqual(project.bench, bench_before)
+        self.assertFalse((folder / writeback.BACKUPS).exists())
+
+        # Identical values on the shared UUID are allowed.
+        project.models["R201"].params["R"].value = 33000.0
+        project.bench["parts"]["R201"]["params"]["R"] = 33000.0
+        res = writeback.apply(project, ["R101", "R201"])
+        self.assertIn('"33k"', sub_sch.read_text(encoding="utf-8"))
+        self.assertEqual(len(res["changes"]), 2)
+
     def test_l2_upload_does_not_follow_dangling_link(self) -> None:
         folder, session = self._make_session()
         outside = Path(tempfile.mkdtemp(prefix="kispice-outside-"))

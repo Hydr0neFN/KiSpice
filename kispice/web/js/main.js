@@ -108,6 +108,10 @@ const step = (name) => core.api('POST', `/api/${name}`, {}).catch(report);
 /** Run the analysis. A failure shows the parts and the messages of the simulator. */
 export async function run() {
   if (!app.online || [...app.jobs.values()].some((j) => j.kind === 'run')) return;
+  const active = document.activeElement;
+  if (active?.matches('#analysis input') && typeof active.validate === 'function') active.validate();
+  const bad = document.querySelector('#analysis input[aria-invalid="true"]');
+  if (bad) return bad.focus();
   const said = document.querySelector('#said'); // for a screen reader: the curves tell it nothing
   said.textContent = '';
   try {

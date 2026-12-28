@@ -347,6 +347,20 @@ const mainScenario = async ({ page, shot, until, api, click, forgive }) => {
   });
   await until(async () => (await import('/js/plot.js')).debugState().curves === 3);
   forgive(/422|Failed to load resource/);
+
+  // ltspice P4: PNG export button sits beside CSV.
+  const exportBtns = await page.$$eval('#plot button', (bs) => bs.map((b) => b.textContent.trim()));
+  assert(exportBtns.includes('CSV') && exportBtns.includes('PNG'), `missing PNG button: ${exportBtns}`);
+
+  // ltspice P7: hasTrace ignores whitespace and leading slashes after "(" or ",".
+  const dup = await page.evaluate(async () => {
+    const s = await import('/js/state.js');
+    const expr = s.app.traces[0]?.expr || '';
+    const unslashed = expr.replace(/([,(])\//g, '$1');
+    const spaced = expr.replace(/\(/g, '( ').replace(/\)/g, ' )');
+    return { expr, same: s.hasTrace(expr), unslashed: s.hasTrace(unslashed), spaced: s.hasTrace(spaced), other: s.hasTrace('V(NO_SUCH_NET_99)') };
+  });
+  assert(dup.same && dup.unslashed && dup.spaced && !dup.other, `hasTrace mismatch: ${JSON.stringify(dup)}`);
 };
 
 const darkScenario = async ({ page, shot, until, api }) => {

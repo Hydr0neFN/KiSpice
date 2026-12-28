@@ -461,6 +461,15 @@ class PartsAndTexts(unittest.TestCase):
         setting.write(w)
         self.assertIn("not in the circuit", w.warnings[0])
 
+    def test_missing_standard_ltspice_files_give_one_note(self):
+        # ltspice P9: four missing standard.* files produce one combined note; custom missing files keep their own.
+        parts = [("R1", "res", "1k", "a 0")]
+        inc = ".include standard.dio\n.include standard.bjt\n.include standard.jft\n.include standard.mos\n.include missing_custom.lib"
+        setting = self.load(parts, inc)
+        std_notes = [n for n in setting.owner.notes if "standard model files" in n]
+        self.assertEqual(std_notes, ["KiSpice cannot find LTspice's standard model files (standard.dio, .bjt, .jft, .mos). Only parts that take their model from them need them."])
+        self.assertTrue(any("missing_custom.lib" in n for n in setting.owner.notes), setting.owner.notes)
+
 
 if __name__ == "__main__":
     unittest.main()

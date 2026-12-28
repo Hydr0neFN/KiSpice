@@ -12,7 +12,7 @@ let stars = new Set();
 // The forms and the results. They stay when the panel is drawn again. circuit is the state of the circuit that a result belongs to.
 const sweep = { path: '', low: null, high: null, count: 10, log: true, series: '', row: null, error: '' };
 const goal = { expr: '', analysis: '', unit: '', error: '' }; // the measurement of "Find a value" and of "Tolerances"
-const seek = { path: '', target: 2, draft: null, raw: null, rawUnit: null, row: null, error: '', result: null, circuit: 0, used: null };
+const seek = { path: '', target: 2, draft: null, raw: null, rawUnit: null, row: null, error: '', result: null, circuit: 0, used: null, stale: false };
 let goalRequest = null;
 let finding = false;
 const effects = { row: null, error: '', result: null, circuit: 0 };
@@ -312,7 +312,7 @@ function seekResult() {
   const used = seek.used && seek.used.path === result.path ? seek.used : null;
   const usedRef = used?.path.split('.')[0];
   const usedChange = usedRef ? plan.changes.find((c) => c.ref === usedRef) : null;
-  return h('div', { class: 'study-result' },
+  return h('div', { class: seek.stale ? 'study-result stale' : 'study-result' },
     result.found ? h('p', null, `${label} = ${x(result.value)} gives ${y(result.result)}.`)
       : result.jump ? h('p', { class: 'warn' }, `The result jumps over the target between ${x(result.jump[0])} and ${x(result.jump[1])}.`)
         : h('p', { class: 'warn' }, `The result stays between ${y(result.range[0])} and ${y(result.range[1])}.`),
@@ -345,9 +345,12 @@ async function runSeek(target) {
     await readGoal();
     if (!target.isConnected || goal.expr !== expr || goalRequest || goal.error) return;
     if (!target.validate()) {
+      seek.stale = true;
+      target.closest('.group')?.querySelector('.study-result')?.classList.add('stale');
       target.focus();
       return;
     }
+    seek.stale = false;
   } finally {
     finding = false;
   }
@@ -450,11 +453,36 @@ const readPlan = single(async () => {
 
 const wantPlan = () => app.tab === 'tune' && readPlan().catch(report);
 
+function sharedConflicts(changes, chosen) {
+  const byUuid = new Map();
+  for (const c of changes) {
+    if (!chosen.includes(c.ref) || c.problem) continue;
+    for (const u of c.uuids || []) {
+      const key = `${c.file}\0${u}`;
+      if (!byUuid.has(key)) byUuid.set(key, []);
+      byUuid.get(key).push(c);
+    }
+  }
+  const msgs = [];
+  for (const group of byUuid.values()) {
+    if (new Set(group.map((c) => c.new)).size > 1) {
+      const names = [...new Set(group.map((c) => c.ref))].sort();
+      const joined = names.length === 2 ? `${names[0]} and ${names[1]}` : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
+      const msg = `${joined} share one schematic Value. Choose one value to write.`;
+      if (!msgs.includes(msg)) msgs.push(msg);
+    }
+  }
+  return msgs;
+}
+
 async function writeBack(refs) {
-  const files = [...new Set(plan.changes.filter((c) => refs.includes(c.ref)).map((c) => fileName(c.file)))];
+  const selected = plan.changes.filter((c) => refs.includes(c.ref));
+  const files = [...new Set(selected.map((c) => fileName(c.file)))];
+  const also = [...new Set(selected.flatMap((c) => c.also || []))].filter((r) => !refs.includes(r)).sort();
+  const alsoNote = also.length ? ` This also changes ${also.join(', ')}.` : '';
   const ok = await dialog({
     title: 'Write to the schematic',
-    body: `Write ${refs.join(', ')} into ${files.join(', ')}. KiSpice keeps a backup copy first.`,
+    body: `Write ${refs.join(', ')} into ${files.join(', ')}.${alsoNote} KiSpice keeps a backup copy first.`,
     buttons: [{ label: 'Cancel', value: null }, { label: 'Write', value: true, kind: 'primary' }],
   });
   if (!ok) return;
@@ -467,6 +495,7 @@ async function writeBack(refs) {
 function planGroup() {
   if (!plan.changes.length) return null;
   const { chosen } = plan;
+  const conflicts = sharedConflicts(plan.changes, chosen);
   const tick = (c) => h('input', {
     type: 'checkbox', disabled: Boolean(c.problem), checked: chosen.includes(c.ref), 'aria-label': `Write ${c.ref}`,
     onchange: (e) => take(plan, { chosen: plan.changes.map((o) => o.ref).filter((ref) => (ref === c.ref ? e.target.checked : chosen.includes(ref))) }),
@@ -474,9 +503,10 @@ function planGroup() {
   return h('div', { class: 'group' },
     h('header', null, h('h3', null, 'Write to the schematic')),
     plan.locks.length > 0 && h('div', { class: 'note warning wb-note' }, icon('warn'), h('p', null, 'KiCad has the schematic open. Close the schematic editor first, or write and then load the file again.')),
-    plan.changes.map((c) => h('div', { class: 'wb-row' }, tick(c), h('strong', null, c.ref), h('div', { class: 'wb-detail' }, h('span', null, `${c.old} → ${c.new}`), c.problem && h('div', { class: 'wb-problem' }, c.problem)))),
+    conflicts.map((msg) => h('div', { class: 'note warning wb-note' }, icon('warn'), h('p', null, msg))),
+    plan.changes.map((c) => h('div', { class: 'wb-row' }, tick(c), h('strong', null, c.ref), h('div', { class: 'wb-detail' }, h('span', null, `${c.old} → ${c.new}`), c.also?.length > 0 && h('div', { class: 'wb-also hint' }, `Also changes ${c.also.join(', ')}`), c.problem && h('div', { class: 'wb-problem' }, c.problem)))),
     h('div', { class: 'panel-run' },
-      h('button', { class: 'btn primary small', type: 'button', data: { key: 'write' }, disabled: !chosen.length, onclick: (e) => act(e.currentTarget, () => writeBack(chosen)) }, `Write ${chosen.length} ${chosen.length === 1 ? 'value' : 'values'}`)));
+      h('button', { class: 'btn primary small', type: 'button', data: { key: 'write' }, disabled: !chosen.length || conflicts.length > 0, onclick: (e) => act(e.currentTarget, () => writeBack(chosen)) }, `Write ${chosen.length} ${chosen.length === 1 ? 'value' : 'values'}`)));
 }
 
 export async function init(root) {

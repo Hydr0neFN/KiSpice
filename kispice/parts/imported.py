@@ -349,6 +349,7 @@ class Imported:
         for p in self.places:
             lines += p.texts.params + p.texts.starts + p.texts.couplings + p.texts.elements + [value for _, value in p.given]
         self.words = set(re.findall(r"[a-z_]\w*", "\n".join(lines + used + [self.line(c).tail for c in self.parts.values()]).lower()))
+        std_missing: List[str] = []
         for target in dict.fromkeys(target for p in self.places for target in p.lib.includes):
             try:
                 found = library.find_file(target, str(root), self.folders())
@@ -357,7 +358,12 @@ class Imported:
                 continue
             if found is None:
                 self._files.update(map(Path, library.expected(target, str(root), self.folders())))
-                self.notes.append("KiSpice cannot find the file %s that the schematic includes. Put it into the folder of the project." % target)
+                if Path(target.replace("\\", "/")).name.lower() in ("standard.dio", "standard.bjt", "standard.jft", "standard.mos"):
+                    std_missing.append(target)
+                else:
+                    self.notes.append("KiSpice cannot find the file %s that the schematic includes. Put it into the folder of the project." % target)
+        if std_missing:
+            self.notes.append("KiSpice cannot find LTspice's standard model files (standard.dio, .bjt, .jft, .mos). Only parts that take their model from them need them.")
         out = list(dict.fromkeys(line for p in self.places for line in p.texts.dropped))
         if out:
             self.notes.append("KiSpice does not use this text of the schematic: %s%s." % ("; ".join(out[:6]), "" if len(out) < 7 else "; and %d more lines" % (len(out) - 6)))

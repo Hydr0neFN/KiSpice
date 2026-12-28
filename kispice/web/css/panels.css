@@ -70,6 +70,7 @@
 .progress-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: 13px; color: var(--ink-2); }
 .progress-row span { flex: 1; min-width: 0; }
 .study-result { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line-weak); }
+.study-result.stale { opacity: 0.45; }
 .study-result p + p, .study-result p + table, .study-result p + .chart-box { margin-top: 6px; }
 .panel-run + .hint { margin-top: 6px; }
 .study-result p.chart-name { margin-top: 8px; color: var(--ink-2); font-size: 13px; }

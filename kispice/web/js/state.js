@@ -683,7 +683,8 @@ async function saveTraces(list) {
   }
 }
 
-export const hasTrace = (expr) => app.traces.some((t) => t.expr === expr);
+const normTraceExpr = (expr) => String(expr).replace(/\s+/g, '').replace(/([,(])\//g, '$1');
+export const hasTrace = (expr) => app.traces.some((t) => normTraceExpr(t.expr) === normTraceExpr(expr));
 
 /** Show an expression in the plot. It takes the place of the free probe, or it is one more trace with add. */
 export async function probe(expr, { add = false } = {}) {

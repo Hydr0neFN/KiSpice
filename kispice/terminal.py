@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -16,10 +17,16 @@ from typing import Any, Callable, Collection, Dict, Optional, Sequence
 from . import bench
 from .expr import ExprError, number
 from .project import Project
-from .values import parse_number, with_unit
+from .values import normalize, parse_number, with_unit
 
 PASS, FAIL, ERROR, UNVERIFIED = 0, 1, 2, 3  # exit codes of a command
 Command = Callable[..., argparse.ArgumentParser]  # command(name, work, text) adds a command, see parser() in __main__.py
+_RATING_IN_VALUE = re.compile(
+    r"\+-|\+/-"
+    r"|/\s*(?:\d+(?:\.\d*)?|\.\d+)\s*(?:[kmM]?[Vv]|[mM]?[Ww]|[mM]?[Aa])(?:[dDaA][cC])?(?![A-Za-z0-9])"
+    r"|/\s*\d+\s*/\s*\d+\s*[Ww](?![A-Za-z0-9])"
+    r"|[+-]\s*(?:\d+(?:\.\d*)?|\.\d+)\s*%"
+)
 
 
 def changes_in(rows: Sequence[str], option: str = "--set", example: str = "NAME=VALUE, for example --set R1=4.7k",
@@ -48,6 +55,8 @@ def open_project(args: argparse.Namespace) -> Project:
         known = bench.values(project.bench)
 
         def as_written(text: str) -> str:  # with its unit letter, which set_value checks
+            if _RATING_IN_VALUE.search(normalize(text)):
+                raise ValueError("rating or tolerance in %r" % text)
             number(text, known)
             return text
 

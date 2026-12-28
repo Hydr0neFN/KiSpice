@@ -189,7 +189,7 @@ await bench('parts', async ({ page, until, api, click, server }) => {
   await page.evaluate(() => import('/js/core.js').then((c) => c.readState()));
   await until(() => /No model\. The pins are open\./.test(document.querySelector('#tab-parts .model-section')?.textContent || ''));
   const issueHint = await page.$eval('#tab-parts .model-section', (e) => e.textContent);
-  assert(/KiSpice has no automatic model for this part\. Choose From a file or SPICE text\./.test(issueHint), `issue hint: ${issueHint}`);
+  assert(/Correct the part value \(for example, 10kΩ\)\./.test(issueHint), `issue hint: ${issueHint}`);
   await api('POST', '/api/part', { ref: 'R1', changes: { value: null } });
   await page.evaluate(() => import('/js/core.js').then((c) => c.readState()));
   await until(() => import('/js/core.js').then((c) => c.app.state.parts.find((p) => p.ref === 'R1')?.origin === 'ideal'));

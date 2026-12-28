@@ -14,7 +14,7 @@ from ..ngspice.deck import DeckError
 from ..ngspice.engine import EngineError, Worker
 from ..parts.model import Model
 from ..project import Project
-from ..values import nearest
+from ..values import series as decade
 from .analysis import Result, Simulator, failure
 from .checks import influences_of, one_number
 
@@ -276,9 +276,15 @@ def solve(sim: Simulator, project: Project, path: str, expression: str, target: 
                            "jump": jump, "range": [min(tried.values()), max(tried.values())], "others": others, "standard": []}
     if found and log and model is not None and model.kind in ("R", "C", "L"):
         for name in ("E12", "E24", "E96"):
-            v = nearest(value, name)
-            measure([v])
-            if v in tried:
+            dec = math.floor(math.log10(value)) if value > 0 else 0
+            cands = sorted(float("%.6g" % (c * 10.0 ** d)) for d in (dec - 1, dec, dec + 1) for c in decade(name))
+            below = [c for c in cands if c <= value]
+            above = [c for c in cands if c >= value]
+            pair = sorted({p for p in (below[-1] if below else None, above[0] if above else None) if p is not None})
+            measure(pair)
+            got = [p for p in pair if p in tried]
+            if got:
+                v = min(got, key=lambda p: abs(tried[p] - target))
                 out["standard"].append({"series": name, "value": v, "result": tried[v]})
     out["tried"] = sorted(tried.items())
     return out

@@ -530,6 +530,23 @@ class GoalSeekJumpTest(unittest.TestCase):
         with self.assertRaises(Exception):
             studies.points(0.0, 1e3, 0, series="E12")
 
+    def test_e_series_picks_closest_result(self) -> None:
+        # 10 V divider with fixed 10k lower leg: target 9.162 V gives R ~= 109.1k.
+        # E12 100k -> 9.091 V (err 71 mV), E12 120k -> 9.231 V (err 69 mV).
+        design = _simple_design()
+        b = bench.normalize({"parts": {"R1": {"params": {"R": 100000.0}}}})
+        project = _fake_project(design, {"R1": _resistor_model("R1", 100000.0)}, b)
+
+        def fake_batch(sim, proj, jobs, expressions, analysis=None, folder=None, cancel=None, progress=None):
+            return [SimpleNamespace(values=[10.0 * j["R1.R"] / (j["R1.R"] + 10e3)], problems=[""]) for j in jobs]
+
+        with mock.patch.object(studies, "batch", side_effect=fake_batch):
+            res = studies.solve(None, project, "R1.R", "V(/OUT)", 9.162, low=1e4, high=1e6)  # type: ignore[arg-type]
+        self.assertTrue(res["found"])
+        by_series = {row["series"]: row["value"] for row in res["standard"]}
+        self.assertEqual(by_series["E12"], 120000.0)
+        self.assertEqual(by_series["E24"], 110000.0)
+
 
 class ValuesParsingTest(unittest.TestCase):
     def test_ambiguous_thousands_comma(self) -> None:
@@ -637,6 +654,54 @@ class ValuesParsingTest(unittest.TestCase):
         self.assertIsNone(values.parse_part_value("R", "1gHz").value)
         self.assertIsNone(values.parse_part_value("C", "1g").value)
         self.assertIsNone(values.parse_part_value("L", "1g").value)
+
+    def test_fullwidth_values_and_unsupported_separators(self) -> None:
+        # taiwan P4 & N1: full-width ASCII folds 1-to-1; invalid units and bad separators never match fragments.
+        self.assertAlmostEqual(values.parse_number("１０ｋ"), 10000.0)
+        self.assertAlmostEqual(values.parse_number("１０ｋΩ"), 10000.0)
+        self.assertAlmostEqual(values.parse_number("４．７ｋ"), 4700.0)
+        self.assertAlmostEqual(values.parse_number("４．７µF"), 4.7e-6)
+        self.assertAlmostEqual(values.parse_part_value("R", "４．７ｋ").value, 4700.0)
+        self.assertAlmostEqual(values.parse_part_value("C", "４．７µF").value, 4.7e-6)
+        self.assertAlmostEqual(values.parse_part_value("R", "１０ｋΩ").value, 10000.0)
+        with self.assertRaises(ValueError):
+            values.parse_number("10ｋＯ")
+        self.assertIsNone(values.parse_part_value("R", "10ｋＯ").value)
+        for bad in ("4·7k", "4。7k", "4․7k", "4٫7k", "0402 4·7k"):
+            with self.subTest(bad=bad):
+                pv = values.parse_part_value("R", bad)
+                self.assertIsNone(pv.value)
+                self.assertEqual(pv.status, "ambiguous")
+        self.assertIsNone(values.parse_part_value("C", "4·7µF").value)
+
+    def test_restyle_keeps_ratings_and_omega(self) -> None:
+        # values P9: restyle preserves ratings, tolerances, omega and length-changing chars before the token.
+        self.assertEqual(values.restyle("R", "10kΩ 0.1W 1%", 22000.0), "22kΩ 0.1W 1%")
+        self.assertEqual(values.restyle("R", "10k\u2126 1%", 22000.0), "22k\u2126 1%")
+        self.assertEqual(values.restyle("R", "±1% 10kΩ", 22000.0), "±1% 22kΩ")
+        self.assertEqual(values.restyle("R", "10k±1% 0.25W", 4700.0), "4.7k±1% 0.25W")
+        self.assertEqual(values.restyle("C", "10µF 50V", 22e-6), "22µF 50V")
+        self.assertEqual(values.restyle("R", "4k7 0.25W", 2200.0), "2k2 0.25W")
+        self.assertEqual(values.restyle("R", "10Ω 1%", 22000.0), "22kΩ 1%")
+        self.assertEqual(values.restyle("R", "100 Ω 0.25W", 22000.0), "22k Ω 0.25W")
+
+    def test_set_rejects_ratings_and_tolerances(self) -> None:
+        # values P3, P4, N1: --set must not evaluate ratings or ± tolerances as arithmetic.
+        from kispice import terminal
+        design = _simple_design()
+        design.components["C1"] = Component("C1", "0.1uF", part="C")
+        b = bench.normalize({})
+        project = _fake_project(design, {"R1": _resistor_model("R1", 10000.0), "C1": Model("C1", "C", "ideal", "C", params={"C": Param(1e-7, "F")})}, b)
+        project.set_bench = lambda new_bench, save=False: setattr(project, "bench", new_bench)
+        with mock.patch.object(terminal, "Project", return_value=project):
+            for bad in ("C1=0.1uF/50V", "R1=4k7/0.25W", "R1=10k±1%", "R1=10k+/-1%", "R1=10k+1%", "R1=10k/1/4W", "C1=０．１ｕＦ／５０Ｖ", "R1=10ｋＯ"):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        terminal.open_project(SimpleNamespace(project="p", set=[bad]))
+            # Plain math expressions and full-width valid values still work.
+            for good in ("R1=10k/2", "R1=１０ｋ", "R1=１０ｋΩ", "R1=４．７ｋ"):
+                with self.subTest(good=good):
+                    terminal.open_project(SimpleNamespace(project="p", set=[good]))
 
 
 class StressAndChecksTest(unittest.TestCase):

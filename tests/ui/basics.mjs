@@ -265,11 +265,25 @@ const scenario = async ({ page, shot, until, api, click, fill, forgive }) => {
   assert(forInvalid === 'true', `expected aria-invalid="true" on for, got ${forInvalid}`);
   const forErr = await page.$eval('.number-error.floating[role="alert"]', (e) => e.textContent);
   assert(forErr.includes('10m, 2u'), `for error missing s examples: ${forErr}`);
+  // ltspice P6: clicking Run with an invalid #analysis input keeps it focused without starting a run.
+  const runsBeforeBad = await core((c) => c.app.runs.length);
+  await page.click('#run');
+  await until(() => document.activeElement?.matches('#analysis input[aria-invalid="true"]'));
+  assert((await core((c) => c.app.runs.length)) === runsBeforeBad, 'Run started with invalid analysis input');
   await shot('basics-F4');
   await fill(forSel, '50m');
   await page.keyboard.press('Enter');
   await until(() => !document.querySelector('.number-error.floating[role="alert"]'));
   assert((await page.$eval(forSel, (e) => e.getAttribute('aria-invalid'))) === null, 'aria-invalid not cleared');
+  // ltspice P6 without Enter: typing invalid text then clicking Run validates and keeps focus.
+  await fill(forSel, 'xyz');
+  await page.click('#run');
+  await until((sel) => document.querySelector(sel)?.getAttribute('aria-invalid') === 'true', forSel);
+  assert(await page.evaluate((sel) => document.activeElement === document.querySelector(sel), forSel), 'invalid for box not refocused without Enter');
+  assert((await core((c) => c.app.runs.length)) === runsBeforeBad, 'Run started with invalid analysis input (no Enter)');
+  await fill(forSel, '50m');
+  await page.keyboard.press('Enter');
+  await until(() => !document.querySelector('.number-error.floating[role="alert"]'));
 
   // Tune R4 box rejects xyz, 5V, -1 with inline role="alert"
   await click('#for-tune');
@@ -420,6 +434,11 @@ const scenario = async ({ page, shot, until, api, click, fill, forgive }) => {
   await until(() => document.querySelector('dialog[open]')?.getAttribute('aria-label') === 'Write to the schematic');
   await page.keyboard.press('Escape');
   await until(() => !document.querySelector('dialog[open]'));
+
+  // tuning P6: invalid Target marks the previous .study-result as stale.
+  await fill('#tab-tune input[title="Target"]', 'badvalue');
+  await page.evaluate(() => [...document.querySelectorAll('#tab-tune button')].find((b) => b.textContent === 'Find it').click());
+  await until(() => document.querySelector('#tab-tune .study-result')?.classList.contains('stale'));
 
   // ---- M2 with plot open ----
   await until(() => !document.querySelector('#plot').hidden);

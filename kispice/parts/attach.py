@@ -412,7 +412,10 @@ def finish(got: library.Extract, found: Found, params: Sequence[str] = (), own: 
     found.idle = lost
     if lost:
         found.notes.append("These model parameters have no effect in ngspice: %s." % ", ".join(lost[:12]))
-    changes = sorted({c.rule for c in done.changes if c.level == "approx" and c.rule != "model parameter"})
+    changes = sorted({
+        "%s: %s" % (c.rule, c.before) if c.rule == "ignored option" and c.before else c.rule
+        for c in done.changes if c.level == "approx" and c.rule != "model parameter"
+    })
     if changes:
         found.notes.append("Approximate translation: %s." % ", ".join(changes[:6]))
     if got.missing:

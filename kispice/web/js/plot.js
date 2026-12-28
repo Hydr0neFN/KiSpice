@@ -1287,6 +1287,7 @@ function actionParts() {
     runsBtnEl,
     h('button', { class: 'btn small', title: 'Show full range (F)', disabled: !run, onclick: resetZoom }, icon('fit'), 'All'),
     h('button', { class: 'btn small', title: 'Download CSV', disabled: !run || !app.traces.length, onclick: downloadCsv }, icon('download'), 'CSV'),
+    h('button', { class: 'btn small', title: 'Download PNG', disabled: !run || !app.traces.length, onclick: downloadPng }, icon('download'), 'PNG'),
     h('button', { class: 'btn small', 'aria-pressed': String(colOpen), title: 'Show or hide cursors and measurements', onclick: () => setColOpen(!colOpen) }, 'Measure'),
   ];
 }
@@ -1296,6 +1297,26 @@ function downloadCsv() {
   if (!run || !app.traces.length) return;
   const params = [`run=${encodeURIComponent(run.id)}`, ...app.traces.map((t) => `expr=${encodeURIComponent(t.expr)}`)];
   const a = h('a', { href: `/api/csv?${params.join('&')}`, download: `run-${run.id}.csv`, hidden: true });
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
+function downloadPng() {
+  const run = currentRun();
+  if (!run || !canvasEl || !app.traces.length) return;
+  const out = document.createElement('canvas');
+  out.width = canvasEl.width;
+  out.height = canvasEl.height;
+  const ctx = out.getContext('2d');
+  let bg = getComputedStyle(stageEl || canvasEl).backgroundColor || '#ffffff';
+  if (bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent') {
+    bg = getComputedStyle(document.body).backgroundColor || '#ffffff';
+  }
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, out.width, out.height);
+  ctx.drawImage(canvasEl, 0, 0);
+  const a = h('a', { href: out.toDataURL('image/png'), download: `run-${run.id}.png`, hidden: true });
   document.body.append(a);
   a.click();
   a.remove();
