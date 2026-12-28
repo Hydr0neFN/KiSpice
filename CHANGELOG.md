@@ -3,7 +3,7 @@
 The changes of each version of KiSpice, the newest first. A beta is a test version: KiSpice shows it with the number of the final version, for example 0.4.0.
 The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releases).
 
-## Unreleased
+## 0.4.0 beta 3 (2026-12-28, test version)
 
 ### Added
 
