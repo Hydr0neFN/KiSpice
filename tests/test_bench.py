@@ -402,6 +402,8 @@ class ScopeCsvTest(unittest.TestCase):
 
             # Tab-separated
             (folder / "tab.csv").write_text("Time (s)\tCH1 (V)\n0.0\t1.0\n0.001\t2.0\n", encoding="utf-8")
+            (folder / "tabcomma.csv").write_text("0\t0\n0,001\t5\n0,002\t0\n", encoding="utf-8")
+            self.assertEqual(_read_points({"id": "SIG1", "shape": "csv", "file": "tabcomma.csv"}, {}, folder), [(0.0, 0.0), (0.001, 5.0), (0.002, 0.0)])
             pts_tab = _read_points({"id": "SIG1", "shape": "csv", "file": "tab.csv"}, {}, folder)
             self.assertEqual(pts_tab, [(0.0, 1.0), (0.001, 2.0)])
 

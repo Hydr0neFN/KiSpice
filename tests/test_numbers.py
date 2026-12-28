@@ -995,10 +995,11 @@ class ResistorFloorAndCliTest(unittest.TestCase):
         message = "Warning: test warning from accepted run"
         project, point = self._op_point(40.0, "more iterations", [
             "stdout No. of Data Rows : 1", "stderr Warning: rshunt ignored", "stderr " + message, "stdout " + message,
+            "stderr Warning: singular matrix, gmin stepping failed",
         ])
         project.notes.append("Check the schematic note")
         resistor = "R1 power: 1.6 kW, limit 250 mW"
-        supply = "PSU1 is in current limit: 40 A. A net is overloaded or shorted"
+        supply = "PSU1 is in current limit at the DC operating point: 40 A. A net is overloaded or shorted"
         rc, out, err = self._op_output(project, point)
         self.assertEqual(rc, 0)
         self.assertCountEqual(err.splitlines(), [
@@ -1020,7 +1021,7 @@ class ResistorFloorAndCliTest(unittest.TestCase):
             {"ref": "PSU1", "what": "current limit", "value": 40.0, "limit": 40.0, "unit": "A", "level": "bad", "text": supply},
         ])
         self.assertEqual(data["attempt"], "more iterations")
-        self.assertEqual(data["log"], [message])
+        self.assertEqual(data["log"], [message, "Warning: singular matrix, gmin stepping failed"])
         self.assertEqual(data["voltages"]["/VIN"], 40.0)
         self.assertEqual(data["supplies"]["PSU1"], {"volts": 40.0, "amps": 40.0, "watts": 1600.0})
         self.assertEqual(data["powers"]["R1"], 1600.0)

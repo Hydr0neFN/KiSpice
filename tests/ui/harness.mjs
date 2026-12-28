@@ -45,7 +45,11 @@ async function start(root) {
     const timer = child.kill() ? setTimeout(() => child.kill('SIGKILL'), 5000) : null;
     await closed;
     clearTimeout(timer);
-    rmSync(cache, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    try {
+      rmSync(cache, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch (error) { // Windows: a process that ends can still hold the folder. It must not hide the result of the test
+      console.log(`note: ${cache} stays: ${error.code}`);
+    }
   };
   let text = '';
   let timer;

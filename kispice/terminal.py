@@ -144,6 +144,11 @@ def analysis_in(args: argparse.Namespace, saved: Optional[Dict[str, Any]] = None
         if saved and saved.get("type") == "tran":
             out = dict(saved)
             out["stop"] = args.tran
+            try:
+                if number(out.get("start") or 0) >= number(args.tran):  # the saved start belongs to a longer run
+                    out.pop("start", None)
+            except ExprError:
+                pass
         else:
             out = {"type": "tran", "stop": args.tran}
         if step is not None:

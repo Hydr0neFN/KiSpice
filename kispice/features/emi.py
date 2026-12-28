@@ -802,6 +802,8 @@ def emi_cmd(args: argparse.Namespace) -> int:
             print("note: %s refused: %s" % (_fmt_freq(ln["freq"]), ln["refused"]), file=sys.stderr)
         for text in notes:
             print("note: %s" % text, file=sys.stderr)
+        if args.json:
+            show(dict(ans, change=change) if change is not None else dict(ans))
         return UNVERIFIED
 
     png_info: Optional[Tuple[List[Dict[str, Any]], float, float]] = None

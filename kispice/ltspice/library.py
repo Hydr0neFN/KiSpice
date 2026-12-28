@@ -889,6 +889,7 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
                     result.missing.append(shown)
 
     need(name.lower(), name, True)
+    complete = not result.missing
     used = {d.path for d in result.defs}
     # Follow top-level .include lines of used files so param-only includes load and missing ones are reported.
     expanded: Set[str] = set()
@@ -906,6 +907,9 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
                 if inc is not None and not inc.defs:
                     used.add(inc.path)
                     queue.append(inc)
+    if complete and result.missing:  # the model does not need them, or only a parameter of them, and ngspice names an unknown parameter
+        result.notes.append("KiSpice cannot read these files that the model file includes: %s. It found all parts of the model without them." % ", ".join(t.rstrip(".") for t in result.missing[:4]))
+        result.missing, result.absent = [], []
     for lib in pool:
         if lib.path in used or not lib.path:
             result.globals.extend(g for g in lib.globals if g not in result.globals)

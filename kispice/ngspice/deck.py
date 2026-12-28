@@ -289,7 +289,7 @@ def _read_points(item: Dict[str, Any], known: Dict[str, float], folder: Optional
                         if ";" in raw_line:
                             cand_delim, cand_dec = ";", True
                         elif "\t" in raw_line:
-                            cand_delim, cand_dec = "\t", False
+                            cand_delim, cand_dec = "\t", True
                         else:
                             cand_delim, cand_dec = ",", False
                         if step_cols is not None:

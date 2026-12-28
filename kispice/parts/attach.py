@@ -524,13 +524,20 @@ def guess_pins(comp: Component, pins: Sequence[str]) -> List[List[str]]:
     """Return the KiCad pins of each instance of the model, in the pin order of the model."""
     amps = ics.amplifiers(comp)
     roles = [_role(p) for p in pins]
-    unique = set(roles)
-    if amps and "" not in unique and len(unique) == len(roles) and {"+", "-", "O"} <= unique:
+    if amps and all(roles.count(r) == 1 for r in "+-O"):
         vp, vn = ics.supply_pins(comp)
+        supply = {r: p.number if p else "" for r, p in (("V+", vp), ("V-", vn)) if roles.count(r) == 1}
+        rest = [i for i, r in enumerate(roles) if r not in ("+", "-", "O") and r not in supply]  # an enable pin, or two pins such as VDD and AVDD
+        used = {n for amp in amps for n in amp} | set(supply.values())
+        units = [numbers for _, numbers in comp.units if any(plus in numbers for plus, _, _ in amps)]
         rows = []
         for plus, minus, out in amps:
-            names = {"+": plus, "-": minus, "O": out, "V+": vp.number if vp else "", "V-": vn.number if vn else ""}
-            rows.append([names.get(r, "") for r in roles])
+            names = dict(supply, **{"+": plus, "-": minus, "O": out})
+            row = [names.get(r, "") for r in roles]
+            other = {n for numbers in units if plus not in numbers for n in numbers}
+            for i, number in zip(rest, _assign([pins[i] for i in rest], comp, [n for n in comp.pins if n not in used and n not in other])):
+                row[i] = number
+            rows.append(row)
         return rows
     if len(comp.pins) == 2 and len(pins) == 2:
         both = _assign(pins, comp, comp.pins)

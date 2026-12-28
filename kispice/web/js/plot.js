@@ -1307,15 +1307,38 @@ function downloadPng() {
   if (!run || !canvasEl || !app.traces.length) return;
   const out = document.createElement('canvas');
   out.width = canvasEl.width;
-  out.height = canvasEl.height;
   const ctx = out.getContext('2d');
+  const { fontFamily, color } = getComputedStyle(rootEl);
+  const scale = canvasEl.width / (canvasEl.clientWidth || canvasEl.width);
+  const font = `400 ${11 * scale}px ${fontFamily}`;
+  const [gap, row] = [8 * scale, 18 * scale];
+  ctx.font = font;
+  let [x, y] = [gap, 0];
+  const names = app.traces.map((trace) => { // the page shows the names beside the canvas, so the picture needs its own
+    const text = shortExpr(trace.expr);
+    const width = ctx.measureText(text).width + 4 * gap;
+    if (x > gap && x + width > out.width) [x, y] = [gap, y + row];
+    const place = { text, color: trace.color, x, y };
+    x += width;
+    return place;
+  });
+  const top = Math.ceil(y + row);
+  out.height = canvasEl.height + top; // this also resets the context
   let bg = getComputedStyle(stageEl || canvasEl).backgroundColor || '#ffffff';
   if (bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent') {
     bg = getComputedStyle(document.body).backgroundColor || '#ffffff';
   }
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, out.width, out.height);
-  ctx.drawImage(canvasEl, 0, 0);
+  ctx.font = font;
+  ctx.textBaseline = 'middle';
+  for (const name of names) {
+    ctx.fillStyle = name.color;
+    ctx.fillRect(name.x, name.y + row / 2 - scale, 1.5 * gap, 2 * scale);
+    ctx.fillStyle = color;
+    ctx.fillText(name.text, name.x + 2 * gap, name.y + row / 2);
+  }
+  ctx.drawImage(canvasEl, 0, top);
   const a = h('a', { href: out.toDataURL('image/png'), download: `run-${run.id}.png`, hidden: true });
   document.body.append(a);
   a.click();

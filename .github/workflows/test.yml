@@ -62,7 +62,7 @@ jobs:
         run: |
           npm install --no-save --silent puppeteer-core
           chown -R kicad .
-          su kicad -c 'for f in analyze basics compare emi example frame heat panels parts plot report reach typing views work; do node tests/ui/$f.mjs || exit 1; done'
+          su kicad -c 'for f in analyze basics circuit_checks compare emi example frame heat origin panels parts plot report reach typing views work; do node tests/ui/$f.mjs || exit 1; done'
       - uses: actions/upload-artifact@v7
         if: failure()
         with:

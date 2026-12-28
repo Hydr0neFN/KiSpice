@@ -858,6 +858,9 @@ class TestEmiCommand(unittest.TestCase):
                     self.assertIn("above the limit", err)
                     if target is not None:
                         self.assertFalse(target.exists())
+            code, out, err = self._run_cmd([str(self.folder), "--tran", "10u", "--frequency", "500k", "--line", "500M", "--png", str(png_path), "--json"])
+            self.assertEqual((code, json.loads(out)["lines"][0]["harmonic"], png_path.exists()), (3, 1000, False))
+            self.assertIn("500 MHz refused:", err)
 
         mixed_ans = dict(refused_ans, lines=[
             {"harmonic": 1, "freq": 500e3, "refused": "", "h": [[1.0, 2.0], [3.0, 4.0]], "hz": [[0.5, 1.0], [1.5, 2.0]]},

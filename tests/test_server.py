@@ -775,6 +775,18 @@ class ServerAndSessionTests(unittest.TestCase):
         self.assertEqual(len(session._redo), redo_len)
         self.assertEqual(session.project.bench, bench_before)
 
+    def test_a_deleted_bench_file_is_written_again(self) -> None:
+        _, session = self._make_session()
+        path = session.project.bench_path
+        session.set_bench(session.project.bench)
+        path.unlink()
+        session.check_files()
+        session.check_files()
+        page = copy.deepcopy(session.project.bench)
+        page["temperature"] = 42
+        session.set_bench(page, rev=session.rev)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["temperature"], 42)
+
     def test_failed_bench_reload_blocks_stale_page_save(self) -> None:
         _, session = self._make_session()
         path = session.project.bench_path

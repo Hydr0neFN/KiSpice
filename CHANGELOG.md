@@ -9,7 +9,7 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 
 - **Remove KiSpice:** the page (**Help (?)**, **Remove KiSpice...**) and the command `kispice uninstall` remove everything of KiSpice in one step: the plugin with its Python environment (about 50 MB), the cache and the entries in the settings of KiCad. Your bench files, backups and models stay, and KiSpice lists them. You can choose to delete them too. Models that a schematic uses always stay.
 - **Longest time step:** `kispice run` and `kispice spectrum` accept `--step T` with `--tran`, for example `--step 1u`.
-- **Plot:** a button beside **CSV** saves the picture as PNG.
+- **Plot:** a button beside **CSV** saves the picture as PNG, with the name and the color of each trace.
 - `freq()`, `period()` and `duty()` accept a start and an end time, as `avg()` does.
 - `kispice heat-compare --with` and the comparison in the page accept a single `.kicad_pcb` file of the same circuit.
 - **Zener diodes:** Checks compares the power with the published rating, or with an estimate of the package that is labelled as such.
@@ -22,7 +22,7 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - **Parts:** a click on a row also selects the part in the schematic and on the board, and **Show in KiCad** takes this part.
 - **Debug, First power-on:** more space for the expected value in a narrow window. The text colors for good and warning have more contrast.
 - The power balance hint explains energy stored or released by coils and capacitors over the averaging window.
-- `--tran STOP` of `run`, `power`, `spectrum` and `deck` keeps the other transient settings of the bench, such as the longest step. `kispice spectrum` without an analysis uses the saved transient of the bench.
+- `--tran STOP` of `run`, `power`, `spectrum` and `deck` keeps the other transient settings of the bench, such as the longest step. A saved start time after the new STOP is left out. `kispice spectrum` without an analysis uses the saved transient of the bench.
 - **Ambiguous values:** a resistor `1E3` or `4E7` and a capacitor `104K` can mean two values. KiSpice shows both and asks for a clear value. `1e3`, `100E`, `4R7` and `10kF` work as before.
 - **Noise:** 200 points per decade by default, and the total also fits a sharp resonance.
 - **Spectrum:** the command line uses 64 steps per period of a sine source. A note tells when the strongest peak has fewer than 32 steps per period. A start time after the end time is refused. The table says **Amplitude (peak)**.
@@ -34,7 +34,7 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 ### Repaired
 
 - KiSpice uses a UTF-8 C locale when available to open projects with non-ASCII paths on POSIX. It repairs unreadable cached netlists. Export failures name the input file and command. The SPICE fallback warning explains which models are used.
-- **Tune** keeps the target you enter when you change the measurement. **Find it** waits for the unit and stops on an invalid target. Enter clears a number error when you restore the last accepted value.
+- **Tune** keeps the target you enter when you change the measurement. **Find it** waits for the unit, stops on an invalid target and gives the reason when it cannot read the measurement. Enter clears a number error when you restore the last accepted value.
 - JFET-input op-amps use op-amp models. KiSpice recognizes wired schematic batteries and warns about conflicting supplies or missing amplifier power pins. Checks lists excluded parts separately, rejects inverted electrical bounds, and shows temperature margins before a run.
 - PCB files larger than 64 MiB are refused without advice to resave them.
 - **Windows, security:** KiSpice no longer starts a program with a name such as `kicad-cli.bat` from the folder of the project. Before, `kispice` in a downloaded folder could start it when KiCad was not in its usual place.
@@ -47,7 +47,7 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - A screen reader says "Run finished." at the end of a run.
 - Analyze disables spectrum CSV export when a spectrum computation fails.
 - EMI CSV includes the selected frequency. Spectrum CSV from the page names unstepped traces. Heat reports label the temperature margin. The command line rejects missing output folders for files it writes. The API guide explains job responses and JSON request headers.
-- `kispice op` reports overloaded parts, supplies in current limit and solver warnings. `kispice open` tries the same ports first so the browser can remember the theme and starred values.
+- `kispice op` reports overloaded parts, supplies in current limit at the DC operating point and solver warnings. `kispice open` tries the same ports first so the browser can remember the theme and starred values.
 - The docs now describe the typical fuse and ferrite bead models. The page guide lists the note helpers and current styles. The S9014 rating links to the right data sheet.
 - An old KiSpice tab cannot change another project even if it opens on the same port.
 - `kispice op` no longer reports an overload when another source pushes current back into a supply.
@@ -56,19 +56,19 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - Power balance warns when stored energy changes even if coils and capacitors cancel out. The bench rejects unknown source and load settings and inverted Tune bounds. Heat errors name the setting and list allowed keys when a part key is unknown.
 - **Loop gain:** KiSpice matches INM and IN_M to the inverting input. If there is no amplifier output to use by default, choose a pin before measuring. **Parts:** From a file explains why an uploaded file offers no model.
 - **Parts:** A failed Touchstone fit shows the reason without tuning advice.
-- Page edits no longer overwrite a changed bench file that KiSpice could not read. Batteries accept a ramp and a current limit again. Amplifier models keep separate supply pins and can match named pins such as EN.
-- **CSV signals (generator):** KiSpice reads units from the header, such as `(ms)` or `[mV]`, the `Start` and `Increment` columns of an oscilloscope, semicolons with a decimal comma, and tabs. It counts skipped rows, and names the line of a time that goes back or of a value that is not a number. The delay works for CSV and PWL, and the operating point uses the value at 0 s.
+- Page edits no longer overwrite a changed bench file that KiSpice could not read. A deleted bench file is written again. Batteries accept a ramp and a current limit again. Amplifier models keep separate supply pins and can match named pins such as EN, also in a dual op-amp.
+- **CSV signals (generator):** KiSpice reads units from the header, such as `(ms)` or `[mV]`, the `Start` and `Increment` columns of an oscilloscope, semicolons and tabs, both also with a decimal comma. It counts skipped rows, and names the line of a time that goes back or of a value that is not a number. The delay works for CSV and PWL, and the operating point uses the value at 0 s.
 - **Measurements:** `at()` on an AC trace interpolates magnitude and phase. Rise time, fall time, overshoot and settling time refuse a trace that does not change. `bw()` notes a sweep that is too coarse and explains a high-pass trace.
 - **Power balance:** each meter and probe has its own row, so its input resistance no longer looks like an error.
 - **Loop gain:** crossings of -180 degrees below -120 dB no longer give a gain margin. Notes explain more than one crossing of 0 dB, a negative gain margin of a stable loop, and why a pin without a model cannot take the probe.
 - **Debug:** old rows of the first power-on go away when the operating point fails, and the result of a fault search is marked after a change of the bench.
-- **EMI:** a harmonic without a measurable current says so. `--csv` and `--png` print the reason when every line is refused. A wrong number names its option. A frequency no longer shows as `1e+03 kHz`.
+- **EMI:** a harmonic without a measurable current says so. `--csv` and `--png` print the reason when every line is refused, also with `--json`. A wrong number names its option. A frequency no longer shows as `1e+03 kHz`.
 - **Heat:** an RthJA of 0 or less is refused, and a study says when the board temperature sets a limit of the result. `kispice heat` prints the notes of the parts.
 - **Regulators:** `TPS7A02`, `TPS7A20` and `LD1117S33` use their own dropout, quiescent current and current limit, and an unknown voltage code is reported. `LM317L`, `LM317M` and `TL317` use their own estimated current limit.
 - **Parts:** the BAT85 has the correct forward voltage. A diode or transistor symbol of KiCad without its own model uses the typical model of its value. Built-in 555 oscillators with a constant supply get a hint to ramp the supply.
 - **Old projects:** `Spice_Netlist_Enabled=N` leaves a part out, a missing `Spice_Lib_File` is named, and a short `Spice_Node_Sequence` that uses a pin twice gives a warning. A KiCad 5 project explains how to convert it. A `dnp` field with a value no longer removes a part.
 - **Design variants of KiCad 10:** a note says that KiSpice simulates only the default variant.
-- **Model files:** an encrypted PSpice file with a long header is recognized. A name that is not readable as UTF-8 is refused with the way to convert the file. An `.include` file with only parameters is loaded, a missing one is reported, and a `.subckt` that is there twice with different content gives a warning.
+- **Model files:** an encrypted PSpice file with a long header is recognized. A name that is not readable as UTF-8 is refused with the way to convert the file. An `.include` file with only parameters is loaded. A missing one gives a note, and the model is refused only when it needs a definition of it. A `.subckt` that is there twice with different content gives a warning.
 - **Write to the schematic:** a tuned value keeps the ohm sign, the rating and the tolerance. KiSpice tells which other sheets share the value and refuses two different values for one of them. It refuses sub-sheets of a project in the KiCad 6 format.
 - **Values:** full-width digits, prefixes and decimal points work. A value such as `-10k` gives a note that KiSpice ignored the minus sign. `--set` refuses ratings such as `0.1uF/50V` in place of a calculation with them.
 - **Tune:** Goal seek no longer reports a low target as found when it is out of reach, and dims the old result when the target is invalid. A sweep of the E series can go down. The worst case of the sensitivity includes the nominal value.

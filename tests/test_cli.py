@@ -19,6 +19,7 @@ from unittest import mock
 from kispice import __main__ as cli
 from kispice import server as servermod
 from kispice.features import emi as emi_feature
+from kispice.terminal import analysis_in
 from tests import ngrun
 from tests.test_emi_feature import _FakeProject, _FakeResult
 
@@ -492,6 +493,14 @@ class CliIntegrationTests(unittest.TestCase):
             prefix = line.split("Voltage" if line is lines[0] else "5 V")[0]
             cols.append(terminal._cell_width(prefix))
         self.assertEqual(len(set(cols)), 1, lines)
+
+    def test_tran_drops_a_saved_start_after_the_new_stop(self) -> None:
+        saved = {"type": "tran", "stop": "100m", "start": "50m", "max_step": 1e-6}
+        for stop, start in (("20m", None), ("50m", None), ("80m", "50m")):
+            with self.subTest(stop=stop):
+                got = analysis_in(SimpleNamespace(tran=stop, step=None), saved)
+                self.assertEqual((got["stop"], got.get("start"), got["max_step"]), (stop, start, 1e-6))
+        self.assertEqual(saved["start"], "50m")
 
     def test_run_tran_keeps_saved_step_and_accepts_step_flag(self) -> None:
         folder = _copy_example("buck-converter")

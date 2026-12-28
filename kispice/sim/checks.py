@@ -373,7 +373,7 @@ def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> 
                 volts = number(item["volts"], result.values)
                 output = math.tanh(volts / 0.01) * _mean(current)  # the output branch of the PSU model
             if output > 0.97 * limit:
-                add(name, "current limit", amps, limit, "A", "bad", "%s is in current limit: %s. A net is overloaded or shorted" % (name, with_unit(amps, "A", 3)))
+                add(name, "current limit", amps, limit, "A", "bad", "%s is in current limit%s: %s. A net is overloaded or shorted" % (name, " at the DC operating point" if result.kind == "op" else "", with_unit(amps, "A", 3)))
     return sorted(rows, key=lambda r: (r["level"] != "bad", r["ref"]))
 
 

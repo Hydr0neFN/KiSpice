@@ -5,7 +5,7 @@ const assert = (ok, message) => {
   if (!ok) throw new Error(message);
 };
 
-const tuneTarget = async ({ page, until, api, click, fill }) => {
+const tuneTarget = async ({ page, until, api, click, fill, forgive }) => {
   await page.evaluate(() => import('/js/core.js').then((c) => c.editBench((b) => {
     b.analysis = { type: 'ac', source: 'SIG1', start: 10, stop: '100k', points: 20 };
   })));
@@ -177,6 +177,14 @@ const tuneTarget = async ({ page, until, api, click, fill }) => {
     return el?.getAttribute('aria-invalid') === 'true' && error?.textContent === '1 kHz is a frequency. This box needs s.';
   }, target);
   assert(posts.length === beforeSwitch, 'Find it submitted Target accepted under the old analysis unit');
+
+  // A measurement that KiSpice cannot read: Find it gives the reason, not only a red border.
+  await page.keyboard.press('Escape');
+  await fill(measure, 'nosuch(V(/OUT))');
+  await click(find);
+  await until(() => [...document.querySelectorAll('#tab-tune .group')].some((g) => g.querySelector('h3')?.textContent === 'Find a value' && /nosuch/.test(g.querySelector('.error-inline')?.textContent || '')));
+  assert(posts.length === beforeSwitch, 'Find it submitted an invalid measurement');
+  forgive(/4\d\d|Failed to load resource/);
 
   page.off('request', countSolve);
 };

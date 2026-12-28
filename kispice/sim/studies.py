@@ -84,8 +84,6 @@ def points(low: float, high: float, count: int, log: bool = False, series: str =
     if series:
         if low <= 0 or high <= 0 or low == high:
             raise DeckError("A sweep over standard values needs 0 < start and 0 < stop, with start different from stop.")
-        from ..values import series as decade
-
         reverse = low > high
         lo, hi = (high, low) if reverse else (low, high)
         first, last = math.floor(math.log10(lo)), math.floor(math.log10(hi))

@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from kispice.kicad.design import Component, Pin
 from kispice.ltspice import library
 from kispice.ltspice.symgen import add_part
-from kispice.parts.attach import LtspiceLibrary, Part, bind, list_models, read_model
+from kispice.parts.attach import LtspiceLibrary, Part, bind, guess_pins, list_models, read_model
 from tests import ngrun
 
 TEXT = """* amplifier\n.param gain=5\n.subckt amp in+ in- out params: k=2\nR1 in+ in-\n+ 10k ; load\nX1 out stage\nD1 out 0 dd\n.ends amp
@@ -134,11 +134,21 @@ class LibraryTest(unittest.TestCase):
         self.assertIn(str(params), got.files)
         self.assertIn(str(nested), got.files)
 
-        # Missing top-level .include must be reported even when the model itself is found in the first file.
+        # A missing top-level .include is a note when the model itself is complete. A part that needs a definition of it is refused.
         miss = self.root / "top_miss.lib"
         miss.write_text(".include nowhere.inc\n.subckt top a b\nR1 a b 1k\n.ends top\n", encoding="utf-8")
         got_miss = library.extract("top", [library.load(miss)], [])
-        self.assertIn("nowhere.inc", got_miss.missing)
+        self.assertEqual((got_miss.missing, got_miss.absent), ([], []))
+        self.assertIn("nowhere.inc", " ".join(got_miss.notes))
+        self.assertTrue(any(Path(f).name == "nowhere.inc" for f in got_miss.files))  # it can come later
+        part = Component("U1", "TOP", part="TOP")
+        part.pins = {n: Pin("U1", n, name, "passive", name) for n, name in (("1", "A"), ("2", "B"))}
+        model = bind(part, {"type": "file", "path": str(miss), "name": "top"}, self.root, LtspiceLibrary())
+        self.assertEqual(model.issue, "")
+        self.assertIn("nowhere.inc", " ".join(model.notes))
+        miss.write_text(".include nowhere.inc\n.subckt top a b\nX1 a b other\n.ends top\n", encoding="utf-8")
+        got_miss = library.extract("top", [library.load(miss)], [])
+        self.assertIn("other", got_miss.missing)
         self.assertIn("nowhere.inc", got_miss.absent)
 
     def test_symbol(self):
@@ -165,6 +175,20 @@ class LibraryTest(unittest.TestCase):
                     model = bind(amp, {"type": "spice", "text": text}, self.root, ltspice)
                     self.assertEqual(model.mapping["rows"], [["3", "2", "1", "4", "5"] + pins])
                     self.assertEqual(model.issue, "")
+
+    def test_dual_amplifier_keeps_both_units_with_unknown_pins(self):
+        amp = Component("U1", "DUAL", part="DUAL")
+        names = {"1": "OUT", "2": "-", "3": "+", "4": "V-", "5": "+", "6": "-", "7": "OUT", "8": "V+", "9": "EN"}
+        amp.pins = {n: Pin("U1", n, name, "output" if name == "OUT" else "power_in" if name[0] == "V" else "input", "N" + n) for n, name in names.items()}
+        amp.units = [("A", ["1", "2", "3"]), ("B", ["5", "6", "7"]), ("C", ["4", "8", "9"])]
+        for pins, rows in (
+            ("INP INN VCCP VCCN OUT", [["3", "2", "", "", "1"], ["5", "6", "", "", "7"]]),
+            ("+IN -IN VCC VEE OUT EN", [["3", "2", "8", "4", "1", "9"], ["5", "6", "8", "4", "7", "9"]]),
+            ("+IN -IN +VS -VS OUT PD", [["3", "2", "8", "4", "1", ""], ["5", "6", "8", "4", "7", ""]]),
+            ("INP INN VCC VEE OUT GND", [["3", "2", "8", "4", "1", ""], ["5", "6", "8", "4", "7", ""]]),
+        ):
+            with self.subTest(pins=pins):
+                self.assertEqual(guess_pins(amp, pins.split()), rows)
 
     def test_index_and_cache(self):
         cache = self.root / "index.json"

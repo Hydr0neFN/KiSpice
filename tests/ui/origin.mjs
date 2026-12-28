@@ -88,7 +88,7 @@ await bench('same-origin project switch', async ({ page, server, until, api, for
         return error.status;
       }
     });
-    forgive(/^403 PUT \/api\/bench$|^console: Failed to load resource: the server responded with a status of 403(?: \([^)]+\))?$/);
+    forgive(/^403 PUT \/api\/bench$|^console: Failed to load resource: the server responded with a status of 403(?: \([^)]+\))?$|net::ERR_CONNECTION_RESET$/); // the reset: Windows, where the first server ends at once
     assert.equal(status, 403, 'The stale tab could write to the new project');
     assert.deepEqual((await api('GET', '/api/state')).bench, before.bench);
     assert.equal(readFileSync(path, 'utf8'), saved);

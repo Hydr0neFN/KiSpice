@@ -283,7 +283,7 @@ class Session:
     def _apply(self, raw: Any, save: bool = True) -> None:
         p = self.project
         with p.lock:
-            if save and kicad.fingerprint([p.bench_path]) != p.bench_mark:
+            if save and p.bench_path.exists() and kicad.fingerprint([p.bench_path]) != p.bench_mark:  # a deleted file is written again
                 raise Conflict("The bench file changed on disk. Check it before trying again.")
             new = benchmod.normalize(raw)
             problems = benchmod.check_values(new)

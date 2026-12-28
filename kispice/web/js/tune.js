@@ -343,7 +343,13 @@ async function runSeek(target) {
   finding = true;
   try {
     await readGoal();
-    if (!target.isConnected || goal.expr !== expr || goalRequest || goal.error) return;
+    if (goal.expr !== expr || goalRequest) return;
+    if (goal.error) {
+      Object.assign(seek, { error: goal.error, stale: true });
+      view.later();
+      return;
+    }
+    if (!target.isConnected) return;
     if (!target.validate()) {
       seek.stale = true;
       target.closest('.group')?.querySelector('.study-result')?.classList.add('stale');

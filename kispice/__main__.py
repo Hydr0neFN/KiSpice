@@ -21,7 +21,7 @@ from .ngspice.engine import EngineError
 from .parts.attach import MODEL_ENDINGS
 from .project import LTSPICE, Project
 from .session import USER_ERRORS, Session, _text
-from .sim.analysis import Simulator, operating_point
+from .sim.analysis import Simulator, operating_point, solver_messages
 from .sim.checks import limits_text, preflight, stress
 from .sim.heat_checks import run_all_checks
 from .terminal import ERROR, FAIL, PASS, UNVERIFIED, add_analysis, analysis_in, check_file_options, open_project, show, table, unit_text, write_text_out
@@ -91,12 +91,12 @@ def op(args: argparse.Namespace) -> int:
         warnings = preflight(project, point)
         stressed = stress(project, point.result, point.lost)
         attempt = point.result.attempt
-        messages = point.result.run.messages()
+        log = point.result.run
     finally:
         sim.close()
     code = ERROR if any(w["level"] == "error" for w in warnings) else 0
     if args.json:
-        show(dict(point.answer(), warnings=warnings, stress=stressed, attempt=attempt, log=messages))
+        show(dict(point.answer(), warnings=warnings, stress=stressed, attempt=attempt, log=log.messages()))
         for w in warnings:
             if w["level"] == "error":
                 print("error: %s" % w["text"], file=sys.stderr)
@@ -117,7 +117,7 @@ def op(args: argparse.Namespace) -> int:
         print("warning: %s" % row["text"], file=sys.stderr)
     if attempt:
         print("warning: ngspice stopped with the normal settings. It ran with %s." % attempt, file=sys.stderr)
-    for message in dict.fromkeys(m.removeprefix("Warning: ") for m in messages):
+    for message in solver_messages(log):
         print("warning: ngspice: %s" % message, file=sys.stderr)
     return code
 
@@ -156,7 +156,7 @@ def run(args: argparse.Namespace) -> int:
         warnings = [w for w in preflight(session.project, analysis=analysis) if w["level"] != "info"]
         deck_warnings = list(result.deck.warnings) if result else []
         attempt = result.attempt if result else ""
-        messages = list(dict.fromkeys(m.removeprefix("Warning: ") for m in (result.run.messages() if result else [])))
+        messages = solver_messages(result.run) if result else []
         if args.csv:
             write_text_out(args.csv, session.csv(number, names))
         if args.json:

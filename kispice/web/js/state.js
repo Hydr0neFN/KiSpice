@@ -473,7 +473,6 @@ export function start() {
           end();
           return reject(new ApiError(403, 'This page is no longer connected to its project. Open KiSpice again.'));
         }
-        if (app.info && app.info.version !== hello.version) return location.reload();
         app.info = app.info || (await api('GET', '/api/info'));
         await readState();
         circuit = app.state.circuit;
