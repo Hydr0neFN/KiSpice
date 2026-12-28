@@ -115,6 +115,36 @@ def _find_codemodels(ngspice: Optional[str]) -> Optional[str]:
     return next((str(p) for p in places if any(p.glob("*.cm"))), None)
 
 
+def _child_locale(env: Dict[str, str]) -> Dict[str, str]:
+    """Give KiCad a working UTF-8 locale when it needs one, without changing our own."""
+    if os.name != "posix":
+        return env
+    locale = shutil.which("locale", path=os.defpath)
+    if not locale:
+        return env
+    # Let locale apply LC_ALL, LC_CTYPE and LANG. Even a UTF-8 map can come with a warning about an invalid locale.
+    for child in (env, dict(env, LC_ALL="C.UTF-8"), dict(env, LC_ALL="C.utf8")):
+        try:
+            probe = subprocess.run([locale, "charmap"], capture_output=True, env=child, timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if probe.returncode == 0 and not probe.stderr.strip() and probe.stdout.strip().lower() in (b"utf-8", b"utf8"):
+            return child
+    return env
+
+
+def _run_error(args: Sequence[str], *, timeout: float = 0, exit_code: Optional[int] = None, diagnostic: str = "") -> str:
+    if len(args) >= 6 and args[1] == "export" and args[-3] == "-o":
+        command = "kicad-cli " + " ".join(args[:-3])
+        if exit_code is None:
+            return "KiCad could not export %s in %g s: %s" % (args[-1], timeout, command)
+        return "KiCad could not export %s (exit %d): %s [%s]" % (args[-1], exit_code, diagnostic, command)
+    command = " ".join(args[:4])
+    if exit_code is None:
+        return "kicad-cli did not finish in %g s: %s" % (timeout, command)
+    return "kicad-cli %s failed (exit %d): %s" % (command, exit_code, diagnostic)
+
+
 @dataclass
 class KiCad:
     """The KiCad installation that KiSpice uses."""
@@ -129,6 +159,7 @@ class KiCad:
         if not self.cli:
             raise KiCadError("kicad-cli was not found. Install KiCad 9 or later, or set KISPICE_KICAD_CLI.")
         env = dict(os.environ, KICAD_CACHE_HOME=str(cache)) if cache else dict(os.environ)
+        env = _child_locale(env)
         done = self._start(args, timeout, env, cwd)
         if done.returncode != 0 and _BAD_LOCK.search(done.stderr):
             own = tempfile.mkdtemp(prefix="kispice-tmp-")
@@ -142,13 +173,13 @@ class KiCad:
             lines = list(dict.fromkeys(found[0] or found[1] or told[0] + told[1]))
             if len(lines) > 6:  # the first lines tell the reason, the last ones what came of it
                 lines[4:-2] = ["..."]
-            raise KiCadError("kicad-cli %s failed (exit %d): %s" % (" ".join(args[:4]), done.returncode, " | ".join(lines)))
+            raise KiCadError(_run_error(args, exit_code=done.returncode, diagnostic=" | ".join(lines)))
 
     def _start(self, args: Sequence[str], timeout: float, env: Dict[str, str], cwd: Optional[Path] = None) -> "subprocess.CompletedProcess[bytes]":
         try:
             return subprocess.run(self.cli + list(args), capture_output=True, timeout=timeout, env=env, cwd=str(cwd) if cwd is not None else None)
         except subprocess.TimeoutExpired as exc:
-            raise KiCadError("kicad-cli did not finish in %g s: %s" % (timeout, " ".join(args[:4]))) from exc
+            raise KiCadError(_run_error(args, timeout=timeout)) from exc
         except OSError as exc:
             raise KiCadError("kicad-cli did not start: %s" % exc) from exc
 
@@ -227,12 +258,13 @@ class Exports:
         self.base = cache_dir() / "exports" / ("%s-%s" % (re.sub(r"\W+", "_", self.root.stem)[:40], project))
         self.dir = self.base / fingerprint(files, self.kicad.version + settings, marks)
 
-    def _make(self, name: str, args: Sequence[str], is_dir: bool = False, own_cache: bool = False) -> Path:
+    def _make(self, name: str, args: Sequence[str], is_dir: bool = False, own_cache: bool = False, prune: bool = True) -> Path:
         self._test_names()
         target = self.dir / name
         if target.exists():
             return target
-        self._drop_old()
+        if prune:
+            self._drop_old()
         self.dir.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix="new-", dir=str(self.dir)))
         try:
@@ -276,9 +308,13 @@ class Exports:
                 if old != self.dir:
                     shutil.rmtree(str(old), ignore_errors=True)
 
-    def netlist(self) -> Path:
+    @property
+    def netlist_path(self) -> Path:
+        return self.dir / "netlist.xml"
+
+    def netlist(self, prune: bool = True) -> Path:
         """Return the XML netlist."""
-        return self._make("netlist.xml", ["sch", "export", "netlist", "--format", "kicadxml"])
+        return self._make(self.netlist_path.name, ["sch", "export", "netlist", "--format", "kicadxml"], prune=prune)
 
     def spice(self, libraries: Sequence[Path] = ()) -> Path:
         """Return the SPICE netlist that KiCad writes for its own simulator. KiCad reads the model files of the schematic for it.

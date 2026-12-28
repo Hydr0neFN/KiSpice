@@ -9,6 +9,7 @@ import re
 import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from xml.etree.ElementTree import ParseError
 
 from . import bench as benchmod
 from . import kicad
@@ -106,7 +107,19 @@ class Project:
             text = json.dumps(settings, sort_keys=True)
             read_mark = kicad.fingerprint(schematic.files, text, schematic.marks)
             exports = kicad.Exports(self.root, schematic.files, self.info, schematic.marks, text, schematic.trees)
-            design = load_xml(exports.netlist(), self.root.stem)
+            cached = exports.netlist_path.exists()
+            xml = exports.netlist()
+            try:
+                design = load_xml(xml, self.root.stem)
+            except ParseError:
+                if not cached:
+                    raise kicad.KiCadError("KiCad exported an unreadable netlist for %s." % self.root) from None
+                xml.unlink(missing_ok=True)
+                xml = exports.netlist(prune=False)
+                try:
+                    design = load_xml(xml, self.root.stem)
+                except ParseError:
+                    raise kicad.KiCadError("KiCad exported an unreadable netlist for %s." % self.root) from None
             notes = restore_blocks(schematic, design, self.root, LTSPICE)
             schematic.attach(design)
             self.schematic, self.exports, self.design = schematic, exports, design
@@ -121,17 +134,23 @@ class Project:
                 names = dict.fromkeys(c.fields.get("Sim.Library", "").strip().replace("${KIPRJMOD}", str(self.folder)) for c in own)
                 files = [self.folder / name for name in names if name and not re.search(r"\$|://", name)]
                 try:
-                    netlist = read_netlist(exports.spice(files), design)
-                    absent = no_package(netlist.models)
-                    if absent:
-                        raise kicad.KiCadError("An IBIS file of the schematic has no value for %s." % ", ".join(absent))
-                    self.netlist = netlist
-                    if self.imported:  # it reads the texts itself
-                        parts = {ref: p for ref, p in self.netlist.parts.items() if not is_imported(design.components[ref])}
-                        self.netlist = KicadNetlist(parts, self.netlist.models, self.netlist.includes, self.netlist.params)
-                    self._check_library()
+                    spice = exports.spice(files)
                 except kicad.KiCadError as exc:
-                    self.notes.append("KiCad cannot write the SPICE netlist, so KiSpice uses its own models. %s" % exc)
+                    self.notes.append("KiCad could not export the SPICE netlist. No schematic SPICE models were loaded; "
+                                      "KiSpice is using its own models where available. %s" % exc)
+                else:
+                    try:
+                        netlist = read_netlist(spice, design)
+                        absent = no_package(netlist.models)
+                        if absent:
+                            raise kicad.KiCadError("An IBIS file of the schematic has no value for %s." % ", ".join(absent))
+                        self.netlist = netlist
+                        if self.imported:  # it reads the texts itself
+                            parts = {ref: p for ref, p in self.netlist.parts.items() if not is_imported(design.components[ref])}
+                            self.netlist = KicadNetlist(parts, self.netlist.models, self.netlist.includes, self.netlist.params)
+                        self._check_library()
+                    except kicad.KiCadError as exc:
+                        self.notes.append(str(exc))
                 self.netlist.files += files
             before, self.given = self.given, self._given()
             self._follow(before)

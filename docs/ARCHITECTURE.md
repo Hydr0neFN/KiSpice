@@ -120,6 +120,8 @@ A module imports only from its own layer and the layers above it in this table, 
 5. When ngspice stops, the run starts again with more robust settings: `LADDER` and `TRAN_LADDER` in `analysis.py`. A result that needs more capacitance
    inside the models has a warning.
 
+If the schematic SPICE export fails, no schematic SPICE models are loaded and KiSpice uses its own models where available.
+
 The operating-point command prints part stress and solver diagnostics on stderr. With `--json` it records them in `stress`, `attempt` and `log`. A supply that takes current from the circuit is not in output current limit.
 
 ## When a file changes
@@ -162,6 +164,9 @@ PCB files larger than 64 MiB are refused before parsing; the advice to open and 
 | `kispice.kicad_sym`, `sym-lib-table` | when you make a symbol |
 | `NAME.kicad_sch` | only with "Write to the schematic": the text of the changed values, after a copy to `kispice-backups/` |
 | the cache folder of the system | exports of KiCad, results, and `projects.json`: the projects that you opened, so that the removal can name your files. `kispice doctor` shows the place |
+
+An unreadable cached XML netlist is regenerated once without deleting other exports.
+On POSIX KiSpice uses an installed UTF-8 C locale for the KiCad child if its inherited locale is invalid or not UTF-8.
 
 `remove.py` removes KiSpice again. A new place where KiSpice writes a file must also go into `remove.py`; `tests/remove_check.py` compares the computer before the install and after the removal.
 

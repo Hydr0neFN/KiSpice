@@ -20,6 +20,7 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 
 ### Repaired
 
+- KiSpice uses a UTF-8 C locale when available to open projects with non-ASCII paths on POSIX. It repairs unreadable cached netlists. Export failures name the input file and command. The SPICE fallback warning explains which models are used.
 - **Tune** keeps the target you enter when you change the measurement. **Find it** waits for the unit and stops on an invalid target. Enter clears a number error when you restore the last accepted value.
 - JFET-input op-amps use op-amp models. KiSpice recognizes wired schematic batteries and warns about conflicting supplies or missing amplifier power pins. Checks lists excluded parts separately, rejects inverted electrical bounds, and shows temperature margins before a run.
 - PCB files larger than 64 MiB are refused without advice to resave them.

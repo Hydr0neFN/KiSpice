@@ -1,0 +1,267 @@
+"""KiCad exports with different locales, a damaged cache or a bad model."""
+
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from kispice import __main__ as terminal
+from kispice.kicad import cli
+from kispice.project import Project
+from tests import ngrun
+
+
+SENSOR = Path(__file__).resolve().parents[1] / "examples" / "sensor-board"
+SPICE = ("sch", "export", "netlist", "--format", "spice")
+XML = ("sch", "export", "netlist", "--format", "kicadxml")
+FALLBACK = "KiCad could not export the SPICE netlist. No schematic SPICE models were loaded; KiSpice is using its own models where available."
+
+
+class ChildLocale(unittest.TestCase):
+    def test_effective_locale_and_parent_environment(self):
+        def run(command, *, env, timeout, **kwargs):
+            if command == ["/usr/bin/locale", "charmap"]:
+                self.assertGreater(timeout, 0)
+                self.assertLess(timeout, 10)
+                effective = env.get("LC_ALL") or env.get("LC_CTYPE") or env.get("LANG")
+                if effective == "zh_TW.UTF-8":
+                    return subprocess.CompletedProcess(command, 0, b"UTF-8\n", b"locale: Cannot set LC_CTYPE\n")
+                if effective == "C.UTF-8":
+                    return subprocess.CompletedProcess(command, 1, b"UTF-8\n", b"")
+                return subprocess.CompletedProcess(command, 0, b"ANSI_X3.4-1968\n" if effective == "C" else b"UTF-8\n", b"")
+            started.append(dict(env))
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+
+        for values, expected, probes in (
+            ({"LANG": "en_US.utf8"}, None, 1),
+            ({"LANG": "C", "LC_CTYPE": "en_US.utf8"}, None, 1),
+            ({"LANG": "en_US.utf8", "LC_CTYPE": "C"}, "C.utf8", 3),
+            ({"LANG": "C", "LC_CTYPE": "C", "LC_ALL": "en_US.utf8"}, "en_US.utf8", 1),
+            ({"LANG": "en_US.utf8", "LC_CTYPE": "en_US.utf8", "LC_ALL": "zh_TW.UTF-8"}, "C.utf8", 3),
+        ):
+            with self.subTest(values=values), mock.patch.dict(os.environ, dict(values, PATH="."), clear=True), \
+                 mock.patch.object(cli.os, "name", "posix"), mock.patch.object(cli.shutil, "which", return_value="/usr/bin/locale") as which, \
+                 mock.patch.object(cli.subprocess, "run", side_effect=run) as invoke:
+                started = []
+                before = dict(os.environ)
+                cli.KiCad(["kicad-cli"]).run(*XML, "-o", "temp.xml", "電路.kicad_sch")
+                which.assert_called_once_with("locale", path=os.defpath)
+                self.assertEqual(invoke.call_count, probes + 1)
+                self.assertEqual(dict(os.environ), before)
+                self.assertEqual(started, [dict(before, LC_ALL=expected) if expected else before])
+
+    def test_unavailable_probe_and_windows_leave_environment_alone(self):
+        for platform, locale in (("posix", None), ("posix", "/usr/bin/locale"), ("nt", "/usr/bin/locale")):
+            with self.subTest(platform=platform, locale=locale), mock.patch.dict(os.environ, {"LANG": "C"}, clear=True), \
+                 mock.patch.object(cli.os, "name", platform), mock.patch.object(cli.shutil, "which", return_value=locale) as which:
+                done = subprocess.CompletedProcess(["kicad-cli"], 0, b"", b"")
+                timeouts = [subprocess.TimeoutExpired([locale, "charmap"], 2)] * 3 if locale and platform == "posix" else []
+                with mock.patch.object(cli.subprocess, "run", side_effect=timeouts + [done]) as invoke:
+                    cli.KiCad(["kicad-cli"]).run(*XML, "-o", "temp.xml", "電路.kicad_sch")
+                self.assertEqual(invoke.call_count, len(timeouts) + 1)
+                self.assertEqual(invoke.call_args.kwargs["env"], {"LANG": "C"})
+                self.assertEqual(dict(os.environ), {"LANG": "C"})
+                self.assertEqual(which.call_count, int(platform == "posix"))
+
+    def test_lock_retry_keeps_the_locale_and_working_directory(self):
+        with tempfile.TemporaryDirectory(prefix="kispice-test-") as name:
+            folder = Path(name)
+            with mock.patch.dict(os.environ, {"LANG": "C"}, clear=True), mock.patch.object(cli.os, "name", "posix"), \
+                 mock.patch.object(cli.shutil, "which", return_value="/usr/bin/locale"), mock.patch.object(cli.subprocess, "run") as run, \
+                 mock.patch.object(cli.KiCad, "_start") as start:
+                run.side_effect = [subprocess.CompletedProcess([], 0, charmap, b"") for charmap in (b"US-ASCII\n", b"UTF-8\n")]
+                start.side_effect = [subprocess.CompletedProcess([], 1, b"", b"/tmp/instances/kicad-cli-10.0"),
+                                     subprocess.CompletedProcess([], 0, b"", b"")]
+                cli.KiCad(["kicad-cli"]).run(*XML, "-o", "temp.xml", "電路.kicad_sch", cache=folder, cwd=folder)
+            self.assertEqual(run.call_count, 2)
+            first, retry = start.call_args_list
+            self.assertEqual(first.args[2], {"LANG": "C", "LC_ALL": "C.UTF-8", "KICAD_CACHE_HOME": str(folder)})
+            env = retry.args[2].copy()
+            self.assertFalse(Path(env.pop("TMPDIR")).exists())
+            self.assertEqual(env, first.args[2])
+            self.assertEqual((first.args[3], retry.args[3]), (folder, folder))
+
+    def test_spice_timeout_names_the_input_and_format(self):
+        args = (*SPICE, "-o", "temp.cir", "電路.kicad_sch")
+        with mock.patch.object(cli.shutil, "which", return_value=None), \
+             mock.patch.object(cli.subprocess, "run", side_effect=subprocess.TimeoutExpired(args, 7)), \
+             self.assertRaises(cli.KiCadError) as caught:
+            cli.KiCad(["kicad-cli"]).run(*args, timeout=7)
+        self.assertEqual(str(caught.exception), "KiCad could not export 電路.kicad_sch in 7 s: kicad-cli sch export netlist --format spice")
+
+
+class Files(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="kispice-exports-")
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name).resolve()
+        self.cache = self.folder / "cache"
+        env = mock.patch.dict(os.environ, KISPICE_CACHE=str(self.cache))
+        env.start()
+        self.addCleanup(env.stop)
+
+    def sensor(self, folder="sensor-board", name="sensor-board"):
+        target = self.folder / folder
+        target.mkdir()
+        for suffix in (".kicad_sch", ".kicad_pro", ".kispice.json"):
+            shutil.copyfile(SENSOR / ("sensor-board" + suffix), target / (name + suffix))
+        return target / (name + ".kicad_sch")
+
+    def op(self, root, env=None):
+        done = subprocess.run([sys.executable, "-m", "kispice", "op", str(root), "--json"], capture_output=True, timeout=180, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace") + done.stdout.decode("utf-8", "replace")[:1000])
+        return json.loads(done.stdout), done.stderr.decode("utf-8", "replace")
+
+
+class Unreadable(Files):
+    def test_invalid_exports_fail_cleanly_without_looping(self):
+        root = self.sensor()
+
+        def export(*args, **kwargs):
+            Path(args[args.index("-o") + 1]).write_bytes(b"<export>")
+
+        info = cli.KiCad(["fake-kicad-cli"], version="10.0.0")
+        with mock.patch("kispice.kicad.find", return_value=info), mock.patch.object(info, "run", side_effect=export) as run, \
+             mock.patch.object(terminal.log, "failed", wraps=terminal.log.failed) as fault:
+            for warm in (False, True):
+                with self.subTest(warm=warm):
+                    if warm:
+                        cached, = self.cache.glob("exports/*/*/netlist.xml")
+                        cached.write_bytes(b"garbage")
+                    out, err = io.StringIO(), io.StringIO()
+                    run.reset_mock()
+                    with redirect_stdout(out), redirect_stderr(err):
+                        code = terminal.main(["op", str(root), "--json"])
+                    self.assertEqual(code, 2)
+                    self.assertEqual(err.getvalue(), "error: KiCad exported an unreadable netlist for %s.\n" % root)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertEqual(run.call_count, 1)
+                    fault.assert_not_called()
+
+
+@unittest.skipUnless(ngrun.installed(), "KiCad and ngspice are needed")
+class RealExports(Files):
+    @unittest.skipUnless(os.name == "posix" and shutil.which("locale", path=os.defpath), "a POSIX locale command is needed")
+    def test_unicode_project_runs_in_three_cold_caches(self):
+        root = self.sensor("感測器", "電路板")
+        locale = shutil.which("locale", path=os.defpath)
+        env = dict(os.environ, PYTHONCOERCECLOCALE="0", PYTHONUTF8="1")
+        for name in ("LC_ALL", "LC_CTYPE"):
+            env.pop(name, None)
+        installed = subprocess.check_output([locale, "-a"], env=dict(env, LANG="C"), timeout=5).decode().splitlines()
+        alias = next((name for name in installed if name.lower().replace("-", "") == "c.utf8"), None)
+        if alias is None:
+            self.skipTest("no UTF-8 C locale is installed")
+        for index, lang in enumerate(("C", "zh_TW.UTF-8", alias)):
+            with self.subTest(lang=lang):
+                cache = self.folder / ("locale-%d" % index)
+                self.assertFalse(cache.exists())
+                child = dict(env, LANG=lang, KISPICE_CACHE=str(cache))
+                if lang == "zh_TW.UTF-8":
+                    probe = subprocess.run([locale, "charmap"], env=child, capture_output=True, timeout=5)
+                    if probe.returncode == 0 and not probe.stderr and probe.stdout.strip().lower() in (b"utf-8", b"utf8"):
+                        self.skipTest("zh_TW.UTF-8 is installed")
+                data, err = self.op(root, child)
+                self.assertAlmostEqual(data["voltages"]["/OUT"], 2.2, delta=0.01)
+                self.assertEqual(err, "")
+                self.assertFalse(any("locale" in warning["text"].lower() for warning in data["warnings"]))
+                self.assertEqual(len(list(cache.glob("exports/*/*/netlist.xml"))), 1)
+
+    def test_failed_export_names_the_unicode_input_and_reason(self):
+        root = self.folder / "電路板.kicad_sch"
+        output = self.folder / "temp.xml"
+        with self.assertRaises(cli.KiCadError) as caught:
+            ngrun.KICAD.run(*XML, "-o", str(output), str(root), cwd=self.folder)
+        self.assertRegex(str(caught.exception), r"^KiCad could not export " + re.escape(str(root))
+                         + r" \(exit [1-9]\d*\): Schematic file does not exist or is not accessible \[kicad-cli sch export netlist --format kicadxml\]$")
+
+    def test_bad_cached_xml_is_replaced_without_touching_other_exports(self):
+        root = self.sensor()
+        control, err = self.op(root)
+        self.assertEqual(err, "")
+        self.assertAlmostEqual(control["voltages"]["/OUT"], 2.2, delta=0.01)
+        exports = Project(root).exports
+        cached = exports.netlist()
+        spice = exports.spice()
+        svg = list(exports.svg_dir().glob("*.svg"))
+        self.assertTrue(svg)
+        old = cached.parent.parent / "old-key" / "netlist.xml"
+        other = cached.parents[2] / "different-project" / "key" / "netlist.xml"
+        for path in (old, other):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"<export/>")
+        siblings = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in [spice, *svg, old, other]}
+        for corrupt in (b"", b"<export><components>", b"not an XML file"):
+            with self.subTest(corrupt=corrupt):
+                cached.write_bytes(corrupt)
+                data, err = self.op(root)
+                self.assertEqual(err, "")
+                self.assertEqual(data["warnings"], control["warnings"])
+                self.assertAlmostEqual(data["voltages"]["/OUT"], control["voltages"]["/OUT"], delta=1e-6)
+                self.assertEqual(ET.parse(cached).getroot().tag, "export")
+                self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in siblings}, siblings)
+
+    def test_bad_legacy_pin_order_drops_all_schematic_models(self):
+        root = self.folder / "models.kicad_sch"
+        text = _legacy_schematic()
+        root.write_text(text, encoding="utf-8")
+        (self.folder / "load.lib").write_text(".subckt LOAD1 a b c d\nR1 a b 1k\nR2 c d 2k\n.ends LOAD1\n"
+                                              ".subckt LOAD3 a b c d\nR1 a b 3k\nR2 c d 4k\n.ends LOAD3\n", encoding="utf-8")
+        root.with_suffix(".kispice.json").write_text(json.dumps({"kispice": 1, "sources": [{"id": "PSU1", "type": "psu", "plus": "DRIVE", "volts": 5}]}), encoding="utf-8")
+        good = Project(root)
+        self.assertEqual([good.models[ref].origin for ref in ("U1", "U3")], ["kicad", "kicad"], good.notes)
+        self.assertFalse(any("SPICE netlist" in note for note in good.notes), good.notes)
+        control, _ = self.op(root)
+        self.assertAlmostEqual(control["voltages"]["DRIVE"], 5, delta=0.01)
+        self.assertFalse(any(w["text"].startswith(FALLBACK) for w in control["warnings"]))
+
+        before, after = text.split('(property "Reference" "U3")')
+        root.write_text(before + '(property "Reference" "U3")' + after.replace('"Spice_Node_Sequence" "1 2 3 4"', '"Spice_Node_Sequence" " 2  3  1 "', 1), encoding="utf-8")
+        data, _ = self.op(root)
+        self.assertAlmostEqual(data["voltages"]["DRIVE"], control["voltages"]["DRIVE"], delta=1e-6)
+        note, = [w for w in data["warnings"] if w["text"].startswith(FALLBACK)]
+        self.assertEqual(note["level"], "warning")
+        warning = note["text"]
+        self.assertIn("KiCad could not export %s (exit 2):" % root, warning)
+        self.assertIn("Unknown simulation model pin", warning)
+        self.assertTrue(warning.endswith("[kicad-cli sch export netlist --format spice]"), warning)
+        bad = Project(root)
+        self.assertFalse(bad.netlist.parts)
+        self.assertEqual([bad.models[ref].origin for ref in ("U1", "U3")], ["open", "open"])
+
+
+def _legacy_schematic():
+    root = "11111111-0000-4000-8000-000000000001"
+    lines = ['(kicad_sch (version 20250114) (generator "eeschema") (uuid "%s") (paper "A4")' % root, '  (lib_symbols']
+    for symbol, count in (("Load", 4), ("R", 2)):
+        lines.append('    (symbol "%s" (symbol "%s_1_1"' % (symbol, symbol))
+        lines += ['      (pin passive line (at 0 %d 0) (length 0) (name "") (number "%d"))' % (2 * pin, pin) for pin in range(1, count + 1)]
+        lines.append('    ))')
+    lines.append('  )')
+    parts = [("Load", "U1", "LOAD1", ("IN1", "GND", "BIAS1", "GND")), ("Load", "U3", "LOAD3", ("IN3", "GND", "BIAS3", "GND")),
+             ("R", "R1", "1k", ("DRIVE", "GND"))]
+    for i, (symbol, ref, value, nets) in enumerate(parts, 2):
+        fields = [("Reference", ref), ("Value", value)]
+        if symbol == "Load":
+            fields += [("Spice_Primitive", "X"), ("Spice_Model", value), ("Spice_Lib_File", "load.lib"), ("Spice_Node_Sequence", "1 2 3 4")]
+        texts = "".join(' (property "%s" "%s")' % pair for pair in fields)
+        x = 20 * i
+        lines.append('  (symbol (lib_id "%s") (at %d 50 0) (unit 1) (uuid "%d0000000-0000-4000-8000-000000000001")%s' % (symbol, x, i, texts))
+        lines.append('    (instances (project "models" (path "/%s" (reference "%s") (unit 1)))))' % (root, ref))
+        lines += ['  (global_label "%s" (at %d %d 0) (uuid "%d0000000-0000-4000-8000-00000000001%d"))' % (net, x, 50 - 2 * pin, i, pin)
+                  for pin, net in enumerate(nets, 1)]
+    lines.append('  (sheet_instances (path "/" (page "1"))))')
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    unittest.main()
