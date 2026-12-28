@@ -91,7 +91,7 @@ class Formulas(unittest.TestCase):
             def close(self):
                 pass
 
-        with mock.patch.object(cli_main, "open_project", return_value=None), \
+        with mock.patch.object(cli_main, "open_project", return_value=SimpleNamespace(bench={"analysis": {"type": "op"}})), \
              mock.patch.object(cli_main, "Session", FakeSession):
             with self.assertRaisesRegex(ValueError, "stop"):
                 cli_main.run(args)

@@ -227,7 +227,7 @@ class SpectrumTest(unittest.TestCase):
             return fake_result
 
         fake_sim.run.side_effect = fake_run
-        args = argparse.Namespace(project="proj", expr="V(/OUT)", tran="50m", low=None, high=None, window="hann", csv="", json=True)
+        args = argparse.Namespace(project="proj", expr="V(/OUT)", tran="50m", ac=None, dc=None, step=None, source="", low=None, high=None, window="hann", csv="", json=True)
         with patch.object(spec_feat, "open_project", return_value=MagicMock()), patch.object(spec_feat, "Simulator", return_value=fake_sim):
             with redirect_stdout(io.StringIO()):
                 spec_feat.spectrum_cmd(args)
