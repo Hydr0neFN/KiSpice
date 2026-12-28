@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from tests import ngrun
@@ -16,6 +17,7 @@ from kispice.parts.choose import choose
 from kispice.parts.model import Model
 from kispice.project import Project
 from kispice.session import Session
+from kispice.sim.faults import unknown_drivers
 from kispice.terminal import ERROR
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
@@ -198,6 +200,49 @@ class RectifiedFeed(unittest.TestCase):
         self.assertEqual(len(bench.suggest_sources(design, models, b)), 1)
         suggested = bench.suggest_sources(design, models, b)[0]
         self.assertIs(bench.normalize({"sources": [suggested]})["sources"][0]["auto"], True)
+
+
+class BatteryReturn(unittest.TestCase):
+    def test_negative_battery_terminal_stays_visible_to_faults_only(self):
+        bt = Component("BT1", "3V", lib="Device", part="Battery_Cell", pins={
+            "1": Pin("BT1", "1", "+", "passive", "BOOST"),
+            "2": Pin("BT1", "2", "-", "passive", "BIAS"),
+        })
+        u1 = Component("U1", "DRV", lib="Custom", part="DRV", pins={
+            "1": Pin("U1", "1", "OUT", "output", "BIAS"),
+            "2": Pin("U1", "2", "GND", "power_in", "GND"),
+        })
+        design = Design("batt", components={"BT1": bt, "U1": u1}, ground="GND")
+        for c in design.components.values():
+            for p in c.pins.values():
+                if p.net:
+                    design.nets.setdefault(p.net, []).append(p)
+        models = {
+            "BT1": choose(bt, {}, None),
+            "U1": choose(u1, {}, None),
+        }
+        b = bench.empty()
+        self.assertEqual(bench.held_nets(design, models, b), {"BOOST"})
+        self.assertEqual(bench.held_nets(design, models, b, include_battery_return=True), {"BOOST", "BIAS"})
+        self.assertEqual(unknown_drivers(SimpleNamespace(design=design, models=models, bench=b), ["BIAS"]), ["U1"])
+
+        # Voltage-named return net with a power_in pin must not trigger redundant supply suggestions.
+        bt_neg = Component("BT1", "3V", lib="Device", part="Battery_Cell", pins={
+            "1": Pin("BT1", "1", "+", "passive", "GND"),
+            "2": Pin("BT1", "2", "-", "passive", "-3V"),
+        })
+        load = Component("U2", "IC", lib="Custom", part="IC", pins={
+            "1": Pin("U2", "1", "VSS", "power_in", "-3V"),
+            "2": Pin("U2", "2", "GND", "power_in", "GND"),
+        })
+        design_neg = Design("batt-neg", components={"BT1": bt_neg, "U2": load}, ground="GND")
+        for c in design_neg.components.values():
+            for p in c.pins.values():
+                if p.net:
+                    design_neg.nets.setdefault(p.net, []).append(p)
+        models_neg = {ref: choose(c, {}, None) for ref, c in design_neg.components.items()}
+        self.assertEqual(bench.suggest_sources(design_neg, models_neg, b), [])
+        self.assertEqual(bench.unpowered(design_neg, models_neg, b), [])
 
 
 @unittest.skipUnless(KICAD, "KiCad is not installed")

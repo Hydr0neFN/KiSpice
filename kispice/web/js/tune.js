@@ -11,8 +11,8 @@ let stars = new Set();
 
 // The forms and the results. They stay when the panel is drawn again. circuit is the state of the circuit that a result belongs to.
 const sweep = { path: '', low: null, high: null, count: 10, log: true, series: '', row: null, error: '' };
-const goal = { expr: '', unit: '', error: '' }; // the measurement of "Find a value" and of "Tolerances"
-const seek = { path: '', target: 2, row: null, error: '', result: null, circuit: 0, used: null };
+const goal = { expr: '', analysis: '', unit: '', error: '' }; // the measurement of "Find a value" and of "Tolerances"
+const seek = { path: '', target: 2, draft: null, raw: null, rawUnit: null, row: null, error: '', result: null, circuit: 0, used: null };
 let goalRequest = null;
 let finding = false;
 const effects = { row: null, error: '', result: null, circuit: 0 };
@@ -215,23 +215,30 @@ function take(state, news) {
   if (JSON.stringify(state) !== before) view.later();
 }
 
+const currentAnalysis = () => app.state.bench?.analysis?.type || '';
+
 /** Find the unit of the measurement, or what is wrong in it. */
 function readGoal() {
   const { expr } = goal;
-  if (goalRequest?.expr === expr) return goalRequest.done;
-  const request = { expr };
+  const analysis = currentAnalysis();
+  if (goal.analysis !== analysis) {
+    Object.assign(goal, { analysis, unit: '', error: '' });
+  }
+  if (goalRequest?.expr === expr && goalRequest?.analysis === analysis) return goalRequest.done;
+  const request = { expr, analysis };
   goalRequest = request;
   request.done = (async () => {
     let news;
     try {
       const { unit } = await api('GET', `/api/explain?expr=${encodeURIComponent(expr)}`);
-      news = { unit, error: '' };
+      news = { analysis, unit, error: '' };
     } catch (error) {
-      news = { unit: '', error: error.message };
+      news = { analysis, unit: '', error: error.message };
     }
     if (goalRequest !== request) return;
     goalRequest = null;
-    take(goal, news);
+    Object.assign(goal, news);
+    view.later();
   })();
   return request.done;
 }
@@ -245,7 +252,7 @@ const goalBox = (title) => h('input', {
   },
 });
 
-const studyButton = (state, label, onclick, kind = '') => h('button', { class: ['btn small', kind], type: 'button', disabled: Boolean(state.row), onclick }, label);
+const studyButton = (state, label, onclick, kind = '', data = undefined) => h('button', { class: ['btn small', kind], type: 'button', data, disabled: Boolean(state.row), onclick }, label);
 const studyState = (state) => [state.row, state.error && h('p', { class: 'error-inline' }, state.error)];
 const oldNote = (state) => state.circuit !== app.state.circuit && h('p', { class: 'hint' }, 'The circuit changed after this study.');
 
@@ -347,15 +354,28 @@ async function runSeek(target) {
 }
 
 function seekGroup() {
-  const unit = () => goalRequest || goal.error ? null : goal.unit;
-  const target = numberBox({ value: seek.target, unit, min: -Infinity, title: 'Target', onChange: (v) => { seek.target = v; } });
+  const analysis = currentAnalysis();
+  const unit = () => goalRequest || goal.error || goal.analysis !== analysis ? null : goal.unit;
+  const target = numberBox({
+    value: seek.target,
+    unit,
+    min: -Infinity,
+    title: 'Target',
+    draft: seek.draft,
+    raw: seek.raw,
+    rawUnit: seek.rawUnit,
+    onDraft: (text) => { seek.draft = text; },
+    onAccept: (text, name) => { seek.raw = text; seek.rawUnit = name; },
+    deferBlurTo: (next) => Boolean(next?.matches?.('[data-key="find-it"]')),
+    onChange: (v) => { seek.target = v; },
+  });
   return h('div', { class: 'group' },
     h('header', null, h('h3', null, 'Find a value')),
     h('div', { class: 'panel-form' },
       h('label', null, 'Change'), picker({ value: seek.path, options: choices, title: 'Value to find', onChange: (path) => { seek.path = path; } }),
       h('label', null, 'So that'), goalBox('Measurement to reach'),
       h('label', null, 'Is'), target),
-    h('div', { class: 'panel-run' }, studyButton(seek, 'Find it', () => runSeek(target), 'primary')),
+    h('div', { class: 'panel-run' }, studyButton(seek, 'Find it', () => runSeek(target), 'primary', { key: 'find-it' })),
     studyState(seek),
     seekResult());
 }
@@ -467,6 +487,9 @@ export async function init(root) {
   view.draw();
   wantPlan();
   on('state', () => {
+    if (goal.expr && goal.analysis !== currentAnalysis()) {
+      readGoal();
+    }
     view.later();
     wantPlan();
   });

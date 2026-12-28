@@ -1664,8 +1664,11 @@ class KiCadsOwn(Files):
         lock.touch(0o600)
         for name, env in (("a", {}), ("b", {"TMPDIR": str(self.folder)})):
             with self.subTest(name), mock.patch.dict(os.environ, env):
-                notes = " ".join(Project(self.write_project(name, "2pF NA NA")).notes)
-                self.assertIn("KiCad cannot write the SPICE netlist", notes)
+                root = self.write_project(name, "2pF NA NA")
+                notes = " ".join(Project(root).notes)
+                self.assertIn("KiCad could not export the SPICE netlist. No schematic SPICE models were loaded;", notes)
+                self.assertIn(str(root.resolve()), notes)
+                self.assertIn("kicad-cli sch export netlist --format spice", notes)
                 self.assertIn("R_pkg", notes)
                 self.assertNotIn("lock file", notes)
 

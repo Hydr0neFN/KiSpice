@@ -263,6 +263,12 @@ class CliIntegrationTests(unittest.TestCase):
                 self.assertEqual(code, 2, err)
                 self.assertIn("no-source", [r["code"] for r in data["warnings"]])
 
+        path.write_text(sch.replace('(label "VBAT"', '(global_label "unconnected-rail"'), encoding="utf-8")
+        code, data, err = self._op(folder, sources=[])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("no-source", [r["code"] for r in data["warnings"]])
+        self.assertAlmostEqual(data["voltages"]["unconnected-rail"], 3, delta=1e-3)
+
         path.write_text(dnp, encoding="utf-8")
         parts = {"BT1": {"fitted": True, "model": {"type": "generic", "kind": "battery"}, "params": {"V": 4}}}
         code, data, err = self._op(folder, sources=[], parts=parts)
@@ -293,6 +299,13 @@ class CliIntegrationTests(unittest.TestCase):
                 else:
                     self.assertEqual(rows, [])
                     self.assertAlmostEqual(data["voltages"]["/OUT"], 5, delta=0.01)
+
+        path.write_text(sch.replace('(label "VCC"', '(global_label "unconnected-rail"'), encoding="utf-8")
+        sources = [dict(CIRCUIT_SOURCES[0], plus="unconnected-rail"), CIRCUIT_SOURCES[1]]
+        code, data, err = self._op(folder, sources=sources)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("missing-power-pins", [r["code"] for r in data["warnings"]])
+        self.assertAlmostEqual(data["voltages"]["/OUT"], 5, delta=0.01)
 
     def test_op_lists_excluded_parts_until_overridden(self):
         folder = self._fixture("circuit-checks")

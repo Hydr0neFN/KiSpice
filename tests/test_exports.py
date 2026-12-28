@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import xml.etree.ElementTree as ET
 from contextlib import redirect_stderr, redirect_stdout
@@ -162,14 +163,17 @@ class RealExports(Files):
         if alias is None:
             self.skipTest("no UTF-8 C locale is installed")
         for index, lang in enumerate(("C", "zh_TW.UTF-8", alias)):
-            with self.subTest(lang=lang):
-                cache = self.folder / ("locale-%d" % index)
-                self.assertFalse(cache.exists())
-                child = dict(env, LANG=lang, KISPICE_CACHE=str(cache))
-                if lang == "zh_TW.UTF-8":
+            cache = self.folder / ("locale-%d" % index)
+            self.assertFalse(cache.exists())
+            child = dict(env, LANG=lang, KISPICE_CACHE=str(cache))
+            if lang == "zh_TW.UTF-8":
+                probe = subprocess.run([locale, "charmap"], env=child, capture_output=True, timeout=5)
+                if probe.returncode == 0 and not probe.stderr and probe.stdout.strip().lower() in (b"utf-8", b"utf8"):
+                    lang = "kispice_missing.UTF-8"
+                    child = dict(env, LANG=lang, KISPICE_CACHE=str(cache))
                     probe = subprocess.run([locale, "charmap"], env=child, capture_output=True, timeout=5)
-                    if probe.returncode == 0 and not probe.stderr and probe.stdout.strip().lower() in (b"utf-8", b"utf8"):
-                        self.skipTest("zh_TW.UTF-8 is installed")
+                    self.assertFalse(probe.returncode == 0 and not probe.stderr and probe.stdout.strip().lower() in (b"utf-8", b"utf8"))
+            with self.subTest(lang=lang):
                 data, err = self.op(root, child)
                 self.assertAlmostEqual(data["voltages"]["/OUT"], 2.2, delta=0.01)
                 self.assertEqual(err, "")
@@ -237,6 +241,108 @@ class RealExports(Files):
         bad = Project(root)
         self.assertFalse(bad.netlist.parts)
         self.assertEqual([bad.models[ref].origin for ref in ("U1", "U3")], ["open", "open"])
+
+    def test_recovery_disables_pruning_for_later_spice_export(self):
+        root = self.folder / "models.kicad_sch"
+        root.write_text(_legacy_schematic(), encoding="utf-8")
+        (self.folder / "load.lib").write_text(".subckt LOAD1 a b c d\nR1 a b 1k\nR2 c d 2k\n.ends LOAD1\n"
+                                              ".subckt LOAD3 a b c d\nR1 a b 3k\nR2 c d 4k\n.ends LOAD3\n", encoding="utf-8")
+        first = Project(root)
+        self.assertEqual(first.models["U1"].origin, "kicad", first.notes)
+        cached = first.exports.netlist_path
+        for spice in cached.parent.glob("spice-*.cir"):
+            spice.unlink()
+        sentinel = cached.parent.parent / "old-key" / "svg" / "schematic.svg"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_bytes(b"<svg/>")
+        before = (sentinel.read_bytes(), sentinel.stat().st_mtime_ns)
+        cached.write_bytes(b"")
+
+        reopened = Project(root)
+        self.assertEqual(reopened.models["U1"].origin, "kicad", reopened.notes)
+        self.assertTrue(list(cached.parent.glob("spice-*.cir")))
+        self.assertTrue(sentinel.exists())
+        self.assertEqual((sentinel.read_bytes(), sentinel.stat().st_mtime_ns), before)
+
+    def test_concurrent_opener_during_xml_recovery_does_not_hit_enoent(self):
+        from kispice import project as project_mod
+
+        root = self.folder / "concurrent.kicad_sch"
+        text = _legacy_schematic().replace('(project "models"', '(project "concurrent"')
+        root.write_text(text, encoding="utf-8")
+        (self.folder / "load.lib").write_text(".subckt LOAD1 a b c d\nR1 a b 1k\nR2 c d 2k\n.ends LOAD1\n"
+                                              ".subckt LOAD3 a b c d\nR1 a b 3k\nR2 c d 4k\n.ends LOAD3\n", encoding="utf-8")
+        cached = Project(root).exports.netlist_path
+        cached.write_bytes(b"")
+
+        real_load = project_mod.load_xml
+        paused = threading.Event()
+        resume = threading.Event()
+        first_seen = []
+        errors = []
+        lock = threading.Lock()
+
+        def gated_load(path, name=""):
+            with lock:
+                is_first = not first_seen and Path(path) == cached
+                if is_first:
+                    first_seen.append(path)
+            if is_first:
+                paused.set()
+                resume.wait(timeout=10)
+            return real_load(path, name)
+
+        def open_first():
+            try:
+                Project(root)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with mock.patch.object(project_mod, "load_xml", side_effect=gated_load):
+            t = threading.Thread(target=open_first)
+            t.start()
+            self.assertTrue(paused.wait(timeout=10))
+            second = Project(root)
+            self.assertEqual(second.models["U1"].origin, "kicad", second.notes)
+            resume.set()
+            t.join(timeout=10)
+        self.assertFalse(errors, errors)
+        self.assertEqual(ET.parse(cached).getroot().tag, "export")
+
+    def test_mixed_project_spice_failure_keeps_ltspice_models(self):
+        from tests.test_imported import ASY, EMPTY, MAIN, MODEL, ROOT
+
+        root = self.folder / "main.kicad_sch"
+        native_lib = (
+            '    (symbol "Load" (symbol "Load_1_1"'
+            ' (pin passive line (at 0 2 0) (length 0) (name "") (number "1"))'
+            ' (pin passive line (at 0 4 0) (length 0) (name "") (number "2"))'
+            ' (pin passive line (at 0 6 0) (length 0) (name "") (number "3"))'
+            ' (pin passive line (at 0 8 0) (length 0) (name "") (number "4"))))'
+        )
+        native_part = (
+            '  (symbol (lib_id "Load") (at 90 50 0) (unit 1) (uuid "66666666-0000-4000-8000-000000000001")'
+            ' (property "Reference" "U3") (property "Value" "LOAD3")'
+            ' (property "Spice_Primitive" "X") (property "Spice_Model" "LOAD3")'
+            ' (property "Spice_Lib_File" "load.lib") (property "Spice_Node_Sequence" " 2  3  1 ")'
+            ' (instances (project "main" (path "/%s" (reference "U3") (unit 1)))))\n' % ROOT
+        )
+        text = MAIN % ("", ROOT)
+        text = text.replace('    (symbol "ltspice:GND"', native_lib + '\n    (symbol "ltspice:GND"', 1)
+        text = text.replace('  (sheet (at 45.72', native_part + '  (sheet (at 45.72', 1)
+        root.write_text(text, encoding="utf-8")
+        (self.folder / "main.kicad_pro").write_text("{}", encoding="utf-8")
+        (self.folder / "myref.kicad_sch").write_text(EMPTY % 9, encoding="utf-8")
+        (self.folder / "myref.asy").write_text(ASY, encoding="utf-8")
+        (self.folder / "myref.lib").write_text(MODEL, encoding="utf-8")
+        (self.folder / "load.lib").write_text(".subckt LOAD3 a b c d\nR1 a b 3k\nR2 c d 4k\n.ends LOAD3\n", encoding="utf-8")
+
+        project = Project(root)
+        notes = " ".join(project.notes)
+        self.assertIn("No models from KiCad's SPICE export were loaded. Imported LTspice models and bench overrides are still available.", notes)
+        self.assertIn("Unknown simulation model pin", notes)
+        self.assertEqual(project.models["U2"].origin, "ltspice")
+        self.assertEqual(project.models["U2"].title, "LTspice model MyRef")
 
 
 def _legacy_schematic():

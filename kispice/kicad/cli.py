@@ -15,7 +15,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .. import safety
 from . import network
@@ -254,6 +254,7 @@ class Exports:
         self.files = list(files)
         self.trees = trees  # what is in the files, when the caller read them already
         self._tested = False
+        self.prune = True
         project = hashlib.sha256(str(self.root).encode()).hexdigest()[:12]
         self.base = cache_dir() / "exports" / ("%s-%s" % (re.sub(r"\W+", "_", self.root.stem)[:40], project))
         self.dir = self.base / fingerprint(files, self.kicad.version + settings, marks)
@@ -263,7 +264,7 @@ class Exports:
         target = self.dir / name
         if target.exists():
             return target
-        if prune:
+        if prune and self.prune:
             self._drop_old()
         self.dir.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix="new-", dir=str(self.dir)))
@@ -315,6 +316,30 @@ class Exports:
     def netlist(self, prune: bool = True) -> Path:
         """Return the XML netlist."""
         return self._make(self.netlist_path.name, ["sch", "export", "netlist", "--format", "kicadxml"], prune=prune)
+
+    def replace_netlist(self, parse: Callable[[Path], Any]) -> Any:
+        """Export a fresh XML netlist without pruning or unlinking, validate it with parse, and atomically replace netlist.xml."""
+        self._test_names()
+        self.prune = False
+        self.dir.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix="new-", dir=str(self.dir)))
+        try:
+            made = work / self.netlist_path.name
+            self.kicad.run("sch", "export", "netlist", "--format", "kicadxml", "-o", os.path.abspath(str(made)), os.path.abspath(str(self.root)), cwd=self.root.parent)
+            if not made.exists():
+                raise KiCadError("kicad-cli wrote no %s for %s" % (self.netlist_path.name, self.root.name))
+            result = parse(made)
+            for attempt in range(6):
+                try:
+                    os.replace(str(made), str(self.netlist_path))
+                    break
+                except PermissionError:
+                    if attempt == 5:
+                        raise
+                    time.sleep(0.1)
+            return result
+        finally:
+            shutil.rmtree(str(work), ignore_errors=True)
 
     def spice(self, libraries: Sequence[Path] = ()) -> Path:
         """Return the SPICE netlist that KiCad writes for its own simulator. KiCad reads the model files of the schematic for it.

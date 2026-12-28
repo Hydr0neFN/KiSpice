@@ -19,6 +19,7 @@ from kispice.__main__ import parser
 from kispice.api import Problem, Raw
 from kispice.expr import Wave
 from kispice.features import emi as emi_feature
+from kispice.kicad import cli as kicad
 from kispice.kicad.board import Board
 from kispice.kicad.design import Component, Design, Pin
 from kispice.parts.model import rise
@@ -98,6 +99,7 @@ class _FakeProject:
         self.name = "testproj"
         self.root = folder / "testproj.kicad_sch"
         self.bench_path = folder / "testproj.kispice.json"
+        self.bench_mark = kicad.fingerprint([self.bench_path])
         self.board_path = folder / "testproj.kicad_pcb"
         self.lock = threading.RLock()
         self.design = _design()

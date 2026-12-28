@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Container, Dict, Iterable, List, Optional, Set, Tuple
 
 from .expr import ExprError, number, parse, variables
-from .kicad.design import Component, Design, is_ground_name
+from .kicad.design import Component, Design, is_ground_name, is_unconnected_net
 from .parts.model import Model, first_pin, norm
 from .safety import read_text
 from .values import check_unit, net_voltage
@@ -633,13 +633,13 @@ def schematic_batteries(design: Design, models: Dict[str, Model]) -> Iterable[Tu
         if m.kind != "battery" or m.write is None:
             continue
         plus, minus = (design.components[ref].pins[n].net for n in m.pins)
-        if plus and minus and plus != minus and not (plus.startswith("unconnected-") or minus.startswith("unconnected-")):
+        if plus and minus and plus != minus and not (is_unconnected_net(design, plus) or is_unconnected_net(design, minus)):
             yield ref, plus, minus
 
 
-def held_nets(design: Design, models: Dict[str, Model], bench: Optional[Dict[str, Any]] = None) -> Set[str]:
+def held_nets(design: Design, models: Dict[str, Model], bench: Optional[Dict[str, Any]] = None, *, include_battery_return: bool = False) -> Set[str]:
     """Return the nets driven by a modelled part or a bench source. Op-amps are in amplifier_nets."""
-    out = {net for _, plus, minus in schematic_batteries(design, models) for net in (plus, minus)}
+    out = {net for _, plus, minus in schematic_batteries(design, models) for net in ((plus, minus) if include_battery_return else (plus,))}
     for ref, m in models.items():
         if m.kind == "battery":
             continue
@@ -712,7 +712,7 @@ def _entry_net(design: Design, nets: Iterable[str]) -> Optional[str]:
 def suggest_sources(design: Design, models: Dict[str, Model], bench: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Return a supply for each net whose name holds a voltage and that nothing drives."""
     groups = _groups(design, models)
-    held = {groups[n] for n in held_nets(design, models, bench) if n in groups}
+    held = {groups[n] for n in held_nets(design, models, bench, include_battery_return=True) if n in groups}
     driven = amplifier_nets(design, models)
     fed = fed_by_rectification(design, models, bench)
     wanted: Dict[str, List[Tuple[str, float]]] = {}
@@ -738,7 +738,7 @@ def suggest_sources(design: Design, models: Dict[str, Model], bench: Dict[str, A
 def unpowered(design: Design, models: Dict[str, Model], bench: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Return the nets that feed supply pins but have no supply."""
     groups = _groups(design, models)
-    held = {groups[n] for n in held_nets(design, models, bench) if n in groups}
+    held = {groups[n] for n in held_nets(design, models, bench, include_battery_return=True) if n in groups}
     driven = amplifier_nets(design, models)
     fed = fed_by_rectification(design, models, bench)
     out = []

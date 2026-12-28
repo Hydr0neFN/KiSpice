@@ -188,14 +188,17 @@ addEventListener('scroll', pruneFloatingErrors, true);
  * value: a number or such a text. empty: the text for no value (then onChange can get null).
  * unit: a string or a getter. A getter can return null while the unit is not known. Edits wait for the unit.
  */
-export function numberBox({ value = null, unit = '', title = '', onChange, empty = null, digits = 5, min = undefined, max = Infinity, showUnit = true }) {
+export function numberBox({ value = null, unit = '', title = '', onChange, empty = null, digits = 5, min = undefined, max = Infinity, showUnit = true, draft = null, onDraft = null, raw = null, rawUnit = null, onAccept = null, deferBlurTo = null }) {
   const dynamic = typeof unit === 'function';
   const getUnit = dynamic ? unit : () => unit;
   const floorFor = (name) => min === undefined ? (NON_NEGATIVE.has(canonicalUnit(name)) ? 0 : -Infinity) : min;
   const plain = typeof value === 'string' ? parseNumber(value, getUnit()) : NaN; // a bench file can hold "50m"
   let present = Number.isNaN(plain) ? value : plain;
+  let hasPendingDraft = draft !== null;
+  let acceptedRaw = raw;
+  let acceptedUnit = rawUnit;
   const show = () => (typeof present === 'string' ? present : present === null || present === undefined ? '' : fmt(present, showUnit ? getUnit() : '', digits));
-  const input = h('input', { class: 'number', type: 'text', inputmode: 'text', spellcheck: 'false', autocomplete: 'off', title, 'aria-label': title, value: show(), placeholder: empty ?? '' });
+  const input = h('input', { class: 'number', type: 'text', inputmode: 'text', spellcheck: 'false', autocomplete: 'off', title, 'aria-label': title, value: draft !== null ? draft : show(), placeholder: empty ?? '' });
   let errEl = null;
   const placeError = () => {
     if (!errEl || !input.isConnected) return;
@@ -239,11 +242,21 @@ export function numberBox({ value = null, unit = '', title = '', onChange, empty
     const text = input.value.trim();
     if (text === '' && empty !== null) {
       wrong('');
+      hasPendingDraft = false;
+      acceptedRaw = null;
+      acceptedUnit = name;
+      onDraft?.(null);
+      onAccept?.(null, name);
       if (present !== null) onChange((present = null));
       return true;
     }
     if (text.startsWith('{')) {
       wrong('');
+      hasPendingDraft = false;
+      acceptedRaw = text;
+      acceptedUnit = name;
+      onDraft?.(null);
+      onAccept?.(text, name);
       if (text !== present) onChange((present = text));
       return true;
     }
@@ -253,24 +266,35 @@ export function numberBox({ value = null, unit = '', title = '', onChange, empty
     else if (number < floor || number > max) wrong(`The value must be ${Number.isFinite(max) ? `between ${editText(floor)} and ${editText(max)}` : `${editText(floor)} or more`}.`);
     else {
       wrong('');
+      hasPendingDraft = false;
+      acceptedRaw = text;
+      acceptedUnit = name;
+      onDraft?.(null);
+      onAccept?.(text, name);
       if (number !== present) onChange((present = number));
       return true;
     }
+    onDraft?.(input.value);
     return false;
   };
-  let before = dynamic ? input.value : '';
+  let before = dynamic ? show() : '';
   const display = () => {
     input.value = show();
     if (dynamic) before = input.value;
   };
-  input.hasDraft = () => input.value !== before || input.classList.contains('wrong');
+  input.hasDraft = () => hasPendingDraft || input.value !== before || input.classList.contains('wrong');
+  input.addEventListener('input', () => {
+    hasPendingDraft = input.value !== before;
+    onDraft?.(hasPendingDraft ? input.value : null);
+  });
   input.addEventListener('focus', () => {
     if (dynamic ? !input.hasDraft() : !input.classList.contains('wrong')) input.value = before = editText(present, getUnit());
     input.select();
   });
-  input.addEventListener('blur', () => {
+  input.addEventListener('blur', (e) => {
+    if (deferBlurTo?.(e.relatedTarget)) return;
     const name = getUnit();
-    if (name !== null && (input.value === before || commit(name))) {
+    if (name !== null && (!input.hasDraft() || commit(name))) {
       wrong('');
       display();
     }
@@ -278,13 +302,15 @@ export function numberBox({ value = null, unit = '', title = '', onChange, empty
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       const name = getUnit();
-      if (name !== null && (input.value === before || commit(name))) {
+      if (name !== null && (!input.hasDraft() || commit(name))) {
         wrong('');
         input.value = before = editText(present, name);
         input.select();
       }
     } else if (e.key === 'Escape') {
       input.value = before;
+      hasPendingDraft = false;
+      onDraft?.(null);
       wrong('');
       input.blur();
     } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && typeof present !== 'string') {
@@ -314,7 +340,12 @@ export function numberBox({ value = null, unit = '', title = '', onChange, empty
     const name = getUnit();
     if (name === null) return false;
     if (dynamic) {
-      if (input.hasDraft() && !commit(name)) return false;
+      if (input.hasDraft()) {
+        if (!commit(name)) return false;
+      } else if (acceptedRaw !== null && acceptedUnit !== null && acceptedUnit !== name) {
+        input.value = acceptedRaw;
+        if (!commit(name)) return false;
+      }
       if (document.activeElement === input) before = input.value;
       else display();
     } else if (input.classList.contains('wrong') || document.activeElement === input || input.value !== show()) return commit(name);

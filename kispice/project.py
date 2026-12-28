@@ -114,10 +114,8 @@ class Project:
             except ParseError:
                 if not cached:
                     raise kicad.KiCadError("KiCad exported an unreadable netlist for %s." % self.root) from None
-                xml.unlink(missing_ok=True)
-                xml = exports.netlist(prune=False)
                 try:
-                    design = load_xml(xml, self.root.stem)
+                    design = exports.replace_netlist(lambda fresh: load_xml(fresh, self.root.stem))
                 except ParseError:
                     raise kicad.KiCadError("KiCad exported an unreadable netlist for %s." % self.root) from None
             notes = restore_blocks(schematic, design, self.root, LTSPICE)
@@ -136,8 +134,12 @@ class Project:
                 try:
                     spice = exports.spice(files)
                 except kicad.KiCadError as exc:
-                    self.notes.append("KiCad could not export the SPICE netlist. No schematic SPICE models were loaded; "
-                                      "KiSpice is using its own models where available. %s" % exc)
+                    if self.imported is not None:
+                        self.notes.append("KiCad could not export the SPICE netlist. No models from KiCad's SPICE export were loaded. "
+                                          "Imported LTspice models and bench overrides are still available. %s" % exc)
+                    else:
+                        self.notes.append("KiCad could not export the SPICE netlist. No schematic SPICE models were loaded; "
+                                          "KiSpice is using its own models where available. %s" % exc)
                 else:
                     try:
                         netlist = read_netlist(spice, design)

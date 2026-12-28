@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 _GROUND_LIKE = re.compile(r"(^|[/_+-])([A-Z]{0,4}GND[A-Z0-9]{0,4}|VSS[A-Z]?|0V|EARTH|COM)$", re.I)
+_UNCONNECTED_NET = re.compile(r"^unconnected-\(.*\)$")
 _RESERVED = {"time", "temper", "hertz", "gnd", "null", "pi", "e", "c", "i", "yes", "no", "true", "false", "all", "boltz", "echarge", "kelvin", "planck"}
 
 
@@ -143,6 +144,11 @@ def _plain(name: str) -> str:
 def is_ground_name(net: str) -> bool:
     """Return True for names such as GND, AGND, GNDA, VSS and 0V."""
     return net == "0" or bool(_GROUND_LIKE.search(net))
+
+
+def is_unconnected_net(design: Design, net: str) -> bool:
+    """Return True for KiCad's generated unconnected-(...) placeholder on a single-pin net."""
+    return bool(_UNCONNECTED_NET.match(net)) and len(design.nets.get(net, ())) <= 1
 
 
 def choose_ground(design: Design) -> Optional[str]:

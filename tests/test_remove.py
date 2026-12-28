@@ -392,6 +392,8 @@ class RemoveTests(unittest.TestCase):
         seen = {}
 
         def fake_run(cmd, capture_output=True, timeout=120.0, env=None, cwd=None):
+            if Path(cmd[0]).name == "locale":
+                return subprocess.CompletedProcess(cmd, 0, b"UTF-8\n", b"")
             seen["cmd"] = cmd
             seen["cwd"] = cwd
             out_idx = cmd.index("-o") + 1

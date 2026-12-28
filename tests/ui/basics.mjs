@@ -72,6 +72,112 @@ const tuneTarget = async ({ page, until, api, click, fill }) => {
       && error?.textContent === '1 V is a voltage. This box needs Hz.';
   }, target);
   assert(posts.length === 2, 'Find it submitted a solve with an invalid Target');
+
+  // Review 3: delayed Tab from Target to Find it preserves the draft across redraws.
+  await fill(measure, 'max(V(/OUT))');
+  await page.evaluate(() => document.activeElement.blur());
+  await until((sel) => document.querySelector(sel)?.value.endsWith('V'), target);
+  await fill(target, '2');
+  await page.keyboard.press('Enter');
+  await page.evaluate(() => {
+    const real = window.fetch;
+    const held = new Promise((resolve) => {
+      window.releaseExplain = () => { window.fetch = real; resolve(); };
+    });
+    window.fetch = async (url, opts) => {
+      const answer = await real(url, opts);
+      if (url.startsWith('/api/explain?expr=bw(')) await held;
+      return answer;
+    };
+  });
+  await fill(measure, 'bw(V(/OUT))');
+  await fill(target, '1 kHz');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Tab');
+  await until(() => document.activeElement?.textContent?.trim() === 'Find it');
+  await new Promise((r) => setTimeout(r, 350));
+  assert(await page.$eval(target, (e) => e.value === '1 kHz'), 'Tab to Find it lost the pending Target draft');
+  const beforeTabSolve = posts.length;
+  const tabReply = page.waitForResponse((r) => isSolve(r.request()));
+  await page.evaluate(() => window.releaseExplain());
+  await page.keyboard.press('Enter');
+  await tabReply;
+  assert(posts.length === beforeTabSolve + 1 && posts.at(-1).target === 1000, `Delayed Tab-then-Enter wrong target: ${JSON.stringify(posts.at(-1))}`);
+  await until(() => !document.querySelector('#tab-tune .progress-row'));
+
+  // Review 6: direct click on Find it with invalid Target (no preceding Enter) returns focus to Target.
+  const beforeDirect = posts.length;
+  await fill(target, '1 V');
+  await click(find);
+  await until((sel) => {
+    const el = document.querySelector(sel);
+    const error = document.getElementById(el?.getAttribute('aria-describedby') || '');
+    return document.activeElement === el && el?.getAttribute('aria-invalid') === 'true'
+      && error?.textContent === '1 V is a voltage. This box needs Hz.';
+  }, target);
+  assert(posts.length === beforeDirect, 'Direct click on Find it submitted a solve with an invalid Target');
+  await page.keyboard.press('Escape');
+
+  // Review 5: delayed same-unit (V to V) measurement change restores unit without clicking Find it.
+  await fill(measure, 'max(V(/OUT))');
+  await page.evaluate(() => document.activeElement.blur());
+  await until((sel) => document.querySelector(sel)?.value.endsWith('V'), target);
+  await fill(target, '2');
+  await page.keyboard.press('Enter');
+  await page.evaluate(() => document.activeElement.blur());
+  await until((sel) => document.querySelector(sel)?.value.replace('\u00a0', ' ') === '2 V', target);
+  await page.evaluate(() => {
+    const real = window.fetch;
+    const held = new Promise((resolve) => {
+      window.releaseExplain = () => { window.fetch = real; resolve(); };
+    });
+    window.fetch = async (url, opts) => {
+      const answer = await real(url, opts);
+      if (url.startsWith('/api/explain?expr=avg(')) await held;
+      return answer;
+    };
+  });
+  await fill(measure, 'avg(V(/OUT))');
+  await click('#tab-tune h3::-p-text(Find a value)');
+  await until((sel) => document.querySelector(sel)?.value === '2', target);
+  await page.evaluate(() => window.releaseExplain());
+  await until((sel) => document.querySelector(sel)?.value.replace('\u00a0', ' ') === '2 V', target);
+
+  // Review 4: switching bench analysis invalidates the old unit and rejects old-unit text.
+  await page.evaluate(() => import('/js/core.js').then((c) => c.editBench((b) => {
+    b.analysis = { type: 'tran', stop: '5m' };
+  })));
+  await fill(measure, 'xmax(V(/OUT))');
+  await page.evaluate(() => document.activeElement.blur());
+  await until((sel) => document.querySelector(sel)?.value.endsWith('s'), target);
+  await page.evaluate(() => import('/js/core.js').then((c) => c.editBench((b) => {
+    b.analysis = { type: 'ac', source: 'SIG1', start: 10, stop: '100k', points: 20 };
+  })));
+  await until((sel) => document.querySelector(sel)?.value.endsWith('Hz'), target);
+  await fill(target, '1 ms');
+  await page.keyboard.press('Enter');
+  await until((sel) => {
+    const el = document.querySelector(sel);
+    const error = document.getElementById(el?.getAttribute('aria-describedby') || '');
+    return el?.getAttribute('aria-invalid') === 'true' && error?.textContent === '1 ms is a time. This box needs Hz.';
+  }, target);
+  await fill(target, '1 kHz');
+  await page.keyboard.press('Enter');
+  await page.evaluate(() => document.activeElement.blur());
+  await until((sel) => !document.querySelector(sel)?.hasAttribute('aria-invalid') && document.querySelector(sel)?.value.endsWith('Hz'), target);
+  const beforeSwitch = posts.length;
+  await page.evaluate(() => import('/js/core.js').then((c) => c.editBench((b) => {
+    b.analysis = { type: 'tran', stop: '5m' };
+  })));
+  await until((sel) => document.querySelector(sel)?.value.endsWith('s'), target);
+  await click(find);
+  await until((sel) => {
+    const el = document.querySelector(sel);
+    const error = document.getElementById(el?.getAttribute('aria-describedby') || '');
+    return el?.getAttribute('aria-invalid') === 'true' && error?.textContent === '1 kHz is a frequency. This box needs s.';
+  }, target);
+  assert(posts.length === beforeSwitch, 'Find it submitted Target accepted under the old analysis unit');
+
   page.off('request', countSolve);
 };
 

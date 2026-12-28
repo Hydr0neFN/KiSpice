@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence,
 
 from .. import bench as benchmod
 from ..expr import ExprError, Value, Wave, number, parse, signals, unit_of
-from ..kicad.design import is_ground_name
+from ..kicad.design import is_ground_name, is_unconnected_net
 from ..ngspice.deck import DeckError, describe
 from ..ngspice.engine import Cancelled, EngineError
 from ..parts.ics import amplifiers, supply_pins
@@ -474,7 +474,7 @@ def preflight(project: Project, point: Optional["Point"] = None) -> List[Dict[st
             add("warning", "model", "%s: %s" % (ref, m.issue), [ref])
         if m.write is not None and m.origin == "generic" and m.kind in ("opamp", "comparator"):
             missing = ["%s (%s)" % (p.number, p.name) for p in supply_pins(design.components[ref])
-                       if p is not None and (not p.net or p.net.startswith("unconnected-"))]
+                       if p is not None and (not p.net or is_unconnected_net(design, p.net))]
             if missing:
                 pins = "pins %s are" % " and ".join(missing) if len(missing) > 1 else "pin %s is" % missing[0]
                 add("warning", "missing-power-pins", "%s: power %s not connected. Place the power unit or check its wiring." % (ref, pins), [ref])
