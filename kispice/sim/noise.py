@@ -19,13 +19,7 @@ from .analysis import Simulator, small_signal
 _NOISY_DEVICES = frozenset("rdqmj")
 _PASSIVE_KINDS = frozenset(("R", "C", "L", "bead", "fuse", "nettie", "short", "jumper", "switch", "thermistor", "battery", "open", "wire"))
 _JUNCTIONS = frozenset(("diode", "led", "zener", "schottky", "tvs", "bjt", "mosfet", "jfet", "bridge", "thermistor"))  # ngspice knows the noise of these devices
-_NOISE_SUB = frozenset((
-    "1overf", "thermal", "id", "ig", "ib", "ic", "is",
-    "rs", "rd", "rb", "rc", "re", "rg", "rbb", "rds", "rgd", "rgs", "rbs", "rbd", "rbi", "rbo", "rgi",
-    "fn", "fnoi", "tnoi", "shot", "flicker", "gds", "gm", "cor", "unc", "fl", "th",
-    "igi", "igs", "igd", "igb",
-))
-_PREFIX = "onoise_total_"
+_PREFIX = "onoise_total"
 
 
 @dataclass
@@ -173,40 +167,37 @@ def _reals(plot: Any, name: str) -> List[float]:
     return [float(v.real if isinstance(v, complex) else v) for v in plot.read(name)]
 
 
+def _whole_devices(names: Sequence[str], mark: str) -> List[str]:
+    """Leave out the noise sources inside a device: d_d1_id is one source of d_d1, and its noise is already in d_d1.
+
+    A device has names of sources below it, a source has none. A switch (S, W) has no sources.
+    Never count a source on its own: for one that the model does not have (sidewall of a diode), ngspice gives any number."""
+    known = set(names)
+    above = {name: [name[:i] for i, char in enumerate(name) if char == mark] for name in names}
+    devices = {head for heads in above.values() for head in heads}
+    return [name for name in names if name in devices or name[:1] in ("s", "w") or not known.intersection(above[name])]
+
+
 def _device_totals(plot: Any, deck: Deck, spectra: Any, powers: List[float], onoise: List[float], total: float) -> List[Dict[str, Any]]:
     """Give the RMS output noise of each part without double-counting sub-components.
 
     It uses the spectrum of each device. The totals of ngspice are wrong at a sharp resonance, and missing or 0 with the version of KiCad 9."""
-    raw = [name[len(_PREFIX):] for name in plot.names if name.startswith(_PREFIX)]
-
     by_tag = {tag.lower(): ref for ref, tag in deck.tags.items()}
-    # Drop sub-component breakdown vectors (e.g. r_r1_thermal, q.x_u1.q1_ic).
-    top_devs: List[str] = []
-    for dev in raw:
-        is_sub = False
-        for other in raw if re.sub(r"^[a-z]_", "", dev.lower()) not in by_tag else ():  # a part can have the name R1_TH
-            if dev != other and dev.startswith(other + "_"):
-                suffix = dev[len(other) + 1:]
-                if suffix in _NOISE_SUB:
-                    is_sub = True
-                    break
-        if not is_sub:
-            top_devs.append(dev)
-
     by_ref: Dict[str, float] = {}
-    for dev in top_devs:
-        if dev.startswith("r__"):  # r__N: the resistor of 1 Tohm that KiSpice puts at each net
-            continue
-        density = "onoise_" + dev
-        if powers and density in spectra:
-            val = math.sqrt(_part_of(powers, onoise, _reals(spectra, density)))
-        else:
-            val = float(plot.read(_PREFIX + dev)[0])
-        if not (math.isfinite(val) and val > 0.0):
-            continue
-        ref = _map_device(dev, by_tag)
-        prev = by_ref.get(ref, 0.0)
-        by_ref[ref] = math.hypot(prev, val)
+    for mark in "_.":  # onoise_total_m_q1, but onoise_total.m_q1 for BSIM3 and BSIM4
+        start = _PREFIX + mark
+        for dev in _whole_devices([name[len(start):] for name in plot.names if name.startswith(start)], mark):
+            if dev.startswith("r__"):  # r__N: the resistor of 1 Tohm that KiSpice puts at each net
+                continue
+            density = "onoise" + mark + dev
+            if powers and density in spectra:
+                val = math.sqrt(_part_of(powers, onoise, _reals(spectra, density)))
+            else:
+                val = float(plot.read(start + dev)[0])
+            if not (math.isfinite(val) and val > 0.0):
+                continue
+            ref = _map_device(dev, by_tag)
+            by_ref[ref] = math.hypot(by_ref.get(ref, 0.0), val)
 
     rows = [{"ref": ref, "rms": rms, "share": (rms / total) ** 2 if math.isfinite(total) and total > 0.0 else 0.0} for ref, rms in by_ref.items()]
     rows.sort(key=lambda r: -r["rms"])

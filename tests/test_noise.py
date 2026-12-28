@@ -15,7 +15,7 @@ from kispice.kicad.spicefile import KicadNetlist
 from kispice.ngspice.deck import DeckError
 from kispice.parts.model import Block, Model, Param
 from kispice.sim.analysis import Simulator, build_deck
-from kispice.sim.noise import noise, noise_csv
+from kispice.sim.noise import _whole_devices, noise, noise_csv
 from tests import ngrun
 
 K_B = 1.380649e-23
@@ -231,9 +231,70 @@ class NoiseTest(unittest.TestCase):
             self.assertAlmostEqual(coarse[ref], fine[ref], delta=0.03)
         self.assertAlmostEqual(sum(coarse.values()), 1.0, delta=0.001)
 
-        # CLI parser default points must also be 200.
-        args = parser().parse_args(["noise", "proj", "/OUT", "--source", "SIG1", "--band", "10", "100k"])
-        self.assertEqual(args.points, 200)
+    def test_a_bsim_mosfet_is_in_the_table(self) -> None:
+        """ngspice writes onoise.m_q1 for BSIM3 and BSIM4, but onoise_m_q1 for the other models."""
+        cards = {1: "VTO=1 KP=2e-2 RD=10 RS=5 KF=1e-25 AF=1", 8: "VTH0=1 RSH=10 KF=1e-25 AF=1",
+                 14: "VTH0=1 RSH=10 RBODYMOD=1 RGATEMOD=1 FNOIMOD=1 TNOIMOD=1 KF=1e-25"}
+        for level, values in cards.items():
+            for inside in (False, True):
+                with self.subTest(level=level, subcircuit=inside):
+                    design = Design("stage")
+                    for ref, nets in (("R1", ("IN", "G")), ("R2", ("VCC", "OUT")), ("Q1", ("OUT", "G", "GND"))):
+                        comp = Component(ref, ref, part=ref[0])
+                        comp.pins = {str(i): Pin(ref, str(i), str(i), net=net) for i, net in enumerate(nets, 1)}
+                        design.components[ref] = comp
+                    _wire_nets(design)
+                    design.set_ground("GND")
+                    card = ".model MM NMOS(LEVEL=%d %s)" % (level, values)
+                    mosfet = Model("Q1", "mosfet", "user", pins=("1", "2", "3"))
+
+                    def write(w, mm, card=card, inside=inside):
+                        d, g, s = w.node("1"), w.node("2"), w.node("3")
+                        if inside:
+                            block = Block("stage", "stage", [".subckt stage d g s", "M1 d g s s MM L=1u W=100u", card, ".ends stage"])
+                            w.add("X", "", "%s %s %s %s" % (d, g, s, w.use(block)))
+                        else:
+                            w.add("M", "", "%s %s %s %s %s L=1u W=100u" % (d, g, s, s, w.use(Block("MM", "MM", [card]))))
+                    mosfet.write = write
+                    b = benchmod.normalize({"sources": [
+                        {"id": "V1", "type": "generator", "plus": "IN", "shape": "dc", "offset": 1.5, "rout": 1e-3},
+                        {"id": "V2", "type": "generator", "plus": "VCC", "shape": "dc", "offset": 10.0, "rout": 1e-3}]})
+                    proj = _fake_project(design, {"R1": _res_model("R1", 10e3), "R2": _res_model("R2", 1e3), "Q1": mosfet}, b)
+                    result = noise(self.sim, proj, "OUT", "V1", 10.0, 1e6)
+                    shares = {p["ref"]: p["share"] for p in result.parts}
+                    self.assertGreater(shares.get("Q1", 0.0), 0.05, shares)
+                    self.assertAlmostEqual(sum(shares.values()), 1.0, delta=0.001, msg=shares)
+
+    def test_the_sidewall_of_a_diode_counts_one_time(self) -> None:
+        """ngspice has separate names for the sidewall. Without a sidewall their values are not set and can be any number."""
+        design = Design("diode")
+        for ref, nets in (("R1", ("IN", "OUT")), ("D1", ("OUT", "GND"))):
+            comp = Component(ref, ref, part=ref[0])
+            comp.pins = {str(i): Pin(ref, str(i), str(i), net=net) for i, net in enumerate(nets, 1)}
+            design.components[ref] = comp
+        _wire_nets(design)
+        design.set_ground("GND")
+        b = benchmod.normalize({"sources": [{"id": "V1", "type": "generator", "plus": "IN", "shape": "dc", "offset": 5, "rout": 1e-3}]})
+        for sidewall in ("", " JSW=1e-12 NS=1 RSW=5"):
+            with self.subTest(sidewall=sidewall):
+                diode = Model("D1", "diode", "user", pins=("1", "2"))
+                diode.write = lambda w, mm, card=".model DS D(IS=1e-14 RS=1%s)" % sidewall: w.add(
+                    "D", "", "%s %s %s PJ=1" % (w.node("1"), w.node("2"), w.use(Block("DS", "DS", [card]))))
+                result = noise(self.sim, _fake_project(design, {"R1": _res_model("R1", 1e3), "D1": diode}, b), "OUT", "V1", 10.0, 1e5)
+                shares = {p["ref"]: p["share"] for p in result.parts}
+                self.assertGreater(shares["D1"], 0.1, shares)
+                self.assertAlmostEqual(sum(shares.values()), 1.0, delta=0.001, msg=shares)
+
+    def test_noise_sources_are_not_devices(self) -> None:
+        def names(device: str, mark: str, *sources: str) -> list:
+            return [device] + [device + mark + source for source in sources]
+
+        flat = (names("d_d1_1", "_", "1overfsw", "idsw", "rsw", "1overf", "id", "rs") + names("r_r1", "_", "1overf", "thermal")
+                + names("r_r1_th", "_", "1overf", "thermal") + names("r_c1_esr", "_", "1overf", "thermal")
+                + names("m.x_q1.m1", "_", "id", "rd") + ["s_k1", "s_k1_2"])
+        self.assertEqual(_whole_devices(flat, "_"), ["d_d1_1", "r_r1", "r_r1_th", "r_c1_esr", "m.x_q1.m1", "s_k1", "s_k1_2"])
+        dotted = names("m_q2", ".", "corl", "rbdb", "id") + names("m.x_q1.m1", ".", "id") + names("m.x_q1.m10", ".", "id")
+        self.assertEqual(_whole_devices(dotted, "."), ["m_q2", "m.x_q1.m1", "m.x_q1.m10"])
 
     def test_too_many_frequencies_are_refused(self) -> None:
         design = Design("many")
@@ -253,6 +314,7 @@ class NoiseTest(unittest.TestCase):
         args = parser().parse_args(["noise", "proj", "/OUT", "--source", "SIG1", "--band", "10", "100k", "--points", "30", "--csv", "n.csv", "--json"])
         self.assertEqual((args.work.__module__, args.output, args.source, args.band, args.points, args.csv, args.json),
                          ("kispice.features.noise", "/OUT", "SIG1", ["10", "100k"], 30, "n.csv", True))
+        self.assertEqual(parser().parse_args(["noise", "proj", "/OUT", "--source", "SIG1", "--band", "10", "100k"]).points, 200)
 
 
 class NoiseCsvTest(unittest.TestCase):
