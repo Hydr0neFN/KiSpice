@@ -27,7 +27,7 @@ The exit code is 0 (cool enough), 1 (too hot, or thermal runaway), 2 (error) or 
 - **Board.** The copper of each layer, the vias and the board material on a grid of 0.5 mm (1 mm for a large board). Both faces lose heat to the air and by radiation. The air is still, without another [cooling](#cooling). The heat of a part goes in through its pads.
 - **Junction.** The board under the part, plus the power times the thermal resistance. A part with an exposed pad or a tab uses `RthJC`, any other known package `RthJB`. When the thermal resistance of a part is not known and the part can be too hot, the result is not complete. A part that stands in free air (TO-220) uses
   `RthJA` and gives no heat to the board. A TO-220 with its tab down also uses `RthJA`, because its footprint has no copper for the tab, but it heats the board through its pins. `RthJA` knows nothing
-  of the other parts, so KiSpice adds the heat that they bring to this place.
+  of the other parts, so KiSpice adds the heat that they bring to this place. When the board under that part is hotter than the `RthJA` estimate, KiSpice keeps the board temperature and adds a note to the part.
 - **Loop.** A warm part takes another power. At an operating point, KiSpice repeats the circuit and the heat until both agree, or says that the part runs away. A transient runs again until the temperatures stay, at most 5 times.
 - **Pulses.** With the thermal network of a part ("5 1m; 10 100m": pairs of K/W and seconds, or a PLECS XML file), a transient shows the temperature of the junction over the time.
 
@@ -96,6 +96,10 @@ kispice heat PROJECT --box 0.06 --sink U1=10            # a closed box, and a he
 | `plate_h` | heat transfer of the gap to the plate in W/m²K | 1000 (a pad of 1 mm with 1 W/mK), assumed |
 | `box` | free outer surface of a closed box in m² | no box |
 | `box_u` | heat transfer through the wall of the box in W/m²K | 5.5 (painted sheet steel), assumed |
+| `parts.REF.ja` | junction-to-ambient thermal resistance override in K/W | model value, if available |
+| `parts.REF.jb` | junction-to-board thermal resistance override in K/W | model value, if available |
+| `parts.REF.jc` | junction-to-case thermal resistance override in K/W | model value, if available |
+| `parts.REF.limit` | temperature limit override in °C | typical limit for the part type |
 | `parts.REF.sink` | heatsink to the air in K/W | no heatsink |
 | `parts.REF.rcs` | case to heatsink in K/W | 0.5, assumed |
 | `parts.REF.jct` | junction to the top of the case in K/W | see below |
@@ -166,7 +170,7 @@ Add a temperature limit in the tab **Checks** (**Add a temperature limit**) or i
 {"name": "Q1", "heat": "Q1", "max": 110, "margin": 0, "analysis": {"type": "tran", "stop": "20m"}}
 ```
 
-For each part in scope, the limit is the lower of `max` and the limit of the part (`heat.parts[REF].limit`, else the typical limit), minus `margin`. A typed `max` that is equal to or below the typical limit removes the typical-limit doubt. `kispice check` and **Run all** run one heat study per distinct analysis (operating point or transient only). AC and DC analyses give an error row.
+For each part in scope, the limit is the lower of `max` and the limit of the part (`heat.parts[REF].limit`, else the typical limit), minus `margin`. Before the first run, Checks shows the configured cap or Part limit and the margin; after a result it shows the effective limit with the margin already subtracted. A typed `max` that is equal to or below the typical limit removes the typical-limit doubt. `kispice check` and **Run all** run one heat study per distinct analysis (operating point or transient only). AC and DC analyses give an error row.
 
 - `fail`: a part in scope is above its limit, or the study ended in thermal runaway.
 - `error`: the study raised an error, the reference is unknown, or no part in scope has a temperature.
@@ -204,7 +208,7 @@ kispice heat-compare PROJECT --with OTHER.kicad_pro
 kispice heat-compare PROJECT --rev HEAD~1 --png compare.png
 ```
 
-By default, both boards use the bench of `PROJECT`, so that only the board differs. The options of `kispice heat` for power and cooling (`--power`, `--air`, `--sink`, ...) work here too, for both boards. Pass `--own-bench` to let the other board use its own bench file: then the options change only `PROJECT`. `--with` accepts the same project forms as the other commands (`.kicad_pro`, `.kicad_pcb`, `.kicad_sch` or a project folder). `--rev` exports the project folder from that git revision into a temporary folder using safe git plumbing commands only.
+By default, both boards use the bench of `PROJECT`, so that only the board differs. The options of `kispice heat` for power and cooling (`--power`, `--air`, `--sink`, ...) work here too, for both boards. Pass `--own-bench` to let the other board use its own bench file: then the options change only `PROJECT`. `--with` accepts another KiCad project (folder, `.kicad_pro`, `.kicad_sch`), or a second `.kicad_pcb` of the same circuit. `--rev` exports the project folder from that git revision into a temporary folder using safe git plumbing commands only.
 
 The exit code is the same as `heat` for `PROJECT`: 0 (cool enough), 1 (too hot, or thermal runaway), 2 (error) or 3 (not complete). It is also 3 when the study of the older board has a doubt, for example a circuit that did not settle.
 
@@ -222,9 +226,9 @@ The table lists each part with its temperature before and now, and the signed ch
 
 ## Report
 
-Click **Save report** in the **Heat** tab, run `kispice heat --html report.html`, or call `GET /api/heat/report`. KiSpice writes one HTML5 file with inline CSS and data-URI PNG maps. It has no scripts, no external links, no computer paths and no user name, so it opens and prints offline without KiSpice.
+Click **Save report** in the **Heat** tab, run `kispice heat --html report.html`, or call `GET /api/heat/report`. For `--html`, the output folder must already exist. KiSpice writes one HTML5 file with inline CSS and data-URI PNG maps. It has no scripts, no computer paths and no user name, and it loads nothing from the network (its one link goes to this page on GitHub), so it opens and prints offline without KiSpice.
 
-The report contains the title and state, a summary, the top and bottom copper maps with the 10 hottest part references, the table of parts (with parts without power in one line at the end), the copper current table, and **What this is based on** (assumptions, cooling, per-part power, thermal resistance, limit, any extra `bench.heat` keys, and the notes). **Where the heat comes from** gives the shares of the hottest parts. The settings are those of the study, also when the bench changed after it.
+The report contains the title and state, a summary, and the top and bottom copper maps with the 10 hottest part references. It shows the table of parts, including Margin (K). Parts without power are in one line at the end of that table. **Where the heat comes from** gives the shares of the hottest parts. The report also shows the copper current table and **What this is based on** (assumptions, cooling, per-part power, thermal resistance, limit, any extra `bench.heat` keys, and the notes). The settings are those of the study, also when the bench changed after it.
 
 ## Limits
 

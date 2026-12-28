@@ -205,6 +205,8 @@ def spectrum(wave: Wave, low: Optional[float] = None, high: Optional[float] = No
         raise ExprError("Spectrum needs a real transient trace.")
     if len(wave) < MIN_SAMPLES:
         raise ExprError("Spectrum needs at least %d samples (got %d)." % (MIN_SAMPLES, len(wave)))
+    if low is not None and high is not None and low >= high:
+        raise ExprError("Spectrum start time must be less than end time.")
     part = _window(wave, low, high) if low is not None or high is not None else wave
     if len(part) < MIN_SAMPLES:
         raise ExprError("Spectrum needs at least %d samples in the window (got %d)." % (MIN_SAMPLES, len(part)))
@@ -236,13 +238,15 @@ def spectrum(wave: Wave, low: Optional[float] = None, high: Optional[float] = No
         high_band = max((m for f, m in zip(freqs, mags) if f >= cutoff), default=0.0)
         if largest > 0.0 and high_band > 0.01 * largest:
             notes.append("The largest value in the top tenth of the band is above 1 % of the largest peak: the time steps are too coarse.")
+        if peaks[0]["f"] * steps > 1.0 / 32.0:
+            notes.append("Fewer than 32 transient samples per cycle of the strongest peak. Small peaks may be sampling artifacts. Reduce Longest step and rerun.")
     return Spectrum(freqs, amps, resolution, top, peaks, notes, key)
 
 
-def spectrum_csv(traces: Sequence[Dict[str, Any]]) -> str:
+def spectrum_csv(traces: Sequence[Dict[str, Any]], *, line_end: str = "\n") -> str:
     """Format one or more spectrum traces as CSV text."""
     buf = io.StringIO()
-    writer = csv.writer(buf, lineterminator="\n")
+    writer = csv.writer(buf, lineterminator=line_end)
     head = ["frequency"]
     for i, tr in enumerate(traces):
         name = tr.get("label") or ("step%d" % (i + 1) if len(traces) > 1 else "magnitude")

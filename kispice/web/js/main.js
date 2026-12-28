@@ -61,8 +61,15 @@ async function moreSettings() {
     row('DC sources', h('label', { class: 'tick' }, h('input', { type: 'checkbox', checked: a.startup, onchange: (e) => setAnalysis({ startup: e.target.checked }) }), 'rise from 0 in the first 20 µs'));
   }
   if (a.type === 'ac') row('Points per decade', numberBox({ value: a.points, title: 'Points per decade', min: 1, max: 1000, onChange: (v) => setAnalysis({ points: v }) }));
+  const fastHint = h('p', { class: 'hint', style: { margin: '4px 0 0' }, hidden: options.preset !== 'fast' }, 'Fast: check ripple and losses with Precise or a smaller longest step.');
   const setOption = (changes) => editBench((b) => Object.assign(b.options, changes) && undefined).catch(report);
-  row('Accuracy', h('select', { onchange: (e) => setOption({ preset: e.target.value }) }, app.info.presets.map((p) => h('option', { value: p, selected: p === options.preset }, { fast: 'Fast', normal: 'Normal', precise: 'Precise' }[p] || p))));
+  const presetSelect = h('select', {
+    onchange: (e) => {
+      fastHint.hidden = e.target.value !== 'fast';
+      setOption({ preset: e.target.value });
+    },
+  }, app.info.presets.map((p) => h('option', { value: p, selected: p === options.preset }, { fast: 'Fast', normal: 'Normal', precise: 'Precise' }[p] || p)));
+  row('Accuracy', h('div', null, presetSelect, fastHint));
   row('Parts marked DNP', h('label', { class: 'tick' }, h('input', { type: 'checkbox', checked: options.fit_dnp, onchange: (e) => setOption({ fit_dnp: e.target.checked }) }), 'simulate them too'));
   await dialog({ title: 'Settings of the run', body: h('div', { class: 'fields' }, rows), buttons: [{ label: 'Done', value: true, kind: 'primary' }] });
 }
@@ -84,8 +91,8 @@ const top = panel($('top'), () => {
       ...analysisFields(),
       h('button', { class: 'btn quiet icon-only', title: 'More settings of the run', onclick: moreSettings }, icon('more'))),
     running
-      ? h('button', { class: 'btn primary', id: 'run', data: { key: 'run' }, title: running.title, onclick: () => stopJob(running.id) }, icon('stop'), 'Stop')
-      : h('button', { class: 'btn primary', id: 'run', data: { key: 'run' }, title: 'Run the analysis (Space)', onclick: run }, icon('run'), 'Run'),
+      ? h('button', { class: 'btn primary', id: 'run', data: { key: 'run' }, disabled: !app.online, title: app.online ? running.title : 'The connection to KiSpice is lost.', onclick: () => stopJob(running.id) }, icon('stop'), 'Stop')
+      : h('button', { class: 'btn primary', id: 'run', data: { key: 'run' }, disabled: !app.online, title: app.online ? 'Run the analysis (Space)' : 'The connection to KiSpice is lost.', onclick: run }, icon('run'), 'Run'),
     h('button', { class: 'btn', data: { key: 'live' }, 'aria-pressed': String(app.live), disabled: type === 'op', title: type === 'op' ? 'The operating point is always live.' : 'Run again after each change, also while a slider moves', onclick: () => setLive(!app.live) }, icon('live'), 'Live'),
     h('span', { class: 'space' }),
     h('button', { class: 'btn quiet icon-only', title: 'Undo (Ctrl+Z)', disabled: !s.undo, onclick: () => step('undo') }, icon('undo')),
@@ -100,10 +107,17 @@ const step = (name) => core.api('POST', `/api/${name}`, {}).catch(report);
 
 /** Run the analysis. A failure shows the parts and the messages of the simulator. */
 export async function run() {
-  if ([...app.jobs.values()].some((j) => j.kind === 'run')) return;
+  if (!app.online || [...app.jobs.values()].some((j) => j.kind === 'run')) return;
+  const active = document.activeElement;
+  if (active?.matches('#analysis input') && typeof active.validate === 'function') active.validate();
+  const bad = document.querySelector('#analysis input[aria-invalid="true"]');
+  if (bad) return bad.focus();
+  const said = document.querySelector('#said'); // for a screen reader: the curves tell it nothing
+  said.textContent = '';
   try {
     const job = await startRun();
     if (job.result?.error) toast('warning', `The run stopped early. ${job.result.error}`);
+    else said.textContent = 'Run finished.';
   } catch (error) {
     if (!error.stopped) toast('error', error.message, error.log?.length ? { label: 'Details', action: () => showLog(error) } : null);
   }
@@ -124,7 +138,7 @@ function showLog({ message, parts = [], log = [], code = '' }) {
 const refButton = (ref) => h('button', { class: 'ref', type: 'button', onclick: (e) => { e.target.closest('dialog')?.close(''); core.select({ kind: 'part', ref }, 'link'); openTab('parts', { ref }); } }, ref);
 
 function drawProgress() {
-  const job = [...app.jobs.values()].find((j) => j.kind !== 'op');
+  const job = app.online ? [...app.jobs.values()].find((j) => j.kind !== 'op') : null;
   $('progress').hidden = !job;
   if (job) $('progress').style.setProperty('--done', job.total ? Math.min(1, job.done / job.total) : 0.05);
 }
@@ -188,7 +202,9 @@ function bannerContent() {
     const names = state.unpowered.filter((u) => u.volts).map((u) => netLabel(u.net));
     return { text: `${names.length ? `${names.slice(0, 4).join(', ')}${names.length > 4 ? ' and more' : ''}` : 'Some supply nets'} ${names.length === 1 ? 'has' : 'have'} no supply yet.`, button: [`Add ${state.suggested === 1 ? 'the supply' : `${state.suggested} supplies`}`, (b) => act(b, () => core.api('POST', '/api/supplies', {}))] };
   }
-  if (!state.bench.sources.some((s) => s.on) && !state.parts.some((p) => p.origin === 'kicad')) return { text: 'Nothing powers this circuit. Select a net, then use Attach.' };
+  if (!state.schematic_batteries?.length && !state.bench.sources.some((s) => s.on) && !state.parts.some((p) => p.origin === 'kicad')) {
+    return { text: 'Nothing powers this circuit. Select a net, then use Attach.' };
+  }
   const bad = op?.preflight?.find((p) => p.level === 'error');
   if (bad) return { kind: 'error', text: bad.text, button: ['Show', () => openTab('checks')] };
   return null;
@@ -294,14 +310,78 @@ const HELP = [
   ['/', 'Open the plot and add a trace.'], ['F', 'Show all.'], ['Space', 'Run the analysis.'], ['Esc', 'Clear the selection.'], ['Ctrl + Z', 'Undo. Ctrl + Shift + Z is redo.'], [`1 to ${TABS.length}`, 'The tabs on the right.'],
 ];
 
+const GROUP_LABELS = {
+  bench: 'Delete bench files (NAME.kispice.json)',
+  backups: 'Delete backup folders (kispice-backups/)',
+  models: 'Delete model files (kispice-models/, kispice.kicad_sym, sym-lib-table entry)',
+};
+
+async function openRemove() {
+  let plan;
+  try {
+    plan = await core.api('GET', '/api/remove');
+  } catch (error) {
+    report(error);
+    return;
+  }
+  const boxes = new Map();
+  const projects = Array.isArray(plan.projects) ? plan.projects : [];
+  const optionRows = [];
+  for (const key of ['bench', 'backups', 'models']) {
+    const withGroup = projects.filter((p) => p.groups && p.groups[key]);
+    if (!withGroup.length) continue;
+    const refused = withGroup.filter((p) => p.groups[key].refused);
+    const allRefused = refused.length === withGroup.length;
+    const input = h('input', { type: 'checkbox', checked: false, disabled: allRefused, data: { group: key } });
+    boxes.set(key, input);
+    const note = refused.length ? h('div', { class: 'hint' }, refused.map((p) => `${p.name}: ${p.groups[key].reason}`).join(' ')) : null;
+    const takes = allRefused ? withGroup : withGroup.filter((p) => !p.groups[key].refused);
+    const where = takes.length === 1 ? takes[0].name : `${takes.length} projects`;
+    optionRows.push(h('div', null, h('label', { class: 'tick' }, input, `${GROUP_LABELS[key]} in ${where}`), note));
+  }
+
+  const listItems = (items, render) => (items.length ? h('ul', { class: 'remove-list' }, items.map(render)) : h('p', { class: 'hint' }, 'Nothing.'));
+  const goes = [
+    ...(plan.goes || []),
+    ...(plan.change || []).map((ch) => ({ path: ch.path, note: ch.skip_reason || ch.detail || '' })),
+  ];
+  const stays = plan.stays || [];
+  const body = h('div', { class: 'remove-dialog' },
+    h('h3', null, 'What goes'),
+    listItems(goes, (it) => h('li', null, h('code', null, it.path), it.note ? h('span', { class: 'hint' }, ` (${it.note})`) : null)),
+    h('h3', null, 'What stays'),
+    listItems(stays, (it) => h('li', null, h('code', null, it.path), it.reason ? h('span', { class: 'hint' }, ` (${it.reason})`) : null)),
+    optionRows.length > 0 && [h('h3', null, 'Optional project files'), h('div', { class: 'remove-options' }, optionRows)],
+    (plan.notes || []).map((note) => h('p', { class: 'hint', style: { 'margin-top': '8px' } }, note)));
+
+  const ok = await dialog({
+    title: 'Remove KiSpice',
+    wide: true,
+    body,
+    buttons: [{ label: 'Cancel', value: false }, { label: 'Remove', value: true, kind: 'danger' }],
+  });
+  if (!ok) return;
+  const chosen = [...boxes.entries()].filter(([, input]) => input.checked && !input.disabled).map(([key]) => key);
+  try {
+    const answer = await core.api('POST', '/api/remove', { delete: chosen });
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith('kispice.')) localStorage.removeItem(key);
+    }
+    location.href = answer.url;
+  } catch (error) {
+    report(error);
+  }
+}
+
 const help = async () => {
   const answer = await dialog({
     title: 'How to use the bench',
     body: h('div', null, h('div', { class: 'help' }, HELP.map(([key, text]) => [h('kbd', null, key), h('span', null, text)])),
       h('p', { class: 'hint', style: { 'margin-top': '14px' } }, `KiSpice ${app.info.version}. KiCad ${app.state.kicad}. Numbers: 4.7k, 100n, 1M is mega, 1m is milli.`)),
-    buttons: [{ label: 'Report a problem', value: 'report' }, { label: 'Close', value: true, kind: 'primary' }],
+    buttons: [{ label: 'Report a problem', value: 'report' }, { label: 'Remove KiSpice...', value: 'remove' }, { label: 'Close', value: true, kind: 'primary' }],
   });
   if (answer === 'report') openReport();
+  else if (answer === 'remove') openRemove();
 };
 
 function keys(e) {
@@ -355,6 +435,7 @@ async function boot() {
   system.addEventListener('change', () => stored('theme') || setTheme(system.matches ? 'dark' : 'light'));
   const wait = h('p', { class: 'empty' }, 'KiSpice reads the project.');
   $('sheet').append(wait);
+  on('closed', () => document.body.append(h('div', { id: 'ended' }, h('h2', null, 'KiSpice has ended'), h('p', { class: 'hint' }, 'Open it again from KiCad or from the terminal. You can close this page.'))));
   try {
     await core.start();
   } catch (error) {
@@ -371,8 +452,9 @@ async function boot() {
   showPlot(app.runs.length > 0);
   $('tabs').addEventListener('keydown', tabKeys);
   addEventListener('keydown', keys);
-  for (const name of ['state', 'sheet', 'view', 'live', 'link']) on(name, top.later);
+  for (const name of ['state', 'sheet', 'view', 'live', 'link', 'online']) on(name, top.later);
   for (const name of ['state', 'op', 'online']) on(name, banner.later);
+  on('online', drawProgress);
   for (const name of ['state', 'op', 'checks', 'tab']) on(name, drawTabs);
   on('view', drawViews);
   on('job', (job) => {
@@ -383,7 +465,6 @@ async function boot() {
   on('runs', () => {
     if (currentRun() && $('plot').hidden && currentRun().created * 1000 > Date.now() - 4000) showPlot(true);
   });
-  on('closed', () => document.body.append(h('div', { id: 'ended' }, h('h2', null, 'KiSpice has ended'), h('p', { class: 'hint' }, 'Open it again from KiCad or from the terminal. You can close this page.'))));
   await Promise.all([load('sheet', $('sheet')), load('board', $('board')), load('plot', $('plot')), ...TABS.map(([id]) => load(id, $(`tab-${id}`)))]);
   document.body.dataset.ready = 'true';
 }

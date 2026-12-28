@@ -332,6 +332,64 @@ const mainScenario = async ({ page, shot, until, api, click, forgive }) => {
   await until(() => document.querySelector('dialog[open] svg.chart'));
   await shot('plot-charts');
   await page.keyboard.press('Escape');
+
+  // A trace that the new run does not have: the curve of the earlier run goes away
+  await page.evaluate(async () => {
+    const c = await import('/js/core.js');
+    await c.startRun();
+    await c.probe('I(SIG1)', { add: true });
+  });
+  await until(async () => (await import('/js/plot.js')).debugState().curves === 4);
+  await page.evaluate(async () => {
+    const c = await import('/js/core.js');
+    await c.editBench((b) => { b.sources = b.sources.filter((s) => s.id !== 'SIG1'); });
+    await c.startRun();
+  });
+  await until(async () => (await import('/js/plot.js')).debugState().curves === 3);
+
+  // Monte Carlo legend says "random runs", not "runs with tolerances"
+  await page.evaluate(async () => {
+    const c = await import('/js/core.js');
+    const out = await c.runJob('/api/montecarlo', { exprs: ['V(/OUT)'], count: 5, seed: 1, analysis: { type: 'tran', stop: '2m', start: 0 } });
+    await c.readRuns();
+    c.showRun(out.result.run);
+  });
+  await until(async () => (await import('/js/plot.js')).debugState().key.includes('4 random runs'));
+  const mcInfo = await page.evaluate(async () => {
+    const [p, c] = await Promise.all([import('/js/plot.js'), import('/js/core.js')]);
+    const r = c.app.runs.find((x) => x.id === c.app.run);
+    return { key: p.debugState().key, kind: r?.kind, steps: r?.steps?.length, panes: p.debugState().panes.length, curves: p.debugState().curves };
+  });
+  assert(mcInfo.kind === 'montecarlo' && mcInfo.key.includes('nominal') && mcInfo.key.includes('4 random runs') && !mcInfo.key.some((k) => k.includes('tolerances')), `Monte Carlo legend: ${JSON.stringify(mcInfo)}`);
+
+  // ltspice P4: PNG export button sits beside CSV.
+  const exportBtns = await page.$$eval('#plot button', (bs) => bs.map((b) => b.textContent.trim()));
+  assert(exportBtns.includes('CSV') && exportBtns.includes('PNG'), `missing PNG button: ${exportBtns}`);
+  const png = await page.evaluate(() => {
+    const links = [];
+    HTMLAnchorElement.prototype.click = function click() { links.push(this.href); };
+    try {
+      [...document.querySelectorAll('#plot button')].find((b) => b.textContent.trim() === 'PNG').click();
+    } finally {
+      delete HTMLAnchorElement.prototype.click;
+    }
+    const head = atob(links[0].split(',')[1].slice(0, 64));
+    const size = (at) => [0, 1, 2, 3].reduce((sum, i) => sum * 256 + head.charCodeAt(at + i), 0);
+    const canvas = document.querySelector('#plot canvas');
+    return { width: size(16), height: size(20), from: [canvas.width, canvas.height] };
+  });
+  assert(png.width === png.from[0] && png.height > png.from[1], `PNG without the names of the traces: ${JSON.stringify(png)}`);
+
+  // ltspice P7: hasTrace ignores whitespace and leading slashes after "(" or ",".
+  const dup = await page.evaluate(async () => {
+    const s = await import('/js/state.js');
+    const expr = s.app.traces[0]?.expr || '';
+    const unslashed = expr.replace(/([,(])\//g, '$1');
+    const spaced = expr.replace(/\(/g, '( ').replace(/\)/g, ' )');
+    return { expr, same: s.hasTrace(expr), unslashed: s.hasTrace(unslashed), spaced: s.hasTrace(spaced), other: s.hasTrace('V(NO_SUCH_NET_99)') };
+  });
+  assert(dup.same && dup.unslashed && dup.spaced && !dup.other, `hasTrace mismatch: ${JSON.stringify(dup)}`);
+  forgive(/422|Failed to load resource/); // the refused trace of the Monte Carlo part can answer late
 };
 
 const darkScenario = async ({ page, shot, until, api }) => {

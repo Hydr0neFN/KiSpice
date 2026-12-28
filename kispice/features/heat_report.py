@@ -498,7 +498,7 @@ def _parts_section(answer: Mapping[str, Any], project: Any) -> str:
             '<table>'
             '<thead><tr>'
             '<th>Ref</th><th>Value</th><th class="num">Power</th><th class="num">Board (°C)</th>'
-            '<th class="num">Part (°C)</th><th class="num">Limit (°C)</th><th class="num">Distance (K)</th><th>State</th>'
+            '<th class="num">Part (°C)</th><th class="num">Limit (°C)</th><th class="num">Margin (K)</th><th>State</th>'
             '</tr></thead>'
             '<tbody>%s</tbody>'
             '</table>'

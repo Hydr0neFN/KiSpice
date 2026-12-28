@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import os
 import re
 import signal
 import sys
@@ -19,8 +21,8 @@ from .ngspice.engine import EngineError
 from .parts.attach import MODEL_ENDINGS
 from .project import LTSPICE, Project
 from .session import USER_ERRORS, Session, _text
-from .sim.analysis import Simulator, operating_point
-from .sim.checks import limits_text, preflight
+from .sim.analysis import Simulator, operating_point, solver_messages
+from .sim.checks import limits_text, preflight, stress
 from .sim.heat_checks import run_all_checks
 from .terminal import ERROR, FAIL, PASS, UNVERIFIED, add_analysis, analysis_in, check_file_options, open_project, show, table, unit_text, write_text_out
 
@@ -40,6 +42,10 @@ def open_page(args: argparse.Namespace) -> int:
     from .kicad.link import Link
     from .server import OpenProject, Server
 
+    folder = os.environ.pop("KISPICE_CHDIR", "")  # set by the button in KiCad
+    if folder:
+        sys.path[0] = os.path.abspath(sys.path[0])  # a later import must not look in the project folder
+        os.chdir(folder)
     place = OpenProject(find_root(Path(args.project)))
     url = place.find()
     if url:
@@ -54,10 +60,15 @@ def open_page(args: argparse.Namespace) -> int:
     try:
         if not args.no_link:
             session.link = Link(session).start()
-        try:
-            server = Server(session, args.port, args.verbose, args.idle)
-        except OSError as exc:
-            raise EngineError("KiSpice cannot use port %d: %s" % (args.port, exc.strerror or exc)) from exc
+        unavailable = (errno.EADDRINUSE, errno.EACCES, 10048, 10013)
+        for port in (args.port,) if args.port else (*range(17431, 17441), 0):
+            try:
+                server = Server(session, port, args.verbose, args.idle)
+                break
+            except OSError as exc:
+                if not args.port and port and (exc.errno in unavailable or getattr(exc, "winerror", None) in unavailable):
+                    continue
+                raise EngineError("KiSpice cannot use port %d: %s" % (port, exc.strerror or exc)) from exc
         session.refresh()
         place.note(server.url)
         print("KiSpice shows %s at %s" % (session.project.name, server.url), flush=True)
@@ -78,11 +89,14 @@ def op(args: argparse.Namespace) -> int:
     try:
         point = operating_point(sim, project, causes=True)
         warnings = preflight(project, point)
+        stressed = stress(project, point.result, point.lost)
+        attempt = point.result.attempt
+        log = point.result.run
     finally:
         sim.close()
     code = ERROR if any(w["level"] == "error" for w in warnings) else 0
     if args.json:
-        show(dict(point.answer(), warnings=warnings))
+        show(dict(point.answer(), warnings=warnings, stress=stressed, attempt=attempt, log=log.messages()))
         for w in warnings:
             if w["level"] == "error":
                 print("error: %s" % w["text"], file=sys.stderr)
@@ -99,18 +113,28 @@ def op(args: argparse.Namespace) -> int:
         table(["Part", "Value", "Power"], [[ref, project.design.components[ref].value, unit_text(w, "W")] for ref, w in hot])
     for w in warnings:
         print("%s: %s" % (w["level"], w["text"]), file=sys.stderr)
+    for row in stressed:
+        print("warning: %s" % row["text"], file=sys.stderr)
+    if attempt:
+        print("warning: ngspice stopped with the normal settings. It ran with %s." % attempt, file=sys.stderr)
+    for message in solver_messages(log):
+        print("warning: ngspice: %s" % message, file=sys.stderr)
     return code
 
 
 def run(args: argparse.Namespace) -> int:
-    given = analysis_in(args)
     if args.points is not None:
         if not args.ac:
             raise ValueError("--points can only be used with --ac.")
         if not 1 <= args.points <= 1000:
             raise ValueError("--points must be between 1 and 1000.")
+    if args.step is not None and not args.tran:
+        raise ValueError("--step can only be used with --tran.")
+    project = open_project(args)
+    given = analysis_in(args, project.bench["analysis"])
+    if args.points is not None:
         given["points"] = args.points
-    session = Session(open_project(args), watch=False)
+    session = Session(project, watch=False)
     try:
         analysis = session.analysis_of(given)
         if analysis["type"] == "op":
@@ -128,11 +152,17 @@ def run(args: argparse.Namespace) -> int:
             return ERROR
         number = job.result["run"]
         rows = session.values(number, args.measure or [])
-        warnings = [w for w in preflight(session.project) if w["level"] != "info"]
+        result = session._run(number).steps[0].result
+        warnings = [w for w in preflight(session.project, analysis=analysis) if w["level"] != "info"]
+        deck_warnings = list(result.deck.warnings) if result else []
+        attempt = result.attempt if result else ""
+        messages = solver_messages(result.run) if result else []
         if args.csv:
             write_text_out(args.csv, session.csv(number, names))
         if args.json:
-            show({"analysis": analysis, "error": job.result["error"], "values": [{"expr": r["expr"], "value": r["values"][0], "unit": r["unit"], "error": r["error"]} for r in rows], "warnings": warnings})
+            show({"analysis": analysis, "error": job.result["error"],
+                  "values": [{**{"expr": r["expr"], "value": r["values"][0], "unit": r["unit"], "error": r["error"]}, **({"notes": r["notes"]} if r.get("notes") else {})} for r in rows],
+                  "warnings": warnings + [{"level": "warning", "text": w} for w in deck_warnings], "attempt": attempt, "log": messages})
             for r in rows:
                 if r["error"]:
                     print("error: %s: %s" % (r["expr"], r["error"]), file=sys.stderr)
@@ -143,11 +173,19 @@ def run(args: argparse.Namespace) -> int:
                     print("error: %s: %s" % (r["expr"], r["error"]), file=sys.stderr)
                 else:
                     print("%s = %s" % (r["expr"], unit_text(r["values"][0], r["unit"] or "")), file=out_stream)
+                    for note in r.get("notes") or ():
+                        print("note: %s: %s" % (r["expr"], note), file=sys.stderr)
             for w in warnings:
                 print("%s: %s" % (w["level"], w["text"]), file=sys.stderr)
+            for w in deck_warnings:
+                print("warning: %s" % w, file=sys.stderr)
+            if attempt:
+                print("warning: ngspice stopped with the normal settings. It ran with %s." % attempt, file=sys.stderr)
+            for message in messages:
+                print("warning: ngspice: %s" % message, file=sys.stderr)
         if job.result["error"]:
             print("error: %s" % job.result["error"], file=sys.stderr)
-        return ERROR if job.result["error"] or any(r["error"] for r in rows) else 0
+        return ERROR if job.result["error"] or any(r["error"] for r in rows) or any(w["level"] == "error" for w in warnings) else 0
     finally:
         session.close()
 
@@ -220,7 +258,8 @@ def junit(name: str, rows: List[Dict[str, Any]], seconds: float, allow_generic: 
 
 
 def deck(args: argparse.Namespace) -> int:
-    built = open_project(args).deck(analysis_in(args))
+    project = open_project(args)
+    built = project.deck(analysis_in(args, project.bench["analysis"]))
     sys.stdout.write(built.text())
     for text in built.warnings:
         print("warning: %s" % text, file=sys.stderr)
@@ -308,6 +347,38 @@ def doctor(args: argparse.Namespace) -> int:
     return 0 if good else ERROR
 
 
+def uninstall(args: argparse.Namespace) -> int:
+    """Remove KiSpice from this computer."""
+    from . import remove
+
+    p = remove.plan(delete=args.delete or ())
+    print(remove.format_plan(p))
+    if args.dry_run:
+        return 0
+    if p["kicad_running"] and p["has_plugin"]:
+        print("Close KiCad first.", file=sys.stderr)
+        return ERROR
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("error: no terminal. Run with --yes to remove without a question.", file=sys.stderr)
+            return ERROR
+        answer = input("Remove KiSpice? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            print("Cancelled.")
+            return 1
+    if p["prefix_will_go"] or p["plugin_will_go"]:  # this Python must go too: another process does it
+        url = remove.start_helper(delete=args.delete or ())
+        print("\nKiSpice removes itself when this command has ended. The result: %s" % url)
+        return 0
+    result = remove.execute(delete=args.delete or ())
+    if "refused" in result:
+        print(result["refused"], file=sys.stderr)
+        return ERROR
+    print()
+    print(remove.format_result(dict(result, notes=[n for n in result["notes"] if n not in p["notes"]])))  # the plan above has the other notes
+    return 0 if not result["failed"] and not result["change_failed"] else 1
+
+
 # ---- arguments -------------------------------------------------------------------------------------------------------------------
 
 def parser() -> argparse.ArgumentParser:
@@ -325,7 +396,7 @@ def parser() -> argparse.ArgumentParser:
         return p
 
     p = command("open", open_page, "Open a project in the browser.", tune=False)
-    p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: a free port)")
+    p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (0: try 17431–17440, then a free port)")
     p.add_argument("--no-browser", action="store_true", help="print the address only")
     p.add_argument("--no-link", action="store_true", help="do not connect to the PCB editor")
     p.add_argument("--idle", type=float, default=0.0, metavar="S", help="stop S seconds after the last page closed")
@@ -333,7 +404,7 @@ def parser() -> argparse.ArgumentParser:
     p = command("op", op, "Print the operating point: voltages, supply currents and power.")
     p.add_argument("--json", action="store_true", help="print the result as JSON")
     p = command("run", run, "Run an analysis and print measurements.")
-    add_analysis(p)
+    add_analysis(p, step=True)
     p.add_argument("--points", type=int, default=None, metavar="N", help="points per decade for --ac (1 to 1000, default: 50)")
     p.add_argument("--measure", action="append", metavar="EXPR", help='number to print, for example "max(V(OUT))"')
     p.add_argument("--trace", action="append", metavar="EXPR", help="trace for the CSV file (default: the probes of the bench)")
@@ -363,10 +434,15 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--symbol", default="", metavar="FILE.asy", help="LTspice symbol that gives the pin names")
     p.add_argument("--ref", default="", metavar="LETTERS", help="letters of the reference, for example FB. A Touchstone file of an FB, L or R gets a model that conducts DC")
     command("doctor", doctor, "Test the installation.", project=False)
+    p = command("uninstall", uninstall, "Remove KiSpice from this computer.", project=False)
+    p.add_argument("--dry-run", action="store_true", help="print what would change and change nothing")
+    p.add_argument("--yes", action="store_true", help="remove without asking and keep user files")
+    p.add_argument("--delete", action="append", choices=("bench", "backups", "models"), default=[], metavar="GROUP", help="also delete bench, backups or models (repeatable)")
     return top
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"  # Windows: never start a program from the current folder, which can be a project of another person
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
@@ -390,4 +466,5 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    os.environ.pop("PYTHONPATH", None)
     sys.exit(main())

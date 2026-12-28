@@ -8,6 +8,8 @@ from __future__ import annotations
 import cmath
 import math
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 from .values import format_eng, normalize, parse_number
@@ -39,6 +41,24 @@ Node = Tuple[Any, ...]
 _NUMBER = re.compile(r"(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?:[A-Za-z\u00b5\u03bc\u2126\u03a9%]+\d*)?")
 _NAME = re.compile(r"[A-Za-z_]\w*(?:\.\w+)*")
 _SIGNALS = ("V", "I", "P")
+_NOTES: ContextVar[Optional[List[str]]] = ContextVar("expr_notes", default=None)
+
+
+@contextmanager
+def collect_notes() -> Iterator[List[str]]:
+    """Collect measurement notes produced while evaluating expressions in this block."""
+    notes: List[str] = []
+    token = _NOTES.set(notes)
+    try:
+        yield notes
+    finally:
+        _NOTES.reset(token)
+
+
+def _note(text: str) -> None:
+    sink = _NOTES.get()
+    if sink is not None and text not in sink:
+        sink.append(text)
 
 
 class _Parser:
@@ -320,7 +340,15 @@ def interpolate(w: Wave, at: float) -> Any:
         k = math.log(at / x0) / math.log(x1 / x0)
     else:
         k = (at - x0) / (x1 - x0)
-    return w.y[i] + (w.y[i + 1] - w.y[i]) * min(max(k, 0.0), 1.0)
+    k = min(max(k, 0.0), 1.0)
+    y0, y1 = w.y[i], w.y[i + 1]
+    if isinstance(y0, complex) or isinstance(y1, complex):
+        m0, m1 = abs(y0), abs(y1)
+        p0 = cmath.phase(y1) if m0 == 0 else cmath.phase(y0)
+        p1 = p0 if m1 == 0 else cmath.phase(y1)
+        dp = (p1 - p0 + math.pi) % (2 * math.pi) - math.pi
+        return cmath.rect(m0 + (m1 - m0) * k, p0 + dp * k)
+    return y0 + (y1 - y0) * k
 
 
 # ---- functions of traces ---------------------------------------------------------------------------------------------------------
@@ -417,10 +445,18 @@ def _cross(direction: int) -> Callable[..., float]:
     return f
 
 
+def _check_change(w: Wave, tol: float = 1e-12) -> Tuple[float, float]:
+    """Return (min, max), or refuse a flat or roundoff-only trace."""
+    low, high = min(w.y), max(w.y)
+    if high - low <= tol * max(abs(low), abs(high)):
+        raise ExprError("the trace does not change")
+    return low, high
+
+
 def _edge(a: Value, name: str, up: bool, low: float = 0.1, high: float = 0.9) -> float:
     w = _real(a, name)
+    lo, hi = _check_change(w)
     first, last = w.y[0], w.y[-1]
-    lo, hi = min(w.y), max(w.y)
     if (last > first) != up or abs(last - first) < 0.5 * (hi - lo):
         first, last = (lo, hi) if up else (hi, lo)
     span = last - first
@@ -441,8 +477,9 @@ def _edge(a: Value, name: str, up: bool, low: float = 0.1, high: float = 0.9) ->
 
 def _settle(a: Value, band: Value = 0.02) -> float:
     w = _real(a, "settle")
+    lo, hi = _check_change(w)
     last = w.y[-1]
-    if abs(last - w.y[0]) < 0.5 * (max(w.y) - min(w.y)):
+    if abs(last - w.y[0]) < 0.5 * (hi - lo):
         raise ExprError("settle() needs a trace that ends at a new level")
     limit = abs(float(band) * (last - w.y[0])) or abs(float(band) * last)  # type: ignore[arg-type]
     for i in range(len(w.y) - 1, -1, -1):
@@ -453,20 +490,19 @@ def _settle(a: Value, band: Value = 0.02) -> float:
 
 def _overshoot(a: Value) -> float:
     w = _real(a, "overshoot")
+    lo, hi = _check_change(w)
     span = w.y[-1] - w.y[0]
     if span == 0:
         raise ExprError("the trace ends at its start value")
-    if abs(span) < 0.5 * (max(w.y) - min(w.y)):
+    if abs(span) < 0.5 * (hi - lo):
         raise ExprError("overshoot() needs a trace that ends at a new level")
-    peak = max(w.y) if span > 0 else min(w.y)
+    peak = hi if span > 0 else lo
     return max(0.0, (peak - w.y[-1]) / span)
 
 
 def _cycles(w: Wave, middle: Optional[float] = None) -> Tuple[List[float], List[float]]:
     """Return the places where a trace goes up and down through its middle. It counts only when the trace also leaves a band of 5 % around the middle."""
-    low, high = min(w.y), max(w.y)
-    if high - low <= 1e-6 * max(abs(low), abs(high)):
-        raise ExprError("the trace does not change")
+    low, high = _check_change(w, 1e-6)
     middle, band = (low + high) / 2 if middle is None else middle, 0.05 * (high - low)
     places: Dict[bool, List[float]] = {True: [], False: []}
     above: Optional[bool] = None
@@ -492,16 +528,24 @@ def _rings_around_its_end(w: Wave) -> bool:
     return all(abs(w.y[i] - last) < 0.9 * abs(step) for i in range(there, len(w.y)))
 
 
-def _period(a: Value) -> float:
-    w = _real(a, "period")
+def _period_of(a: Value, name: str, low: Optional[Value] = None, high: Optional[Value] = None) -> float:
+    w = _window(_real(a, name), low, high)
     ups, _ = _cycles(w, w.y[-1] if _rings_around_its_end(w) else None)
     if len(ups) < 2:
         raise ExprError("the trace has less than two full periods")
     return (ups[-1] - ups[0]) / (len(ups) - 1)
 
 
-def _duty(a: Value) -> float:
-    ups, all_downs = _cycles(_real(a, "duty"))
+def _period(a: Value, low: Optional[Value] = None, high: Optional[Value] = None) -> float:
+    return _period_of(a, "period", low, high)
+
+
+def _freq(a: Value, low: Optional[Value] = None, high: Optional[Value] = None) -> float:
+    return 1 / _period_of(a, "freq", low, high)
+
+
+def _duty(a: Value, low: Optional[Value] = None, high: Optional[Value] = None) -> float:
+    ups, all_downs = _cycles(_window(_real(a, "duty"), low, high))
     if len(ups) < 2:
         raise ExprError("the trace has less than two full periods")
     downs = [x for x in all_downs if ups[0] < x < ups[-1]]
@@ -518,8 +562,14 @@ def _bandwidth(a: Value, drop: Value = 3.0103) -> float:
     high = [x for x in crossings(w, level, -1) if x >= w.x[at]]
     low = [x for x in crossings(w, level, 1) if x <= w.x[at]]
     if not high:
+        if low:
+            raise ExprError("the trace does not fall by %g dB above its peak in this frequency range (for a high-pass filter, widen the range or use cross())" % drop)
         raise ExprError("the trace does not fall by %g dB in this frequency range" % drop)
-    return high[0] - (low[-1] if low else 0.0)
+    f_low, f_high = low[-1] if low else 0.0, high[0]
+    in_band = sum(1 for x in w.x if f_low <= x <= f_high)
+    if in_band < 5:
+        _note("bw(): only %d %s in the band. Use more points per decade." % (in_band, "point is" if in_band == 1 else "points are"))
+    return f_high - f_low
 
 
 def _unity(a: Value) -> float:
@@ -651,7 +701,7 @@ FUNCTIONS: Dict[str, Tuple[int, int, Callable[..., Value]]] = {
     "xmax": (1, 1, _place(max, "xmax")), "xmin": (1, 1, _place(min, "xmin")),
     "cross": (2, 3, _cross(0)), "up": (2, 3, _cross(1)), "down": (2, 3, _cross(-1)),
     "rise": (1, 1, lambda a: _edge(a, "rise", True)), "fall": (1, 1, lambda a: _edge(a, "fall", False)), "settle": (1, 2, _settle), "overshoot": (1, 1, _overshoot),
-    "period": (1, 1, _period), "freq": (1, 1, lambda a: 1 / _period(a)), "duty": (1, 1, _duty), "thd": (1, 3, _thd),
+    "period": (1, 3, _period), "freq": (1, 3, _freq), "duty": (1, 3, _duty), "thd": (1, 3, _thd),
     "bw": (1, 2, _bandwidth), "unity": (1, 1, _unity), "pm": (1, 1, _phase_margin),
 }
 

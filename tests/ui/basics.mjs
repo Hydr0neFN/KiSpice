@@ -5,6 +5,190 @@ const assert = (ok, message) => {
   if (!ok) throw new Error(message);
 };
 
+const tuneTarget = async ({ page, until, api, click, fill, forgive }) => {
+  await page.evaluate(() => import('/js/core.js').then((c) => c.editBench((b) => {
+    b.analysis = { type: 'ac', source: 'SIG1', start: 10, stop: '100k', points: 20 };
+  })));
+  await click('#plot-toggle');
+  await click('#for-tune');
+  await fill('#tab-tune input[aria-label="Value to find"]', 'C5');
+  await click('.picker-list [role="option"] ::-p-text(C5)');
+
+  const measure = '#tab-tune input[aria-label="Measurement to reach"]';
+  const target = '#tab-tune input[aria-label="Target"]';
+  const find = '#tab-tune button::-p-text(Find it)';
+  const posts = [];
+  const isSolve = (req) => req.method() === 'POST' && new URL(req.url()).pathname === '/api/solve';
+  const countSolve = (req) => { if (isSolve(req)) posts.push(JSON.parse(req.postData())); };
+  page.on('request', countSolve);
+
+  for (const delayed of [false, true]) {
+    if (delayed) {
+      await fill(measure, 'max(V(/OUT))');
+      await page.evaluate(() => document.activeElement.blur());
+      await until((sel) => document.querySelector(sel)?.value.endsWith('V'), target);
+      await fill(target, '2');
+      await page.keyboard.press('Enter');
+      await page.evaluate(() => {
+        const real = window.fetch;
+        const held = new Promise((resolve) => {
+          window.releaseExplain = () => { window.fetch = real; resolve(); };
+        });
+        window.fetch = async (url, opts) => {
+          const answer = await real(url, opts);
+          if (url.startsWith('/api/explain?expr=bw(')) await held;
+          return answer;
+        };
+      });
+    }
+    await fill(measure, 'bw(V(/OUT))');
+    await fill(target, '1 kHz'); // Clicking Is commits So that. Do not wait for a redraw.
+    await page.keyboard.press('Enter');
+    const count = posts.length;
+    const reply = page.waitForResponse((r) => isSolve(r.request()));
+    await click(find);
+    if (delayed) {
+      await new Promise((r) => setTimeout(r, 250)); // Keep the reply held through a redraw check.
+      assert(await page.$eval(target, (e) => e.value === '1 kHz' && !e.hasAttribute('aria-invalid')), 'Pending explanation lost the Target draft');
+      assert(posts.length === count, 'Find it ran before the measurement unit was known');
+      await page.evaluate(() => window.releaseExplain());
+    }
+    const { id } = await (await reply).json();
+    assert(posts.length === count + 1 && posts.at(-1).path === 'C5' && posts.at(-1).target === 1000, `Wrong solve request: ${JSON.stringify(posts.at(-1))}`);
+    await until((sel) => document.querySelector(sel)?.value.replace('\u00a0', ' ') === '1 kHz'
+      && [...document.querySelectorAll('#tab-tune .chart-name')].some((el) => el.textContent === 'bw(V(/OUT)) for each C5. Dashed: the target.')
+      && !document.querySelector('#tab-tune .progress-row'), target);
+    const job = await api('GET', `/api/jobs/${id}`);
+    assert(job.result?.target === 1000, `Wrong solve result target: ${job.result?.target}`);
+  }
+
+  await fill(target, '1 V');
+  await page.keyboard.press('Enter');
+  await click(find);
+  await until((sel) => {
+    const el = document.querySelector(sel);
+    const error = document.getElementById(el?.getAttribute('aria-describedby') || '');
+    return document.activeElement === el && el?.getAttribute('aria-invalid') === 'true'
+      && error?.textContent === '1 V is a voltage. This box needs Hz.';
+  }, target);
+  assert(posts.length === 2, 'Find it submitted a solve with an invalid Target');
+
+  // Review 3: delayed Tab from Target to Find it preserves the draft across redraws.
+  await fill(measure, 'max(V(/OUT))');
+  await page.evaluate(() => document.activeElement.blur());
+  await until((sel) => document.querySelector(sel)?.value.endsWith('V'), target);
+  await fill(target, '2');
+  await page.keyboard.press('Enter');
+  await page.evaluate(() => {
+    const real = window.fetch;
+    const held = new Promise((resolve) => {
+      window.releaseExplain = () => { window.fetch = real; resolve(); };
+    });
+    window.fetch = async (url, opts) => {
+      const answer = await real(url, opts);
+      if (url.startsWith('/api/explain?expr=bw(')) await held;
+      return answer;
+    };
+  });
+  await fill(measure, 'bw(V(/OUT))');
+  await fill(target, '1 kHz');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Tab');
+  await until(() => document.activeElement?.textContent?.trim() === 'Find it');
+  await new Promise((r) => setTimeout(r, 350));
+  assert(await page.$eval(target, (e) => e.value === '1 kHz'), 'Tab to Find it lost the pending Target draft');
+  const beforeTabSolve = posts.length;
+  const tabReply = page.waitForResponse((r) => isSolve(r.request()));
+  await page.evaluate(() => window.releaseExplain());
+  await page.keyboard.press('Enter');
+  await tabReply;
+  assert(posts.length === beforeTabSolve + 1 && posts.at(-1).target === 1000, `Delayed Tab-then-Enter wrong target: ${JSON.stringify(posts.at(-1))}`);
+  await until(() => !document.querySelector('#tab-tune .progress-row'));
+
+  // Review 6: direct click on Find it with invalid Target (no preceding Enter) returns focus to Target.
+  const beforeDirect = posts.length;
+  await fill(target, '1 V');
+  await click(find);
+  await until((sel) => {
+    const el = document.querySelector(sel);
+    const error = document.getElementById(el?.getAttribute('aria-describedby') || '');
+    return document.activeElement === el && el?.getAttribute('aria-invalid') === 'true'
+      && error?.textContent === '1 V is a voltage. This box needs Hz.';
+  }, target);
+  assert(posts.length === beforeDirect, 'Direct click on Find it submitted a solve with an invalid Target');
+  await page.keyboard.press('Escape');
+
+  // Review 5: delayed same-unit (V to V) measurement change restores unit without clicking Find it.
+  await fill(measure, 'max(V(/OUT))');
+  await page.evaluate(() => document.activeElement.blur());
+  await until((sel) => document.querySelector(sel)?.value.endsWith('V'), target);
+  await fill(target, '2');
+  await page.keyboard.press('Enter');
+  await page.evaluate(() => document.activeElement.blur());
+  await until((sel) => document.querySelector(sel)?.value.replace('\u00a0', ' ') === '2 V', target);
+  await page.evaluate(() => {
+    const real = window.fetch;
+    const held = new Promise((resolve) => {
+      window.releaseExplain = () => { window.fetch = real; resolve(); };
+    });
+    window.fetch = async (url, opts) => {
+      const answer = await real(url, opts);
+      if (url.startsWith('/api/explain?expr=avg(')) await held;
+      return answer;
+    };
+  });
+  await fill(measure, 'avg(V(/OUT))');
+  await click('#tab-tune h3::-p-text(Find a value)');
+  await until((sel) => document.querySelector(sel)?.value === '2', target);
+  await page.evaluate(() => window.releaseExplain());
+  await until((sel) => document.querySelector(sel)?.value.replace('\u00a0', ' ') === '2 V', target);
+
+  // Review 4: switching bench analysis invalidates the old unit and rejects old-unit text.
+  await page.evaluate(() => import('/js/core.js').then((c) => c.editBench((b) => {
+    b.analysis = { type: 'tran', stop: '5m' };
+  })));
+  await fill(measure, 'xmax(V(/OUT))');
+  await page.evaluate(() => document.activeElement.blur());
+  await until((sel) => document.querySelector(sel)?.value.endsWith('s'), target);
+  await page.evaluate(() => import('/js/core.js').then((c) => c.editBench((b) => {
+    b.analysis = { type: 'ac', source: 'SIG1', start: 10, stop: '100k', points: 20 };
+  })));
+  await until((sel) => document.querySelector(sel)?.value.endsWith('Hz'), target);
+  await fill(target, '1 ms');
+  await page.keyboard.press('Enter');
+  await until((sel) => {
+    const el = document.querySelector(sel);
+    const error = document.getElementById(el?.getAttribute('aria-describedby') || '');
+    return el?.getAttribute('aria-invalid') === 'true' && error?.textContent === '1 ms is a time. This box needs Hz.';
+  }, target);
+  await fill(target, '1 kHz');
+  await page.keyboard.press('Enter');
+  await page.evaluate(() => document.activeElement.blur());
+  await until((sel) => !document.querySelector(sel)?.hasAttribute('aria-invalid') && document.querySelector(sel)?.value.endsWith('Hz'), target);
+  const beforeSwitch = posts.length;
+  await page.evaluate(() => import('/js/core.js').then((c) => c.editBench((b) => {
+    b.analysis = { type: 'tran', stop: '5m' };
+  })));
+  await until((sel) => document.querySelector(sel)?.value.endsWith('s'), target);
+  await click(find);
+  await until((sel) => {
+    const el = document.querySelector(sel);
+    const error = document.getElementById(el?.getAttribute('aria-describedby') || '');
+    return el?.getAttribute('aria-invalid') === 'true' && error?.textContent === '1 kHz is a frequency. This box needs s.';
+  }, target);
+  assert(posts.length === beforeSwitch, 'Find it submitted Target accepted under the old analysis unit');
+
+  // A measurement that KiSpice cannot read: Find it gives the reason, not only a red border.
+  await page.keyboard.press('Escape');
+  await fill(measure, 'nosuch(V(/OUT))');
+  await click(find);
+  await until(() => [...document.querySelectorAll('#tab-tune .group')].some((g) => g.querySelector('h3')?.textContent === 'Find a value' && /nosuch/.test(g.querySelector('.error-inline')?.textContent || '')));
+  assert(posts.length === beforeSwitch, 'Find it submitted an invalid measurement');
+  forgive(/4\d\d|Failed to load resource/);
+
+  page.off('request', countSolve);
+};
+
 const scenario = async ({ page, shot, until, api, click, fill, forgive }) => {
   const core = (fn, ...args) => page.evaluate(new Function('args', `return import('/js/core.js').then((core) => (${fn})(core, ...args))`), args);
 
@@ -89,11 +273,25 @@ const scenario = async ({ page, shot, until, api, click, fill, forgive }) => {
   assert(forInvalid === 'true', `expected aria-invalid="true" on for, got ${forInvalid}`);
   const forErr = await page.$eval('.number-error.floating[role="alert"]', (e) => e.textContent);
   assert(forErr.includes('10m, 2u'), `for error missing s examples: ${forErr}`);
+  // ltspice P6: clicking Run with an invalid #analysis input keeps it focused without starting a run.
+  const runsBeforeBad = await core((c) => c.app.runs.length);
+  await page.click('#run');
+  await until(() => document.activeElement?.matches('#analysis input[aria-invalid="true"]'));
+  assert((await core((c) => c.app.runs.length)) === runsBeforeBad, 'Run started with invalid analysis input');
   await shot('basics-F4');
   await fill(forSel, '50m');
   await page.keyboard.press('Enter');
   await until(() => !document.querySelector('.number-error.floating[role="alert"]'));
   assert((await page.$eval(forSel, (e) => e.getAttribute('aria-invalid'))) === null, 'aria-invalid not cleared');
+  // ltspice P6 without Enter: typing invalid text then clicking Run validates and keeps focus.
+  await fill(forSel, 'xyz');
+  await page.click('#run');
+  await until((sel) => document.querySelector(sel)?.getAttribute('aria-invalid') === 'true', forSel);
+  assert(await page.evaluate((sel) => document.activeElement === document.querySelector(sel), forSel), 'invalid for box not refocused without Enter');
+  assert((await core((c) => c.app.runs.length)) === runsBeforeBad, 'Run started with invalid analysis input (no Enter)');
+  await fill(forSel, '50m');
+  await page.keyboard.press('Enter');
+  await until(() => !document.querySelector('.number-error.floating[role="alert"]'));
 
   // Tune R4 box rejects xyz, 5V, -1 with inline role="alert"
   await click('#for-tune');
@@ -245,6 +443,11 @@ const scenario = async ({ page, shot, until, api, click, fill, forgive }) => {
   await page.keyboard.press('Escape');
   await until(() => !document.querySelector('dialog[open]'));
 
+  // tuning P6: invalid Target marks the previous .study-result as stale.
+  await fill('#tab-tune input[title="Target"]', 'badvalue');
+  await page.evaluate(() => [...document.querySelectorAll('#tab-tune button')].find((b) => b.textContent === 'Find it').click());
+  await until(() => document.querySelector('#tab-tune .study-result')?.classList.contains('stale'));
+
   // ---- M2 with plot open ----
   await until(() => !document.querySelector('#plot').hidden);
   await core((c) => c.toast('ok', 'Added logic.ibs.'));
@@ -285,11 +488,58 @@ const scenario = async ({ page, shot, until, api, click, fill, forgive }) => {
   await shot('basics-F6');
   forgive();
 
+  // A small laptop (1366 x 768 at 150 %): a long reading does not push the buttons of the meter under the side panel
+  await page.setViewport({ width: 911, height: 512, deviceScaleFactor: 1.5 });
+  await core((c) => c.select({ kind: 'net', net: '/AMP_OUT' }, 'link'));
+  await until(() => document.querySelector('#subject code'));
+  const covered = await page.evaluate(() => [...document.querySelectorAll('#meter button')].filter((b) => b.offsetParent).filter((b) => {
+    const r = b.getBoundingClientRect();
+    return !b.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+  }).map((b) => b.textContent || b.title));
+  assert(covered.length === 0, `covered buttons of the meter: ${covered}`);
+  await page.setViewport({ width: 1100, height: 700, deviceScaleFactor: 2 });
+
+  // A screen reader hears the end of a run
+  await click('#run');
+  await until(() => document.querySelector('#said').textContent === 'Run finished.');
+
   // Narrow viewport toast stays at right: 14px
   await core((c) => c.toast('ok', 'Narrow check.'));
   await until(() => document.querySelector('#toasts .toast'));
   const narrowRight = await page.$eval('#toasts', (e) => getComputedStyle(e).right);
   assert(narrowRight === '14px', `narrow #toasts right: ${narrowRight}`);
+
+  // ---- Remove KiSpice dialog: open, see lists, Cancel (no removal) ----
+  await page.evaluate(() => document.activeElement?.blur?.());
+  await page.keyboard.press('?');
+  await until(() => [...document.querySelectorAll('dialog[open] footer button')].some((b) => b.textContent === 'Remove KiSpice...'));
+  await page.evaluate(() => [...document.querySelectorAll('dialog[open] footer button')].find((b) => b.textContent === 'Remove KiSpice...').click());
+  await until(() => document.querySelector('dialog[open] .remove-dialog'));
+  const removeDlg = await page.$eval('dialog[open] .remove-dialog', (e) => e.textContent);
+  assert(removeDlg.includes('What goes') && removeDlg.includes('What stays'), `remove dialog missing lists: ${removeDlg}`);
+  await shot('basics-remove');
+  const checkedBoxes = await page.$$eval('dialog[open] .remove-dialog input[type="checkbox"]', (els) => els.filter((el) => el.checked).length);
+  assert(checkedBoxes === 0, `expected all remove checkboxes unchecked, got ${checkedBoxes}`);
+  await page.evaluate(() => [...document.querySelectorAll('dialog[open] footer button')].find((b) => b.textContent === 'Cancel').click());
+  await until(() => !document.querySelector('dialog[open]'));
+
+  // ---- CSV file field hint explains first two columns and hold behavior ----
+  const stCsv = await api('GET', '/api/state');
+  const nextCsv = structuredClone(stCsv.bench);
+  const sig = nextCsv.sources.find((s) => s.id === 'SIG1');
+  if (sig) sig.shape = 'csv';
+  await api('PUT', '/api/bench', { rev: stCsv.rev, bench: nextCsv });
+  await core((c) => c.readState());
+  await click('#for-power');
+  await until(() => document.querySelector('#tab-power input[aria-label="SIG1 CSV file"]'));
+  const csvHint = await page.evaluate(() => document.querySelector('#tab-power input[aria-label="SIG1 CSV file"]')?.closest('.field')?.textContent || '');
+  assert(csvHint.includes('Reads the first two columns: time, voltage; holds the last value.'), `CSV hint missing: ${csvHint}`);
+  const stRestore = await api('GET', '/api/state');
+  await api('PUT', '/api/bench', { rev: stRestore.rev, bench: stCsv.bench });
+  await core((c) => c.readState());
 };
 
-await bench('basics', scenario, { keepBench: false });
+await bench('basics', async (context) => {
+  await scenario(context);
+  await tuneTarget(context);
+}, { keepBench: false });

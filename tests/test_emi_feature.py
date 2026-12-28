@@ -19,6 +19,7 @@ from kispice.__main__ import parser
 from kispice.api import Problem, Raw
 from kispice.expr import Wave
 from kispice.features import emi as emi_feature
+from kispice.kicad import cli as kicad
 from kispice.kicad.board import Board
 from kispice.kicad.design import Component, Design, Pin
 from kispice.parts.model import rise
@@ -96,7 +97,9 @@ class _FakeProject:
     def __init__(self, folder: Path, has_board: bool = True):
         self.folder = folder
         self.name = "testproj"
+        self.root = folder / "testproj.kicad_sch"
         self.bench_path = folder / "testproj.kispice.json"
+        self.bench_mark = kicad.fingerprint([self.bench_path])
         self.board_path = folder / "testproj.kicad_pcb"
         self.lock = threading.RLock()
         self.design = _design()
@@ -381,11 +384,12 @@ class TestEmiRoutes(unittest.TestCase):
             raw_csv = emi_feature._emi_csv(self.session, None, {"line": ["1"]}, None)
             self.assertIsInstance(raw_csv, Raw)
             rows = list(csv.reader(io.StringIO(raw_csv.data.decode("utf-8"))))
-            self.assertEqual(rows[0], ["x_mm", "y_mm", "h_a_per_m", "hz_a_per_m", "level_dbua_per_m"])
+            self.assertEqual(rows[0], ["x_mm", "y_mm", "h_a_per_m", "hz_a_per_m", "level_dbua_per_m", "freq_hz"])
             self.assertEqual(len(rows), 5)  # header + 2x2 grid
             self.assertAlmostEqual(float(rows[1][2]), 2.0, places=6)
             self.assertAlmostEqual(float(rows[1][4]), level(2.0), places=2)
             self.assertEqual(rows[4][4], "")  # 0 A/m -> empty level
+            self.assertEqual([float(row[-1]) for row in rows[1:]], [ans3["lines"][0]["freq"]] * 4)
 
             # CSV error cases
             with self.assertRaises(Problem) as ctx:
@@ -429,7 +433,10 @@ class TestEmiRoutes(unittest.TestCase):
 
     def test_http_server_roundtrip(self):
         _add_run(self.session, 1, kind="tran", ok=True, circuit=1)
-        scale_ref = {"scale": 1.0}
+        model = _fake_model({"scale": 1.0})
+        answer = model.answer()
+        answer["lines"].append(dict(answer["lines"][0], harmonic=2, freq=1e6,
+                                    h=[[1.0, 0.5], [0.5, None]], hz=[[0.5, 0.0], [0.0, None]]))
         srv = Server(self.session, port=0)
         t = threading.Thread(target=srv.run, daemon=True)
         t.start()
@@ -440,20 +447,24 @@ class TestEmiRoutes(unittest.TestCase):
 
             with mock.patch.object(
                 emi_feature, "capture", return_value=SimpleNamespace(f0=500e3)
-            ), mock.patch.object(emi_feature, "model", return_value=_fake_model(scale_ref)):
+            ), mock.patch.object(emi_feature, "model", return_value=model), mock.patch.object(model, "answer", return_value=answer):
                 status, _, raw = _http(srv, "POST", "/api/emi", {"run": 1})
                 self.assertEqual(status, 200)
                 jv = json.loads(raw.decode("utf-8"))
-                _wait_job(self.session, jv)
+                result = _wait_job(self.session, jv)["result"]
+                frequency = next(line["freq"] for line in result["lines"] if line["harmonic"] == 2)
 
             status, _, raw = _http(srv, "POST", "/api/emi/reference", {"keep": True})
             self.assertEqual(status, 200)
             self.assertIsNotNone(json.loads(raw.decode("utf-8"))["reference"])
 
-            status, ctype, raw = _http(srv, "GET", "/api/emi/csv?line=1")
+            status, ctype, raw = _http(srv, "GET", "/api/emi/csv?line=2")
             self.assertEqual(status, 200)
             self.assertIn("text/csv", ctype or "")
-            self.assertTrue(raw.decode("utf-8").startswith("x_mm,y_mm,h_a_per_m,hz_a_per_m,level_dbua_per_m\n"))
+            rows = list(csv.reader(io.StringIO(raw.decode("utf-8"))))
+            self.assertEqual(rows[0], ["x_mm", "y_mm", "h_a_per_m", "hz_a_per_m", "level_dbua_per_m", "freq_hz"])
+            self.assertEqual([float(row[-1]) for row in rows[1:]], [frequency] * 4)
+            self.assertEqual(rows[-1][2:5], ["", "", ""])
         finally:
             srv.quit()
             t.join(timeout=2.0)
@@ -632,7 +643,7 @@ class TestEmiCommand(unittest.TestCase):
         png_bytes = png_path.read_bytes()
         self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
         csv_text = csv_path.read_text(encoding="utf-8")
-        self.assertTrue(csv_text.startswith("x_mm,y_mm,h_a_per_m,hz_a_per_m,level_dbua_per_m\n"))
+        self.assertTrue(csv_text.startswith("x_mm,y_mm,h_a_per_m,hz_a_per_m,level_dbua_per_m,freq_hz\n"))
         rows = list(csv.reader(io.StringIO(csv_text)))
         self.assertGreater(len(rows), 10)
 
@@ -653,6 +664,7 @@ class TestEmiCommand(unittest.TestCase):
         self.assertEqual(code_j, 0)
         data = json.loads(out_j)
         self.assertEqual(data["frequency"], 500e3)
+        self.assertEqual({float(row[-1]) for row in rows[1:]}, {data["lines"][0]["freq"]})
         self.assertIn("change", data)
         self.assertEqual(data["change"]["lines"][0]["harmonic"], 1)
 
@@ -669,6 +681,9 @@ class TestEmiCommand(unittest.TestCase):
         ])
         self.assertEqual(code, 3)
         self.assertTrue(out.startswith("x_mm,y_mm,"))
+        rows = list(csv.reader(io.StringIO(out)))
+        self.assertEqual(rows[0][-1], "freq_hz")
+        self.assertEqual({float(row[-1]) for row in rows[1:]}, {500e3})
         self.assertNotIn("note:", out)
         self.assertIn("note: the CSV is the map of 500 kHz", err)
         self.assertIn("note: 2 GHz refused: ", err)
@@ -802,6 +817,63 @@ class TestEmiCommand(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(csv_path.is_file())
         self.assertIn(f"{csv_path}: 500 kHz", out)
+
+    def test_command_option_errors_name_the_flag(self):
+        for argv, flag in (
+            (["--height", "abc"], "--height"),
+            (["--frequency", "abc"], "--frequency"),
+            (["--line", "abc"], "--line"),
+            (["--line", "500k", "--line", "abc"], "--line"),
+            (["--step", "abc"], "--step"),
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(ValueError) as ctx:
+                    self._run_cmd([str(self.folder), "--tran", "10u"] + argv)
+                self.assertTrue(str(ctx.exception).startswith(f"{flag}: "), ctx.exception)
+
+    def test_command_all_refused_csv_and_png_report_reason_and_return_3(self):
+        refused_ans = {
+            "frequency": 500e3,
+            "periods": 5,
+            "height": 5.0,
+            "side": "front",
+            "grid": {"x0": 0.0, "y0": 0.0, "dx": 1.0, "dy": 1.0, "nx": 2, "ny": 2},
+            "lines": [{"harmonic": 1000, "freq": 500e6, "refused": "500 MHz is above the limit of this method for a board of this size (424 MHz).", "h": None, "hz": None}],
+            "open": [],
+            "loops": [],
+            "notes": [],
+        }
+        png_path = self.folder / "refused.png"
+        csv_path = self.folder / "refused.csv"
+        fake_mod = SimpleNamespace(answer=lambda **kw: refused_ans)
+        with mock.patch.object(emi_feature, "capture", return_value=SimpleNamespace(notes=[])), mock.patch.object(
+            emi_feature, "model", return_value=fake_mod
+        ):
+            for extra, target in ((["--csv", "-"], None), (["--csv", str(csv_path)], csv_path), (["--png", str(png_path)], png_path)):
+                with self.subTest(extra=extra):
+                    code, out, err = self._run_cmd([str(self.folder), "--tran", "10u", "--frequency", "500k", "--line", "500M"] + extra)
+                    self.assertEqual(code, 3)
+                    self.assertEqual(out, "")
+                    self.assertIn("500 MHz refused:", err)
+                    self.assertIn("above the limit", err)
+                    if target is not None:
+                        self.assertFalse(target.exists())
+            code, out, err = self._run_cmd([str(self.folder), "--tran", "10u", "--frequency", "500k", "--line", "500M", "--png", str(png_path), "--json"])
+            self.assertEqual((code, json.loads(out)["lines"][0]["harmonic"], png_path.exists()), (3, 1000, False))
+            self.assertIn("500 MHz refused:", err)
+
+        mixed_ans = dict(refused_ans, lines=[
+            {"harmonic": 1, "freq": 500e3, "refused": "", "h": [[1.0, 2.0], [3.0, 4.0]], "hz": [[0.5, 1.0], [1.5, 2.0]]},
+            refused_ans["lines"][0],
+        ])
+        mixed_csv = self.folder / "mixed.csv"
+        with mock.patch.object(emi_feature, "capture", return_value=SimpleNamespace(notes=[])), mock.patch.object(
+            emi_feature, "model", return_value=SimpleNamespace(answer=lambda **kw: mixed_ans)
+        ):
+            code, out, _err = self._run_cmd([str(self.folder), "--tran", "10u", "--frequency", "500k", "--line", "500k", "--line", "500M", "--csv", str(mixed_csv)])
+        self.assertEqual(code, 3)
+        self.assertTrue(mixed_csv.is_file())
+        self.assertIn("500 kHz", out)
 
 
 @unittest.skipUnless(ngrun.installed(), "KiCad is not installed")

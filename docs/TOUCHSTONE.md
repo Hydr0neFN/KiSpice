@@ -35,9 +35,9 @@ always give them: [the DC resistance](#the-dc-resistance) depends on them. The b
 
 ## The DC resistance
 
-When the file has a value at 0 Hz, the model uses it. When the file starts at 2 kHz or lower, its first value is a good measure. Most files start higher, at 1 MHz for example. Then
-the DC resistance of a bead, an inductor or a resistor is a guess, and the part has a note. Set **DC resistance** in the settings of the part to the value of the data sheet: it
-decides how much voltage the part loses.
+When the file has a value at 0 Hz, the model uses it. When the file starts at 2 kHz or lower, its first value is a good measure. Most files start higher, at 1 MHz for example.
+KiSpice suggests a DC resistance only for a model that it successfully fits. For a bead, an inductor or a resistor, a note says when this value is a guess.
+Set **DC resistance** in the settings of the part to the value of the data sheet. It decides how much voltage the part loses.
 
 A capacitor blocks DC. Some files of beads and inductors also hold a capacitor in series, for example 48.5 nF in the file of BLM18SP300SN1. A supply would never get through this
 model. KiSpice leaves this capacitor out when the letters of the reference are `FB`, `L` or `R`, and tells its value in a note. For other references, a note tells that the model

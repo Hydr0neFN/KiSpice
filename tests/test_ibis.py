@@ -1664,8 +1664,13 @@ class KiCadsOwn(Files):
         lock.touch(0o600)
         for name, env in (("a", {}), ("b", {"TMPDIR": str(self.folder)})):
             with self.subTest(name), mock.patch.dict(os.environ, env):
-                notes = " ".join(Project(self.write_project(name, "2pF NA NA")).notes)
-                self.assertIn("KiCad cannot write the SPICE netlist", notes)
+                root = self.write_project(name, "2pF NA NA")
+                notes = " ".join(Project(root).notes)
+                self.assertIn("No schematic SPICE models were loaded;", notes)
+                if int(kicad.find().version.split(".")[0]) >= 10:  # KiCad 9 writes a circuit with wrong values
+                    self.assertIn("KiCad could not export the SPICE netlist.", notes)
+                    self.assertIn(str(root.resolve()), notes)
+                    self.assertIn("kicad-cli sch export netlist --format spice", notes)
                 self.assertIn("R_pkg", notes)
                 self.assertNotIn("lock file", notes)
 
@@ -1684,8 +1689,9 @@ class KiCadsOwn(Files):
         for more in ([], ["--json"]):
             done = subprocess.run([sys.executable, "-m", "kispice", "run", str(folder), "--tran", "20n", "--measure", "max(V(FAR))"] + more, cwd=str(Path(__file__).resolve().parents[1]),
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace", timeout=120)
-            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(done.returncode, 2, done.stderr)  # the driver was the only source
             told = " ".join(w["text"] for w in json.loads(done.stdout)["warnings"]) if more else done.stderr
+            self.assertIn("No power source is connected", told)
             self.assertIn("R_pkg", told)
             self.assertIn("U1: KiSpice has no model for this part. Its pins are open.", told)
 

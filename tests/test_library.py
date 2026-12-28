@@ -5,9 +5,10 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from kispice.kicad.design import Component, Pin
 from kispice.ltspice import library
 from kispice.ltspice.symgen import add_part
-from kispice.parts.attach import LtspiceLibrary, Part, read_model
+from kispice.parts.attach import LtspiceLibrary, Part, bind, guess_pins, list_models, read_model
 from tests import ngrun
 
 TEXT = """* amplifier\n.param gain=5\n.subckt amp in+ in- out params: k=2\nR1 in+ in-\n+ 10k ; load\nX1 out stage\nD1 out 0 dd\n.ends amp
@@ -61,10 +62,133 @@ class LibraryTest(unittest.TestCase):
         path.write_bytes(bytes(range(256)) * 20)
         self.assertNotEqual(library.load(path).status, "text")
 
+    def test_list_models_explains_unusable_files(self):
+        for name, text, reason in (
+            ("vendor.lib", "* Synthetic encrypted model\n", "This model file is encrypted and KiSpice cannot use it."),
+            ("page.lib", "<!doctype html><p>No download available.</p>\n", "This file holds no SPICE model (.model or .subckt)."),
+            ("binary.lib", "<Binary File>\n", "This model file is binary and KiSpice cannot use it."),
+            ("missing.lib", None, "This model file is missing."),
+        ):
+            with self.subTest(name=name):
+                path = self.root / name
+                if text is not None:
+                    path.write_text(text)
+                with self.assertRaises(LookupError) as caught:
+                    list_models(path)
+                self.assertEqual(str(caught.exception), reason)
+        good = self.root / "good.lib"
+        good.write_text(".model test_diode D(Is=1e-14)\n")
+        self.assertEqual(list_models(good), [{"name": "test_diode", "kind": "model", "mtype": "D", "pins": []}])
+
+    def test_cdnencstart_behind_long_header_is_encrypted(self):
+        header = "* " + ("License notice line.\n* " * 25) + "\n"
+        path = self.root / "cdn.lib"
+        path.write_text(header + "$CDNENCSTART\nABCDEF\n$CDNENCFINISH\n", encoding="utf-8")
+        self.assertEqual(library.load(path).status, "encrypted")
+        with self.assertRaises(LookupError) as caught:
+            list_models(path)
+        self.assertEqual(str(caught.exception), "This model file is encrypted and KiSpice cannot use it.")
+
+    def test_legacy_non_ascii_model_names_are_refused(self):
+        from kispice.parts.attach import read_model
+
+        # Big5 (cp950) file with a non-ASCII subckt name and an ASCII diode.
+        raw_big5 = ("* 測試註解\n.subckt 測試分壓 1 2 3\nR1 1 2 1k\nR2 2 3 1k\n.ends 測試分壓\n.model MY_TW_DIODE D(Is=1e-14)\n").encode("cp950")
+        p_big5 = self.root / "big5_tw.lib"
+        p_big5.write_bytes(raw_big5)
+        listed = list_models(p_big5)
+        self.assertEqual([m["name"] for m in listed], ["MY_TW_DIODE"])
+        # The ASCII diode in the same file is still usable.
+        found = read_model(p_big5, "MY_TW_DIODE")
+        self.assertEqual(found.name, "MY_TW_DIODE")
+        # Attempting to read the legacy-decoded non-ASCII name fails cleanly.
+        garbled = next(d.name for d in library.load(p_big5).defs.values() if not d.name.isascii())
+        with self.assertRaises(LookupError) as caught:
+            read_model(p_big5, garbled)
+        self.assertEqual(str(caught.exception), "Cannot determine the encoding of model names in big5_tw.lib. Convert to UTF-8 and retry.")
+
+        # A file containing only a legacy-encoded non-ASCII model fails on list_models too.
+        p_only = self.root / "only_big5.lib"
+        p_only.write_bytes(".subckt 測試分壓 1 2 3\nR1 1 2 1k\n.ends 測試分壓\n".encode("cp950"))
+        with self.assertRaises(LookupError) as caught:
+            list_models(p_only)
+        self.assertEqual(str(caught.exception), "Cannot determine the encoding of model names in only_big5.lib. Convert to UTF-8 and retry.")
+
+        # UTF-8 preserves and lists the original name.
+        p_utf8 = self.root / "utf8_tw.lib"
+        p_utf8.write_text(".subckt 測試分壓 1 2 3\nR1 1 2 1k\nR2 2 3 1k\n.ends 測試分壓\n", encoding="utf-8")
+        self.assertEqual([m["name"] for m in list_models(p_utf8)], ["測試分壓"])
+
+    def test_top_level_include_with_only_param_and_missing_include(self):
+        # Top-level .include with only .param must be loaded and its globals kept.
+        nested = self.root / "nested.inc"
+        nested.write_text(".param R2VAL=3k\n", encoding="utf-8")
+        params = self.root / "params.inc"
+        params.write_text(".include nested.inc\n.param RVAL=2k\n", encoding="utf-8")
+        top = self.root / "top_param.lib"
+        top.write_text(".include params.inc\n.subckt top a b\nR1 a b {RVAL}\n.ends top\n", encoding="utf-8")
+        got = library.extract("top", [library.load(top)], [])
+        self.assertEqual(got.missing, [])
+        self.assertIn(".param RVAL=2k", got.globals)
+        self.assertIn(".param R2VAL=3k", got.globals)
+        self.assertIn(str(params), got.files)
+        self.assertIn(str(nested), got.files)
+
+        # A missing top-level .include is a note when the model itself is complete. A part that needs a definition of it is refused.
+        miss = self.root / "top_miss.lib"
+        miss.write_text(".include nowhere.inc\n.subckt top a b\nR1 a b 1k\n.ends top\n", encoding="utf-8")
+        got_miss = library.extract("top", [library.load(miss)], [])
+        self.assertEqual((got_miss.missing, got_miss.absent), ([], []))
+        self.assertIn("nowhere.inc", " ".join(got_miss.notes))
+        self.assertTrue(any(Path(f).name == "nowhere.inc" for f in got_miss.files))  # it can come later
+        part = Component("U1", "TOP", part="TOP")
+        part.pins = {n: Pin("U1", n, name, "passive", name) for n, name in (("1", "A"), ("2", "B"))}
+        model = bind(part, {"type": "file", "path": str(miss), "name": "top"}, self.root, LtspiceLibrary())
+        self.assertEqual(model.issue, "")
+        self.assertIn("nowhere.inc", " ".join(model.notes))
+        miss.write_text(".include nowhere.inc\n.subckt top a b\nX1 a b other\n.ends top\n", encoding="utf-8")
+        got_miss = library.extract("top", [library.load(miss)], [])
+        self.assertIn("other", got_miss.missing)
+        self.assertIn("nowhere.inc", got_miss.absent)
+
     def test_symbol(self):
         symbol = library.read_asy(self.root / "sym" / "AMP.asy")
         self.assertEqual([p[0] for p in sorted(symbol.pins, key=lambda p: p[1])], ["In+", "In-", "Out"])
         self.assertTrue(symbol.graphics)
+
+    def test_amplifier_binding_keeps_named_supply_and_enable_pins(self):
+        amp = Component("U1", "OPAMP", part="OPAMP")
+        amp.pins = {
+            "1": Pin("U1", "1", "OUT", "output", "OUT"),
+            "2": Pin("U1", "2", "IN-", "input", "FB"),
+            "3": Pin("U1", "3", "IN+", "input", "IN"),
+            "4": Pin("U1", "4", "VEE", "power_in", "VEE"),
+            "5": Pin("U1", "5", "VDD", "power_in", "VDD"),
+            "6": Pin("U1", "6", "AVDD", "power_in", "AVDD"),
+            "7": Pin("U1", "7", "EN", "input", "EN"),
+        }
+        ltspice = LtspiceLibrary()
+        for minus in ("inm", "in_m"):
+            for extra, pins in (("avdd", ["6"]), ("en", ["7"]), ("avdd en", ["6", "7"])):
+                with self.subTest(minus=minus, extra=extra):
+                    text = f".subckt amp inp {minus} out vee vdd {extra}\nE1 out vee inp {minus} 1000\n.ends amp\n"
+                    model = bind(amp, {"type": "spice", "text": text}, self.root, ltspice)
+                    self.assertEqual(model.mapping["rows"], [["3", "2", "1", "4", "5"] + pins])
+                    self.assertEqual(model.issue, "")
+
+    def test_dual_amplifier_keeps_both_units_with_unknown_pins(self):
+        amp = Component("U1", "DUAL", part="DUAL")
+        names = {"1": "OUT", "2": "-", "3": "+", "4": "V-", "5": "+", "6": "-", "7": "OUT", "8": "V+", "9": "EN"}
+        amp.pins = {n: Pin("U1", n, name, "output" if name == "OUT" else "power_in" if name[0] == "V" else "input", "N" + n) for n, name in names.items()}
+        amp.units = [("A", ["1", "2", "3"]), ("B", ["5", "6", "7"]), ("C", ["4", "8", "9"])]
+        for pins, rows in (
+            ("INP INN VCCP VCCN OUT", [["3", "2", "", "", "1"], ["5", "6", "", "", "7"]]),
+            ("+IN -IN VCC VEE OUT EN", [["3", "2", "8", "4", "1", "9"], ["5", "6", "8", "4", "7", "9"]]),
+            ("+IN -IN +VS -VS OUT PD", [["3", "2", "8", "4", "1", ""], ["5", "6", "8", "4", "7", ""]]),
+            ("INP INN VCC VEE OUT GND", [["3", "2", "8", "4", "1", ""], ["5", "6", "8", "4", "7", ""]]),
+        ):
+            with self.subTest(pins=pins):
+                self.assertEqual(guess_pins(amp, pins.split()), rows)
 
     def test_index_and_cache(self):
         cache = self.root / "index.json"
@@ -203,6 +327,21 @@ class LibraryTest(unittest.TestCase):
             (self.root / "part.lib").write_text(".subckt part a b\nR1 a b %s\n.ends\n" % ohms)
             found = read_model(path, "top")
             self.assertEqual((found.problem, [ln for ln in found.block.lines if ln[0] == "R"]), ("", ["R1 a b %s" % ohms]))
+
+    def test_duplicate_subckt_warns_only_when_used_and_different(self):
+        text = (
+            ".subckt dup a b\nR1 a b 1k\n.ends dup\n"
+            ".subckt dup a b\nR1 a b 2k\n.ends\n"
+            ".subckt same a b\nR1 a b 3k\n.ends same\n"
+            ".subckt same a b\nR1 a b 3k\n.ends\n"
+        )
+        lib = library.parse_text(text, "dup.lib")
+        got = library.extract("dup", [lib], [])
+        self.assertTrue(any("1k" in ln for ln in got.defs[-1].lines))
+        self.assertTrue(any("dup" in n and "more than once" in n for n in got.notes), got.notes)
+
+        got_same = library.extract("same", [lib], [])
+        self.assertEqual(got_same.notes, [])
 
 
 class EmptyFile(unittest.TestCase):

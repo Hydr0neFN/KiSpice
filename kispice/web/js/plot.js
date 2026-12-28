@@ -522,7 +522,8 @@ function requestAllTraces({ fullOnly = false } = {}) {
   for (const t of app.traces) {
     fetchTrace(run.id, t.expr, from, to, n, {
       isPrimary: true,
-      onDone: (data) => {
+      onDone: (data, error) => {
+        if (!data && !error?.rerun && displayed.get(t.expr)?.runId !== run.id) displayed.delete(t.expr); // not the curve of an earlier run
         if (data) {
           displayed.set(t.expr, { runId: run.id, data });
           if (from === null && to === null) {
@@ -1136,7 +1137,7 @@ function drawKey(ctx, run, { x, y, end }, ink, soft) {
   const steps = stepsOnPlot();
   const items = [];
   if (steps.length > 1 && run?.kind === 'montecarlo') {
-    items.push([[1], 'nominal', false], [[0.35], `${steps.length - 1} runs with tolerances`, false]);
+    items.push([[1], 'nominal', false], [[0.35], `${steps.length - 1} random runs`, false]);
   } else if (steps.length > 1) {
     const count = Math.min(steps.length, 6);
     items.push([[], steps[0].label, false], [Array.from({ length: count }, (_, i) => stepOpacity(i, count)), steps.at(-1).label, false]);
@@ -1286,6 +1287,7 @@ function actionParts() {
     runsBtnEl,
     h('button', { class: 'btn small', title: 'Show full range (F)', disabled: !run, onclick: resetZoom }, icon('fit'), 'All'),
     h('button', { class: 'btn small', title: 'Download CSV', disabled: !run || !app.traces.length, onclick: downloadCsv }, icon('download'), 'CSV'),
+    h('button', { class: 'btn small', title: 'Download PNG', disabled: !run || !app.traces.length, onclick: downloadPng }, icon('download'), 'PNG'),
     h('button', { class: 'btn small', 'aria-pressed': String(colOpen), title: 'Show or hide cursors and measurements', onclick: () => setColOpen(!colOpen) }, 'Measure'),
   ];
 }
@@ -1295,6 +1297,49 @@ function downloadCsv() {
   if (!run || !app.traces.length) return;
   const params = [`run=${encodeURIComponent(run.id)}`, ...app.traces.map((t) => `expr=${encodeURIComponent(t.expr)}`)];
   const a = h('a', { href: `/api/csv?${params.join('&')}`, download: `run-${run.id}.csv`, hidden: true });
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
+function downloadPng() {
+  const run = currentRun();
+  if (!run || !canvasEl || !app.traces.length) return;
+  const out = document.createElement('canvas');
+  out.width = canvasEl.width;
+  const ctx = out.getContext('2d');
+  const { fontFamily, color } = getComputedStyle(rootEl);
+  const scale = canvasEl.width / (canvasEl.clientWidth || canvasEl.width);
+  const font = `400 ${11 * scale}px ${fontFamily}`;
+  const [gap, row] = [8 * scale, 18 * scale];
+  ctx.font = font;
+  let [x, y] = [gap, 0];
+  const names = app.traces.map((trace) => { // the page shows the names beside the canvas, so the picture needs its own
+    const text = shortExpr(trace.expr);
+    const width = ctx.measureText(text).width + 4 * gap;
+    if (x > gap && x + width > out.width) [x, y] = [gap, y + row];
+    const place = { text, color: trace.color, x, y };
+    x += width;
+    return place;
+  });
+  const top = Math.ceil(y + row);
+  out.height = canvasEl.height + top; // this also resets the context
+  let bg = getComputedStyle(stageEl || canvasEl).backgroundColor || '#ffffff';
+  if (bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent') {
+    bg = getComputedStyle(document.body).backgroundColor || '#ffffff';
+  }
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, out.width, out.height);
+  ctx.font = font;
+  ctx.textBaseline = 'middle';
+  for (const name of names) {
+    ctx.fillStyle = name.color;
+    ctx.fillRect(name.x, name.y + row / 2 - scale, 1.5 * gap, 2 * scale);
+    ctx.fillStyle = color;
+    ctx.fillText(name.text, name.x + 2 * gap, name.y + row / 2);
+  }
+  ctx.drawImage(canvasEl, 0, top);
+  const a = h('a', { href: out.toDataURL('image/png'), download: `run-${run.id}.png`, hidden: true });
   document.body.append(a);
   a.click();
   a.remove();
@@ -1386,11 +1431,16 @@ function measureParts(step) {
     const db = inDb && IN_DB.has(id);
     const [scale, unit] = PERCENT_MEAS.has(id) ? [100, '%'] : [1, db ? 'dB' : data.units[id]];
     const values = data.rows.map(({ values: v }) => (Number.isFinite(v[id]) && !(db && v[id] <= 0) ? (db ? 20 * Math.log10(v[id]) : v[id] * scale) : null));
-    const value = values[shownStep(data.rows)] ?? null;
+    const shown = shownStep(data.rows);
+    const value = values[shown] ?? null;
     if (value === null) return null;
+    const notes = data.rows[shown]?.notes?.[id] || [];
     const all = values.filter((v) => v !== null);
     return h('div', { class: 'plot-meas-row' },
-      h('span', { class: 'plot-meas-name', title: MEAS_HINTS[id] || MEAS_NAMES[id] || id }, MEAS_NAMES[id] || id, id === 'pm' && h('small', null, 'for a loop gain only')),
+      h('span', { class: 'plot-meas-name', title: [MEAS_HINTS[id] || MEAS_NAMES[id] || id, ...notes].join(' ') },
+        MEAS_NAMES[id] || id,
+        id === 'pm' && h('small', null, 'for a loop gain only'),
+        notes.map((text) => h('small', null, text))),
       h('span', { class: 'plot-meas-vals' }, h('span', { class: 'plot-meas-val' }, short(value, unit, 4)),
         many && h('span', { class: 'plot-meas-range' }, `${short(Math.min(...all), unit, 3)} – ${short(Math.max(...all), unit, 3)}`)),
       h('button', { class: 'plot-meas-check', title: 'Add a check of this value', onclick: () => openTab('checks', { expr: `${id}(${db ? `db(${selectedExpr})` : selectedExpr})` }) }, icon('plus')));

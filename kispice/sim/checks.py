@@ -9,9 +9,10 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence,
 
 from .. import bench as benchmod
 from ..expr import ExprError, Value, Wave, number, parse, signals, unit_of
-from ..kicad.design import is_ground_name
+from ..kicad.design import is_ground_name, is_unconnected_net
 from ..ngspice.deck import DeckError, describe
 from ..ngspice.engine import Cancelled, EngineError
+from ..parts.ics import TIMER_ASTABLE_HINT, amplifiers, supply_pins, timer_astable_nets
 from ..parts.model import first_pin, norm
 from ..project import Project
 from ..values import with_unit
@@ -185,6 +186,8 @@ def judge(project: Project, result: "Result", check: Dict[str, Any]) -> Dict[str
                 row[key] = number(check[key], result.values)
         if row["min"] is None and row["max"] is None:
             raise ExprError("the check has no limit. Give min, max or both")
+        if row["min"] is not None and row["max"] is not None and row["min"] > row["max"]:
+            raise ExprError("the minimum is above the maximum")
         row["value"] = v = one_number(result.value(check["expr"]))
     except ExprError as exc:
         row["text"] = str(exc)
@@ -327,6 +330,15 @@ def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> 
                 compare(ref, "current", (_peak(result._current(ref)) if m.kind != "led" else level(result._current(ref))) / m.count, lim["amps"], "A")
             elif m.kind == "diode" and lim.get("volts_reverse"):
                 compare(ref, "reverse voltage", -_low(result._voltage(ref)), lim["volts_reverse"], "V")
+            elif m.kind == "zener" and lim.get("watts") and m.two_pin:
+                v, cur = result._voltage(ref), result._current(ref)
+                power = Wave(v.x, [abs(float(vy) * float(iy)) for vy, iy in zip(v.y, cur.y)], v.axis) if isinstance(v, Wave) and isinstance(cur, Wave) else abs(float(v) * float(cur))
+                watts = level(power)
+                limit = lim["watts"]
+                if limit > 0 and watts > limit * 0.8:
+                    suffix = " (package estimate)" if lim.get("watts_estimate") else ""
+                    add(ref, "power", watts, limit, "W", "bad" if watts > limit else "warn",
+                        "%s power: %s, limit %s%s" % (ref, with_unit(watts, "W", 3), with_unit(limit, "W", 3), suffix))
             elif m.kind == "mosfet":
                 if lim.get("volts_ds"):
                     v2 = between(ref, ("D", "D1", "DRAIN"), ("S", "S1", "SOURCE"))
@@ -354,15 +366,18 @@ def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> 
     for item in project.bench["sources"]:
         name = item["id"]
         if name in result.deck.supplies and item["type"] == "psu" and item.get("limit") not in (None, "", 0):
-            limit, amps = number(item["limit"], result.values), _peak(result._current(name))
-            if amps > 0.97 * limit:
-                add(name, "current limit", amps, limit, "A", "bad", "%s is in current limit: %s. A net is overloaded or shorted" % (name, with_unit(amps, "A", 3)))
+            limit, current = number(item["limit"], result.values), result._current(name)
+            amps = _peak(current)
+            output = amps
+            if result.kind == "op":
+                volts = number(item["volts"], result.values)
+                output = math.tanh(volts / 0.01) * _mean(current)  # the output branch of the PSU model
+            if output > 0.97 * limit:
+                add(name, "current limit", amps, limit, "A", "bad", "%s is in current limit%s: %s. A net is overloaded or shorted" % (name, " at the DC operating point" if result.kind == "op" else "", with_unit(amps, "A", 3)))
     return sorted(rows, key=lambda r: (r["level"] != "bad", r["ref"]))
 
 
 def _amplifier(result: "Result", ref: str, m: Any, loose: Set[str]) -> List[Dict[str, Any]]:
-    from ..parts.ics import amplifiers, supply_pins
-
     comp, out = result.design.components[ref], []
     vp, vn = supply_pins(comp)
     if vp is None or vn is None or vp.net is None or vn.net is None:
@@ -411,7 +426,7 @@ def _regulator(result: "Result", ref: str, m: Any) -> List[Dict[str, Any]]:
 
 # ---- problems before a run -------------------------------------------------------------------------------------------------------
 
-def preflight(project: Project, point: Optional["Point"] = None) -> List[Dict[str, Any]]:
+def preflight(project: Project, point: Optional["Point"] = None, analysis: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """Return what can make a simulation wrong: missing ground, power or models. point adds what the operating point shows."""
     design, models, bench = project.design, project.models, project.bench
     out: List[Dict[str, Any]] = []
@@ -433,8 +448,28 @@ def preflight(project: Project, point: Optional["Point"] = None) -> List[Dict[st
                     design.resolve_net(item[end])
                 except KeyError as exc:
                     add("error", "no-net", "%s: %s" % (item["id"], exc.args[0]))
-    if not any(s.get("on", True) for s in bench["sources"]) and not any(m.origin == "kicad" for m in models.values()):
+    batteries = list(benchmod.schematic_batteries(design, models))
+    if not batteries and not any(s.get("on", True) for s in bench["sources"]) and not any(m.origin == "kicad" for m in models.values()):
         add("error", "no-source", "No power source is connected. Add a supply to a power net.")
+    if batteries:
+        try:
+            known = benchmod.values(bench)
+        except ExprError:
+            known = None
+        for s in bench["sources"]:
+            if known is None or not s.get("on", True) or s["type"] not in ("psu", "battery"):
+                continue
+            try:
+                plus = design.resolve_net(s["plus"])
+                minus = design.resolve_net(s["minus"]) if s.get("minus") else design.ground
+                volts = number(s["volts"], known)
+            except (KeyError, ExprError):
+                continue
+            for ref, p, n in batteries:
+                if (plus, minus) not in ((p, n), (n, p)):
+                    continue
+                if not math.isclose(volts if plus == p else -volts, models[ref].p("V"), rel_tol=1e-9, abs_tol=1e-9):
+                    add("warning", "parallel-battery", "%s and %s drive the same nets at different voltages; one can feed the other." % (s["id"], ref), [ref], [p, n])
     for u in benchmod.unpowered(design, models, bench):
         text = "%s feeds %s, but no supply drives it" % (u["net"], _some(u["pins"]))
         add("warning" if u["modelled"] else "info", "unpowered", text, sorted({p.rpartition(".")[0] for p in u["pins"]}), [u["net"]])
@@ -446,12 +481,40 @@ def preflight(project: Project, point: Optional["Point"] = None) -> List[Dict[st
     for ref, m in models.items():
         if m.issue:
             add("warning", "model", "%s: %s" % (ref, m.issue), [ref])
+        if m.write is not None and m.origin == "generic" and m.kind in ("opamp", "comparator"):
+            missing = ["%s (%s)" % (p.number, p.name) for p in supply_pins(design.components[ref])
+                       if p is not None and (not p.net or is_unconnected_net(design, p.net))]
+            if missing:
+                pins = "pins %s are" % " and ".join(missing) if len(missing) > 1 else "pin %s is" % missing[0]
+                add("warning", "missing-power-pins", "%s: power %s not connected. Place the power unit or check its wiring." % (ref, pins), [ref])
     unfitted = [ref for ref, m in models.items() if m.kind == "dnp"]
     if unfitted:
         add("info", "unfitted", "Not fitted: %s" % _some(unfitted, 8), unfitted)
+    excluded = [ref for ref, m in models.items() if m.kind == "excluded"]
+    if excluded:
+        add("info", "excluded", "Excluded from simulation: %s" % _some(excluded, 8), excluded)
     unused = benchmod.unused_variables(bench, project.imported.words if project.imported else ())
     if unused:
         add("info", "unused-variable", "No value uses the variable %s" % _some(unused))
+    run_analysis = analysis or bench["analysis"]
+    if run_analysis["type"] == "tran" and not run_analysis.get("startup"):
+        try:
+            known = benchmod.values(bench)
+        except ExprError:
+            known = None
+        if known is not None:
+            flat_psus: Set[str] = set()
+            for s in bench["sources"]:
+                if not s.get("on", True) or s.get("type") != "psu":
+                    continue
+                try:
+                    if number(s.get("ramp") or 0.0, known) <= 0:
+                        flat_psus.add(design.resolve_net(s["plus"]))
+                except (KeyError, ExprError):
+                    continue
+            refs, nets = timer_astable_nets(design, models, flat_psus)
+            if refs:
+                add("warning", "timer-dc-start", TIMER_ASTABLE_HINT, refs, nets)
     out += _reversed_supplies(project, point)
     if point is not None:
         nets = sorted(n for n in point.floating if len(design.nets[n]) > 1 and not is_ground_name(n)
@@ -475,8 +538,6 @@ def blockers(project: Project) -> str:
 
 def _reversed_supplies(project: Project, point: Optional["Point"]) -> List[Dict[str, Any]]:
     """Find op-amps and other parts with V+ below V-. Without an operating point the bench supplies give the voltages."""
-    from ..parts.ics import supply_pins
-
     volts = point.voltages if point is not None else benchmod.supply_voltages(project.design, project.models, project.bench)
     out = []
     for ref, m in project.models.items():

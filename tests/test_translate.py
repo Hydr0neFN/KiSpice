@@ -597,6 +597,18 @@ class Names(unittest.TestCase):
                 self.assertIn("ignored option", [c.rule for c in out.changes])
         self.assertTrue(translate_lines([".param temper=5", "R1 a 0 {temper}"]).unsupported)
 
+    def test_ignored_option_names_the_option_in_attach_note(self):
+        # ltspice P2: attach note includes the ignored option name from c.before.
+        import tempfile
+        from pathlib import Path
+        from kispice.parts import attach
+        text = ".subckt testb 1 2\nB1 1 2 V={1} table=1\n.ends\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "b.lib"
+            p.write_text(text, encoding="utf-8")
+            found = attach.read_model(p, "testb")
+            self.assertTrue(any("Approximate translation: ignored option: table." in n for n in found.notes), found.notes)
+
     def test_the_version_of_bsim3(self):
         lines = translate_lines(["M1 d g 0 0 m L=1u W=1u", ".model m NMOS(level=49 version=3.1 tox=4e-8)"]).lines
         self.assertTrue(any("version=3.3" in ln for ln in lines), lines)

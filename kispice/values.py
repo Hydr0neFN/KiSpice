@@ -58,12 +58,32 @@ def check_unit(name: str, text: object, expected: str) -> None:
         raise ValueError("%s=%s: %s is %s. %s needs %s, for example %s." % (name, raw, raw, _UNIT_NAME[got], name, want, _UNIT_EXAMPLE[want]))
 
 
+_FULLWIDTH = str.maketrans({c: c - 0xFEE0 for c in range(0xFF01, 0xFF5F)})
+_REPLACE = {
+    "\u00b5": "u", "\u03bc": "u", "\u2126": "ohm", "\u03a9": "ohm",
+    "\u00a0": " ", "\u202f": " ", "\u2212": "-", "\u00b1": "+-", "\u00b0": "deg",
+}
+
+
 def normalize(text: str) -> str:
-    """Replace the micro, ohm and other special characters with ASCII."""
-    for old, new in (("\u00b5", "u"), ("\u03bc", "u"), ("\u2126", "ohm"), ("\u03a9", "ohm"), ("\u00a0", " "), ("\u202f", " "), ("\u2212", "-"),
-                     ("\u00b1", "+-"), ("\u00b0", "deg")):
+    """Replace full-width ASCII, micro, ohm and other special characters with ASCII."""
+    text = text.translate(_FULLWIDTH)
+    for old, new in _REPLACE.items():
         text = text.replace(old, new)
     return text
+
+
+def _normalize_map(text: str) -> Tuple[str, List[int]]:
+    """Like normalize(text), plus an index map from each normalized character back to text."""
+    text = text.translate(_FULLWIDTH)
+    parts: List[str] = []
+    pos: List[int] = []
+    for i, ch in enumerate(text):
+        rep = _REPLACE.get(ch, ch)
+        parts.append(rep)
+        pos.extend([i] * len(rep))
+    pos.append(len(text))
+    return "".join(parts), pos
 
 
 def _scaled(number: str, prefix: Optional[str]) -> float:
@@ -177,6 +197,7 @@ def _value_patterns(kind: str) -> List["re.Pattern[str]"]:
 
 _PATTERNS = {k: _value_patterns(k) for k in "RCL"}
 _THOUSANDS = re.compile(r"(?<![\d,.])([1-9]\d{0,2},\d{3})(?![\d.,]|\s*[vVwW%])")
+_BAD_SEP = re.compile(r"(?<=\d)[\u00b7\u02d9\u066b\u066c\u2022\u2024\u2027\u22c5\u3001\u3002\u30fb\uff61\uff64\uff65](?=\d)")
 _VOLTS = re.compile(r"(?<![\w.])(?:(?P<a>\d+)[vV](?P<b>\d+)|(?P<n>" + _NUM + r")\s*(?P<k>k)?[vV](?:dc|DC|ac|AC)?)(?![\w])")
 _TOL = re.compile(r"(?:\+-|\+/-)?\s*(?P<n>" + _NUM + r")\s*%")
 _PPM = re.compile(_NUM + r"\s*ppm", re.I)
@@ -211,6 +232,10 @@ def parse_part_value(kind: str, text: str) -> PartValue:
         out.status = "ambiguous"
         out.note = "%s: a comma for thousands or a decimal comma?" % unclear.group(1)
         return out
+    if _BAD_SEP.search(masked):
+        out.status = "ambiguous"
+        out.note = "%r uses an unsupported decimal separator. Use a dot." % text.strip()
+        return out
     masked = masked.replace("_", " ")  # C_0805_100nF
     if kind in "CL":
         masked = re.sub(r"(?<![A-Za-z0-9])[%s](?=\d)" % kind, " ", masked)  # C100nF. R47 is 0.47 ohm.
@@ -235,19 +260,35 @@ def parse_part_value(kind: str, text: str) -> PartValue:
     else:
         number = g["num"].replace(" ", "")
     out.span = m.span()
-    if rank[0] and kind in "CL" and float(number) != 0:
+    if rank[0] and kind in "CL" and float(number) != 0 and not re.search(r"[eE]-", number):
         out.status = "ambiguous"
         out.note = "The value %r has no unit prefix." % text.strip()
         return out
+    if kind == "R" and pre == "E":
+        exp_val = _scaled("%sE%s" % (g["int"], g["frac"]), "")
+        dec_val = float(number)
+        if exp_val != dec_val:
+            out.status = "ambiguous"
+            out.note = "%s is not clear: %s (E as decimal point) or %s (scientific notation, as KiCad reads it)?" % (
+                m.group(0), with_unit(dec_val, "ohm"), with_unit(exp_val, "ohm"),
+            )
+            return out
     if kind == "C" and pre == "M":
         out.status = "ambiguous"
         out.note = "The unit MF is not clear: mF or uF?"
+        return out
+    if kind == "C" and pre in ("k", "K") and not g.get("unit"):
+        out.status = "ambiguous"
+        out.note = "The value %r is not clear: %s can mean a capacitor code tolerance or kilofarads." % (m.group(0), pre)
         return out
     if kind in "CL":
         pre = pre.lower()  # 100NF, 10UH, 10MH
     out.value = _scaled(number, pre)
     if kind == "R" and pre == "m":
         out.note = "m is read as milliohm."
+    if m.start() > 0 and masked[m.start() - 1] == "-" and (m.start() == 1 or masked[m.start() - 2] in " \t,;(["):
+        minus_note = "The minus sign was ignored: %r is read as %s." % (text.strip(), format_eng(out.value))
+        out.note = "%s %s" % (out.note, minus_note) if out.note else minus_note
     rest = (s[: m.start()] + s[m.end():]).strip(" ,;/()[]")
     out.status = "extracted" if rest else "exact"
     return out
@@ -257,11 +298,14 @@ def restyle(kind: str, text: str, new: float) -> str:
     """Put a new number into a Value text and keep the rest: 10uF 50V with 22e-6 gives 22uF 50V."""
     old = parse_part_value(kind, text)
     plain = format_eng(new)
-    if old.value is None or len(normalize(text)) != len(text) and "ohm" in normalize(text):
+    if old.value is None:
         return plain + {"C": "F", "L": "H"}.get(kind, "")
-    start, end = old.span
-    token = text[start:end]
+    s, pos = _normalize_map(text)
+    start, end = pos[old.span[0]], pos[old.span[1]]
+    token = s[old.span[0]:old.span[1]]
+    raw_token = text[start:end]
     unit = re.search(r"\s*(ohms?|[FfHh]|R|E)$", token) if re.search(r"[A-Za-z]$", token) else None
+    raw_unit = re.search(r"\s*([\u03a9\u2126]|ohms?|[FfHh]|R|E)$", raw_token)
     infix = re.match(r"^\d+([A-Za-z])\d+", token)
     m = re.match(r"^([\d.]+)([A-Za-z]?)$", plain)
     if infix and m:
@@ -269,7 +313,14 @@ def restyle(kind: str, text: str, new: float) -> str:
         whole, _, frac = m.group(1).partition(".")
         if letter:
             plain = whole + letter + (frac or ("0" if not m.group(2) else ""))
-    suffix = unit.group() if unit and not infix else (token[-1] if infix and token[-1] in "FH" else "")
+    if infix:
+        suffix = token[-1] if token[-1] in "FH" else ""
+    elif raw_unit:
+        suffix = raw_unit.group()
+    elif unit:
+        suffix = unit.group()
+    else:
+        suffix = ""
     if suffix.strip() in ("R", "E") and m and m.group(2):
         suffix = ""
     if "\u00b5" in text or "\u03bc" in text:

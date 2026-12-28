@@ -13,7 +13,7 @@ from ..sim.noise import noise, noise_csv
 from ..terminal import PASS, Command, open_project, show, table, unit_text, write_text_out
 
 
-def start_noise(s: Session, output: str, source: str, start: float, stop: float, points: int = 20) -> Job:
+def start_noise(s: Session, output: str, source: str, start: float, stop: float, points: int = 200) -> Job:
     """Start a background noise analysis job."""
     text = "Noise of %s" % output
 
@@ -29,7 +29,7 @@ def _noise(s: Session, m: Any, q: Query, b: Any) -> Any:
     stop = real(b, "stop")
     if start is None or stop is None:
         raise ValueError("noise needs start and stop frequencies")
-    points = integer(b, "points", 20)
+    points = integer(b, "points", 200)
     return start_noise(s, str(output), str(source), start, stop, points).view()
 
 
@@ -71,6 +71,6 @@ def add_commands(command: Command) -> None:
     p.add_argument("output", metavar="OUTPUT", help="net, pin or pair of nets (e.g. /OUT or OUT,REF)")
     p.add_argument("--source", required=True, metavar="ID", help="bench source or schematic voltage/current source")
     p.add_argument("--band", required=True, nargs=2, metavar=("START", "STOP"), help="frequency band, e.g. --band 10 100k")
-    p.add_argument("--points", type=int, default=20, metavar="N", help="points per decade (default: 20)")
+    p.add_argument("--points", type=int, default=200, metavar="N", help="points per decade (default: 200)")
     p.add_argument("--csv", default="", metavar="FILE", help="write the spectral density to a CSV file, or - for the terminal")
     p.add_argument("--json", action="store_true", help="print the result as JSON")

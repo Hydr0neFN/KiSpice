@@ -8,6 +8,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from kispice import bench as benchmod
 from kispice.__main__ import parser
@@ -15,6 +16,7 @@ from kispice.kicad.design import Component, Design, Pin
 from kispice.kicad.spicefile import KicadNetlist
 from kispice.expr import unwrap_degrees
 from kispice.ngspice.deck import Builder, DeckError, _zero_ac
+from kispice.parts import attach
 from kispice.parts.model import Block, Model, Param
 from kispice.sim.analysis import Simulator, operating_point
 from kispice.sim.loop import loop_csv, loop_gain, margins
@@ -186,6 +188,15 @@ class MarginTest(unittest.TestCase):
         self.assertLess(unity[0]["margin"], 0)
         self.assertTrue(any("positive" in n for n in notes))
 
+    def test_gain_margin_ignores_noise_floor_crossings(self) -> None:
+        # Crossings below -120 dB are solver noise (e.g. a pin in no loop).
+        _, half_noise, _ = margins([10.0, 100.0, 1e3], [-150.0, -160.0, -170.0], [-160.0, -180.0, -200.0])
+        self.assertEqual(half_noise, [])
+        # A crossing above -120 dB is kept as a real gain margin.
+        _, half_real, _ = margins([10.0, 100.0, 1e3], [-110.0, -119.0, -130.0], [-160.0, -180.0, -200.0])
+        self.assertEqual(len(half_real), 1)
+        self.assertAlmostEqual(half_real[0]["margin"], 119.0)
+
     def test_loop_csv_uses_lf_line_endings(self) -> None:
         text = loop_csv({"f": [10.0, 100.0], "db": [20.0, 0.0], "phase": [-45.0, -135.0]})
         self.assertNotIn("\r", text)
@@ -200,6 +211,34 @@ class MarginTest(unittest.TestCase):
         lines = ["V1 a b DC 1", "+ AC 1", "R1 a b 1", "+ ac 1"]
         _zero_ac(lines, ())
         self.assertEqual(lines, ["V1 a b DC 1", "+ AC 0", "R1 a b 1", "+ ac 1"])
+
+
+class LoopProbeTest(unittest.TestCase):
+    def test_probe_at_a_model_inverting_input(self) -> None:
+        design = Design("loop")
+        amp = Component("U1", "OPAMP", part="OPAMP")
+        amp.pins = {
+            "1": Pin("U1", "1", "OUT", "output", "OUT"),
+            "2": Pin("U1", "2", "IN-", "input", "FB"),
+            "3": Pin("U1", "3", "IN+", "input", "IN"),
+            "4": Pin("U1", "4", "V-", "power_in", "GND"),
+            "5": Pin("U1", "5", "V+", "power_in", "VCC"),
+        }
+        feedback = Component("R1", "1k", part="R")
+        feedback.pins = {"1": Pin("R1", "1", "1", net="OUT"), "2": Pin("R1", "2", "2", net="FB")}
+        design.components = {"U1": amp, "R1": feedback}
+        _wire_nets(design)
+        design.set_ground("GND")
+        b = benchmod.normalize({"sources": [{"id": "PSU1", "type": "psu", "plus": "VCC", "volts": 5.0}]})
+        ltspice = attach.LtspiceLibrary()
+        for minus in ("inm", "in_m"):
+            with self.subTest(minus=minus):
+                text = (f".subckt amp inp {minus} out vcc vee\n"
+                        f"E1 out vee inp {minus} 1000\nR1 vcc vee 100k\n.ends amp\n")
+                model = attach.bind(amp, {"type": "spice", "text": text}, Path("."), ltspice)
+                self.assertEqual(model.mapping["rows"], [["3", "2", "1", "5", "4"]])
+                deck = Builder(design, {"U1": model, "R1": _res("R1", 1000)}, b).build({"type": "op"}, sense=set(), loop_pin="U1.2")
+                self.assertIn(f"V__loop {deck.loop_node} {deck.nodes['FB']} DC 0 AC 0", deck.lines)
 
 
 @unittest.skipUnless(ngrun.available(), "ngspice is not installed")
@@ -266,6 +305,52 @@ class LoopTest(unittest.TestCase):
             loop_gain(self.sim, proj, "U1.4", 10.0, 1e6, 10)
         with self.assertRaisesRegex(DeckError, "supply"):
             loop_gain(self.sim, proj, "U1.1", 10.0, 1e6, 10)
+
+    def test_loop_notes_for_multiple_crossings_negative_gm_and_unmodeled_pin(self) -> None:
+        proj = _amp_project()
+        # Mock a loop whose AC ratio produces two 0 dB crossings and negative GM without encircling -1.
+        freqs = [1e-3 * 10.0 ** (k / 20.0) for k in range(221)]
+        turns = lambda s: 1e8 * (1 + s / 100) ** 2 / ((1 + s) ** 3 * (1 + s / 1e7))
+        ac_couple = lambda s: 100 * (s / 10) / (1 + s / 10) / ((1 + s / 1e3) * (1 + s / 1e5))
+
+        def run_with_ratio(fn):
+            class FakePlot:
+                def __init__(self, vals):
+                    self._vals = vals
+                def read(self, name):
+                    return self._vals[name]
+            class FakeRun:
+                def __init__(self, plots):
+                    self.plots = plots
+                def close(self):
+                    pass
+            class FakeDeck:
+                loop_node = "x_loop"
+                warnings = []
+            # With v1=-1, i1=0, v2=0, i2=t/(1+t): tian_ratio returns t.
+            # Solve denom = 2*(i1*v2 - v1*i2) + v1 + i2 = -1 + 3*i2; inner = 1 - 1/denom; T = -1/inner
+            # Simpler: mock tian_ratio directly to return fn(1j * f).
+            p = FakePlot({"frequency": freqs, "x_loop": [0j] * len(freqs), "v__loop#branch": [0j] * len(freqs)})
+            with mock.patch("kispice.sim.loop.small_signal", return_value=(FakeDeck(), FakeRun([p, p]))), \
+                 mock.patch("kispice.sim.loop.tian_ratio", side_effect=[fn(1j * f) for f in freqs]):
+                return loop_gain(self.sim, proj, "U1.3", 10.0, 1e8, 20)
+
+        res_multi = run_with_ratio(ac_couple)
+        self.assertGreater(len(res_multi.unity_crossings), 1)
+        self.assertTrue(any("2 crossings of 0 dB" in n for n in res_multi.notes), res_multi.notes)
+
+        res_gm = run_with_ratio(turns)
+        self.assertLess(res_gm.gain_margin, 0.0)
+        self.assertTrue(any("gain margin is negative" in n.lower() for n in res_gm.notes), res_gm.notes)
+
+        # Unmodeled pin whose write() does not touch that pin explains why the probe could not be inserted.
+        orig_write = proj.models["U1"].write
+        proj.models["U1"].write = lambda w, m: None
+        try:
+            with self.assertRaisesRegex(DeckError, "does not use this pin"):
+                loop_gain(self.sim, proj, "U1.3", 10.0, 1e6, 10)
+        finally:
+            proj.models["U1"].write = orig_write
 
     def test_cli_parser(self) -> None:
         args = parser().parse_args(["loop", "proj", "U1.3", "--band", "10", "10M", "--points", "50", "--csv", "l.csv", "--json"])

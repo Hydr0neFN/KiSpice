@@ -1,4 +1,6 @@
 // UI checks for user walk fixes in Parts tab: F9, F10, M1, M7, M8, M9.
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { bench } from './harness.mjs';
 
 const assert = (ok, message) => {
@@ -27,7 +29,48 @@ const badIncludeLib = [
   '.ends BADREG',
 ].join('\n');
 
-await bench('parts', async ({ page, until, api, click }) => {
+async function checkModelFileUploads({ page, until, server }) {
+  const root = '#tab-parts';
+  const mode = `${root} select[aria-label="Model source"]`;
+  const input = `${root} input[type="file"]`;
+  const list = `${root} .model-list`;
+  const shown = (level, text) => page.$$eval(`#toasts .toast.${level} p`, (rows, text) => rows.some((p) => p.textContent === text), text);
+  const upload = async (name, text, message, level) => {
+    const path = join(server.folder, name);
+    writeFileSync(path, text);
+    await (await page.waitForSelector(input)).uploadFile(path);
+    const added = `Added ${name}.`;
+    await until((message, added) => [...document.querySelectorAll('#toasts .toast p')].some((p) => p.textContent === message || p.textContent === added), message, added);
+    assert(await shown(level, message), `Expected ${level} toast: ${message}`);
+    if (level === 'warning') assert(!await shown('ok', added), `Unexpected success toast for ${name}`);
+  };
+  const bad = [
+    ['vendor.lib', '* Synthetic encrypted model\n', 'This model file is encrypted and KiSpice cannot use it.'],
+    ['page.lib', '<!doctype html><p>No download available.</p>\n', 'This file holds no SPICE model (.model or .subckt).'],
+  ];
+
+  await page.select(mode, 'file');
+  for (const [name, text, reason] of bad) await upload(name, text, `${name}: ${reason}`, 'warning');
+  await upload('good.lib', '.model test_diode D(Is=1e-14)\n', 'Added good.lib.', 'ok');
+  await until((sel) => [...document.querySelectorAll(sel)].some((e) => e.textContent === 'good.lib'), `${list} .model-item small`);
+
+  await page.select(mode, 'auto');
+  await page.select(mode, 'file');
+  const reasons = await page.$$eval(`${list} .hint`, (rows) => rows.map((r) => r.textContent));
+  const choices = await page.$$eval(`${list} .model-item small`, (rows) => rows.map((r) => r.textContent));
+  for (const [name, , reason] of bad) {
+    assert(reasons.includes(`${name} ${reason}`), `Expected a persistent error for ${name}: ${reasons.join(' ')}`);
+    assert(!choices.includes(name), `${name} should not offer a model`);
+  }
+  assert(choices.includes('good.lib'), 'good.lib should offer a model');
+  await page.evaluate((sel) => [...document.querySelectorAll(sel)].find((b) => b.querySelector('small')?.textContent === 'good.lib').click(), `${list} .model-item`);
+  await until(() => import('/js/core.js').then((c) => {
+    const model = c.app.state.parts.find((p) => p.ref === 'D2')?.entry?.model;
+    return model?.path === 'kispice-models/good.lib' && model.name === 'test_diode';
+  }));
+}
+
+await bench('parts', async ({ page, until, api, click, server }) => {
   const openParts = async () => {
     await page.evaluate(() => document.querySelector('#for-parts').click());
     await until(() => document.querySelector('#tab-parts .parts-table'));
@@ -146,10 +189,29 @@ await bench('parts', async ({ page, until, api, click }) => {
   await page.evaluate(() => import('/js/core.js').then((c) => c.readState()));
   await until(() => /No model\. The pins are open\./.test(document.querySelector('#tab-parts .model-section')?.textContent || ''));
   const issueHint = await page.$eval('#tab-parts .model-section', (e) => e.textContent);
-  assert(/KiSpice has no automatic model for this part\. Choose From a file or SPICE text\./.test(issueHint), `issue hint: ${issueHint}`);
+  assert(/Correct the part value \(for example, 10kΩ\)\./.test(issueHint), `issue hint: ${issueHint}`);
   await api('POST', '/api/part', { ref: 'R1', changes: { value: null } });
   await page.evaluate(() => import('/js/core.js').then((c) => c.readState()));
   await until(() => import('/js/core.js').then((c) => c.app.state.parts.find((p) => p.ref === 'R1')?.origin === 'ideal'));
+
+  // The pin table of an op amp with five pins shows all its columns in the panel.
+  await api('POST', '/api/part', { ref: 'U2', changes: { model: { type: 'spice', text: '.subckt op 1 2 3 4 5\nE1 5 0 value={limit(1e4*v(1,2),v(4),v(3))}\n.ends' } } });
+  await page.evaluate(() => import('/js/core.js').then((c) => c.readState()));
+  await openPart('U2');
+  await until(() => document.querySelectorAll('#tab-parts .pin-map tr:last-child select').length === 5);
+  const cut = await page.$eval('#tab-parts .pin-map', (e) => e.scrollWidth - e.clientWidth);
+  assert(cut <= 1, `the pin table is cut by ${cut} px`);
+  await api('POST', '/api/part', { ref: 'U2', changes: { model: null } });
+  await page.evaluate(() => import('/js/core.js').then((c) => c.readState()));
+
+  // A click on a row selects the part, also for the drawings and for "Show in KiCad". The list marks it on the way back.
+  await openPart('R4');
+  await until(() => import('/js/core.js').then((c) => c.app.sel?.kind === 'part' && c.app.sel.ref === 'R4'));
+  await click('#tab-parts .part-back');
+  await until(() => document.querySelector('#tab-parts tr[data-ref="R4"].marked') && document.querySelectorAll('#tab-parts tr.marked').length === 1);
+
+  await openPart('D2');
+  await checkModelFileUploads({ page, until, server });
 
   // Heat tab before first calculation lists all fitted parts (including ideal passives).
   await page.evaluate(() => document.querySelector('#for-heat').click());

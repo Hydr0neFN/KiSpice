@@ -24,7 +24,7 @@ from urllib.parse import quote
 from kispice import __main__ as cli
 from kispice import bench as benchmod
 from kispice import features, log, report, server
-from kispice.kicad import sexpr
+from kispice.kicad import cli as kicad, sexpr
 from kispice.kicad.design import Design
 from kispice.kicad.schematic import Page, find_root, page_svg
 from kispice.ltspice import library
@@ -67,12 +67,14 @@ def _fake_project(folder: Path, deck: Deck = None) -> SimpleNamespace:
     pro.write_text(json.dumps({"path": str(folder)}), encoding="utf-8")
     pcb.write_text("(kicad_pcb (general))\n", encoding="utf-8")
     built = deck if deck is not None else Deck(title="board", lines=["* deck in %s" % folder, "R1 a 0 1k"])
+    bench_path = folder / "board.kispice.json"
     return SimpleNamespace(
         name="board",
         root=root,
         folder=folder,
         board_path=pcb,
-        bench_path=folder / "board.kispice.json",
+        bench_path=bench_path,
+        bench_mark=kicad.fingerprint([bench_path]),
         lock=threading.RLock(),
         bench={"kispice": 1, "sources": [], "note": str(folder)},
         models={},
@@ -937,7 +939,7 @@ class AcceptanceTests(unittest.TestCase):
     def test_api_doc_matches_server_routes_both_ways(self):
         text = (ROOT / "docs" / "API.md").read_text(encoding="utf-8")
         doc = {(m, re.sub(r"/(?:ID|N)\b", "/{x}", p)) for m, p in re.findall(r"\b(GET|POST|PUT|DELETE)\s+(/api/[a-zA-Z0-9_/]+)", text)}
-        srv = {("GET", "/api/events"), ("POST", "/api/quit")}
+        srv = {("GET", "/api/events"), ("POST", "/api/quit"), ("POST", "/api/remove")}
         for method, pattern, _ in server._COMPILED:
             pat = pattern.pattern[:-2]  # strip \Z
             if pat == "/api/(undo|redo)":

@@ -117,6 +117,18 @@ class LinkTests(unittest.TestCase):
         with self.assertRaisesRegex(LinkError, "b.kicad_pcb"):
             self.link.select(["R1"], [], [])
 
+    def test_a_closed_kicad_is_noticed_soon(self):
+        self.wait(lambda: self.link.status == "on", "no link")
+        self.version = RuntimeError("timed out")
+
+        def slow():  # KiCad is gone: each look waits for its time limit
+            time.sleep(0.2)
+            raise OSError("timed out")
+        self.board.get_selection = slow
+        start = time.monotonic()
+        self.wait(lambda: self.link.status == "off", "still linked")
+        self.assertLess(time.monotonic() - start, 2.0, "a failed look must not make the pause longer")
+
     def test_what_the_page_says_without_a_board(self):
         self.wait(lambda: self.link.status == "on", "no link")
         for problem, status, text in (("KiCad returned error: no handler available for request of type GetVersion", "other", "Open a.kicad_pcb in the PCB editor"), ("timed out", "off", "KiCad does not answer")):

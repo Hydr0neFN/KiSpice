@@ -110,6 +110,15 @@ class Block:
 
 
 @dataclass
+class SheetBox:
+    """A child sheet rectangle placed on a parent sheet, keyed by its full instance path."""
+
+    name: str
+    path: str
+    box: Tuple[float, float, float, float]
+
+
+@dataclass
 class Page:
     """One sheet instance."""
 
@@ -124,6 +133,7 @@ class Page:
     labels: List[Label] = field(default_factory=list)
     powers: List[Label] = field(default_factory=list)  # the pins of the power symbols
     blocks: List[Block] = field(default_factory=list)
+    sheets: List[SheetBox] = field(default_factory=list)
     junctions: List[Point] = field(default_factory=list)
     texts: List[str] = field(default_factory=list)
     group_nets: List[Optional[str]] = field(default_factory=list)
@@ -207,6 +217,12 @@ class Schematic:
         self._symbols: Dict[str, LibSymbol] = {}  # by the uuid of the placed symbol
         self._added: List[Component] = []
         settings = project_settings(self.root) if settings is None else settings
+        variants = settings.get("schematic", {}).get("variants") if isinstance(settings.get("schematic"), dict) else None
+        if isinstance(variants, list):
+            variant_names = [str(v.get("name", "")).strip() if isinstance(v, dict) else str(v).strip() for v in variants]
+            variant_names = [n for n in variant_names if n]
+            if variant_names:
+                self.warnings.append("This project defines design variants (%s). KiSpice simulates the default variant only." % ", ".join(variant_names))
         self._names = network.Names(self.root.parent, settings)
         tree = self._tree(self.root)
         self._old_instances = {
@@ -322,6 +338,10 @@ class Schematic:
                         sub_number = value(p, "page", "")
             self._load(target, sub_path, name + title + "/", sub_number, depth + 1, "%s-%s" % (picture, title),
                        suffix + ("_" + instance if instance else ""), instance)
+            at_node, size_node = child(sh, "at"), child(sh, "size")
+            if at_node is not None and size_node is not None:
+                at, size = numbers(at_node), numbers(size_node)
+                page.sheets.append(SheetBox(title, sub_path, _box([(at[0], at[1]), (at[0] + size[0], at[1] + size[1])])))
 
     def _is_empty(self, file: Path) -> bool:
         tree = self._tree(file)
@@ -537,6 +557,21 @@ def _files(folder: Path, pattern: str) -> List[Path]:
     return sorted(f for f in folder.glob(pattern) if not f.name.startswith("._"))
 
 
+_LEGACY_HINT = "Legacy KiCad schematic. Open and save it in KiCad 6 or newer to convert it to .kicad_sch, then retry."
+
+
+def _is_legacy_schematic(path: Path) -> bool:
+    """Return True when path is an existing KiCad 5 or older .sch file."""
+    if path.suffix.lower() != ".sch" or not path.is_file():
+        return False
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(256)
+    except OSError:
+        return False
+    return head.startswith(b"EESchema Schematic File")
+
+
 def find_root(path: Path) -> Path:
     """Return the root schematic for a project folder, a .kicad_pro, a .kicad_pcb or a .kicad_sch file."""
     p = Path(path).expanduser().resolve()  # the full name of a mapped drive such as Z: is a network path
@@ -549,6 +584,12 @@ def find_root(path: Path) -> Path:
             sheets = _files(p, "*.kicad_sch")
             if len(sheets) == 1:
                 return sheets[0]
+            if not projects and not sheets:
+                legacy = any(_is_legacy_schematic(f) for f in _files(p, "*.sch")) or any(
+                    _is_legacy_schematic(f.with_suffix(".sch")) for f in _files(p, "*.pro")
+                )
+                if legacy:
+                    raise ValueError(_LEGACY_HINT)
             names = ", ".join(f.name for f in (projects or sheets)[:8])
             raise ValueError("%s has %s. Give the file." % (p.name, "more than one project: " + names if names else "no KiCad project"))
     if p.suffix == ".kicad_sch" and not p.with_suffix(".kicad_pro").exists():  # perhaps a top-level sheet of a project with another name
@@ -565,6 +606,10 @@ def find_root(path: Path) -> Path:
             p = tops[0][0]
     if not p.exists():
         raise ValueError("%s does not exist" % p)
+    if p.suffix.lower() == ".sch" and _is_legacy_schematic(p):
+        raise ValueError(_LEGACY_HINT)
+    if p.suffix.lower() == ".pro" and _is_legacy_schematic(p.with_suffix(".sch")):
+        raise ValueError(_LEGACY_HINT)
     if p.suffix != ".kicad_sch":
         raise ValueError("%s is not a KiCad schematic or project" % p.name)
     return p

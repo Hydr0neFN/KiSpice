@@ -10,7 +10,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from ..expr import number
+from ..expr import ExprError, number
 from ..ngspice.deck import Deck, DeckError
 from ..project import Project
 from ..safety import join_lines
@@ -169,15 +169,15 @@ def _map_device(dev: str, by_tag: Dict[str, str]) -> str:
     return dev
 
 
-def _device_totals(plot: Any, deck: Deck) -> List[Dict[str, Any]]:
-    """Extract per-device RMS output noise totals without double-counting sub-components."""
-    raw: Dict[str, float] = {}
-    for name in plot.names:
-        if not name.startswith(_PREFIX):
-            continue
-        dev = name[len(_PREFIX):]
-        val = float(plot.read(name)[0])
-        raw[dev] = val
+def _reals(plot: Any, name: str) -> List[float]:
+    return [float(v.real if isinstance(v, complex) else v) for v in plot.read(name)]
+
+
+def _device_totals(plot: Any, deck: Deck, spectra: Any, powers: List[float], onoise: List[float], total: float) -> List[Dict[str, Any]]:
+    """Give the RMS output noise of each part without double-counting sub-components.
+
+    It uses the spectrum of each device. The totals of ngspice are wrong at a sharp resonance, and missing or 0 with the version of KiCad 9."""
+    raw = [name[len(_PREFIX):] for name in plot.names if name.startswith(_PREFIX)]
 
     by_tag = {tag.lower(): ref for ref, tag in deck.tags.items()}
     # Drop sub-component breakdown vectors (e.g. r_r1_thermal, q.x_u1.q1_ic).
@@ -195,27 +195,67 @@ def _device_totals(plot: Any, deck: Deck) -> List[Dict[str, Any]]:
 
     by_ref: Dict[str, float] = {}
     for dev in top_devs:
-        val = raw[dev]
-        if not (math.isfinite(val) and val > 0.0) or dev.startswith("r__"):  # r__N: the resistor of 1 Tohm that KiSpice puts at each net
+        if dev.startswith("r__"):  # r__N: the resistor of 1 Tohm that KiSpice puts at each net
+            continue
+        density = "onoise_" + dev
+        if powers and density in spectra:
+            val = math.sqrt(_part_of(powers, onoise, _reals(spectra, density)))
+        else:
+            val = float(plot.read(_PREFIX + dev)[0])
+        if not (math.isfinite(val) and val > 0.0):
             continue
         ref = _map_device(dev, by_tag)
         prev = by_ref.get(ref, 0.0)
         by_ref[ref] = math.hypot(prev, val)
 
-    total = float(plot.read("onoise_total")[0]) if "onoise_total" in plot else 0.0
-    rows = [
-        {"ref": ref, "rms": rms, "share": (rms / total) ** 2 if total > 0.0 else 0.0}
-        for ref, rms in by_ref.items()
-    ]
+    rows = [{"ref": ref, "rms": rms, "share": (rms / total) ** 2 if math.isfinite(total) and total > 0.0 else 0.0} for ref, rms in by_ref.items()]
     rows.sort(key=lambda r: -r["rms"])
     return rows
 
 
+def _powers(freq: List[float], density: List[float]) -> List[float]:
+    """Integrate the square of a noise density between each two points, with a power law."""
+    out = [0.0] * max(len(freq) - 1, 0)
+    for i in range(len(out)):
+        f0, f1 = freq[i], freq[i + 1]
+        if not (f0 > 0.0 and f1 > f0):
+            continue
+        s0, s1 = density[i] ** 2, density[i + 1] ** 2
+        if not (math.isfinite(s0) and math.isfinite(s1)):
+            continue
+        if s0 > 0.0 and s1 > 0.0:
+            x0, x1 = s0 * f0, s1 * f1
+            ratio = math.log(f1 / f0)
+            u = math.log(x1 / x0)
+            if abs(u) < 1e-4:
+                seg = x0 * ratio * (1.0 + u * (0.5 + u * (1.0 / 6.0 + u / 24.0)))
+            else:
+                seg = (x1 - x0) * (ratio / u)
+        else:
+            seg = 0.5 * (s0 + s1) * (f1 - f0)
+        out[i] = seg
+    return out
+
+
+def _part_of(powers: List[float], whole: List[float], density: List[float]) -> float:
+    """Give the power of one device: its share at both ends of each step. All devices together give exactly the total."""
+    shares = [(d / w) ** 2 if w > 0.0 and math.isfinite(d) else 0.0 for d, w in zip(density, whole)]
+    return sum(p * 0.5 * (shares[i] + shares[i + 1]) for i, p in enumerate(powers))
+
+
 def noise(sim: Simulator, project: Project, output: str, source: str, start: Any, stop: Any,
-          points: int = 20, cancel: Optional[threading.Event] = None) -> NoiseResult:
+          points: int = 200, cancel: Optional[threading.Event] = None) -> NoiseResult:
     """Run ngspice noise analysis and return densities, totals, per-part shares and silent parts."""
-    f_start = number(start) if not isinstance(start, (int, float)) else float(start)
-    f_stop = number(stop) if not isinstance(stop, (int, float)) else float(stop)
+    def _freq(value: Any, name: str) -> float:
+        if isinstance(value, (int, float)):
+            return float(value)
+        try:
+            return number(value)
+        except ExprError as exc:
+            raise DeckError("noise %s frequency %r: %s" % (name, value, exc)) from None
+
+    f_start = _freq(start, "start")
+    f_stop = _freq(stop, "stop")
     pts = int(points)
     if not 0 < f_start < f_stop or pts < 1:
         raise DeckError("Noise analysis needs 0 < start < stop and 1 point or more per decade.")
@@ -232,12 +272,17 @@ def noise(sim: Simulator, project: Project, output: str, source: str, start: Any
         deck, run = small_signal(worker, project, analysis, cancel)
         try:
             spec_plot, tot_plot = run.plots[0], run.plots[1]
-            freq = [float(v.real if isinstance(v, complex) else v) for v in spec_plot.read("frequency")]
-            onoise = [float(v.real if isinstance(v, complex) else v) for v in spec_plot.read("onoise_spectrum")]
-            inoise = [float(v.real if isinstance(v, complex) else v) for v in spec_plot.read("inoise_spectrum")]
-            onoise_total = float(tot_plot.read("onoise_total")[0])
-            inoise_total = float(tot_plot.read("inoise_total")[0])
-            parts = _device_totals(tot_plot, deck)
+            freq = _reals(spec_plot, "frequency")
+            onoise = _reals(spec_plot, "onoise_spectrum")
+            inoise = _reals(spec_plot, "inoise_spectrum")
+            powers = _powers(freq, onoise)
+            if powers:
+                onoise_total = math.sqrt(sum(powers))
+                inoise_total = math.sqrt(sum(_powers(freq, inoise)))
+            else:
+                onoise_total = float(tot_plot.read("onoise_total")[0])
+                inoise_total = float(tot_plot.read("inoise_total")[0])
+            parts = _device_totals(tot_plot, deck, spec_plot, powers, onoise, onoise_total)
         finally:
             run.close()
         src_token = deck.commands[0].split()[2].lower()

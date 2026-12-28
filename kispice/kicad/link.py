@@ -19,7 +19,7 @@ RETRY = 3.0  # seconds between two attempts to connect
 MISSES = 3  # failed looks in a row before the connection counts as lost
 COPPER = ("Track", "ArcTrack", "Via", "Zone")
 
-NO_MODULE = "The PCB editor link needs the Python module kicad-python. Install it with: pip install kicad-python"
+NO_MODULE = "The PCB editor link needs the Python module kicad-python. Install it with: pipx inject kispice kicad-python (without pipx: pip install kicad-python)"
 NO_ANSWER = "KiCad does not answer. Start KiCad and turn on Preferences > Plugins > Enable KiCad API."
 
 
@@ -126,7 +126,7 @@ class Link:
                 misses += 1
                 if misses >= MISSES:
                     self._board = None
-            pause = max(PERIOD, 5 * (time.monotonic() - start))  # a large selection must not keep KiCad busy
+            pause = PERIOD if misses else max(PERIOD, 5 * (time.monotonic() - start))  # a large selection must not keep KiCad busy
 
     def _connect(self) -> bool:
         """Look for the PCB editor that shows the board of the project."""

@@ -18,7 +18,7 @@ import socket
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -27,6 +27,7 @@ from . import __version__, log
 from . import features as _features
 from .api import Problem, Query, Raw, Route, analysis_in, as_list, as_object, need, number_of, one
 from .kicad import cache_dir, writeback
+from .remove import LocalServer
 from .session import USER_ERRORS, Conflict, Session, _text, to_json
 from .sim.analysis import NotMeasured, title
 
@@ -241,6 +242,12 @@ def _select(s: Session, m: Any, q: Query, b: Any) -> Any:
     return {"count": s.link.select([str(x) for x in refs], [str(x) for x in nets], [str(x) for x in pads])}
 
 
+def _get_remove(s: Session, m: Any, q: Query, b: Any) -> Any:
+    from . import remove
+
+    return remove.plan(projects=[s.project.root])
+
+
 def _info(s: Session, m: Any, q: Query, b: Any) -> Any:
     from . import bench as benchmod
     from .expr import FUNCTIONS
@@ -283,6 +290,7 @@ ROUTES: List[Route] = [
     ("POST", r"/api/upload", _upload),
     ("GET", r"/api/writeback", _plan),
     ("POST", r"/api/writeback", _write_back),
+    ("GET", r"/api/remove", _get_remove),
     ("POST", r"/api/kicad/select", _select),
 ]
 _REQUEST_QUERY = re.compile(r"([A-Z]+\s+[^\s?#]*)[?#][^\s]*")
@@ -364,10 +372,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self._enter(query["token"][0])
             if not self._known():
                 raise Problem(401, "Open KiSpice from KiCad or from the terminal. This page has no access.")
+            if method != "GET" and not self.headers.get("X-KiSpice-Token"):
+                if self.headers.get("X-KiSpice-Instance") != self.server.instance:
+                    raise Problem(403, "This page is no longer connected to its project. Open KiSpice again.")
             if method == "GET" and path == "/api/events":
                 return self._events()
             if method == "POST" and path == "/api/quit":
                 self._send(200, to_json({"ok": True}), "application/json")
+                self.server.quit()
+                return
+            if method == "POST" and path == "/api/remove":
+                from . import remove
+
+                obj = as_object(body)
+                groups = [] if obj.get("delete") is None else as_list(obj["delete"], "delete")
+                if not all(isinstance(g, str) and g in remove.GROUPS for g in groups):
+                    raise Problem(400, "delete must be a list of bench, backups or models")
+                url_text = remove.start_helper(delete=groups, projects=[self.server.session.project.root], server_url=self.server.url)
+                self._send(200, to_json({"url": url_text}), "application/json")
                 self.server.quit()
                 return
             for wanted, pattern, route in self.server.routes:
@@ -456,7 +478,10 @@ class Handler(BaseHTTPRequestHandler):
         if WEB not in target.parents or not target.is_file():
             raise Problem(404, "not found")
         kind = {".js": "text/javascript; charset=utf-8", ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}.get(target.suffix)
-        self._send(200, target.read_bytes(), kind or mimetypes.guess_type(target.name)[0] or "application/octet-stream")
+        data = target.read_bytes()
+        if target == WEB / "index.html":
+            data = data.replace(b"__KISPICE_INSTANCE__", self.server.instance.encode("ascii"))
+        self._send(200, data, kind or mimetypes.guess_type(target.name)[0] or "application/octet-stream")
 
     def _events(self) -> None:
         """Send the events of the session until the page closes."""
@@ -466,7 +491,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._head(200, "text/event-stream", None)
             self.end_headers()
-            self.wfile.write(b"retry: 1000\n\nevent: hello\ndata: %s\n\n" % to_json({"rev": session.rev, "version": __version__}))
+            self.wfile.write(b"retry: 1000\n\nevent: hello\ndata: %s\n\n" % to_json({"rev": session.rev, "version": __version__, "instance": self.server.instance}))
             self.wfile.flush()
             while True:
                 try:
@@ -522,7 +547,7 @@ class OpenProject:
             self.file.unlink()
 
 
-class Server(ThreadingHTTPServer):
+class Server(LocalServer):
     """Serves one session."""
 
     daemon_threads = True
@@ -533,6 +558,7 @@ class Server(ThreadingHTTPServer):
         self.session, self.verbose, self.idle = session, verbose, idle
         self.port: int = self.server_address[1]
         self.token = secrets.token_urlsafe(24)
+        self.instance = secrets.token_urlsafe(16)
         log.hide(self.token)
         self.routes = _compile_routes()
         self.cookie = "kispice_%d" % self.port

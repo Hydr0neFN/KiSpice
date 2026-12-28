@@ -19,8 +19,8 @@ API. All samples come from the example project in `examples/sensor-board`. `"...
 
 ## Access
 
-- `GET /?token=TOKEN` sets the cookie `kispice_PORT` and goes to `/`. A script sends the header `X-KiSpice-Token` instead.
-- The server refuses other `Host` and `Origin` headers. `POST` and `PUT` need `Content-Type: application/json`.
+- `GET /?token=TOKEN` sets the cookie `kispice_PORT` and goes to `/`. For requests other than `GET`, the page sends its server ID in `X-KiSpice-Instance`. The server rejects a missing or different ID with status 403. A script sends `X-KiSpice-Token` instead of the cookie and does not need the ID.
+- The server refuses other `Host` and `Origin` headers. For a `POST` or `PUT` with a JSON body, send `Content-Type: application/json` and `Content-Length` in bytes. Chunked transfer is not supported. Bodyless calls do not need these headers.
 - An error is `{"error": "text for the user", "parts": ["U1"]}` with status 400, 401, 403, 404, 409, 413, 415, 422 or 500. `parts` holds the parts that
   ngspice names. `"rerun": true` (422) tells that the run did not save this current: put the expression into `bench.probes` and run again.
 - Static files come from `kispice/web/`. The content policy permits scripts from the server only.
@@ -59,6 +59,8 @@ What a bench can hold, with the default values.
 
 The design, the bench and the models.
 
+`schematic_batteries` lists the references of fitted, modeled schematic batteries with two distinct connected terminal nets.
+
 ```json
 {
   "rev": 1, "circuit": 1, "name": "sensor-board", "file": "/home/me/sensor-board/sensor-board.kicad_sch",
@@ -71,6 +73,7 @@ The design, the bench and the models.
     }
   ],
   "board": true, "ground": "GND", "grounds": ["GND"], "bench": {"...": "see Changing the bench"}, "new": false, "vars": {},
+  "schematic_batteries": [],
   "tunables": [
     {
       "path": "temperature", "label": "Temperature", "raw": 27, "value": 27.0, "unit": "degC", "low": -40.0, "high": 125.0,
@@ -279,11 +282,11 @@ One number for each measurement and step.
 
 Computes the single-sided FFT spectrum of a transient trace of run `ID`. Body: `{"expr", "low", "high", "window", "points"}`. `window` is `rect`, `hann` (default), `blackman` or `flattop`. `points` is `0` (automatic, 1024 to 65536) or a power of 2.
 
-Returns `{"unit", "resolution", "top", "notes", "peaks": [{"f", "value"}], "traces": [{"label", "x", "y"}]}` with `y` as magnitude, one entry for each step. `/api/runs/ID/spectrum/csv` takes the same body and returns `text/csv`.
+Returns `{"unit", "resolution", "top", "notes", "peaks": [{"f", "value"}], "traces": [{"label", "x", "y"}]}` with `y` as magnitude, one entry for each step. `/api/runs/ID/spectrum/csv` takes the same body and returns `text/csv`. CSV magnitudes are linear. A trace without a step label uses its expression as the column name. The server adds an apostrophe if the expression starts with a tab or line break, or its first non-space character is `=`, `+`, `-` or `@`. This keeps the column name as text in a spreadsheet.
 
 ### GET /api/runs/ID/balance?from=&to=&loads=R1,R2
 
-Returns the power balance of a finished transient run (or operating point): `{"input", "loads", "losses", "efficiency", "error", "parts": [{"ref", "watts", "load"}], "supplies": [{"id", "watts", "charging"}], "bench_loads": [{"id", "watts"}], "unknown", "notes", "window"}`. `input` counts the supplies of the bench and the sources of the schematic. The loads are the bench loads and the parts in `loads`. Parts without a model are listed in `unknown`. `efficiency` is `null` when no load is known or `input` is below 1 uW. `from` and `to` give the window of the average (a number in seconds or an expression with the variables of the bench); without them it is the whole run. When the coils and the capacitors store or give back more than 2 % of the power, a note says so: the circuit is not settled, or the window does not cover whole periods. Of a coil with a model of the user, only the energy that it gives back counts. The leak of a capacitor with a model of the user counts as stored. A run that does not hold the currents of all parts gives status 422 with `"rerun": true`: run again with `currents`.
+Returns the power balance of a finished transient run (or operating point): `{"input", "loads", "losses", "efficiency", "error", "parts": [{"ref", "watts", "load"}], "supplies": [{"id", "watts", "charging"}], "bench_loads": [{"id", "watts"}], "unknown", "notes", "window"}`. `input` counts the supplies of the bench and the sources of the schematic. The loads are the bench loads and the parts in `loads`. Bench meters and probes have their own non-load rows and do not inflate `losses`. Parts without a model are listed in `unknown`. Error is unaccounted power. It can include 1 TΩ solver shunts that give nodes a DC path. `efficiency` is `null` when no load is known or `input` is below 1 uW. `from` and `to` give the window of the average (a number in seconds or an expression with the variables of the bench); without them it is the whole run. A note names the largest signed change when the sum of the magnitudes of the estimated storage powers exceeds 2% of the greater of input and load power (with a 1 µW floor); for losses, use a settled window covering whole cycles. Of a coil with a model of the user, only the energy that it gives back counts. The leak of a capacitor with a model of the user counts as stored. A run that does not hold the currents of all parts gives status 422 with `"rerun": true`: run again with `currents`.
 
 ### Others
 
@@ -300,7 +303,7 @@ Returns the power balance of a finished transient run (or operating point): `{"i
 
 ## Change the bench
 
-- `PUT /api/bench {"rev": REV, "bench": {...}}` replaces the bench and returns the new state. Status 409: another change came first, so read the state again.
+- `PUT /api/bench {"rev": REV, "bench": {...}}` replaces the bench and returns the new state. Status 409: the revision is old or the bench file changed on disk and KiSpice has not loaded it. Fix any errors in the file and read the state again before retrying.
 - `POST /api/set {"changes": {"R4": "47k", "PSU1.volts": 9}}` sets values. `null` puts a part back to the value of the schematic. Answer: `{"rev", "circuit"}`.
 - `POST /api/part {"ref": "U1", "changes": {...}, "everywhere": false}` changes the settings of a part. `changes` holds `model`, `state`, `params`, `tolerance` and
   `accept`; `null` deletes one. `"accept": true` tells that the user trusts the model: checks then pass with it. `everywhere` makes a rule for all parts with the
@@ -346,15 +349,25 @@ The bench of the example:
 }
 ```
 
-Other entries: a load `{"id": "LOAD1", "type": "r|cc|step", "plus": NET, "minus": "", "on": true, ...}`, an instrument `{"id": "DMM1", "type":
-"dmm|scope10|scope1", "plus": NET, "minus": ""}`, a variable `{"name": "K", "value": 2, "low": 1, "high": 10, "label": "", "unit": ""}`, a reading of the real board
-`"readings": {"V(+5V)": 4.98}`. An empty `minus` is the ground net.
+Other entries:
+
+- A battery `{"id": "BAT1", "type": "battery", "plus": NET, "minus": "", "volts": 3.7, "rout": 0.1}` can also set `ramp` in seconds and `limit` in amperes. Both default to zero. With these defaults, the battery has no ramp of its own and no current limit.
+- A load `{"id": "LOAD1", "type": "r|cc|step", "plus": NET, "minus": "", "on": true, ...}`. Source and load entries reject keys not defined for their type. Step loads take low and high in amperes and delay, width, period and edge in seconds; omitted supported fields use defaults.
+- An instrument `{"id": "DMM1", "type": "dmm|scope10|scope1", "plus": NET, "minus": ""}`.
+- A variable `{"name": "K", "value": 2, "low": 1, "high": 10, "label": "", "unit": ""}`. When both variable bounds are set, Low must not exceed High.
+- A reading of the real board `"readings": {"V(+5V)": 4.98}`.
+
+An empty `minus` is the ground net. With `options.preset` set to `fast`, check ripple and losses with `precise` or a smaller longest step.
 
 ## Simulate
 
-Each request starts a job. The samples show `GET /api/jobs/ID` after the end.
+Each `POST` below starts a job. The job samples show `GET /api/jobs/ID` after the end.
 
-### POST /api/op, POST /api/run {"analysis": {...}, "live": true, "currents": true}
+### POST /api/op
+
+`POST /api/op` starts an operating-point refresh and ignores run options. Poll the job and read `GET /api/op`; it does not create a saved run.
+
+### POST /api/run {"analysis": {...}, "live": true, "currents": true}
 
 Without `analysis` the run uses the analysis of the bench. A live run replaces the live run before it: use it while a slider moves.
 When the parts with a model have more than 150 pins, a run holds only the currents that the probes and the checks need. `currents` measures all of them.
@@ -442,7 +455,7 @@ on both sides of the jump.
 
 ### POST /api/noise {"output", "source", "start", "stop", "points"}
 
-Starts a job that runs ngspice noise analysis with `output` (a net, pin or pair of nets), `source` (an active bench source or a schematic voltage or current source), and frequency band `start` to `stop` with `points` per decade (default 20).
+Starts a job that runs ngspice noise analysis with `output` (a net, pin or pair of nets), `source` (an active bench source or a schematic voltage or current source), and frequency band `start` to `stop` with `points` per decade (default 200).
 
 Result: `{"output", "source", "output_unit", "input_unit", "output_total_unit", "input_total_unit", "frequency", "onoise", "inoise", "onoise_total", "inoise_total", "parts": [{"ref", "rms", "share"}], "silent", "notes"}`. `share` is the part of the noise power, so all shares add up to 1. `silent` lists the parts whose model does not have the noise of the real part.
 
@@ -452,9 +465,14 @@ Starts a job that measures the loop gain at `pin` (for example `U1.6` or `R1.1`)
 
 Result: `{"pin", "f", "db", "phase", "crossover", "phase_margin", "gain_margin", "unity_crossings", "phase_crossings", "notes"}`.
 
-### POST /api/checks, GET /api/checks
+### POST /api/checks
 
-`status` is `pass`, `fail`, `unverified` (in range, but it depends on typical models), `error` or `new`. `stale` is true when the bench changed after the check.
+`POST` starts a `checks` job and returns its job object. Poll `GET /api/jobs/ID`; the completed job has the rows in `result`. `GET /api/checks` returns the current rows as shown below.
+
+### GET /api/checks
+
+These are the rows for the current bench. `status` is `pass`, `fail`, `unverified` (in range, but it depends on typical models), `error` or `new`. A check is `new` when it has no result yet. For electrical checks, `stale` is true when the circuit changed after the check.
+For an electrical check, a minimum above the maximum is an error after evaluating the bounds.
 
 A check in `bench.checks` has either `expr` or `heat` (`"*"` or a part reference), never both. Temperature checks accept optional `max` (degC), optional `margin` (K, 0 or more, default 0) and optional `analysis` (`op` or `tran`), and forbid `min`. Their result rows include `"heat"`, `"expr"` (`"T(all parts)"` or `"T(REF)"`), `"unit": "degC"`, `"value"` (worst part temperature) and `"max"` (its limit after `margin`). `stale` becomes true when the circuit, `bench.heat` or the board changes.
 
@@ -501,9 +519,11 @@ The list for the first power-on: where to put the probe and what to expect. `tol
 Compares `bench.readings` with all single faults. `next` tells where to measure next: `{"expr", "net", "pad", "pads", "gain", "splits": [{"low", "high",
 "count", "faults"}]}`. `status` is `empty`, `healthy`, `found` or `unexplained`. When there are readings but none counts (all are `unsure` or `error`), `status` is `empty`, `coverage` is `null` and `text` is `"None of the readings counts."`. Each group has `missed`: the expressions that do not fit the group. `left` counts the faults that did not fit into `seconds`: the next call goes on with them.
 
+The counts below are for the shipped sensor-board example. Other projects can have different totals.
+
 ```json
 {
-  "id": "find14", "kind": "find", "title": "Fault finder", "status": "done", "done": 88, "total": 88, "text": "", "parts": [],
+  "id": "find14", "kind": "find", "title": "Fault finder", "status": "done", "done": 94, "total": 94, "text": "", "parts": [],
   "started": 1798100000.0, "seconds": 4.099,
   "result": {
     "readings": [
@@ -514,7 +534,7 @@ Compares `bench.readings` with all single faults. `next` tells where to measure 
       },
       "... 1 more"
     ],
-    "searched": 88, "total": 88, "left": 0, "failed": [],
+    "searched": 94, "total": 94, "left": 0, "failed": [],
     "groups": [
       {
         "text": "R3 is open", "causes": ["R3 is open, missing or has a bad solder joint", "R4 is shorted"],
@@ -575,7 +595,7 @@ The magnetic near-field map compares two layouts of the same circuit from a fini
 - `POST /api/emi {"run": 1, "frequency": null, "lines": null, "plane": "auto", "side": "front", "height": 5}` starts a job of the kind `emi` (`"Magnetic field"`). Only `run` is required; the other fields use those defaults. `plane` is `"auto"`, `"none"` or a copper layer name. `side` is `"front"` or `"back"`. `height` is 1 to 50 mm. Returns 400 for wrong types, wrong values or a project without a board file, 404 for an unknown run, and 409 for a run that is not a finished transient or is out of date. When a reference is kept, `height`, `side` and the map area come from the reference (and `lines` too when omitted); another `side` or `height` returns 409.
 - `GET /api/emi` returns `{"ready": false}`, or the last answer with `ready`, `stale` (true when the circuit, the board or one of `pads`, `copper` and `thickness` in `bench.heat` changed), `newer_run` (true when a newer finished transient run exists than `run`), `run`, `board` (file name), `reference` (`null` or `{"board", "time", "frequency"}`) and `change` (`null`, the comparison dict `{"lines", "loops", "left", "notes"}`, or `{"refused": "..."}`).
 - `POST /api/emi/reference {"keep": true}` keeps the present answer as the reference (404 without an answer). `{"keep": false}` removes it. Returns the same object as `GET /api/emi`.
-- `GET /api/emi/csv?line=HARMONIC` returns one map line as CSV (`x_mm,y_mm,h_a_per_m,hz_a_per_m,level_dbua_per_m`), 404 without an answer or harmonic, or 409 when that line was refused.
+- `GET /api/emi/csv?line=HARMONIC` returns one map line as CSV (`x_mm,y_mm,h_a_per_m,hz_a_per_m,level_dbua_per_m,freq_hz`), 404 without an answer or harmonic, or 409 when that line was refused. The last column is the selected line frequency in Hz.
 - In `gaps`, `current` is the largest pin current of the net at the highest map line that KiSpice solved. It is `null` when all lines were refused.
 
 ```json
@@ -685,6 +705,11 @@ Builds a cleaned problem report. Home, project and other absolute paths, user na
 
 Query options: `files` (`1`, `true`, `yes` or `on` includes schematic, board and project files, with model text and embedded files removed unless `models` is set) and `models` (includes third-party model text in the report, with a note in `report.txt` and `deck.cir` that the licence of the maker may not permit publishing).
 
+## Remove
+
+- `GET /api/remove` changes nothing and returns what the removal of KiSpice would do: `remove` and `change` (`[{"path", ...}]`), `goes` (`[{"path", "note"}]`, a short form of `remove` for a person), `stays` (`[{"path", "kind", "project", "reason"}]`), `projects` with the files that the user can choose to delete, `notes`, `kicad_running` and `has_plugin`.
+- `POST /api/remove {"delete": []}` starts the removal and returns `{"url": "http://127.0.0.1:PORT/TOKEN/"}`, the page that shows its state. Then the server stops. `delete` can hold `"bench"`, `"backups"` and `"models"`: these files of the user go too. While KiCad is open and KiSpice is installed as its plugin, the removal waits, up to 30 minutes, and deletes nothing.
+
 ## Events
 
 `POST /api/quit` stops the server and closes the session.
@@ -693,7 +718,7 @@ Query options: `files` (`1`, `true`, `yes` or `on` includes schematic, board and
 
 | Event | Data | Do |
 |---|---|---|
-| hello | rev, version | read the state |
+| hello | rev, version, instance | read the state if the page has the same server ID; otherwise show that KiSpice has ended |
 | state | rev, circuit | read the state again |
 | design | rev | the schematic changed: read the state and the sheets again |
 | board | | the PCB changed: read it again |

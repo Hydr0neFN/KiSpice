@@ -29,6 +29,7 @@ flowchart TD
 | | `values.py`, `expr.py` | numbers with units, part values, E-series; expressions and measurements |
 | | `safety.py` | the gate for each line, command and file that ngspice gets |
 | | `api.py`, `terminal.py` | what the features share: reading a request; arguments, tables and exit codes of the commands |
+| | `remove.py` | remove KiSpice from the computer; one file that also runs alone, without the package |
 | | `session.py`, `report.py`, `server.py`, `web/` | an open project with its jobs and results; the problem report; the [HTTP API](API.md); the [page](PAGE.md) |
 | `kispice.features` | `studies.py`, `faults.py`, `heat.py`, `heat_reach.py`, `heat_compare.py`, `heat_report.py`, `report.py` | one module for each feature: its part of the HTTP API, its commands and what it keeps for a session |
 | | `spectrum.py`, `noise.py`, `loop.py`, `balance.py` | spectrum, noise, loop gain and power balance routes and commands |
@@ -84,7 +85,7 @@ A module imports only from its own layer and the layers above it in this table, 
 
 | Layer | Modules |
 |---|---|
-| numbers and text | `kispice`, `values`, `safety`, `expr`, `log`, `emi`, `emi.*` |
+| numbers and text | `kispice`, `values`, `safety`, `expr`, `log`, `emi`, `emi.*`, `remove` |
 | files | `kicad`, `kicad.cli`, `kicad.sexpr`, `kicad.design`, `kicad.schematic`, `kicad.board`, `kicad.link`, `kicad.network`, `kicad.revision`, `ltspice`, `ltspice.database`, `ltspice.library`, `ltspice.schematic` |
 | models | `ltspice.translate`, `kicad.spicefile`, `parts`, `parts.*` |
 | engines | `bench`, `ngspice`, `ngspice.*`, `thermal`, `thermal.*`, `layout`, `layout.*`, `layout.planes` |
@@ -119,6 +120,10 @@ A module imports only from its own layer and the layers above it in this table, 
 5. When ngspice stops, the run starts again with more robust settings: `LADDER` and `TRAN_LADDER` in `analysis.py`. A result that needs more capacitance
    inside the models has a warning.
 
+If the schematic SPICE export fails, no models from KiCad's SPICE export are loaded and KiSpice uses its own models where available.
+
+The operating-point command prints part stress and solver diagnostics on stderr. With `--json` it records them in `stress`, `attempt` and `log`. A supply that takes current from the circuit is not in output current limit.
+
 ## When a file changes
 
 An open project looks at its files once a second (`Session.check_files()`): the schematic, the PCB, the bench, and each other file that the circuit comes from (`Project.other_files()`),
@@ -141,11 +146,14 @@ ngspice can give a number for a value that it does not know. KiSpice looks for t
 A project of a stranger must not start a program. ngspice can do that from a circuit (`.control`, some models), so `safety.py` holds a list of the forms that
 KiSpice knows, and refuses all others. On macOS and Linux the worker process also cannot start another process (except as root on Linux).
 The server listens on 127.0.0.1 only, needs a token, and refuses other host names and pages.
+By default, open tries ports 17431–17440 in order before using a free port, so a project reopened on the same origin can keep its theme and starred values.
 
 On Windows, a file name such as `//server/share/a.lib` sends the login of the user to that server. `safety.refuse_network()` tests each name before KiSpice opens it. `kicad/network.py` tests, before the first run of kicad-cli,
 each name that kicad-cli opens: the sheets, the model files and the files that they include, the drawing sheet and the symbol library tables. KiCad has many ways to write a name (variables, fields, escapes) and reads
 text that it would never write, so the module permits only the usual forms of a name, and `read_tree()` only a file with the tokens that KiCad writes. All other forms are refused. The computer of a project that the user opened is permitted
 (`safety.trust()`): never call that function with a name from a project. The test does not see a link in the project folder that leads to another computer. `KISPICE_NETWORK_FILES=1` switches it off.
+
+PCB files larger than 64 MiB are refused before parsing; the advice to open and resave a board is for parse failures, not a file-size refusal.
 
 ## Files that KiSpice writes
 
@@ -155,7 +163,12 @@ text that it would never write, so the module permits only the usual forms of a 
 | `kispice-models/` | model files that you add |
 | `kispice.kicad_sym`, `sym-lib-table` | when you make a symbol |
 | `NAME.kicad_sch` | only with "Write to the schematic": the text of the changed values, after a copy to `kispice-backups/` |
-| the cache folder of the system | exports of KiCad and results. `kispice doctor` shows the place |
+| the cache folder of the system | exports of KiCad, results, and `projects.json`: the projects that you opened, so that the removal can name your files. `kispice doctor` shows the place |
+
+An unreadable cached XML netlist is regenerated once without deleting other exports.
+On POSIX KiSpice uses an installed UTF-8 C locale for the KiCad child if its inherited locale is invalid or not UTF-8.
+
+`remove.py` removes KiSpice again. A new place where KiSpice writes a file must also go into `remove.py`; `tests/remove_check.py` compares the computer before the install and after the removal.
 
 ## Tests
 

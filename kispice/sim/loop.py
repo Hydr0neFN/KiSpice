@@ -92,7 +92,8 @@ def margins(freqs: Sequence[float], db: Sequence[float], phase: Sequence[float])
     """
     unity = [{"f": f, "phase": p, "margin": 180.0 - abs(_turn(p)) if rises else _turn(180.0 + p)} for f, p, rises in _crossings(freqs, db, 0.0, phase)]
     turns = range(math.floor((min(phase) + 180.0) / 360.0), math.ceil((max(phase) + 180.0) / 360.0) + 1) if phase else range(0)
-    half = sorted(c for k in turns for c in _crossings(freqs, phase, 360.0 * k - 180.0, db))
+    # Ignore -180 deg crossings below -120 dB (numerical noise on a pin that is in no loop).
+    half = sorted(c for k in turns for c in _crossings(freqs, phase, 360.0 * k - 180.0, db) if c[1] >= -120.0)
     notes = []
     around = sum(1 if rises else -1 for _, m, rises in half if m > 0.0)  # how often T goes around -1 (Nyquist)
     # The count is complete when the band shows the whole curve: it starts at low gain or near the DC phase, and it ends at low gain.
@@ -169,6 +170,10 @@ def loop_gain(sim: Simulator, project: Project, pin: str, start: Any, stop: Any,
             gain_margin = None
 
         notes: List[str] = list(deck.warnings) + warnings
+        if len(unity) > 1:
+            notes.append("%d crossings of 0 dB in the band: the lowest phase margin is shown." % len(unity))
+        if gain_margin is not None and gain_margin < 0.0 and not warnings:
+            notes.append("The gain margin is negative, but the loop gain does not go around -1 in the band. A filter or a conditionally stable loop can be stable with a negative gain margin.")
         if max(mags, default=0.0) < 1.0:
             notes.append("|T| is below 1 across the band: this pin may not be in a feedback loop.")
         elif not unity:

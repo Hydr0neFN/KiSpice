@@ -4,7 +4,7 @@
 //   await bench('views', async ({ page, shot, until, api, click, fill }) => { ... });
 //
 // bench() starts the server on a copy of examples/sensor-board, runs the scenario and ends with status 1 on an error.
-// Options: {theme: 'light' | 'dark', width, height, project, keepBench}. Pictures go to build/ui/NAME.png.
+// Options: {theme: 'light' | 'dark' | null, width, height, project, keepBench}. null leaves the theme alone. Pictures go to build/ui/NAME.png.
 // The copy has no bench file, so that a scenario starts with a new bench. keepBench: true keeps the file of the example.
 // Environment: KISPICE_PYTHON (default python3), CHROME (path of the browser), PUPPETEER (path of the package puppeteer-core).
 
@@ -37,35 +37,69 @@ function chrome() {
   return found;
 }
 
-/** Start kispice on a copy of a project. Returns {url, folder, stop}. */
+async function start(root) {
+  const cache = mkdtempSync(join(tmpdir(), 'kispice-ui-cache-'));
+  const child = spawn(process.env.KISPICE_PYTHON || 'python3', ['-m', 'kispice', 'open', root, '--no-browser', '--no-link', '--idle', '120'], { cwd: ROOT, env: { ...process.env, PYTHONPATH: ROOT, KISPICE_CACHE: cache } });
+  const closed = new Promise((done) => child.once('close', done));
+  const stop = async () => {
+    const timer = child.kill() ? setTimeout(() => child.kill('SIGKILL'), 5000) : null;
+    await closed;
+    clearTimeout(timer);
+    try {
+      rmSync(cache, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch (error) { // Windows: a process that ends can still hold the folder. It must not hide the result of the test
+      console.log(`note: ${cache} stays: ${error.code}`);
+    }
+  };
+  let text = '';
+  let timer;
+  try {
+    const url = await new Promise((done, fail) => {
+      timer = setTimeout(() => fail(new Error(`KiSpice did not start:\n${text}`)), 60000);
+      for (const stream of [child.stdout, child.stderr]) {
+        stream.on('data', (data) => {
+          text += data;
+          const found = /http:\/\/\S+token=\S+(?=\s)/.exec(text);
+          if (found) done(found[0]);
+        });
+      }
+      child.on('error', fail);
+      child.once('close', (code) => fail(new Error(`KiSpice ended with ${code}:\n${text}`)));
+    });
+    return { url, output: () => text, stop };
+  } catch (error) {
+    await stop();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Start kispice on a copy of a project. restart() reopens that copy and returns its new URL. */
 export async function serve(project = join(ROOT, 'examples/sensor-board'), keepBench = false) {
   const folder = mkdtempSync(join(tmpdir(), 'kispice-ui-'));
-  cpSync(project, folder, { recursive: true, filter: (path) => !path.endsWith('.lck') });
-  if (!keepBench) for (const name of readdirSync(folder).filter((n) => n.endsWith('.kispice.json'))) rmSync(join(folder, name));
-  const root = readdirSync(folder).find((n) => n.endsWith('.kicad_pro')).replace('.kicad_pro', '.kicad_sch');
-  const child = spawn(process.env.KISPICE_PYTHON || 'python3', ['-m', 'kispice', 'open', join(folder, root), '--no-browser', '--no-link', '--idle', '120'], { cwd: ROOT, env: { ...process.env, PYTHONPATH: ROOT } });
-  let text = '';
-  const url = await new Promise((done, fail) => {
-    const timer = setTimeout(() => fail(new Error(`KiSpice did not start:\n${text}`)), 60000);
-    for (const stream of [child.stdout, child.stderr]) {
-      stream.on('data', (data) => {
-        text += data;
-        const found = /http:\/\/\S+token=\S+/.exec(text);
-        if (found) {
-          clearTimeout(timer);
-          done(found[0]);
-        }
-      });
-    }
-    child.on('exit', (code) => fail(new Error(`KiSpice ended with ${code}:\n${text}`)));
-  });
-  return {
-    url, folder, output: () => text,
-    stop: () => {
-      child.kill();
-      rmSync(folder, { recursive: true, force: true });
-    },
-  };
+  const remove = () => rmSync(folder, { recursive: true, force: true });
+  try {
+    cpSync(project, folder, { recursive: true, filter: (path) => !path.endsWith('.lck') });
+    if (!keepBench) for (const name of readdirSync(folder).filter((n) => n.endsWith('.kispice.json'))) rmSync(join(folder, name));
+    const root = join(folder, readdirSync(folder).find((n) => n.endsWith('.kicad_pro')).replace('.kicad_pro', '.kicad_sch'));
+    let server = await start(root);
+    return {
+      get url() { return server.url; },
+      folder, output: () => server.output(),
+      restart: async () => {
+        await server.stop();
+        server = await start(root);
+        return server.url;
+      },
+      stop: async () => {
+        try { await server.stop(); } finally { remove(); }
+      },
+    };
+  } catch (error) {
+    remove();
+    throw error;
+  }
 }
 
 /** Run a page scenario. Any error of the page, of the server or of the scenario ends the process with status 1. */
@@ -73,11 +107,12 @@ export async function bench(name, scenario, { theme = 'light', width = 1440, hei
   mkdirSync(OUT, { recursive: true });
   const errors = [];
   const server = await serve(project, keepBench);
-  const browser = await (await puppeteer()).launch({ executablePath: chrome(), headless: true, downloadBehavior: { policy: 'deny' }, args: ['--no-sandbox', '--force-color-profile=srgb'] }); // no file in the download folder of the user
+  let browser;
   try {
+    browser = await (await puppeteer()).launch({ executablePath: chrome(), headless: true, downloadBehavior: { policy: 'deny' }, args: ['--no-sandbox', '--force-color-profile=srgb'] }); // no file in the download folder of the user
     const page = await browser.newPage();
     await page.setViewport({ width, height, deviceScaleFactor: 2 });
-    await page.evaluateOnNewDocument((t) => localStorage.setItem('kispice.theme', t), theme);
+    if (theme !== null) await page.evaluateOnNewDocument((t) => localStorage.setItem('kispice.theme', t), theme);
     page.on('pageerror', (e) => errors.push(`page error: ${e.message}`));
     page.on('console', (m) => m.type() === 'error' && errors.push(`console: ${m.text()}`));
     page.on('response', (r) => r.status() >= 400 && errors.push(`${r.status()} ${r.request().method()} ${r.url().replace(/^.*?\/\/[^/]+/, '')}`));
@@ -115,8 +150,7 @@ export async function bench(name, scenario, { theme = 'light', width = 1440, hei
     errors.push(`scenario: ${error.stack || error}`);
     if (/Traceback/.test(server.output())) errors.push(server.output());
   } finally {
-    await browser.close();
-    server.stop();
+    try { await browser?.close(); } finally { await server.stop(); }
   }
   for (const e of errors) console.error(`FAIL ${e}`);
   console.log(`${name}: ${errors.length ? `${errors.length} errors` : 'pass'}`);

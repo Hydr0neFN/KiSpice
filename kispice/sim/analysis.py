@@ -428,9 +428,17 @@ def steady(worker: Worker, project: Project, board: Dict[str, Any], options: str
     return all(abs(a - b) <= 0.05 * max(abs(a), abs(b)) + 1e-5 for a, b in ((v, volts[1].get(k, v)) for k, v in volts[0].items()))
 
 
+_STEPPING = re.compile(r"Warning: .* stepping failed")  # ngspice tries another way after it
+
+
+def solver_messages(run: Run) -> List[str]:
+    """Return the messages of a run that worked, each one once."""
+    return list(dict.fromkeys(m.removeprefix("Warning: ") for m in run.messages() if not _STEPPING.match(m)))
+
+
 def failure(text: str, project: Project, deck: Deck, run: Run) -> EngineError:
     """Return the error for a run that failed. It gives the errors of the bench, or else the parts that ngspice has trouble with."""
-    messages = [m for m in run.messages() if not re.match(r"Warning: .* stepping failed", m) and not m.endswith("simulation(s) aborted")] or run.messages() or [run.error]
+    messages = [m for m in run.messages() if not _STEPPING.match(m) and not m.endswith("simulation(s) aborted")] or run.messages() or [run.error]
     out = EngineError(text, run.log)
     out.parts = deck.blame(messages)[:5]
     hint = blockers(project) or ("Look at %s." % ", ".join(out.parts) if out.parts else "")

@@ -57,6 +57,17 @@ def _values(text: str) -> Dict[str, Atom]:
     return out
 
 
+def _has_legacy_table(files: Sequence[Path]) -> bool:
+    for f in files:
+        try:
+            tree = parse_spans(_read(f))
+        except (OSError, ValueError):
+            continue
+        if tree and isinstance(tree[0], Atom) and tree[0].value == "kicad_sch" and _items(tree, "symbol_instances"):
+            return True
+    return False
+
+
 def _read(path: Path) -> str:
     with open(str(path), "r", encoding="utf-8", newline="") as f:
         return f.read()
@@ -65,6 +76,7 @@ def _read(path: Path) -> str:
 def plan(project: Project, refs: Optional[Sequence[str]] = None) -> List[Dict[str, Any]]:
     """Return the new Value text for each resistor, capacitor and inductor that has another value on the bench than in the schematic."""
     texts: Dict[Path, Dict[str, Atom]] = {}
+    legacy: Optional[bool] = None
     out: List[Change] = []
     for ref, entry in sorted(project.bench["parts"].items()):
         model = project.models.get(ref)
@@ -80,6 +92,11 @@ def plan(project: Project, refs: Optional[Sequence[str]] = None) -> List[Dict[st
         file = placed[0][0]
         change.uuids = sorted({u for _, u in placed})
         change.also = sorted({s.ref for page in project.schematic.pages for s in page.symbols if page.file == file and s.uuid in change.uuids and s.ref != ref})
+        if legacy is None:
+            legacy = _has_legacy_table(project.schematic.files)
+        if legacy:
+            change.problem = "This schematic has the file format of KiCad 6. Open it in KiCad and save it once."
+            continue
         try:
             if file not in texts:
                 texts[file] = _values(_read(file))
@@ -109,6 +126,10 @@ def locks(project: Project) -> List[Path]:
     return [p for p in (f.with_name("~%s.lck" % f.name) for f in names) if p.exists()]
 
 
+def _join_names(names: Sequence[str]) -> str:
+    return names[0] if len(names) == 1 else "%s and %s" % (", ".join(names[:-1]), names[-1])
+
+
 def apply(project: Project, refs: Sequence[str]) -> Dict[str, Any]:
     """Write the new values of the given parts. Return the changes and the backup folder. The project reads the schematic again."""
     with project.lock:
@@ -124,10 +145,19 @@ def apply(project: Project, refs: Sequence[str]) -> Dict[str, Any]:
         for c in changes:
             if c["problem"]:
                 raise WriteBackError("%s: %s." % (c["ref"], c["problem"]))
-        files: Dict[Path, List[Tuple[str, str]]] = {}
+        by_symbol: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
         for c in changes:
-            files.setdefault(Path(c["file"]), []).extend((u, c["new"]) for u in c["uuids"])
-        texts = {path: _patch(path, dict(new)) for path, new in files.items()}
+            for u in c["uuids"]:
+                by_symbol.setdefault((c["file"], u), []).append(c)
+        for (file, _), group in by_symbol.items():
+            if len({c["new"] for c in group}) > 1:
+                names = sorted({c["ref"] for c in group})
+                target = "both" if len(names) == 2 else "them"
+                raise WriteBackError("%s share a symbol in %s. Select one value to write, or give %s the same value." % (_join_names(names), Path(file).name, target))
+        files: Dict[Path, Dict[str, str]] = {}
+        for (file, u), group in by_symbol.items():
+            files.setdefault(Path(file), {})[u] = group[0]["new"]
+        texts = {path: _patch(path, new) for path, new in files.items()}
         backup, saved = _backup(project, list(files))
         temps: List[Tuple[Path, str]] = []
         replaced: List[Path] = []

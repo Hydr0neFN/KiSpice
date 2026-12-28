@@ -11,7 +11,7 @@ from ..expr import ExprError, number, unit_of
 from ..session import Session
 from ..sim.analysis import Simulator, failure
 from ..sim.spectrum import WINDOWS, spectrum, spectrum_csv
-from ..terminal import PASS, Command, add_analysis, open_project, show, table, unit_text, write_text_out
+from ..terminal import PASS, Command, add_analysis, analysis_in, open_project, show, table, unit_text, write_text_out
 
 
 def _compute(s: Session, run_id: int, expr: str, low: Optional[float], high: Optional[float],
@@ -79,7 +79,16 @@ def _spectrum_csv(s: Session, m: Any, q: Query, b: Any) -> Any:
     run_id = int(m.group(1))
     p = _params(b)
     out = _compute(s, run_id, p["expr"], p["low"], p["high"], p["window"], p["points"])
-    return Raw(spectrum_csv(out["traces"]).encode("utf-8"), "text/csv; charset=utf-8",
+    traces = out["traces"]
+    line_end = "\n"
+    if any(not t["label"] for t in traces):
+        label = p["expr"]
+        if label.startswith(("\t", "\r", "\n")) or label.lstrip().startswith(("=", "+", "-", "@")):
+            label = "'" + label
+            if "\r" in label:
+                line_end = "\r\n"  # also quote carriage returns on older Python
+        traces = [dict(t, label=t["label"] or label) for t in traces]
+    return Raw(spectrum_csv(traces, line_end=line_end).encode("utf-8"), "text/csv; charset=utf-8",
                "%s-run%d-spectrum.csv" % (s.project.name, run_id))
 
 
@@ -92,14 +101,22 @@ ROUTES: List[Route] = [
 # ---- command ---------------------------------------------------------------------------------------------------------------------
 
 def spectrum_cmd(args: argparse.Namespace) -> int:
-    if not args.tran:
+    if args.ac or args.dc:
         raise ValueError("spectrum needs --tran STOP")
+    if args.step is not None and not args.tran:
+        raise ValueError("--step can only be used with --tran.")
     project = open_project(args)
+    saved = project.bench["analysis"]
+    analysis = analysis_in(args, saved)
+    if analysis is None:
+        if saved.get("type") != "tran":
+            raise ValueError("spectrum needs --tran STOP")
+        analysis = dict(saved)
     low = number(args.low) if args.low is not None else None
     high = number(args.high) if args.high is not None else None
     sim = Simulator()
     try:
-        result = sim.run(project, {"type": "tran", "stop": args.tran}, [args.expr])
+        result = sim.run(project, dict(analysis, sine_steps=64), [args.expr])
         try:
             if not result.ok:
                 raise failure("ngspice stopped before the end", project, result.deck, result.run)
@@ -126,7 +143,7 @@ def spectrum_cmd(args: argparse.Namespace) -> int:
             print("note: %s" % note, file=sys.stderr)
     else:
         print("Spectrum of %s (%s window, bin %s, top %s)\n" % (args.expr, res.window, unit_text(res.resolution, "Hz"), unit_text(res.top, "Hz")))
-        table(["Frequency", "Amplitude"], [[unit_text(p["f"], "Hz"), unit_text(p["value"], unit)] for p in res.peaks])
+        table(["Frequency", "Amplitude (peak)"], [[unit_text(p["f"], "Hz"), unit_text(p["value"], unit)] for p in res.peaks])
         for note in res.notes:
             print("note: %s" % note, file=sys.stderr)
     return PASS
@@ -135,7 +152,7 @@ def spectrum_cmd(args: argparse.Namespace) -> int:
 def add_commands(command: Command) -> None:
     p = command("spectrum", spectrum_cmd, "Compute the FFT spectrum of a transient trace and print its peaks.")
     p.add_argument("expr", metavar="EXPR", help="trace expression, for example V(/OUT)")
-    add_analysis(p)
+    add_analysis(p, step=True)
     p.add_argument("--from", dest="low", default=None, metavar="T", help="start of the time window")
     p.add_argument("--to", dest="high", default=None, metavar="T", help="end of the time window")
     p.add_argument("--window", default="hann", choices=WINDOWS, help="window function (default: hann)")

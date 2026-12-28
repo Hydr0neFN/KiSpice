@@ -28,9 +28,13 @@ class Context:
 
 
 def _kicad_model(comp: Component, part: KicadPart) -> Model:
-    m = Model(comp.ref, "kicad", "kicad", "SPICE model of the schematic: %s" % " ".join(part.tail.split())[:80], two_pin=len(part.pins) == 2)
+    title = "Default diode (no breakdown model)" if part.bare_diode else "SPICE model of the schematic: %s" % " ".join(part.tail.split())[:80]
+    m = Model(comp.ref, "kicad", "kicad", title, two_pin=len(part.pins) == 2)
+    if part.bare_diode:
+        m.notes.append("Default diode (no breakdown model).")
     m.pins = tuple(part.pins)
     m.element = part.element[:1].upper()
+    m.leaks = m.element == "X"
     if m.element == "V":
         m.outputs = m.stiff = tuple(p for p in part.pins if p)
     m.capacitor = m.two_pin and m.element == "C" and bool(_PLAIN_C.fullmatch(part.tail.strip()))
@@ -182,6 +186,8 @@ def _kind(comp: Component) -> str:
         return "tvs"
     if re.match(r"D_ZENER", part) or "zener" in text:
         return "zener"
+    if lib == "Amplifier_Operational":
+        return "opamp"
     if lib == "Transistor_BJT" or re.match(r"Q_(NPN|PNP|DUAL_NPN|DUAL_PNP)", part) or re.search(r"\b(npn|pnp)\b", text) and count <= 8 and prefix in ("Q", "T", "TR", "U"):
         return "bjt"
     if "jfet" in text or re.match(r"Q_[NP]JFET", part):
@@ -190,7 +196,7 @@ def _kind(comp: Component) -> str:
         return "mosfet"
     if lib == "Comparator" or "comparator" in text and "op amp" not in text:
         return "comparator"
-    if lib == "Amplifier_Operational" or re.search(r"op.?amp|operational amplifier", text):
+    if re.search(r"op.?amp|operational amplifier", text):
         return "opamp"
     if lib == "Regulator_Linear" or re.search(r"linear (voltage )?regulator|low.?drop.?out|\bldo\b", text):
         return "regulator"

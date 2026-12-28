@@ -50,7 +50,7 @@ class Definition:
 class LibFile:
     """A model file and what it defines."""
 
-    __slots__ = ("path", "status", "encoding", "defs", "includes", "globals")
+    __slots__ = ("path", "status", "encoding", "defs", "includes", "globals", "duplicates")
 
     def __init__(self, path: str, status: str = "text", encoding: str = "") -> None:
         self.path = path
@@ -59,6 +59,7 @@ class LibFile:
         self.defs: Dict[str, Definition] = {}
         self.includes: List[str] = []
         self.globals: List[str] = []
+        self.duplicates: Set[str] = set()
 
 
 class Entry(NamedTuple):
@@ -106,7 +107,7 @@ class Extract:
     missing has the names of all that was not found, and absent only the files of them.
     """
 
-    __slots__ = ("defs", "missing", "absent", "globals", "files")
+    __slots__ = ("defs", "missing", "absent", "globals", "files", "notes")
 
     def __init__(self) -> None:
         self.defs: List[Definition] = []
@@ -114,6 +115,7 @@ class Extract:
         self.absent: List[str] = []
         self.globals: List[str] = []
         self.files: List[str] = []
+        self.notes: List[str] = []
 
 
 def decode(data: bytes) -> Tuple[str, str]:
@@ -331,13 +333,23 @@ def parse_text(text: str, path: str = "") -> LibFile:
     return lib
 
 
+def _norm_body(definition: Definition) -> List[str]:
+    return [" ".join(ln.lower().split()) for ln in definition.lines[:-1]]
+
+
 def _close(lib: LibFile, stack: List[Definition], line: str) -> None:
     done = stack.pop()
     done.lines.append(".ends " + done.name)
     if stack:
         stack[-1].lines.extend(done.lines)
     else:
-        lib.defs.setdefault(done.name.lower(), done)
+        key = done.name.lower()
+        old = lib.defs.get(key)
+        if old is not None:
+            if _norm_body(old) != _norm_body(done):
+                lib.duplicates.add(key)
+            return
+        lib.defs[key] = done
 
 
 def include_target(line: str) -> str:
@@ -354,7 +366,7 @@ def _status(data: bytes) -> str:
     head = data[:200]
     if b"<Binary File>" in head:
         return "binary"
-    if re.search(rb"(?i)encrypted", head):
+    if re.search(rb"(?i)encrypted", head) or re.search(rb"(?i)\$cdnencstart", data):
         return "encrypted"
     plain = head.replace(b"\0", b"")
     if plain and sum(b < 9 or 13 < b < 32 for b in plain) > len(plain) // 10:
@@ -788,52 +800,59 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
     lost: List[str] = []
     done: Dict[str, bool] = {}
 
-    def include(target: str, base: str) -> None:
+    def include(target: str, base: str) -> Optional[str]:
         try:
             path = find_file(target, base, search_dirs)
         except Refused as exc:
             if str(exc) not in result.missing:
                 result.missing.append(str(exc))
-            return
+            return None
         if path is None:
             lost.extend(expected(target, base, search_dirs))
             if target not in result.missing:
                 result.missing.append(target)
                 result.absent.append(target)
-        elif os.path.realpath(path) not in known:
+            return None
+        if os.path.realpath(path) not in known:
             known.add(os.path.realpath(path))
             try:
                 lib = load(path)
             except Refused as exc:
                 if str(exc) not in result.missing:
                     result.missing.append(str(exc))
-                return
+                return None
             if lib.status == "text":
                 pool.append(lib)
             else:
                 lost.append(path)
                 result.missing.append("%s (%s)" % (target, lib.status))
+                return None
+        return path
 
-    def lookup(key: str) -> Optional[Definition]:
+    def lookup(key: str) -> Tuple[Optional[Definition], Optional[LibFile]]:
         index = 0
         while index < len(pool):
             lib = pool[index]
             if key in lib.defs:
-                return lib.defs[key]
+                return lib.defs[key], lib
             pending, lib_includes = lib.includes, []
             for target in pending:
                 include(target, lib.path)
             index += 1
-        return None
+        return None, None
 
     def need(key: str, shown: str, strict: bool) -> bool:
         if key in done:
             return done[key]
-        definition = lookup(key)
+        definition, owner = lookup(key)
         if definition is None:
             if strict and shown not in result.missing:
                 result.missing.append(shown)
             return False
+        if owner is not None and definition.kind == "subckt" and key in owner.duplicates:
+            note = "The file defines .subckt %s more than once with different content. KiSpice uses the first definition." % definition.name
+            if note not in result.notes:
+                result.notes.append(note)
         done[key] = True
         scan(definition)
         result.defs.append(definition)
@@ -870,7 +889,27 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
                     result.missing.append(shown)
 
     need(name.lower(), name, True)
+    complete = not result.missing
     used = {d.path for d in result.defs}
+    # Follow top-level .include lines of used files so param-only includes load and missing ones are reported.
+    expanded: Set[str] = set()
+    queue = [lib for lib in pool if lib.path in used]
+    while queue:
+        lib = queue.pop(0)
+        if lib.path in expanded:
+            continue
+        expanded.add(lib.path)
+        for target in lib.includes:
+            path = include(target, lib.path)
+            if path and not foreign_host(path):
+                real = os.path.realpath(path)
+                inc = next((f for f in pool if f.path and not foreign_host(f.path) and os.path.realpath(f.path) == real), None)
+                if inc is not None and not inc.defs:
+                    used.add(inc.path)
+                    queue.append(inc)
+    if complete and result.missing:  # the model does not need them, or only a parameter of them, and ngspice names an unknown parameter
+        result.notes.append("KiSpice cannot read these files that the model file includes: %s. It found all parts of the model without them." % ", ".join(t.rstrip(".") for t in result.missing[:4]))
+        result.missing, result.absent = [], []
     for lib in pool:
         if lib.path in used or not lib.path:
             result.globals.extend(g for g in lib.globals if g not in result.globals)

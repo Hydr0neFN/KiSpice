@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import copy
+import csv
 import ctypes
 import http.client
+import io
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -16,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
@@ -28,6 +32,7 @@ from kispice import kicad
 from kispice.expr import ExprError, parse
 from kispice.features.studies import start_sweep
 from kispice.kicad import writeback
+from kispice.kicad.board import Board
 from kispice.kicad.schematic import Page, PlacedSymbol
 from kispice.ltspice import library
 from kispice.ngspice.deck import DeckError, _read_points
@@ -35,8 +40,9 @@ from kispice.ngspice.engine import EngineError, Pool, Worker
 from kispice.parts.model import Model, Param
 from kispice.project import Project
 from kispice.server import Server
-from kispice.session import Session
+from kispice.session import Conflict, Session
 from kispice.sim import checks
+from kispice.sim.faults import list_faults
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
 LONG_DECK = [
@@ -104,6 +110,12 @@ def _request(server: Server, method: str, path: str, body: object = None, token:
         return resp.status, json.loads(resp.read().decode("utf-8"))
     finally:
         conn.close()
+
+
+def _api_section(heading: str) -> str:
+    docs = (EXAMPLE.parents[1] / "docs" / "API.md").read_text(encoding="utf-8")
+    return next((section for section in re.split(r"^#{2,3} ", docs, flags=re.M)[1:]
+                 if section.startswith((heading + "\n", heading + " "))), "")
 
 
 def _call(address: str, path: str, body: object = None) -> None:
@@ -241,10 +253,25 @@ class FileSafetyTests(unittest.TestCase):
                 return st
 
             with mock.patch("os.stat", side_effect=fake_stat):
-                with self.assertRaisesRegex(ValueError, r"huge\.lib is larger than 64 MB\."):
+                with self.assertRaisesRegex(ValueError, r"huge\.lib is larger than 64 MiB\."):
                     library.load(big_lib)
-                with self.assertRaisesRegex(DeckError, r"huge\.csv is larger than 64 MB\."):
+                with self.assertRaisesRegex(DeckError, r"huge\.csv is larger than 64 MiB\."):
                     _read_points({"id": "SIG1", "shape": "csv", "file": "huge.csv"}, {}, folder)
+
+    def test_board_size_refusal_is_not_a_parse_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pcb = Path(tmp) / "vme-wren.kicad_pcb"
+            with pcb.open("wb") as f:
+                f.truncate(64 * 1024 * 1024 + 1)
+            with self.assertRaises(ValueError) as oversized:
+                Board(pcb)
+
+            pcb.write_text("(kicad_pcb", encoding="utf-8")
+            with self.assertRaises(ValueError) as malformed:
+                Board(pcb)
+
+            self.assertEqual(str(oversized.exception), "vme-wren.kicad_pcb is larger than 64 MiB.")
+            self.assertEqual(str(malformed.exception), "KiSpice cannot read vme-wren.kicad_pcb: incomplete S-expression. Open it in KiCad and save it again.")
 
     def test_l7_expr_bracket_depth_limit(self) -> None:
         self.assertEqual(parse("(" * 100 + "1" + ")" * 100)[0], "num")
@@ -289,6 +316,202 @@ class ServerAndSessionTests(unittest.TestCase):
         thread.start()
         self.addCleanup(lambda: (server.quit(), thread.join(5.0)))
         return server
+
+    def _start_example_server(self) -> Server:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name) / "sensor-board"
+        ngrun.copy_project(EXAMPLE, folder)
+        session = Session(Project(folder), watch=False)
+        self.addCleanup(session.close)
+        return self._start_server(session)
+
+    def _poll_job(self, server: Server, job_id: str, timeout: float = 15.0) -> dict:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            status, job = _request(server, "GET", "/api/jobs/" + job_id)
+            self.assertEqual(status, 200, job)
+            if job["status"] != "running":
+                self.assertEqual(job["status"], "done", job)
+                return job
+            time.sleep(0.05)
+        self.fail("Job %s did not finish" % job_id)
+
+    def test_checks_job_and_current_rows(self) -> None:
+        server = self._start_example_server()
+        status, started = _request(server, "POST", "/api/checks", {})
+        self.assertEqual(status, 200, started)
+        self.assertIsInstance(started, dict)
+        self.assertEqual(started["kind"], "checks")
+        self.assertTrue(started["id"])
+        result = self._poll_job(server, started["id"])["result"]
+        self.assertIsInstance(result, list)
+        self.assertEqual(len(result), 5)
+
+        status, rows = _request(server, "GET", "/api/checks")
+        self.assertEqual(status, 200, rows)
+        self.assertIsInstance(rows, list)
+        self.assertEqual([(row["name"], row["status"]) for row in rows],
+                         [(row["name"], row["status"]) for row in result])
+        for row in rows:
+            self.assertIs(row["stale"], False)
+
+        post_doc = _api_section("POST /api/checks")
+        get_doc = _api_section("GET /api/checks")
+        self.assertIn("`GET /api/jobs/ID`", post_doc)
+        self.assertNotIn("```json\n[", post_doc)
+        self.assertIn("```json\n[", get_doc)
+        self.assertIn("`stale`", get_doc)
+
+    def test_json_body_needs_length_but_bodyless_post_does_not(self) -> None:
+        server = self._start_example_server()
+        body = b'{"changes": {"R4": "47k"}}'
+        headers = {"Content-Type": "application/json", "X-KiSpice-Token": server.token}
+        conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+        try:
+            conn.request("POST", "/api/set", body, {**headers, "Content-Length": str(len(body))})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200, resp.read())
+
+            chunked = (
+                "POST /api/set HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nX-KiSpice-Token: %s\r\n"
+                "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n"
+                % (server.port, server.token, len(body))
+            ).encode("ascii") + body + b"\r\n0\r\n\r\n"
+            # Send it at once: the server can refuse the headers before reading the chunks.
+            with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
+                sock.sendall(chunked)
+                with http.client.HTTPResponse(sock) as refused:
+                    refused.begin()
+                    self.assertEqual(refused.status, 400)
+                    self.assertEqual(json.loads(refused.read())["error"], "the request needs a Content-Length")
+
+            # request() would add Content-Length: 0 even without a body.
+            conn.putrequest("POST", "/api/checks")
+            conn.putheader("X-KiSpice-Token", server.token)
+            conn.endheaders()
+            resp = conn.getresponse()
+            data = json.loads(resp.read())
+            self.assertEqual(resp.status, 200, data)
+            self.assertEqual(data["kind"], "checks")
+            self.assertTrue(data["id"])
+        finally:
+            conn.close()
+        self._poll_job(server, data["id"])
+
+        access = _api_section("Access")
+        self.assertIn("`Content-Length` in bytes", access)
+        self.assertIn("Chunked transfer is not supported.", access)
+        self.assertIn("Bodyless calls do not need these headers.", access)
+
+    def test_fault_finder_example_counts(self) -> None:
+        server = self._start_example_server()
+        session = server.session
+        bench = copy.deepcopy(session.project.bench)
+        bench["readings"] = {"V(+5V)": 5.0, "V(/AMP_OUT)": 0.2}
+        status, state = _request(server, "PUT", "/api/bench", {"rev": session.rev, "bench": bench})
+        self.assertEqual(status, 200, state)
+        faults = list_faults(session.project)
+        self.assertEqual(Counter(fault.kind for fault in faults),
+                         {"dead": 5, "open": 38, "short": 27, "supply": 1, "turned": 3, "value": 20})
+        self.assertEqual(len(faults), 94)
+
+        status, started = _request(server, "POST", "/api/debug/find", {"seconds": 60})
+        self.assertEqual(status, 200, started)
+        job = self._poll_job(server, started["id"], timeout=75.0)
+        self.assertEqual(job["kind"], "find")
+        result = job["result"]
+        counts = (job["done"], job["total"], result["searched"], result["total"])
+        self.assertEqual(counts, (len(faults),) * 4)
+        self.assertEqual(result["left"], 0)
+        self.assertEqual(result["failed"], [])
+
+        docs = _api_section("POST /api/debug/find")
+        example = json.loads(docs.split("```json\n", 1)[1].split("\n```", 1)[0])
+        self.assertEqual((example["done"], example["total"], example["result"]["searched"], example["result"]["total"]), counts)
+        self.assertIn("shipped sensor-board example", docs)
+
+    def test_op_refresh_does_not_save_a_run(self) -> None:
+        server = self._start_example_server()
+        body = {"analysis": {"type": "tran", "stop": "1m"}, "live": False, "currents": True}
+        status, runs = _request(server, "GET", "/api/runs")
+        self.assertEqual(status, 200, runs)
+        before = {run["id"] for run in runs}
+
+        status, started = _request(server, "POST", "/api/op", body)
+        self.assertEqual(status, 200, started)
+        job = self._poll_job(server, started["id"])
+        self.assertEqual(job["kind"], "op")
+        self.assertNotIn("run", job["result"] or {})
+        status, op = _request(server, "GET", "/api/op")
+        self.assertEqual(status, 200, op)
+        self.assertIs(op["ok"], True, op)
+        self.assertAlmostEqual(op["voltages"]["+5V"], 5.0, delta=0.05)
+        status, runs = _request(server, "GET", "/api/runs")
+        self.assertEqual(status, 200, runs)
+        self.assertEqual({run["id"] for run in runs}, before)
+
+        status, started = _request(server, "POST", "/api/run", body)
+        self.assertEqual(status, 200, started)
+        job = self._poll_job(server, started["id"])
+        self.assertEqual(job["kind"], "run")
+        status, runs = _request(server, "GET", "/api/runs")
+        self.assertEqual(status, 200, runs)
+        new_runs = [(run["id"], run["analysis"]["type"]) for run in runs if run["id"] not in before]
+        self.assertEqual(new_runs, [(job["result"]["run"], "tran")])
+
+        op_doc = _api_section("POST /api/op")
+        run_doc = _api_section("POST /api/run")
+        self.assertIn("`GET /api/op`", op_doc)
+        for field in ('"analysis"', '"live"', '"currents"', '"result": {"run":'):
+            self.assertNotIn(field, op_doc)
+            self.assertIn(field, run_doc)
+
+    def test_spectrum_csv_names_unstepped_trace(self) -> None:
+        server = self._start_example_server()
+        status, started = _request(server, "POST", "/api/run", {"analysis": {"type": "tran", "stop": "1m"}})
+        self.assertEqual(status, 200, started)
+        run_id = self._poll_job(server, started["id"])["result"]["run"]
+        path = "/api/runs/%d/spectrum" % run_id
+        body = {"expr": "V(/OUT)"}
+        status, spectrum = _request(server, "POST", path, body)
+        self.assertEqual(status, 200, spectrum)
+        self.assertEqual([trace["label"] for trace in spectrum["traces"]], [""])
+
+        conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+        try:
+            headers = {"Content-Type": "application/json", "X-KiSpice-Token": server.token}
+            conn.request("POST", path + "/csv", json.dumps(body).encode("utf-8"), headers)
+            resp = conn.getresponse()
+            text = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200, text)
+            self.assertEqual(resp.getheader("Content-Type"), "text/csv; charset=utf-8")
+            head, *rows = text.splitlines()
+            self.assertEqual(head, "frequency,V(/OUT)")
+            self.assertAlmostEqual(max(float(row.split(",")[1]) for row in rows), max(spectrum["traces"][0]["y"]))
+        finally:
+            conn.close()
+
+    def test_spectrum_csv_writes_arithmetic_headers_as_text(self) -> None:
+        server = self._start_example_server()
+        status, started = _request(server, "POST", "/api/run", {"analysis": {"type": "tran", "stop": "1m"}})
+        self.assertEqual(status, 200, started)
+        run_id = self._poll_job(server, started["id"])["result"]["run"]
+        path = "/api/runs/%d/spectrum/csv" % run_id
+        conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+        try:
+            headers = {"Content-Type": "application/json", "X-KiSpice-Token": server.token}
+            for expr in ("  =1+2", "+1+2", "-1+2", "\t1+2", "\n1+2", "\r=1+2"):
+                with self.subTest(expr=expr):
+                    conn.request("POST", path, json.dumps({"expr": expr}).encode("utf-8"), headers)
+                    resp = conn.getresponse()
+                    text = resp.read().decode("utf-8")
+                    self.assertEqual(resp.status, 200, text)
+                    rows = csv.reader(io.StringIO(text, newline=""))
+                    self.assertEqual(next(rows), ["frequency", "'" + expr])
+                    self.assertEqual(len(next(rows)), 2)
+        finally:
+            conn.close()
 
     def test_m2_checks_stop_when_cancelled(self) -> None:
         _, session = self._make_session()
@@ -383,6 +606,123 @@ class ServerAndSessionTests(unittest.TestCase):
         self.assertEqual(project.bench, bench_before)
         self.assertEqual(list(folder.glob(".kispice-*")), [])
 
+    def test_writeback_refuses_legacy_root_with_child_sheet(self) -> None:
+        # oldfiles P1: KiCad 6 symbol_instances on root disables child write-back and refuses apply without backup.
+        folder, session = self._make_session()
+        project = session.project
+        main_sch = project.root
+        legacy_root = '(kicad_sch (version 20211123) (symbol_instances (path "/")))\n'
+        main_sch.write_text(legacy_root, encoding="utf-8")
+        sub_sch = folder / "channel.kicad_sch"
+        sub_uid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        sub_text = '(kicad_sch (version 20231120) (symbol (uuid "%s") (property "Value" "10k")))\n' % sub_uid
+        sub_sch.write_text(sub_text, encoding="utf-8")
+        project.schematic.pages.append(Page("/ch1/", "/ch1", sub_sch, "2", symbols=[PlacedSymbol("R101", 1, sub_uid, "Device:R", "10k", 0, 0, (0, 0, 1, 1))]))
+        project.schematic.files.append(sub_sch)
+        project._mark = project.mark()
+        project.design.components["R101"] = SimpleNamespace(ref="R101", value="10k")  # type: ignore[assignment]
+        project.models["R101"] = Model("R101", "R", "resistor", "test", params={"R": Param(22000.0, "ohm")})
+        project.bench["parts"]["R101"] = {"params": {"R": 22000.0}}
+
+        rows = writeback.plan(project, ["R101"])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["problem"], "This schematic has the file format of KiCad 6. Open it in KiCad and save it once.")
+        with self.assertRaises(writeback.WriteBackError) as ctx:
+            writeback.apply(project, ["R101"])
+        self.assertIn("KiCad 6", str(ctx.exception))
+        self.assertEqual(main_sch.read_text(encoding="utf-8"), legacy_root)
+        self.assertEqual(sub_sch.read_text(encoding="utf-8"), sub_text)
+        self.assertFalse((folder / writeback.BACKUPS).exists())
+
+    def test_writeback_shared_sheet_conflict_and_also(self) -> None:
+        # oldfiles N1 & P2: conflicting edits on one shared UUID are rejected; identical edits succeed; also lists sibling refs.
+        folder, session = self._make_session()
+        project = session.project
+        sub_sch = folder / "channel.kicad_sch"
+        sub_uid = "12345678-1234-1234-1234-1234567890ab"
+        sub_text = '(kicad_sch (version 20231120) (symbol (uuid "%s") (property "Value" "10k")))\n' % sub_uid
+        sub_sch.write_text(sub_text, encoding="utf-8")
+        project.schematic.pages.append(Page("/ch1/", "/ch1", sub_sch, "2", symbols=[PlacedSymbol("R101", 1, sub_uid, "Device:R", "10k", 0, 0, (0, 0, 1, 1))]))
+        project.schematic.pages.append(Page("/ch2/", "/ch2", sub_sch, "3", symbols=[PlacedSymbol("R201", 1, sub_uid, "Device:R", "10k", 0, 0, (0, 0, 1, 1))]))
+        project.schematic.files.append(sub_sch)
+        project._mark = project.mark()
+        for ref, val in (("R101", 33000.0), ("R201", 47000.0)):
+            project.design.components[ref] = SimpleNamespace(ref=ref, value="10k")  # type: ignore[assignment]
+            project.models[ref] = Model(ref, "R", "resistor", "test", params={"R": Param(val, "ohm")})
+            project.bench["parts"][ref] = {"params": {"R": val}}
+        bench_before = copy.deepcopy(project.bench)
+
+        single = writeback.plan(project, ["R101"])
+        self.assertEqual(single[0]["also"], ["R201"])
+        with self.assertRaises(writeback.WriteBackError) as ctx:
+            writeback.apply(project, ["R101", "R201"])
+        self.assertEqual(str(ctx.exception), "R101 and R201 share a symbol in channel.kicad_sch. Select one value to write, or give both the same value.")
+        self.assertEqual(sub_sch.read_text(encoding="utf-8"), sub_text)
+        self.assertEqual(project.bench, bench_before)
+        self.assertFalse((folder / writeback.BACKUPS).exists())
+
+        # Identical values on the shared UUID are allowed.
+        project.models["R201"].params["R"].value = 33000.0
+        project.bench["parts"]["R201"]["params"]["R"] = 33000.0
+        res = writeback.apply(project, ["R101", "R201"])
+        self.assertIn('"33k"', sub_sch.read_text(encoding="utf-8"))
+        self.assertEqual(len(res["changes"]), 2)
+
+    def test_sheets_writeback_shared_symbol_conflict_and_alias(self) -> None:
+        folder, session = self._make_session()
+        project = session.project
+        ch_sch = folder / "channel.kicad_sch"
+        uid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        ch_text = '(kicad_sch (version 20231120) (symbol (uuid "%s") (property "Value" "1k")))\n' % uid
+        ch_sch.write_text(ch_text, encoding="utf-8")
+
+        project.schematic.pages.append(Page("/ch1/", "/ch1", ch_sch, "2", symbols=[PlacedSymbol("R98", 1, uid, "Device:R", "1k", 0, 0, (0, 0, 1, 1))]))
+        project.schematic.pages.append(Page("/ch2/", "/ch2", ch_sch, "3", symbols=[PlacedSymbol("R99", 1, uid, "Device:R", "1k", 0, 0, (0, 0, 1, 1))]))
+        project.schematic.files.append(ch_sch)
+        project._mark = project.mark()
+        for ref in ("R98", "R99"):
+            comp = copy.copy(project.design.components["R4"])
+            comp.ref = ref
+            comp.value = "1k"
+            project.design.components[ref] = comp
+        project.models["R98"] = Model("R98", "R", "resistor", "test", params={"R": Param(3000.0, "ohm")})
+        project.models["R99"] = Model("R99", "R", "resistor", "test", params={"R": Param(4000.0, "ohm")})
+        project.bench["parts"] = {"R98": {"params": {"R": 3000.0}}, "R99": {"params": {"R": 4000.0}}}
+        bench_before = copy.deepcopy(project.bench)
+
+        planned = {c["ref"]: c for c in writeback.plan(project)}
+        self.assertEqual(planned["R98"]["also"], ["R99"])
+        self.assertEqual(planned["R99"]["also"], ["R98"])
+
+        with self.assertRaises(writeback.WriteBackError) as ctx:
+            writeback.apply(project, ["R98", "R99"])
+        self.assertEqual(
+            str(ctx.exception),
+            "R98 and R99 share a symbol in channel.kicad_sch. Select one value to write, or give both the same value.",
+        )
+        self.assertEqual(ch_sch.read_text(encoding="utf-8"), ch_text)
+        self.assertFalse((folder / writeback.BACKUPS).exists())
+        self.assertEqual(project.bench, bench_before)
+
+        def fake_reload() -> None:
+            project._mark = project.mark()
+
+        with mock.patch.object(project, "reload", side_effect=fake_reload):
+            writeback.apply(project, ["R98"])
+        self.assertIn('(property "Value" "3k")', ch_sch.read_text(encoding="utf-8"))
+        self.assertNotIn("R98", project.bench["parts"])
+        self.assertIn("R99", project.bench["parts"])
+
+        ch_sch.write_text(ch_text, encoding="utf-8")
+        project._mark = project.mark()
+        project.models["R98"].params["R"].value = 3000.0
+        project.models["R99"].params["R"].value = 3000.0
+        project.bench["parts"] = {"R98": {"params": {"R": 3000.0}}, "R99": {"params": {"R": 3000.0}}}
+        with mock.patch.object(project, "reload", side_effect=fake_reload):
+            writeback.apply(project, ["R98", "R99"])
+        self.assertIn('(property "Value" "3k")', ch_sch.read_text(encoding="utf-8"))
+        self.assertEqual(project.bench["parts"], {})
+
     def test_l2_upload_does_not_follow_dangling_link(self) -> None:
         folder, session = self._make_session()
         outside = Path(tempfile.mkdtemp(prefix="kispice-outside-"))
@@ -434,6 +774,52 @@ class ServerAndSessionTests(unittest.TestCase):
         self.assertEqual(len(session._undo), undo_len)
         self.assertEqual(len(session._redo), redo_len)
         self.assertEqual(session.project.bench, bench_before)
+
+    def test_a_deleted_bench_file_is_written_again(self) -> None:
+        _, session = self._make_session()
+        path = session.project.bench_path
+        session.set_bench(session.project.bench)
+        path.unlink()
+        session.check_files()
+        session.check_files()
+        page = copy.deepcopy(session.project.bench)
+        page["temperature"] = 42
+        session.set_bench(page, rev=session.rev)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["temperature"], 42)
+
+    def test_failed_bench_reload_blocks_stale_page_save(self) -> None:
+        _, session = self._make_session()
+        path = session.project.bench_path
+        session.set_bench(session.project.bench)
+        rev = session.rev
+        page = copy.deepcopy(session.project.bench)
+        page["probes"].append("V(/VIN)")
+        external = dict(session.project.bench, temperature=42, vars=[{"name": "K1", "value": "10k", "low": "100k", "high": "1k"}])
+        edited = (json.dumps(external, indent=4) + "\n").encode("utf-8")
+        path.write_bytes(edited)
+
+        session.check_files()
+        session.check_files()
+        self.assertEqual(session.rev, rev)
+        self.assertIn("K1: low must be below high", session.messages[-1]["text"])
+        with self.assertRaises(Conflict):
+            session.set_bench(page, rev=rev)
+        self.assertEqual(path.read_bytes(), edited)
+
+        external["vars"][0]["high"] = "200k"
+        path.write_bytes(json.dumps(external).encode("utf-8"))
+        with self.assertRaises(Conflict):
+            session.set_bench(page, rev=rev)
+        with mock.patch.object(session, "refresh"):
+            session.check_files()
+            session.check_files()
+        page = copy.deepcopy(session.project.bench)
+        page["probes"].append("V(/VIN)")
+        session.set_bench(page, rev=session.rev)
+        saved = benchmod.load(path)
+        self.assertEqual(saved["temperature"], 42)
+        self.assertEqual(saved["vars"], external["vars"])
+        self.assertEqual(saved["probes"], page["probes"])
 
     def test_l4_refused_request_closes_connection(self) -> None:
         _, session = self._make_session()
@@ -610,6 +996,29 @@ class ServerAndSessionTests(unittest.TestCase):
         self.assertEqual(answer.status, 200)
         self.assertEqual(answer.getheader("Content-Disposition"), "attachment; filename=\"_.cir\"; filename*=UTF-8''%E6%B8%AC%E8%A9%A6%E6%9D%BF.cir")
         self.assertIn(b".end", answer.read().lower())
+
+    def test_csv_rigol_scale_nan_and_empty_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            rigol = folder / "rigol.csv"
+            rigol.write_text("X,CH1,Start,Increment,\nSecond,Volt,-0.001,0.0005,\n0,1.0,,\n1,2.0,,\n2,3.0,,\n", encoding="utf-8")
+            pts = _read_points({"id": "SIG1", "shape": "csv", "file": "rigol.csv"}, {}, folder)
+            self.assertEqual(len(pts), 3)
+            self.assertAlmostEqual(pts[0][0], -0.001, places=9)
+            self.assertAlmostEqual(pts[1][0], -0.0005, places=9)
+            self.assertAlmostEqual(pts[2][0], 0.0, places=9)
+
+            bad = folder / "nan.csv"
+            for val in ("NaN", "inf", "-inf"):
+                bad.write_text("0,1.0\n1,%s\n" % val, encoding="utf-8")
+                with self.assertRaises(DeckError) as ctx:
+                    _read_points({"id": "SIG1", "shape": "csv", "file": "nan.csv"}, {}, folder)
+                self.assertEqual(str(ctx.exception), "SIG1: line 2 has a value that is not a number.")
+
+            for raw in ("", "   "):
+                with self.assertRaises(DeckError) as ctx:
+                    _read_points({"id": "SIG1", "shape": "csv", "file": raw}, {}, folder)
+                self.assertEqual(str(ctx.exception), "SIG1: choose a CSV file.")
 
 
 if __name__ == "__main__":

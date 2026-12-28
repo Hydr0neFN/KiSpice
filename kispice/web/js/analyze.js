@@ -121,8 +121,7 @@ function defaultPin() {
     const out = (part.pins || []).find((p) => p.type === 'output' && p.net);
     if (out) return `${part.ref}.${out.num}`;
   }
-  const first = pinOptions()[0];
-  return first ? first.value : '';
+  return '';
 }
 
 function fillForms() {
@@ -180,7 +179,7 @@ function spectrumBody() {
 async function computeSpectrum() {
   const run = newestRun('tran');
   if (!run) {
-    spectrum.error = 'No finished transient run is available.';
+    Object.assign(spectrum, { asked: null, result: null, error: 'No finished transient run is available.' });
     view.draw();
     return;
   }
@@ -195,7 +194,7 @@ async function computeSpectrum() {
     Object.assign(spectrum, { result, asked, circuit: run.circuit });
   } catch (error) {
     if (seq !== spectrum.seq) return;
-    spectrum.error = error.message || String(error);
+    Object.assign(spectrum, { asked: null, result: null, error: error.message || String(error) });
   } finally {
     if (seq === spectrum.seq) {
       spectrum.busy = false;
@@ -206,6 +205,7 @@ async function computeSpectrum() {
 
 async function downloadSpectrumCsv() {
   const { asked, seq } = spectrum;
+  if (!asked || spectrum.busy) return;
   spectrum.error = '';
   try {
     const csv = await api('POST', `/api/runs/${asked.run}/spectrum/csv`, asked.body);
@@ -487,6 +487,17 @@ function loopResult() {
 }
 
 function loopGroup() {
+  const disabled = () => !loop.pin || Boolean(loop.row);
+  const measure = h('button', {
+    class: 'btn primary small',
+    type: 'button',
+    disabled: disabled(),
+    onclick: () => {
+      if (disabled()) return;
+      measure.disabled = true;
+      runJobStudy(loop, '/api/loop', { pin: loop.pin, start: loop.start, stop: loop.stop });
+    },
+  }, 'Measure loop gain');
   return h('div', { class: 'group', data: { group: 'loop' } },
     h('header', null, h('h3', null, 'Loop gain')),
     h('p', { class: 'hint analyze-intro' }, 'Choose the output of the amplifier or its feedback input.'),
@@ -497,23 +508,13 @@ function loopGroup() {
         options: pinOptions,
         title: 'Pin for loop gain',
         placeholder: 'choose a pin',
-        onChange: (v) => { loop.pin = v; },
+        onChange: (v) => { loop.pin = v; measure.disabled = disabled(); },
       }),
       h('label', null, 'From'),
       numberBox({ value: loop.start, unit: 'Hz', title: 'Loop gain band start', min: 1e-6, onChange: (v) => { loop.start = v; } }),
       h('label', null, 'To'),
       numberBox({ value: loop.stop, unit: 'Hz', title: 'Loop gain band stop', min: 1e-6, onChange: (v) => { loop.stop = v; } })),
-    h('div', { class: 'panel-run' },
-      h('button', {
-        class: 'btn primary small',
-        type: 'button',
-        disabled: Boolean(loop.row),
-        onclick: () => runJobStudy(loop, '/api/loop', {
-          pin: loop.pin,
-          start: loop.start,
-          stop: loop.stop,
-        }),
-      }, 'Measure loop gain')),
+    h('div', { class: 'panel-run' }, measure),
     studyState(loop),
     !loop.error && loopResult());
 }
@@ -599,7 +600,8 @@ function balanceResult() {
         h('td', null, refButton(p.ref)),
         h('td', { class: 'num' }, fmt(p.watts, 'W', 3)))))),
     result.unknown?.length > 0 && h('p', { class: 'hint analyze-sub' }, `Unknown power: ${result.unknown.join(', ')}`),
-    parts.some((p) => /^C\d/i.test(p.ref) && p.watts !== 0) && h('p', { class: 'hint analyze-sub' }, 'Small values of a capacitor come from the energy that is in it at the end of the run.'));
+    result.window && parts.some((p) => /^[CL]\d/i.test(p.ref) && p.watts !== 0) && h('p', { class: 'hint analyze-sub' },
+      'Coil and capacitor power can include energy stored or released between the ends of the averaging window.'));
 }
 
 function balanceGroup() {

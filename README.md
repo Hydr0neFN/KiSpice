@@ -18,6 +18,7 @@ To let an AI draw the schematic and lay out the board, see the sister project [K
 
 - **Measure.** Point at a net, a pin or a part to read voltage, current or power. Click to plot it. A second lead gives the voltage between two nets.
 - **Give power.** Attach a supply with a current limit, a battery, a signal generator or a load to a net. Meters and oscilloscope probes load the circuit as the real ones do.
+  A modeled schematic battery on two connected nets powers the circuit; a bench supply across it at a different voltage produces a warning without stopping the run.
 - **Tune.** Move a slider and see the result at once. Sweep a value, find the value that gives a result, take it from an E-series, and write it back to the schematic.
   Variables move several values together. Monte Carlo, a sensitivity list and the worst case show what the tolerances do.
 - **Analyze** (new in 0.3). Get the spectrum of a signal, the noise and the parts that make most of it, the gain and phase margin of a loop that stays closed, and the power of each part with the efficiency.
@@ -35,11 +36,11 @@ To let an AI draw the schematic and lay out the board, see the sister project [K
 
 ## Versions
 
-This page describes the newest test version, 0.4.0 beta 2. The latest final version is 0.2.0.
+This page describes the newest test version, 0.4.0 beta 3. The latest final version is 0.2.0.
 
 | Version | State | What it added |
 |---|---|---|
-| 0.4 | [test version](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.4.0-beta.2), contains all of 0.3 | [magnetic field](docs/EMI.md): the tab **EMI** and `kispice emi` |
+| 0.4 | [test version](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.4.0-beta.3), contains all of 0.3 | [magnetic field](docs/EMI.md): the tab **EMI** and `kispice emi` |
 | 0.3 | [test version](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.3.0-beta.3) | [heat](docs/HEAT.md), noise, loop gain, spectrum, power and efficiency, the library of LTspice 26.2, problem reports (`kispice report`) |
 | 0.2 | [final](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.2.0) | [S-parameter files](docs/TOUCHSTONE.md) and [IBIS files](docs/IBIS.md) |
 | 0.1 | [final](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.1.0) | measure, give power, tune, LTspice models, debug, check |
@@ -57,6 +58,7 @@ You need KiCad 9.0.1 or later. LTspice is optional. On Ubuntu 24.04 and Debian 1
 2. In the first window of KiCad, open **Plugin and Content Manager**, click **Install from File...** and choose the zip file.
 3. In **Preferences > Preferences... > Plugins** (macOS: **KiCad > Settings... > Plugins**), switch on **Enable KiCad API**.
 4. Start KiCad again and open your schematic or your PCB. The button is in the toolbar at the top. The first time, KiCad needs an internet connection and about a minute to prepare it.
+   In KiCad 10.0.9 on Linux, the button can be missing or do nothing after KiCad opens another editor. Close KiCad completely, start it again and open the editor at once, or run `kispice open` in a terminal.
 
 ![The button in the PCB editor of KiCad 10](docs/images/button.png)
 
@@ -67,12 +69,25 @@ A click opens KiSpice in your browser. With the PCB editor open, a part that you
 You need Python 3.9 or later. KiSpice uses no other package.
 
 ```
-pip install git+https://github.com/Hydr0neFN/KiSpice
+pipx install git+https://github.com/Hydr0neFN/KiSpice
 kispice doctor                 # test the installation
 kispice open PROJECT           # PROJECT is a project folder or a .kicad_pro file
 ```
 
-This installs the newest state of `main`. For one version, add its tag: `KiSpice@v0.4.0-beta.2`.
+`pipx` is used because `pip` gives an error on current Debian and Ubuntu. This installs the newest state of `main`. For one version, add its tag: `KiSpice@v0.4.0-beta.3`.
+
+### Remove
+
+In the page, open **Help (?)** and click **Remove KiSpice...**. Or run in a terminal:
+
+```
+kispice uninstall
+pipx uninstall kispice
+```
+
+This removes the plugin with its Python environment, the cache, the temporary files and the entries in the settings of KiCad. Close KiCad first: the page waits until it is closed, the command stops. Your bench files, models and backups stay unless you choose to delete them (models stay while a schematic uses them). Your schematics are never touched. The KiCad API switch stays as it is (**Preferences > Plugins**).
+
+Uninstall in the Plugin and Content Manager alone leaves the Python environment that KiCad made (about 50 MB) and the cache of KiSpice (`~/.cache/kispice`, macOS `~/Library/Caches/kispice`, Windows `%LOCALAPPDATA%\kispice\cache`). For browser entries of older versions, clear the site data of `127.0.0.1`.
 
 ## First steps
 
@@ -98,18 +113,23 @@ Leave KiSpice open while you work in KiCad. When you save the schematic, the PCB
 
 | Part | Model |
 |---|---|
-| R, C, L, fuse, ferrite, jumper, switch | ideal, with the value of the schematic. `10uF 16V` or `4k7 1%` is fine |
+| R, C, L, jumper, switch | ideal, with the value of the schematic; an inductor also has a 1 mΩ resistor in series. `10uF 16V` or `4k7 1%` is fine |
+| Fuse, ferrite bead | Generic (shown as typical): fuse uses 50 mΩ in series; ferrite bead uses a typical DC resistance and the specified impedance at 100 MHz, or a 600 Ω guess if absent. |
 | Diode, LED, transistor, op-amp, comparator, linear regulator | generic, with typical numbers. For common types the numbers come from [data sheets](docs/PART-DATA.md) |
 | A part with simulation fields in the schematic | the model of these fields |
 | Any part, when you choose it | a model of your LTspice library, a SPICE, S-parameter or IBIS file, your own SPICE text, or a constant supply current |
 | All other ICs | open. KiSpice says so and does not invent a model |
+
+A symbol from Amplifier_Operational uses an op-amp model even when its description says JFET input.
+KiSpice warns when a built-in op-amp or comparator has an unconnected supply pin; place and wire the power unit if it is separate.
+Parts excluded from simulation are listed separately from DNP parts in Checks and kispice op.
 
 KiSpice can use 5,702 of the 9,967 models in the library of LTspice 26. Nearly all others are compiled or encrypted (LT1013 is one of them): only LTspice can run them, and KiSpice does
 not decrypt them. On LTspice 26.2 for Windows, KiSpice reads `LTspiceLib.db` directly and unpacks your own `lib` tree into the local cache on your computer (it never sends or publishes it). Set `KISPICE_LTSPICE` to a `lib` folder or to `LTspiceLib.db` if needed. An LTspice schematic (`.asc`) runs too: [import it in KiCad](docs/LTSPICE.md#an-ltspice-schematic), and KiSpice takes its sources and its analysis.
 
 ## How good are the results
 
-- A result is as good as its models. KiSpice shows where each model comes from. A check that depends on a generic model says "unverified", not "pass".
+- A result is as good as its models. KiSpice shows where each model comes from. A check that depends on a generic model is not a pass: the page says "in range" and "Not proved", and the command line says "UNVERIFIED".
 - The same circuits ran in LTspice 26 and in KiSpice: 387 of 390 operating points and 95 of 101 transients are the same within 2 %.
   Of 198 example schematics of LTspice, 176 have the same operating point after the import, and 18 in the simulator of KiCad. [The comparison](docs/LTSPICE.md#compared-with-ltspice) names the
   others.
@@ -159,7 +179,7 @@ kispice import bead.s2p PROJECT --ref FB                 # make the symbol of a 
 
 ## Report a problem
 
-Open **Help > Report a problem** on the page, or run `kispice report path/to/project` to make a cleaned zip file.
+Click **?** at the top right of the page and then **Report a problem**, or run `kispice report path/to/project` to make a cleaned zip file.
 KiSpice removes your home folder, project folder, user name, host name and token, and sends nothing. Read it before you attach it to an issue.
 
 ## Documents

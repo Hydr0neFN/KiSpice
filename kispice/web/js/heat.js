@@ -345,7 +345,7 @@ function renderPartDetails(part) {
         h('summary', null, 'More'),
         h('div', { class: 'panel-form' },
           h('label', null, 'RthJA (K/W)'),
-          numberBox({ value: saved.ja ?? null, title: `${ref} RthJA (K/W)`, empty: 'auto', min: 0, onChange: (v) => setPartKey(ref, 'ja', v) }),
+          numberBox({ value: saved.ja ?? null, title: `${ref} RthJA (K/W)`, empty: 'auto', min: 0, max: 1e6, minOpen: true, minError: 'RthJA must be above 0. Leave blank for auto.', onChange: (v) => setPartKey(ref, 'ja', v) }),
           sinkFields(ref, saved, setPartKey),
           h('label', null, 'Tempco (1/K)'),
           numberBox({ value: saved.tc ?? null, title: `${ref} tempco (1/K)`, empty: 'auto', onChange: (v) => setPartKey(ref, 'tc', v) }),

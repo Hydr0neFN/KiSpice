@@ -1,5 +1,6 @@
 // End-to-end test for Power, Tune, Parts, Debug and Checks tabs in light and dark themes.
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { bench } from './harness.mjs';
 
@@ -151,8 +152,33 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   await core((c) => c.setValue('PSU1.volts', 12));
   await until(() => import('/js/core.js').then((c) => Math.abs(c.app.state.bench.sources.find((s) => s.id === 'PSU1').volts - 12) < 0.01));
 
+  // Tune rejects inverted variable bounds and keeps the saved interval.
+  await page.evaluate(() => [...document.querySelectorAll('#tab-tune button')].find((b) => b.textContent === 'Add a variable').click());
+  await set('#tab-tune input[aria-label="K1 high"]', '1k');
+  await until(() => import('/js/core.js').then((c) => c.app.state.bench.vars.find((v) => v.name === 'K1')?.high === 1000));
+  const savedK1 = (await api('GET', '/api/state')).bench.vars.find((v) => v.name === 'K1');
+  const [rejected] = await Promise.all([
+    page.waitForResponse((r) => r.request().method() === 'PUT' && new URL(r.url()).pathname === '/api/bench'),
+    set('#tab-tune input[aria-label="K1 low"]', '100k'),
+  ]);
+  assert(rejected.status() === 422, `Expected inverted K1 bounds to give 422, got ${rejected.status()}`);
+  await until(() => document.querySelector('#tab-tune p.error-inline')?.textContent === 'vars: K1: low must be below high');
+  const keptK1 = (await api('GET', '/api/state')).bench.vars.find((v) => v.name === 'K1');
+  assert(keptK1.low === savedK1.low && keptK1.high === savedK1.high, 'Expected K1 bounds to stay unchanged after the refusal');
+  forgive(/^422 PUT \/api\/bench$|^console: Failed to load resource: the server responded with a status of 422(?: \([^)]+\))?$/);
+  await click('#tab-tune button[title="Remove K1"]');
+  await until(() => import('/js/core.js').then((c) => !c.app.state.bench.vars.some((v) => v.name === 'K1')));
+
+  // Invalid Steps text shows count examples, not component SI examples (tuning P10).
+  await set('#tab-tune input[title="Number of steps"]', 'abc');
+  await until(() => {
+    const input = document.querySelector('#tab-tune input[title="Number of steps"], #tab-tune input[aria-label="Number of steps"]');
+    const err = input && document.getElementById(input.getAttribute('aria-describedby') || '');
+    return err?.textContent === 'This is not a number. Examples: 5, 10, 50.';
+  });
+
   // Sweep with 5 steps.
-  await set('#tab-tune input[title="Number of steps"]', '5');
+  await set('#tab-tune input[aria-label="Number of steps"]', '5');
   await page.evaluate(() => [...document.querySelectorAll('#tab-tune button')].find((b) => b.textContent === 'Run the sweep').click());
   await until(() => import('/js/core.js').then((c) => c.app.runs.some((r) => r.kind === 'sweep' || r.steps.length === 5)));
   await until(() => [...document.querySelectorAll('#tab-tune button')].find((b) => b.textContent === 'Run the sweep')?.disabled === false);
@@ -180,12 +206,65 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
 
   const schPath = join(server.folder, 'sensor-board.kicad_sch');
   const schBefore = readFileSync(schPath, 'utf8');
+  assert(await page.evaluate(() => !document.querySelector('#tab-tune .wb-also')), 'Non-shared resistor should have no shared-symbol note');
   await page.evaluate(() => [...document.querySelectorAll('#tab-tune button')].find((b) => /^Write \d+ value/.test(b.textContent)).click());
   await until(() => document.querySelector('dialog[open]'));
+  const singleDialog = await page.evaluate(() => document.querySelector('dialog[open]').textContent);
+  assert(!singleDialog.includes('This also changes'), `Non-shared resistor confirmation should not warn about another ref: ${singleDialog}`);
   await page.evaluate(() => [...document.querySelectorAll('dialog footer button')].find((b) => b.textContent === 'Write').click());
   await until(() => /Backup:/.test(document.querySelector('#toasts')?.textContent || ''));
   const schAfter = readFileSync(schPath, 'utf8');
   assert(schBefore !== schAfter, 'Expected writeback to update the schematic file');
+
+  // Shared sheet symbol: conflicting values blocked, single selection warns before write and Cancel preserves both, identical values allowed.
+  let postedWrite = 0;
+  let sharedPlan = [
+    { ref: 'R3', kind: 'R', number: 3000, old: '1k', new: '3k', file: '/tmp/channel.kicad_sch', uuids: ['uuid-shared'], also: ['R4'], problem: '' },
+    { ref: 'R4', kind: 'R', number: 4000, old: '1k', new: '4k', file: '/tmp/channel.kicad_sch', uuids: ['uuid-shared'], also: ['R3'], problem: '' },
+  ];
+  await page.setRequestInterception(true);
+  const intercept = (req) => {
+    if (req.url().endsWith('/api/writeback')) {
+      if (req.method() === 'POST') {
+        postedWrite += 1;
+        req.respond({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'unexpected write' }) });
+        return;
+      }
+      req.respond({ status: 200, contentType: 'application/json', body: JSON.stringify({ changes: sharedPlan, locks: [] }) });
+      return;
+    }
+    req.continue();
+  };
+  page.on('request', intercept);
+  try {
+    await core((c) => c.readState());
+    await until(() => [...document.querySelectorAll('#tab-tune .wb-row strong')].some((el) => el.textContent === 'R3'));
+    const wbRowsText = await page.evaluate(() => [...document.querySelectorAll('#tab-tune .wb-row')].map((el) => el.textContent).join(' | '));
+    assert(wbRowsText.includes('Also changes R4') && wbRowsText.includes('channel.kicad_sch'), `Expected shared-symbol alias on plan rows: ${wbRowsText}`);
+    const conflictText = await page.evaluate(() => document.querySelector('#tab-tune [role="alert"]')?.textContent || '');
+    assert(conflictText.includes('R3 and R4 share a symbol in channel.kicad_sch. Select one value to write, or give both the same value.'), `Expected shared-symbol conflict alert: ${conflictText}`);
+    assert(await page.evaluate(() => document.querySelector('#tab-tune button[data-key="write"]').disabled), 'Expected Write button to be disabled on shared-symbol conflict');
+
+    await page.evaluate(() => document.querySelector('#tab-tune input[aria-label="Write R4"]').click());
+    await until(() => !document.querySelector('#tab-tune button[data-key="write"]').disabled);
+    await page.evaluate(() => document.querySelector('#tab-tune button[data-key="write"]').click());
+    await until(() => document.querySelector('dialog[open]'));
+    const sharedDialog = await page.evaluate(() => document.querySelector('dialog[open]').textContent);
+    assert(sharedDialog.includes('This also changes R4 (same symbol in channel.kicad_sch).'), `Expected confirmation to name R4: ${sharedDialog}`);
+    await page.evaluate(() => [...document.querySelectorAll('dialog footer button')].find((b) => b.textContent === 'Cancel').click());
+    await until(() => !document.querySelector('dialog[open]'));
+    assert(postedWrite === 0, 'Cancel must not send a write request');
+    assert(await page.evaluate(() => document.querySelector('#tab-tune input[aria-label="Write R3"]').checked && !document.querySelector('#tab-tune input[aria-label="Write R4"]').checked), 'Cancel must preserve selection');
+
+    sharedPlan = sharedPlan.map((c) => ({ ...c, number: 3000, new: '3k' }));
+    await page.evaluate(() => document.querySelector('#tab-tune input[aria-label="Write R4"]').click());
+    await core((c) => c.readState());
+    await until(() => document.querySelector('#tab-tune button[data-key="write"]').textContent === 'Write 2 values');
+    assert(await page.evaluate(() => !document.querySelector('#tab-tune [role="alert"]') && !document.querySelector('#tab-tune button[data-key="write"]').disabled), 'Identical values for shared symbol should be allowed');
+  } finally {
+    page.off('request', intercept);
+    await page.setRequestInterception(false);
+  }
 
   // ---- Parts ----
   await page.evaluate(() => document.querySelector('#for-parts').click());
@@ -445,12 +524,36 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   await page.setRequestInterception(false);
   await page.evaluate(() => [...document.querySelectorAll('#tab-debug button')].find((b) => b.textContent === 'Find the fault').click());
   await until(() => document.querySelector('#tab-debug .reading-notes'));
+  assert(!(await page.$('#tab-debug .find-old')), 'Fresh search result must not say the bench changed');
+
+  // Changing the bench marks the old fault search result as stale.
+  await core((c) => c.editBench((b) => { b.parts = b.parts || {}; b.parts.R4 = { params: { R: 82000 } }; }));
+  await core((c) => c.readState());
+  await until(() => document.querySelector('#tab-debug .find-old'));
+  await core((c) => c.editBench((b) => { if (b.parts) delete b.parts.R4; }));
+  await core((c) => c.readState());
 
   // Point 5 (order 1): Clear the readings removes the finished result and error.
   await page.evaluate(() => [...document.querySelectorAll('#tab-debug button')].find((b) => b.textContent === 'Clear the readings').click());
   await until(() => document.querySelector('dialog[open]'));
   await page.evaluate(() => [...document.querySelectorAll('dialog footer button')].find((b) => b.textContent === 'Clear').click());
   await until(() => !document.querySelector('#tab-debug .study-result') && !document.querySelector('#tab-debug .error-inline'));
+
+  // A failed bring-up op removes the old table rows under its error.
+  await until(() => document.querySelector('#tab-debug .bringup-table'));
+  await page.setRequestInterception(true);
+  const failBringup = (request) => (new URL(request.url()).pathname === '/api/debug/bringup'
+    ? request.respond({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'Operating point failed.' }) })
+    : request.continue());
+  page.on('request', failBringup);
+  await page.evaluate(() => { document.querySelector('#for-parts').click(); document.querySelector('#for-debug').click(); });
+  await until(() => /Operating point failed/.test(document.querySelector('#tab-debug .error-inline')?.textContent || ''));
+  assert(!(await page.$('#tab-debug .bringup-table')), 'A failed bring-up op must clear old table rows');
+  forgive(/^500 GET \/api\/debug\/bringup$|^console: Failed to load resource: the server responded with a status of 500(?: \([^)]+\))?$/);
+  page.off('request', failBringup);
+  await page.setRequestInterception(false);
+  await page.evaluate(() => { document.querySelector('#for-parts').click(); document.querySelector('#for-debug').click(); });
+  await until(() => document.querySelector('#tab-debug .bringup-table'));
 
   // Point 6: 300 mV off mark fits in td.mark, and 11.77 fits in its input box.
   await set('#tab-debug input[title="Measured V(+12V)"]', '11.4');
@@ -566,6 +669,17 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   await page.evaluate(() => [...document.querySelectorAll('#tab-checks button')].find((b) => b.textContent === 'Run all').click());
   await until(() => document.querySelector('#tab-checks .check-row .badge')?.textContent === 'fail');
 
+  // An inverted electrical range is an error, not a failed measurement.
+  await core((c) => c.editBench((b) => b.checks.push({ name: 'Inverted range', expr: 'V(+5V)', min: 6, max: 5 })));
+  await until(() => document.querySelector('#tab-checks button[title="Remove Inverted range"]'));
+  await page.evaluate(() => [...document.querySelectorAll('#tab-checks button')].find((b) => b.textContent === 'Run all').click());
+  await until(() => {
+    const row = document.querySelector('#tab-checks button[title="Remove Inverted range"]')?.closest('.check-row');
+    return row?.querySelector('.badge').textContent === 'error' && row.querySelector('.check-text')?.textContent === 'the minimum is above the maximum' && row.querySelector('.check-val').textContent === 'no data';
+  });
+  await click('#tab-checks button[title="Remove Inverted range"]');
+  await until(() => document.querySelectorAll('#tab-checks .check-row').length === 1);
+
   // Temperature limit check: add, run all -> fail, lower margin -> pass, reload -> still present.
   await core((c) => c.editBench((b) => {
     b.heat = { ambient: 25, cell: 2, traces: false, parts: { R1: { power: 1.0, ja: 50, limit: 100 } } };
@@ -577,18 +691,26 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   await until(() => [...document.querySelectorAll('.picker-list [role="option"]')].some((o) => o.textContent.startsWith('R1')));
   await page.evaluate(() => [...document.querySelectorAll('.picker-list [role="option"]')].find((o) => o.textContent.startsWith('R1')).dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })));
   await until(() => document.querySelector('dialog input[aria-label="Check name"]').value === 'R1');
-  await set('dialog input[title="Highest temperature (degC)"]', '100', false);
   await set('dialog input[title="Margin (K)"]', '40', false);
   await page.evaluate(() => [...document.querySelectorAll('dialog footer button')].find((b) => b.textContent === 'Add').click());
   await until(() => document.querySelectorAll('#tab-checks .check-row').length === 2);
+  const heatLimit = (text) => until((wanted) => document.querySelectorAll('#tab-checks .check-row')[1]?.querySelector('.check-meta .hint')?.textContent.replaceAll('\u00a0', ' ') === wanted, text);
+  await heatLimit('Part limit · margin 40 K');
+  await click('#tab-checks button[title="Edit R1"]');
+  await until(() => document.querySelector('dialog[open] input[title="Highest temperature (degC)"]'));
+  await set('dialog input[title="Highest temperature (degC)"]', '100', false);
+  await page.evaluate(() => [...document.querySelectorAll('dialog footer button')].find((b) => b.textContent === 'Save').click());
+  await heatLimit('≤ 100 °C · margin 40 K');
   await page.evaluate(() => [...document.querySelectorAll('#tab-checks button')].find((b) => b.textContent === 'Run all').click());
   await until(() => document.querySelectorAll('#tab-checks .check-row')[1]?.querySelector('.badge')?.textContent === 'fail');
+  await heatLimit('≤ 60 °C');
 
   await page.evaluate(() => document.querySelectorAll('#tab-checks .check-row')[1].querySelector('button[title="Edit R1"]').click());
   await until(() => document.querySelector('dialog[open] input[title="Margin (K)"]'));
   await set('dialog input[title="Margin (K)"]', '0', false);
   await page.evaluate(() => [...document.querySelectorAll('dialog footer button')].find((b) => b.textContent === 'Save').click());
   await until(() => import('/js/core.js').then((c) => c.app.state.bench.checks[1]?.margin === 0));
+  await heatLimit('≤ 100 °C · margin 0 K');
   await page.evaluate(() => [...document.querySelectorAll('#tab-checks button')].find((b) => b.textContent === 'Run all').click());
   await until(() => document.querySelectorAll('#tab-checks .check-row')[1]?.querySelector('.badge')?.textContent === 'pass');
 
@@ -602,5 +724,104 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   await until(() => import('/js/core.js').then((c) => c.app.tab === 'heat'));
 };
 
+const powerBadges = async ({ page, until }) => {
+  const readBadges = async (id) => {
+    await until((target) => document.querySelector(`#tab-power .entry[data-id="${target}"] .entry-read`), id);
+    return page.$eval(`#tab-power .entry[data-id="${id}"] .entry-read`, (el) => ({
+      badges: [...el.querySelectorAll('.badge')].map((b) => b.textContent),
+      text: el.textContent,
+    }));
+  };
+  const setBench = (fn) => page.evaluate(new Function('fn', `return import('/js/core.js').then(async (c) => {
+    await c.editBench((b) => { (${fn})(b); });
+    await c.readOp();
+  });`), fn.toString());
+
+  await until(() => document.querySelector('#top .project').textContent === 'badges');
+  await page.evaluate(() => document.querySelector('#for-power').click());
+
+  // Positive rail delivering power (3 V into 1 kΩ = 3 mA < 10 mA limit): no badge
+  await setBench((b) => {
+    b.vars = [{ name: 'vrail', value: 3, unit: 'V' }, { name: 'ilim', value: 0.01, unit: 'A' }];
+    b.sources = [{ id: 'PSU1', type: 'psu', plus: '/RAIL', minus: 'GND', on: true, volts: 'vrail', limit: 'ilim', rout: 0, ramp: 0 }];
+    b.loads = [{ id: 'LOAD1', type: 'r', plus: '/RAIL', minus: 'GND', on: true, ohms: 1000 }];
+  });
+  let r = await readBadges('PSU1');
+  assert(r.badges.length === 0, `positive delivering supply should have no badge: ${JSON.stringify(r)}`);
+
+  // Positive rail loaded into expression current limit: "current limit", not "absorbs power"
+  await setBench((b) => { b.loads[0].ohms = 100; });
+  await until(() => document.querySelector('#tab-power .entry[data-id="PSU1"] .entry-read .badge'));
+  r = await readBadges('PSU1');
+  assert(r.badges.includes('current limit') && !r.badges.includes('absorbs power'), `positive limited supply badges: ${JSON.stringify(r)}`);
+
+  // Negative rail loaded into expression current limit: "current limit", not "absorbs power" or "takes current"
+  await setBench((b) => {
+    b.vars[0].value = -3;
+    b.loads[0].ohms = 100;
+  });
+  await until(() => document.querySelector('#tab-power .entry[data-id="PSU1"] .entry-read')?.textContent.includes('−'));
+  r = await readBadges('PSU1');
+  assert(r.badges.includes('current limit') && !r.badges.includes('absorbs power') && !r.badges.includes('takes current'), `negative limited supply badges: ${JSON.stringify(r)}`);
+
+  // Negative rail delivering power (below limit): no badge
+  await setBench((b) => { b.loads[0].ohms = 1000; });
+  await until(() => !document.querySelector('#tab-power .entry[data-id="PSU1"] .entry-read .badge'));
+  r = await readBadges('PSU1');
+  assert(r.badges.length === 0, `negative delivering supply should have no badge: ${JSON.stringify(r)}`);
+
+  // Back-fed positive supply: "absorbs power", not "current limit"
+  await setBench((b) => {
+    b.vars = [];
+    b.sources = [
+      { id: 'PSU1', type: 'psu', plus: '/RAIL', minus: 'GND', on: true, volts: 5, limit: 0.1, rout: 0.1, ramp: 0 },
+      { id: 'PSU2', type: 'psu', plus: '/RAIL', minus: 'GND', on: true, volts: 2, limit: 0.01, rout: 10, ramp: 0 },
+    ];
+    b.loads = [];
+  });
+  await until(() => document.querySelector('#tab-power .entry[data-id="PSU2"] .entry-read .badge'));
+  r = await readBadges('PSU2');
+  assert(r.badges.includes('absorbs power') && !r.badges.includes('current limit'), `back-fed positive supply badges: ${JSON.stringify(r)}`);
+
+  // Back-fed negative supply: "absorbs power", not "current limit"
+  await setBench((b) => {
+    b.sources = [
+      { id: 'PSU1', type: 'psu', plus: '/RAIL', minus: 'GND', on: true, volts: -5, limit: 0.1, rout: 0.1, ramp: 0 },
+      { id: 'PSU2', type: 'psu', plus: '/RAIL', minus: 'GND', on: true, volts: -2, limit: 0.01, rout: 10, ramp: 0 },
+    ];
+  });
+  await until(() => document.querySelector('#tab-power .entry[data-id="PSU2"] .entry-read')?.textContent.includes('−'));
+  r = await readBadges('PSU2');
+  assert(r.badges.includes('absorbs power') && !r.badges.includes('current limit'), `back-fed negative supply badges: ${JSON.stringify(r)}`);
+};
+
+function makeBadgeProject() {
+  const dir = mkdtempSync(join(tmpdir(), 'kispice-badges-'));
+  writeFileSync(join(dir, 'badges.kicad_pro'), '{}');
+  writeFileSync(join(dir, 'badges.kicad_sch'), `(kicad_sch (version 20250114) (generator "eeschema") (uuid "11111111-0000-4000-8000-000000000001") (paper "A4")
+    (lib_symbols
+      (symbol "R" (symbol "R_1_1"
+        (pin passive line (at 0 3.81 270) (length 1.27) (name "") (number "1"))
+        (pin passive line (at 0 -3.81 90) (length 1.27) (name "") (number "2"))))
+      (symbol "GND" (power) (symbol "GND_0_1"
+        (pin power_in line (at 0 0 270) (length 0) (name "GND") (number "1")))))
+    (symbol (lib_id "R") (at 50 50 0) (unit 1) (uuid "22222222-0000-4000-8000-000000000002")
+      (property "Reference" "R1") (property "Value" "100k")
+      (instances (project "badges" (path "/11111111-0000-4000-8000-000000000001" (reference "R1") (unit 1)))))
+    (symbol (lib_id "GND") (at 50 60 0) (unit 1) (uuid "33333333-0000-4000-8000-000000000003")
+      (property "Reference" "#PWR01") (property "Value" "GND")
+      (instances (project "badges" (path "/11111111-0000-4000-8000-000000000001" (reference "#PWR01") (unit 1)))))
+    (wire (pts (xy 50 53.81) (xy 50 60)) (uuid "44444444-0000-4000-8000-000000000004"))
+    (label "RAIL" (at 50 46.19 0) (uuid "55555555-0000-4000-8000-000000000005"))
+    (sheet_instances (path "/" (page "1"))))`);
+  return dir;
+}
+
 await bench('panels light', scenario('light'), { width: 1440, height: 900 });
 await bench('panels dark', scenario('dark'), { theme: 'dark', width: 1440, height: 900 });
+const badgeDir = makeBadgeProject();
+try {
+  await bench('power badges', powerBadges, { width: 1440, height: 900, project: badgeDir });
+} finally {
+  rmSync(badgeDir, { recursive: true, force: true });
+}

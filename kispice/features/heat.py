@@ -245,6 +245,12 @@ def _heat_table(answer: Dict[str, Any], shares: bool = False) -> None:
     if answer.get("inside") is not None:
         print("Air in the box: %.1f degC (estimate)\n" % answer["inside"])
     table(["Part", "Power", "Board", "Part degC", "Limit", "State", "Based on"], rows)
+    for r in answer["parts"]:
+        seen = set()
+        for text in r.get("notes") or ():
+            if text not in seen:
+                seen.add(text)
+                print("note: %s: %s" % (r["ref"], text))
     copper = answer.get("copper")
     if copper is not None:
         _copper_table(copper)

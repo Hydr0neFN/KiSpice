@@ -97,8 +97,9 @@ class Board:
 
     def __init__(self, path: Path, max_zone_points: int = 400000):
         self.path = Path(path)
+        text = read_text(self.path)
         try:
-            tree = sexpr.parse(read_text(self.path))
+            tree = sexpr.parse(text)
         except ValueError as exc:
             raise ValueError("KiSpice cannot read %s: %s. Open it in KiCad and save it again." % (self.path.name, exc)) from exc
         if tree[0] != "kicad_pcb":

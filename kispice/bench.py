@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Container, Dict, Iterable, List, Optional, Set, Tuple
 
 from .expr import ExprError, number, parse, variables
-from .kicad.design import Component, Design, is_ground_name
+from .kicad.design import Component, Design, is_ground_name, is_unconnected_net
 from .parts.model import Model, first_pin, norm
 from .safety import read_text
 from .values import check_unit, net_voltage
@@ -25,7 +25,7 @@ SCHEMA = 1
 
 SOURCES: Dict[str, Dict[str, Any]] = {
     "psu": {"volts": 5.0, "limit": 1.0, "rout": 0.01, "ramp": 0.0},
-    "battery": {"volts": 3.7, "rout": 0.1},
+    "battery": {"volts": 3.7, "limit": 0.0, "rout": 0.1, "ramp": 0.0},
     "generator": {"shape": "sine", "offset": 0.0, "amplitude": 1.0, "frequency": 1e3, "phase": 0.0, "duty": 0.5, "edge": 0.0, "delay": 0.0, "rout": 50.0, "points": [], "file": ""},
 }
 LOADS: Dict[str, Dict[str, Any]] = {
@@ -89,11 +89,12 @@ def _check_heat(heat: Dict[str, Any]) -> List[str]:
     parts = heat.get("parts", {})
     if not isinstance(parts, dict):
         return problems + ["heat: parts must be an object"]
+    part_keys = PART_HEAT + ("pairs",)
     for ref, entry in parts.items():
         if not isinstance(entry, dict):
             problems.append("heat: the entry of %s is not correct" % ref)
             continue
-        problems += ["heat: %s: unknown key %r" % (ref, k) for k in entry if k not in PART_HEAT + ("pairs",)]
+        problems += ["heat: %s: unknown key %r. Allowed heat part keys: %s." % (ref, k, ", ".join(part_keys)) for k in entry if k not in part_keys]
         problems += ["heat: %s: %s must be a number or an expression" % (ref, k) for k in PART_HEAT if not _numeric(entry.get(k))]
         pairs = entry.get("pairs") or []
         if not _pairs(pairs) or len(pairs) > 20 or not all(isinstance(x, (int, float)) and not isinstance(x, bool) and 0 < x < 1e12 for p in pairs for x in p):
@@ -133,11 +134,18 @@ def _check(raw: Dict[str, Any]) -> List[str]:
             if name.lower() in seen:
                 problems.append("%s: the id %r is used twice" % (group, name))
             seen.add(name.lower())
-            if not _one_of(item.get("type"), kinds):
+            kind = item.get("type")
+            if not _one_of(kind, kinds):
                 problems.append("%s %s: the type must be one of %s" % (group, name, ", ".join(kinds)))
+            elif group != "instruments":
+                for key in item:
+                    if key in ("id", "type", "plus", "minus", "on") or key in kinds[kind] or (kind == "psu" and key == "auto"):
+                        continue
+                    hint = "; use low/high for step current." if kind == "step" and key in ("from_amps", "to_amps") else "."
+                    problems.append("%s %s: unknown key %r%s" % (group, name, key, hint))
             if not item.get("plus") or not isinstance(item["plus"], str) or not isinstance(item.get("minus") or "", str):
                 problems.append("%s %s: the net (plus) is missing or is not a name" % (group, name))
-            if group == "sources" and item.get("type") == "generator":
+            if group == "sources" and kind == "generator":
                 if not _one_of(item.get("shape", "sine"), SHAPES):
                     problems.append("%s: the shape must be one of %s" % (name, ", ".join(SHAPES)))
                 if not _pairs(item.get("points", [])):
@@ -153,12 +161,29 @@ def _check(raw: Dict[str, Any]) -> List[str]:
     if not all(isinstance(text, str) for text in raw.get("probes", [])):
         problems.append("probes: each entry must be an expression")
     names: Set[str] = set()
-    for item in raw.get("vars", []):
+    entries = raw.get("vars", [])
+    bounded = []
+    for item in entries:
         name = item.get("name", "") if isinstance(item, dict) else ""
         if not isinstance(name, str) or not re.match(r"[A-Za-z_]\w{0,31}$", name) or name in names:
             problems.append("vars: the name %r is not correct or is used twice" % name)
             continue
         names.add(name)
+        if item.get("low") not in (None, "") and item.get("high") not in (None, ""):
+            bounded.append(item)
+    known: Dict[str, float] = {}
+    if bounded and len(names) == len(entries):
+        try:
+            known = values(raw)
+        except ExprError:
+            pass  # still check bounds that do not need variables
+    for item in bounded:
+        try:
+            low, high = number(item["low"], known), number(item["high"], known)
+        except ExprError:
+            continue
+        if low > high:
+            problems.append("vars: %s: low must be below high" % item["name"])
     if not _one_of(raw.get("analysis", {}).get("type", "op"), ANALYSES):
         problems.append("analysis: the type must be one of %s" % ", ".join(ANALYSES))
     for item in raw.get("checks", []):
@@ -602,10 +627,22 @@ def _groups(design: Design, models: Dict[str, Model]) -> Dict[str, str]:
     return {n: find(n) for n in design.nets}
 
 
-def held_nets(design: Design, models: Dict[str, Model], bench: Optional[Dict[str, Any]] = None) -> Set[str]:
-    """Return the nets that a modelled part or a bench source holds at a voltage. Op-amps are in amplifier_nets."""
-    out: Set[str] = set()
+def schematic_batteries(design: Design, models: Dict[str, Model]) -> Iterable[Tuple[str, str, str]]:
+    """Yield the reference and positive and negative nets of each connected battery."""
     for ref, m in models.items():
+        if m.kind != "battery" or m.write is None:
+            continue
+        plus, minus = (design.components[ref].pins[n].net for n in m.pins)
+        if plus and minus and plus != minus and not (is_unconnected_net(design, plus) or is_unconnected_net(design, minus)):
+            yield ref, plus, minus
+
+
+def held_nets(design: Design, models: Dict[str, Model], bench: Optional[Dict[str, Any]] = None, *, include_battery_return: bool = False) -> Set[str]:
+    """Return the nets driven by a modelled part or a bench source. Op-amps are in amplifier_nets."""
+    out = {net for _, plus, minus in schematic_batteries(design, models) for net in ((plus, minus) if include_battery_return else (plus,))}
+    for ref, m in models.items():
+        if m.kind == "battery":
+            continue
         for number_ in m.outputs if m.kind != "opamp" else ():
             net = design.components[ref].pins[number_].net
             if net:
@@ -675,7 +712,7 @@ def _entry_net(design: Design, nets: Iterable[str]) -> Optional[str]:
 def suggest_sources(design: Design, models: Dict[str, Model], bench: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Return a supply for each net whose name holds a voltage and that nothing drives."""
     groups = _groups(design, models)
-    held = {groups[n] for n in held_nets(design, models, bench) if n in groups}
+    held = {groups[n] for n in held_nets(design, models, bench, include_battery_return=True) if n in groups}
     driven = amplifier_nets(design, models)
     fed = fed_by_rectification(design, models, bench)
     wanted: Dict[str, List[Tuple[str, float]]] = {}
@@ -701,7 +738,7 @@ def suggest_sources(design: Design, models: Dict[str, Model], bench: Dict[str, A
 def unpowered(design: Design, models: Dict[str, Model], bench: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Return the nets that feed supply pins but have no supply."""
     groups = _groups(design, models)
-    held = {groups[n] for n in held_nets(design, models, bench) if n in groups}
+    held = {groups[n] for n in held_nets(design, models, bench, include_battery_return=True) if n in groups}
     driven = amplifier_nets(design, models)
     fed = fed_by_rectification(design, models, bench)
     out = []

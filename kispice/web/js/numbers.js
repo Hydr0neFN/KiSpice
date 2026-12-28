@@ -89,14 +89,14 @@ const unitNeedLabel = (unit) => {
 export const numberExamples = (unit = '') => EXAMPLES[canonicalUnit(unit)] || '4.7k, 100n, 1M';
 
 /** Read a number and refuse one that JavaScript cannot hold: 1e999 is Infinity, and the bench would get an empty value. */
-function readNumber(text, unit = '') {
-  const read = readText(text, unit);
+function readNumber(text, unit = '', examples = '') {
+  const read = readText(text, unit, examples);
   return Math.abs(read.value) === Infinity ? { value: NaN, error: 'This number is too large.' } : read;
 }
 
-function readText(text, unit) {
+function readText(text, unit, customExamples = '') {
   const raw = String(text ?? '').trim();
-  const examples = numberExamples(unit);
+  const examples = customExamples || numberExamples(unit);
   if (!raw) return { value: NaN, error: `Enter a number. Examples: ${examples}.` };
   let t = raw.replace(/[\s\u00a0\u202f]/g, '').replace(/[−–]/g, '-');
   if (/^[^.,]*,[^.,]*$/.test(t)) t = t.replace(',', '.');
@@ -130,8 +130,8 @@ function readText(text, unit) {
 }
 
 /** Check a number text against an optional unit. Returns {value, error}. */
-export function checkNumber(text, unit = '') {
-  return readNumber(text, unit);
+export function checkNumber(text, unit = '', examples = '') {
+  return readNumber(text, unit, examples);
 }
 
 /** Read a number: 4k7, 100n, 4.7 kΩ, 1M = mega, 1m = milli. Returns NaN when the text is no number or does not fit unit. */

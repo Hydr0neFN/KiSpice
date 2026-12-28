@@ -29,7 +29,7 @@ _MODEL_PINS = {"D": ["A", "K"], "Q": ["C", "B", "E"], "M": ["D", "G", "S"], "J":
 # Names with the same meaning. The first group that holds the name of the model pin and the name of the KiCad pin joins them.
 _SAME = [
     {"+", "IN+", "+IN", "INP", "IN_P", "NONINV", "NON-INV", "VIN+", "INPLUS", "PLUS", "P", "VP_IN", "INPOS", "+INA", "INA+"},
-    {"-", "IN-", "-IN", "INN", "IN_N", "INV", "VIN-", "INMINUS", "MINUS", "N", "VN_IN", "INNEG", "-INA", "INA-"},
+    {"-", "IN-", "-IN", "INN", "IN_N", "INM", "IN_M", "INV", "VIN-", "INMINUS", "MINUS", "N", "VN_IN", "INNEG", "-INA", "INA-"},
     {"V+", "VCC", "VDD", "VS+", "+VS", "VS", "VCC+", "VPOS", "VPLUS", "AVDD", "VP", "+V", "VPWR", "99"},
     {"V-", "VEE", "VSS", "VS-", "-VS", "VCC-", "VNEG", "VMINUS", "VN", "-V", "GND", "50"},
     {"OUT", "VOUT", "O", "OUTPUT", "VO", "OUTA", "Q", "OUT1"},
@@ -208,6 +208,14 @@ def _keep(key: Tuple[str, ...], read: Callable[[], Found]) -> Found:
     return found
 
 
+def _is_legacy_non_ascii(lib: library.LibFile, name: str) -> bool:
+    return lib.encoding in ("cp1252", "latin-1") and not name.isascii()
+
+
+def _legacy_encoding_error(path: Path) -> LookupError:
+    return LookupError("Cannot determine the encoding of model names in %s. Convert to UTF-8 and retry." % path.name)
+
+
 def list_models(path: Path, comp: Optional[Component] = None) -> List[Dict[str, Any]]:
     """Return the names, kinds and pins of the models in a file. best marks the chips of an IBIS file whose pins fit a part, and they are first."""
     if touchstone.is_touchstone(path):
@@ -218,7 +226,16 @@ def list_models(path: Path, comp: Optional[Component] = None) -> List[Dict[str, 
         rows = [{"name": c.name, "kind": "chip", "mtype": "", "pins": [p.signal for p in c.pins.values()], "best": c.name in best} for c in file.chips.values()]
         return sorted(rows, key=lambda row: not row["best"])
     lib = library.load(path)
-    return [{"name": d.name, "kind": d.kind, "mtype": d.mtype, "pins": d.pins} for d in lib.defs.values()]
+    if lib.status in ("encrypted", "binary"):
+        raise LookupError("This model file is %s and KiSpice cannot use it." % lib.status)
+    if lib.status != "text":
+        raise LookupError("This model file is missing.")
+    if not lib.defs:
+        raise LookupError("This file holds no SPICE model (.model or .subckt).")
+    usable = [d for d in lib.defs.values() if not _is_legacy_non_ascii(lib, d.name)]
+    if not usable:
+        raise _legacy_encoding_error(path)
+    return [{"name": d.name, "kind": d.kind, "mtype": d.mtype, "pins": d.pins} for d in usable]
 
 
 def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Optional[Part] = None, comp: Optional[Component] = None, ref: str = "") -> Found:
@@ -243,6 +260,8 @@ def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Option
             raise LookupError("The file %s holds no model." % path.name)
         if len(names) != 1:
             raise LookupError("The file %s holds %d models. Choose one of them." % (path.name, len(names)))
+        if _is_legacy_non_ascii(lib, names[0]):
+            raise _legacy_encoding_error(path)
         if names[0].lower() not in lib.defs:
             raise LookupError("The file %s has no model %r." % (path.name, name))
         return _take(lib, names[0], path, folders, part, "|".join(key), lambda: library.read_text(path)[0])
@@ -383,6 +402,7 @@ def finish(got: library.Extract, found: Found, params: Sequence[str] = (), own: 
     lines = [full_paths(ln, Path(found.path).parent) for ln in done.lines]
     known = safe_name(main.name)
     found.block = Block(found.block.key, known, _nest(lines, known))
+    found.notes.extend(got.notes)
     if found.letter == "X" and done.digital:
         head = found.block.lines[0]
         if not any(re.search(r"\b%s=" % LOGIC_SUPPLY, ln) for ln in found.block.lines if ln.startswith((head, ".param"))):
@@ -393,7 +413,10 @@ def finish(got: library.Extract, found: Found, params: Sequence[str] = (), own: 
     found.idle = lost
     if lost:
         found.notes.append("These model parameters have no effect in ngspice: %s." % ", ".join(lost[:12]))
-    changes = sorted({c.rule for c in done.changes if c.level == "approx" and c.rule != "model parameter"})
+    changes = sorted({
+        "%s: %s" % (c.rule, c.before) if c.rule == "ignored option" and c.before else c.rule
+        for c in done.changes if c.level == "approx" and c.rule != "model parameter"
+    })
     if changes:
         found.notes.append("Approximate translation: %s." % ", ".join(changes[:6]))
     if got.missing:
@@ -501,12 +524,20 @@ def guess_pins(comp: Component, pins: Sequence[str]) -> List[List[str]]:
     """Return the KiCad pins of each instance of the model, in the pin order of the model."""
     amps = ics.amplifiers(comp)
     roles = [_role(p) for p in pins]
-    if len(amps) >= 1 and {"+", "-", "O"} <= set(roles):
+    if amps and all(roles.count(r) == 1 for r in "+-O"):
         vp, vn = ics.supply_pins(comp)
+        supply = {r: p.number if p else "" for r, p in (("V+", vp), ("V-", vn)) if roles.count(r) == 1}
+        rest = [i for i, r in enumerate(roles) if r not in ("+", "-", "O") and r not in supply]  # an enable pin, or two pins such as VDD and AVDD
+        used = {n for amp in amps for n in amp} | set(supply.values())
+        units = [numbers for _, numbers in comp.units if any(plus in numbers for plus, _, _ in amps)]
         rows = []
         for plus, minus, out in amps:
-            names = {"+": plus, "-": minus, "O": out, "V+": vp.number if vp else "", "V-": vn.number if vn else ""}
-            rows.append([names.get(r, "") for r in roles])
+            names = dict(supply, **{"+": plus, "-": minus, "O": out})
+            row = [names.get(r, "") for r in roles]
+            other = {n for numbers in units if plus not in numbers for n in numbers}
+            for i, number in zip(rest, _assign([pins[i] for i in rest], comp, [n for n in comp.pins if n not in used and n not in other])):
+                row[i] = number
+            rows.append(row)
         return rows
     if len(comp.pins) == 2 and len(pins) == 2:
         both = _assign(pins, comp, comp.pins)
@@ -630,7 +661,7 @@ def connect(comp: Component, found: Found, rows: List[List[str]], kind: str, gue
         unit, label = found.labels.get(name, ("", name.upper()))
         m.params[name] = Param(v, unit, v / 10 if v > 0 else None, v * 10 if v > 0 else None, v > 0, label)
     if len(rows) == 1 and len(found.pins) == 2:
-        m.two_pin, m.pins = True, tuple(rows[0])
+        m.two_pin, m.leaks, m.pins = True, found.letter == "X", tuple(rows[0])
     original = {k: p.value for k, p in m.params.items()}
 
     def write(w: Writer, mm: Model) -> None:
@@ -705,6 +736,8 @@ def schematic_models(netlist: KicadNetlist, folder: Path) -> Tuple[List[str], Di
         if reason:
             missing[ref] = "KiSpice does not use the model %s of the schematic: %s." % (name, reason)
             told.add(name.lower())
+        elif kind == "model" and len(got.defs) == 1 and re.fullmatch(r"\.model\s+\S+\s+d(?:\s*\(\s*\))?", " ".join(got.defs[0].lines).strip(), re.I):
+            part.bare_diode = True
     for key, d in own.defs.items():  # a text of the schematic can use them
         if take(d) and key not in told:
             netlist.dropped.append("%s (%s)" % (d.lines[0][:80], take(d)))

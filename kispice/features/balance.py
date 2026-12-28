@@ -12,7 +12,7 @@ from ..expr import ExprError, number
 from ..session import Session
 from ..sim.analysis import Simulator, failure, operating_point
 from ..sim.balance import power_balance
-from ..terminal import PASS, Command, open_project, show, table, unit_text
+from ..terminal import PASS, Command, analysis_in, open_project, show, table, unit_text
 
 
 def _time(s: Session, q: Query, name: str) -> Optional[float]:
@@ -42,14 +42,17 @@ ROUTES: List[Route] = [
 # ---- command ---------------------------------------------------------------------------------------------------------------------
 
 def power_cmd(args: argparse.Namespace) -> int:
+    if not args.tran and (args.low is not None or args.high is not None):
+        raise ValueError("--from and --to need --tran STOP; they have no effect on the DC operating point.")
     project = open_project(args)
     known = bench_values(project.bench)
     low = number(args.low, known) if args.low is not None else None
     high = number(args.high, known) if args.high is not None else None
     sim = Simulator()
     try:
-        if args.tran:
-            result = sim.run(project, {"type": "tran", "stop": args.tran}, None)
+        analysis = analysis_in(args, project.bench["analysis"])
+        if analysis is not None:
+            result = sim.run(project, analysis, None)
             try:
                 if not result.ok:
                     raise failure("ngspice stopped before the end", project, result.deck, result.run)
@@ -59,6 +62,8 @@ def power_cmd(args: argparse.Namespace) -> int:
         else:
             point = operating_point(sim, project)
             answer = power_balance(point.result, args.load or [], low, high).answer()
+            if project.bench["analysis"]["type"] == "tran":
+                answer["notes"].append("The bench is a transient analysis; this is the power at the DC operating point. Use --tran STOP for the switching result.")
     finally:
         sim.close()
     if args.json:
@@ -81,6 +86,7 @@ def power_cmd(args: argparse.Namespace) -> int:
 
 def add_commands(command: Command) -> None:
     p = command("power", power_cmd, "Show the power balance, losses and efficiency.")
+    p.description = "Show the power balance, losses and efficiency. Error is unaccounted power. It can include 1 TΩ solver shunts that give nodes a DC path."
     p.add_argument("--tran", default="", metavar="STOP", help="transient analysis up to STOP, for example 10m")
     p.add_argument("--from", dest="low", default=None, metavar="T", help="start of the averaging window")
     p.add_argument("--to", dest="high", default=None, metavar="T", help="end of the averaging window")

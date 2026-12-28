@@ -3,6 +3,8 @@
 /** The message when the server does not answer. */
 export const NO_ANSWER = 'KiSpice does not answer. Start it again from KiCad or from the terminal.';
 
+export const INSTANCE = globalThis.document?.querySelector('meta[name="kispice-instance"]')?.content;
+
 const ERROR_CODE = /\bE-[0-9a-f]{6}\b/;
 
 /** An answer of the server with an error. message is a text for the user, parts holds the references that the simulator names. */
@@ -20,11 +22,13 @@ export class ApiError extends Error {
 
 /** Ask the server. Returns the JSON data, or the text when the answer is not JSON. Throws ApiError. */
 export async function api(method, path, body) {
+  const headers = body === undefined ? {} : { 'Content-Type': 'application/json' };
+  if (method !== 'GET' && INSTANCE) headers['X-KiSpice-Instance'] = INSTANCE;
   let answer;
   try {
     answer = await fetch(path, {
       method,
-      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {

@@ -203,6 +203,7 @@ function openDetail(ref) {
   detailRef = ref && partOf(ref) ? ref : null;
   modelError = '';
   view.draw();
+  if (detailRef) select({ kind: 'part', ref: detailRef }, 'link'); // the drawings show the part, and "Show in KiCad" takes this one
   if (detailRef === from) return;
   rootEl.scrollTop = detailRef ? 0 : listTop;
   const next = detailRef ? rootEl.querySelector('.part-back') : [...rootEl.querySelectorAll('tr[data-ref]')].find((row) => row.dataset.ref === from);
@@ -228,6 +229,7 @@ function limitsText(limits) {
 }
 
 function presentModelSentence(part) {
+  if (part.kind === 'excluded') return 'Excluded from simulation.';
   const m = part.entry?.model;
   if (m?.type === 'ltspice') return `Uses LTspice model ${m.name}.`;
   if (m?.type === 'file' && /\.(s\d+p|ts)$/i.test(m.path)) return `Uses the S-parameters of ${m.path}.`;
@@ -489,11 +491,15 @@ function renderModelSection(part) {
   const body = [];
   if (modelMode === 'auto') {
     const hasOwnModel = Boolean(part.entry?.model);
+    const valueExamples = { R: '10kΩ', C: '100nF', L: '10µH' };
+    const badValue = part.open && part.issue && part.two_pin && valueExamples[part.kind];
     body.push(h('div', { class: 'model-actions' },
       h('button', { class: 'btn small', type: 'button', disabled: !hasOwnModel, onclick: () => applyPartModel(part, null) }, 'Use automatic model')),
-    !hasOwnModel && h('p', { class: 'hint' }, part.open && part.issue
-      ? 'KiSpice has no automatic model for this part. Choose From a file or SPICE text.'
-      : 'This part already uses the automatic model.'));
+    !hasOwnModel && h('p', { class: 'hint' }, badValue
+      ? `Correct the part value (for example, ${valueExamples[part.kind]}).`
+      : part.open && part.issue
+        ? 'KiSpice has no automatic model for this part. Choose From a file or SPICE text.'
+        : 'This part already uses the automatic model.'));
   } else if (modelMode === 'ltspice') {
     if (!app.state.ltspice) {
       body.push(h('p', { class: 'hint' }, 'KiSpice did not find LTspice on this computer. Choose From a file or SPICE text, or set KISPICE_LTSPICE to its folder.'));
@@ -617,11 +623,11 @@ function renderModelSection(part) {
   return group;
 }
 
-/** A check that depends on a guess is "unverified". The user can compare the model with the data sheet and trust it. */
+/** A check that depends on a guess is "unverified" (the page says "Not proved"). The user can compare the model with the data sheet and trust it. */
 function renderTrust(part) {
   if (part.open || part.origin === 'open') return null;
   if (!part.entry?.accept && !part.issue && part.origin !== 'generic' && part.origin !== 'stub') return null;
-  return h('label', { class: 'tick', title: `Without it, a check that depends on ${part.ref} is "unverified".` },
+  return h('label', { class: 'tick', title: `Without it, a check that depends on ${part.ref} is "Not proved".` },
     h('input', { type: 'checkbox', checked: Boolean(part.entry?.accept), onchange: (e) => setPart(part.ref, { accept: e.target.checked || null }).catch(report) }),
     'I compared this model with the data sheet: checks can pass with it');
 }

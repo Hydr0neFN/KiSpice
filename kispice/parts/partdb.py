@@ -194,7 +194,7 @@ _DIODE_PARTS: List[Tuple[str, Dict[str, Any]]] = [
     (r"MBR120VLSF.*", {"points": ((10e-3, 0.23), (100e-3, 0.32), (1.0, 0.34))}),
     (r"BAT20J.*", {"points": ((0.1e-3, 0.13), (10e-3, 0.27), (100e-3, 0.35)), "bv": 23.0, "cj": 20e-12}),
     (r"BAT46.*", {"bv": 100.0}),
-    (r"BAT85.*", {"bv": 30.0, "cj": 10e-12, "tt": 5e-9}),
+    (r"BAT85.*", {"points": ((0.1e-3, 0.164), (1e-3, 0.227), (10e-3, 0.309)), "bv": 30.0, "cj": 10e-12, "tt": 5e-9}),
     (r"SD103[A-C].*", {"points": ((0.1e-3, 0.16), (1e-3, 0.24), (20e-3, 0.37)), "cj": 50e-12, "tt": 10e-9}),
     (r"SD103B.*", {"bv": 30.0}),
     (r"SD103C.*", {"bv": 20.0}),
@@ -319,9 +319,19 @@ _ZENER_CODES = {
 }
 
 
+def _clean(name: str) -> str:
+    return re.sub(r"[\s_]+", "", name.upper())
+
+
+def _is_empty_value(name: str) -> bool:
+    return not name or not name.strip() or name.strip() == "~"
+
+
 def _find(table: List[Tuple[str, Any]], names: List[str]) -> Optional[Tuple[str, Any]]:
     for name in names:
-        clean = re.sub(r"[\s_]+", "", name.upper())
+        if _is_empty_value(name):
+            continue
+        clean = _clean(name)
         if not clean:
             continue
         for pattern, data in table:
@@ -331,13 +341,63 @@ def _find(table: List[Tuple[str, Any]], names: List[str]) -> Optional[Tuple[str,
     return None
 
 
-def _corrected(row: Dict[str, Any], parts: List[Tuple[str, Dict[str, Any]]], name: str) -> Dict[str, Any]:
-    """Return a family row with the numbers of one part over it."""
-    out = dict(row)
+def _base_match(pattern: str, clean: str) -> Tuple[str, bool]:
+    """Return (matched base part text, whether clean matched a wildcard suffix)."""
+    base_pat = re.sub(r"\.\*(?=\||$)", "", pattern)
+    m = re.match(r"(?:%s)(?![0-9])" % base_pat, clean, re.I)
+    if not m:
+        return clean, False
+    return m.group(0), m.end() < len(clean)
+
+
+def match_info(kind: str, value: str, part: str) -> Optional[Dict[str, str]]:
+    """Return match provenance for a partdb lookup: exact, family, symbol_empty or symbol_unknown."""
+    tables = {"diode": _DIODES, "bjt": _BJTS, "mosfet": _MOSFETS, "opamp": _OPAMPS, "comparator": _COMPARATORS}
+    table = tables[kind]
+    primary_empty = _is_empty_value(value)
+    candidates = [] if primary_empty else [(value, False)]
+    if part and not _is_empty_value(part):
+        candidates.append((part, True))
+    for raw, from_symbol in candidates:
+        clean = _clean(raw)
+        if not clean:
+            continue
+        for pattern, _data in table:
+            if re.match(r"(?:%s)(?![0-9])" % pattern, clean, re.I):
+                if from_symbol:
+                    label = raw.strip()
+                    if primary_empty:
+                        return {"kind": "symbol_empty", "name": label, "text": "Value empty; using %s symbol model" % label}
+                    return {"kind": "symbol_unknown", "name": label, "text": "Value not recognized; using %s symbol model" % label}
+                base, has_suffix = _base_match(pattern, clean)
+                if has_suffix:
+                    return {"kind": "family", "name": base, "text": "Generic %s-family model" % base}
+                label = raw.strip()
+                return {"kind": "exact", "name": label, "text": "typical values of %s" % label}
+    return None
+
+
+def _part_patch(parts: List[Tuple[str, Dict[str, Any]]], name: str) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
     for pattern, patch in parts:
         if re.match(r"(?:%s)(?![0-9])" % pattern, name, re.I):
             out.update(patch)
     return out
+
+
+def _corrected(row: Dict[str, Any], parts: List[Tuple[str, Dict[str, Any]]], name: str) -> Dict[str, Any]:
+    """Return a family row with the numbers of one part over it."""
+    out = dict(row)
+    out.update(_part_patch(parts, name))
+    return out
+
+
+def adjustable_patch(names: List[str]) -> Dict[str, Any]:
+    """Return per-part overrides from _ADJUSTABLE_PARTS for the resolved adjustable regulator name."""
+    found = _find(_ADJUSTABLE, names)
+    if not found:
+        return {}
+    return _part_patch(_ADJUSTABLE_PARTS, found[0])
 
 
 _RECT_BV = (50.0, 100.0, 200.0, 400.0, 600.0, 800.0, 1000.0)
@@ -438,6 +498,34 @@ def mosfet(names: List[str]) -> Optional[Dict[str, float]]:
         return None
     row = dict(zip(("vth", "ron", "vgs", "qg", "vds_max"), found[1]))
     return _corrected(row, _MOSFET_PARTS, found[0])
+
+
+_ZENER_WATTS = [
+    (r"1N53\d\d", 5.0),
+    (r"1N47\d\d", 1.0),
+    (r"1N52\d\d", 0.5),
+    (r"(?:SZ)?MMSZ(?:46|52)\d\d", 0.5),
+    (r"MMBZ52\d\d", 0.225),
+    (r"BZX584", 0.15),
+    (r"BZX384", 0.3),
+    (r"BZX84", 0.25),
+    (r"BZX85", 1.3),
+    (r"BZX(?:55|79)", 0.5),
+    (r"BZT52", 0.5),
+    (r"(?:BZT55|TZM|ZMM)", 0.5),
+    (r"SMAZ", 1.0),
+    (r"SMBZ", 2.0),
+]
+
+
+def zener_watts(names: List[str]) -> Optional[float]:
+    """Return the published power rating in W for known Zener families."""
+    for name in names:
+        clean = re.sub(r"[\s_-]+", "", name.upper())
+        for pattern, watts in _ZENER_WATTS:
+            if re.search(r"(?<![A-Z0-9])%s" % pattern, clean):
+                return watts
+    return None
 
 
 def zener_voltage(names: List[str]) -> Optional[float]:

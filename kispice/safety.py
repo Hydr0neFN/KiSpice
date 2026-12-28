@@ -247,13 +247,13 @@ def check_commands(commands: Sequence[str]) -> List[str]:
 
 
 def check_file(path: Union[str, Path]) -> os.stat_result:
-    """Return the size and the time of a normal file of 64 MB or less. The project can name a pipe or a device, and reading that has no end."""
+    """Return the size and the time of a normal file of 64 MiB or less. The project can name a pipe or a device, and reading that has no end."""
     refuse_network(path)
     info = os.stat(str(path))
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("%s is not a file." % Path(path).name)
     if info.st_size > MAX_FILE:
-        raise ValueError("%s is larger than 64 MB." % Path(path).name)
+        raise ValueError("%s is larger than 64 MiB." % Path(path).name)
     return info
 
 

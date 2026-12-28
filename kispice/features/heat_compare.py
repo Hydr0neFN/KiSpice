@@ -16,7 +16,7 @@ from ..kicad.revision import RevisionError, export_revision, list_revisions, mis
 from ..kicad.schematic import find_root
 from ..ngspice.engine import Cancelled
 from ..project import Project
-from ..safety import Refused, foreign_host, refuse_network
+from ..safety import Refused, foreign_host, refuse_network, trust
 from ..session import Job, Session
 from ..sim.analysis import Simulator
 from ..sim.heat_compare import compare, compare_png
@@ -26,6 +26,11 @@ from .heat import add_heat_options, use_heat_options
 
 def _find_other(raw: str) -> Path:
     target = Path(raw.strip())
+    if target.suffix.lower() == ".kicad_pcb":
+        resolved = target.expanduser().resolve()
+        trust(resolved)
+        if resolved.is_file() and not resolved.with_suffix(".kicad_sch").exists():
+            return resolved
     try:
         return find_root(target)
     except ValueError as exc:
@@ -140,8 +145,13 @@ class HeatCompare:
                     found = compare(self.session.sim, before, target, own_bench=own_bench, progress=tell, cancel=job.cancel, label_a=label, label_b=target.name, notes=notes).answer()
             else:
                 assert other is not None
-                before = Project(other, info=target.info, use_bench=own_bench)
-                found = compare(self.session.sim, before, target, own_bench=own_bench, progress=tell, cancel=job.cancel, label_a=before.name, label_b=target.name).answer()
+                if other.suffix.lower() == ".kicad_pcb":
+                    before = Project(target.root, info=target.info, use_bench=own_bench, board_file=other)
+                    label = other.stem
+                else:
+                    before = Project(other, info=target.info, use_bench=own_bench)
+                    label = before.name
+                found = compare(self.session.sim, before, target, own_bench=own_bench, progress=tell, cancel=job.cancel, label_a=label, label_b=target.name).answer()
 
             with self.session.project.lock:
                 if job.cancel.is_set() or mark[0] != self.session.circuit:
@@ -252,8 +262,13 @@ def heat_compare(args: argparse.Namespace) -> int:
                 found = compare(sim, before, project, own_bench=args.own_bench, label_a=label, label_b=project.name, notes=notes)
         else:
             other = _find_other(args.other)
-            before = Project(other, info=project.info, use_bench=args.own_bench)
-            found = compare(sim, before, project, own_bench=args.own_bench, label_a=before.name, label_b=project.name)
+            if other.suffix.lower() == ".kicad_pcb":
+                before = Project(project.root, info=project.info, use_bench=args.own_bench, board_file=other)
+                label = other.stem
+            else:
+                before = Project(other, info=project.info, use_bench=args.own_bench)
+                label = before.name
+            found = compare(sim, before, project, own_bench=args.own_bench, label_a=label, label_b=project.name)
     except RevisionError as exc:
         raise ValueError(str(exc)) from None
     finally:
@@ -277,7 +292,7 @@ def heat_compare(args: argparse.Namespace) -> int:
 def add_commands(command: Command) -> None:
     p = command("heat-compare", heat_compare, "Compare temperatures of two boards side by side. Exit code: as heat for PROJECT, and 3 also when the older study has a doubt.")
     target = p.add_mutually_exclusive_group(required=True)
-    target.add_argument("--with", dest="other", metavar="PATH", help="another KiCad project, .kicad_pro, .kicad_pcb or folder")
+    target.add_argument("--with", dest="other", metavar="PATH", help="another KiCad project (folder, .kicad_pro, .kicad_sch), or a second .kicad_pcb of the same circuit")
     target.add_argument("--rev", metavar="REV", help="an older git revision of PROJECT")
     p.add_argument("--own-bench", action="store_true", help="the other board uses its own bench file, and the options here change only PROJECT (default: both use the bench of PROJECT with these options)")
     add_heat_options(p)

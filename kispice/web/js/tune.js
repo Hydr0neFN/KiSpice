@@ -11,8 +11,10 @@ let stars = new Set();
 
 // The forms and the results. They stay when the panel is drawn again. circuit is the state of the circuit that a result belongs to.
 const sweep = { path: '', low: null, high: null, count: 10, log: true, series: '', row: null, error: '' };
-const goal = { expr: '', unit: '', error: '' }; // the measurement of "Find a value" and of "Tolerances"
-const seek = { path: '', target: 2, row: null, error: '', result: null, circuit: 0, used: null };
+const goal = { expr: '', analysis: '', unit: '', error: '' }; // the measurement of "Find a value" and of "Tolerances"
+const seek = { path: '', target: 2, draft: null, raw: null, rawUnit: null, row: null, error: '', result: null, circuit: 0, used: null, stale: false };
+let goalRequest = null;
+let finding = false;
 const effects = { row: null, error: '', result: null, circuit: 0 };
 const monte = { count: 100, row: null, error: '', result: null, values: [], circuit: 0 };
 const plan = { changes: [], locks: [], chosen: [] }; // chosen: the parts with a tick
@@ -213,26 +215,44 @@ function take(state, news) {
   if (JSON.stringify(state) !== before) view.later();
 }
 
+const currentAnalysis = () => app.state.bench?.analysis?.type || '';
+
 /** Find the unit of the measurement, or what is wrong in it. */
-const readGoal = single(async () => {
-  try {
-    const { unit } = await api('GET', `/api/explain?expr=${encodeURIComponent(goal.expr)}`);
-    take(goal, { unit, error: '' });
-  } catch (error) {
-    take(goal, { unit: '', error: error.message });
+function readGoal() {
+  const { expr } = goal;
+  const analysis = currentAnalysis();
+  if (goal.analysis !== analysis) {
+    Object.assign(goal, { analysis, unit: '', error: '' });
   }
-});
+  if (goalRequest?.expr === expr && goalRequest?.analysis === analysis) return goalRequest.done;
+  const request = { expr, analysis };
+  goalRequest = request;
+  request.done = (async () => {
+    let news;
+    try {
+      const { unit } = await api('GET', `/api/explain?expr=${encodeURIComponent(expr)}`);
+      news = { analysis, unit, error: '' };
+    } catch (error) {
+      news = { analysis, unit: '', error: error.message };
+    }
+    if (goalRequest !== request) return;
+    goalRequest = null;
+    Object.assign(goal, news);
+    view.later();
+  })();
+  return request.done;
+}
 
 const goalBox = (title) => h('input', {
   type: 'text', class: ['code', goal.error && 'wrong'], value: goal.expr, 'aria-label': title, title: goal.error || title, spellcheck: 'false', autocomplete: 'off',
   onchange: (e) => {
     goal.expr = e.target.value.trim();
-    view.later(); // two boxes show this text
     readGoal();
+    view.later(); // two boxes show this text
   },
 });
 
-const studyButton = (state, label, onclick, kind = '') => h('button', { class: ['btn small', kind], type: 'button', disabled: Boolean(state.row), onclick }, label);
+const studyButton = (state, label, onclick, kind = '', data = undefined) => h('button', { class: ['btn small', kind], type: 'button', data, disabled: Boolean(state.row), onclick }, label);
 const studyState = (state) => [state.row, state.error && h('p', { class: 'error-inline' }, state.error)];
 const oldNote = (state) => state.circuit !== app.state.circuit && h('p', { class: 'hint' }, 'The circuit changed after this study.');
 
@@ -269,7 +289,7 @@ function sweepGroup() {
       h('label', null, 'From'), numberBox({ value: sweep.low, unit, title: 'Sweep from', onChange: (v) => { sweep.low = v; } }),
       h('label', null, 'To'), numberBox({ value: sweep.high, unit, title: 'Sweep to', onChange: (v) => { sweep.high = v; } }),
       h('label', null, 'Steps'), h('div', { class: 'inline' }, seriesBox, !sweep.series && [
-        numberBox({ value: sweep.count, title: 'Number of steps', min: 2, max: 400, onChange: (v) => { sweep.count = Math.round(v); } }),
+        numberBox({ value: sweep.count, title: 'Number of steps', min: 2, max: 400, examples: '5, 10, 50', onChange: (v) => { sweep.count = Math.round(v); } }),
         h('label', { class: 'tick' }, h('input', { type: 'checkbox', checked: sweep.log, onchange: (e) => { sweep.log = e.target.checked; } }), 'Log')])),
     h('div', { class: 'panel-run' }, studyButton(sweep, 'Run the sweep', runSweep, 'primary')),
     studyState(sweep),
@@ -292,10 +312,12 @@ function seekResult() {
   const used = seek.used && seek.used.path === result.path ? seek.used : null;
   const usedRef = used?.path.split('.')[0];
   const usedChange = usedRef ? plan.changes.find((c) => c.ref === usedRef) : null;
-  return h('div', { class: 'study-result' },
+  return h('div', { class: seek.stale ? 'study-result stale' : 'study-result' },
     result.found ? h('p', null, `${label} = ${x(result.value)} gives ${y(result.result)}.`)
       : result.jump ? h('p', { class: 'warn' }, `The result jumps over the target between ${x(result.jump[0])} and ${x(result.jump[1])}.`)
         : h('p', { class: 'warn' }, `The result stays between ${y(result.range[0])} and ${y(result.range[1])}.`),
+    result.found && result.others?.length > 0 && h('p', { class: 'hint' },
+      result.others.length === 1 ? `Another crossing is near ${x(result.others[0])}.` : `Other crossings are near ${result.others.map(x).join(', ')}.`),
     oldNote(seek),
     result.standard.length > 0 && h('table', null,
       h('thead', null, h('tr', null, h('th', null, 'Series'), h('th', { class: 'num' }, label), h('th', { class: 'num' }, 'Result'), h('th', null, ''))),
@@ -315,14 +337,56 @@ function seekResult() {
     h('div', { class: 'chart-box' }, line(result.tried, { xUnit: item.unit, yUnit: result.unit, log: Boolean(item.log), target: result.target, mark: result.found ? { x: result.value, y: result.result } : null })));
 }
 
+async function runSeek(target) {
+  if (finding || seek.row) return;
+  const { expr } = goal;
+  finding = true;
+  try {
+    await readGoal();
+    if (goal.expr !== expr || goalRequest) return;
+    if (goal.error) {
+      Object.assign(seek, { error: goal.error, stale: true });
+      view.later();
+      return;
+    }
+    if (!target.isConnected) return;
+    if (!target.validate()) {
+      seek.stale = true;
+      target.closest('.group')?.querySelector('.study-result')?.classList.add('stale');
+      target.focus();
+      return;
+    }
+    seek.stale = false;
+  } finally {
+    finding = false;
+  }
+  seek.used = null;
+  return study(seek, '/api/solve', { path: seek.path, expr, target: seek.target });
+}
+
 function seekGroup() {
+  const analysis = currentAnalysis();
+  const unit = () => goalRequest || goal.error || goal.analysis !== analysis ? null : goal.unit;
+  const target = numberBox({
+    value: seek.target,
+    unit,
+    min: -Infinity,
+    title: 'Target',
+    draft: seek.draft,
+    raw: seek.raw,
+    rawUnit: seek.rawUnit,
+    onDraft: (text) => { seek.draft = text; },
+    onAccept: (text, name) => { seek.raw = text; seek.rawUnit = name; },
+    deferBlurTo: (next) => Boolean(next?.matches?.('[data-key="find-it"]')),
+    onChange: (v) => { seek.target = v; },
+  });
   return h('div', { class: 'group' },
     h('header', null, h('h3', null, 'Find a value')),
     h('div', { class: 'panel-form' },
       h('label', null, 'Change'), picker({ value: seek.path, options: choices, title: 'Value to find', onChange: (path) => { seek.path = path; } }),
       h('label', null, 'So that'), goalBox('Measurement to reach'),
-      h('label', null, 'Is'), numberBox({ value: seek.target, unit: goal.unit, min: -Infinity, title: 'Target', onChange: (v) => { seek.target = v; } })),
-    h('div', { class: 'panel-run' }, studyButton(seek, 'Find it', () => { seek.used = null; return study(seek, '/api/solve', { path: seek.path, expr: goal.expr, target: seek.target }); }, 'primary')),
+      h('label', null, 'Is'), target),
+    h('div', { class: 'panel-run' }, studyButton(seek, 'Find it', () => runSeek(target), 'primary', { key: 'find-it' })),
     studyState(seek),
     seekResult());
 }
@@ -339,7 +403,9 @@ function effectsResult() {
   });
   return h('div', { class: 'study-result' },
     oldNote(effects),
-    worst && h('p', null, `Worst case: ${fmt(worst[0], unit, 3)} to ${fmt(worst[1], unit, 3)}. Nominal: ${fmt(result.nominal, unit, 3)}. It assumes that the result only rises or only falls with each value.`),
+    worst && h('p', null,
+      `Worst case: ${fmt(worst[0], unit, 3)} to ${fmt(worst[1], unit, 3)}. Nominal: ${fmt(result.nominal, unit, 3)}. It assumes that the result only rises or only falls with each value.`,
+      result.worst_ok === false && ' Nominal is outside this range: the result has a peak inside the tolerances. Run Monte Carlo.'),
     rows.length ? [h('p', { class: 'chart-name' }, `Change of ${result.expr} when the value is at the top of its tolerance.`), h('div', { class: 'chart-box' }, bars(rows, { unit }))]
       : h('p', { class: 'hint' }, 'No part with a tolerance has an effect on this measurement.'),
     good.length > rows.length && h('p', { class: 'hint' }, `${good.length - rows.length} more values have a smaller effect.`),
@@ -393,11 +459,46 @@ const readPlan = single(async () => {
 
 const wantPlan = () => app.tab === 'tune' && readPlan().catch(report);
 
+const joinNames = (names) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
+
+function sharedConflicts(refs) {
+  const groups = new Map();
+  for (const c of plan.changes) {
+    if (!refs.includes(c.ref) || c.problem) continue;
+    for (const uuid of c.uuids || []) {
+      const key = `${c.file}\0${uuid}`;
+      if (!groups.has(key)) groups.set(key, { file: c.file, items: [] });
+      groups.get(key).items.push(c);
+    }
+  }
+  const seen = new Set();
+  const out = [];
+  for (const { file, items } of groups.values()) {
+    if (new Set(items.map((c) => c.new)).size <= 1) continue;
+    const names = [...new Set(items.map((c) => c.ref))].sort();
+    const id = `${file}\0${names.join('\0')}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(`${joinNames(names)} share a symbol in ${fileName(file)}. Select one value to write, or give ${names.length === 2 ? 'both' : 'them'} the same value.`);
+  }
+  return out;
+}
+
 async function writeBack(refs) {
-  const files = [...new Set(plan.changes.filter((c) => refs.includes(c.ref)).map((c) => fileName(c.file)))];
+  const selected = plan.changes.filter((c) => refs.includes(c.ref));
+  const files = [...new Set(selected.map((c) => fileName(c.file)))];
+  const alsoByFile = new Map();
+  for (const c of selected) {
+    const extra = (c.also || []).filter((ref) => !refs.includes(ref));
+    if (!extra.length) continue;
+    const name = fileName(c.file);
+    if (!alsoByFile.has(name)) alsoByFile.set(name, new Set());
+    for (const ref of extra) alsoByFile.get(name).add(ref);
+  }
+  const alsoNotes = [...alsoByFile.entries()].map(([name, set]) => `This also changes ${joinNames([...set].sort())} (same symbol in ${name}).`);
   const ok = await dialog({
     title: 'Write to the schematic',
-    body: `Write ${refs.join(', ')} into ${files.join(', ')}. KiSpice keeps a backup copy first.`,
+    body: [`Write ${refs.join(', ')} into ${files.join(', ')}. KiSpice keeps a backup copy first.`, ...alsoNotes].join(' '),
     buttons: [{ label: 'Cancel', value: null }, { label: 'Write', value: true, kind: 'primary' }],
   });
   if (!ok) return;
@@ -410,6 +511,7 @@ async function writeBack(refs) {
 function planGroup() {
   if (!plan.changes.length) return null;
   const { chosen } = plan;
+  const conflicts = sharedConflicts(chosen);
   const tick = (c) => h('input', {
     type: 'checkbox', disabled: Boolean(c.problem), checked: chosen.includes(c.ref), 'aria-label': `Write ${c.ref}`,
     onchange: (e) => take(plan, { chosen: plan.changes.map((o) => o.ref).filter((ref) => (ref === c.ref ? e.target.checked : chosen.includes(ref))) }),
@@ -417,9 +519,13 @@ function planGroup() {
   return h('div', { class: 'group' },
     h('header', null, h('h3', null, 'Write to the schematic')),
     plan.locks.length > 0 && h('div', { class: 'note warning wb-note' }, icon('warn'), h('p', null, 'KiCad has the schematic open. Close the schematic editor first, or write and then load the file again.')),
-    plan.changes.map((c) => h('div', { class: 'wb-row' }, tick(c), h('strong', null, c.ref), h('div', { class: 'wb-detail' }, h('span', null, `${c.old} → ${c.new}`), c.problem && h('div', { class: 'wb-problem' }, c.problem)))),
+    conflicts.map((text) => h('div', { class: 'note error wb-note', role: 'alert' }, icon('warn'), h('p', null, text))),
+    plan.changes.map((c) => h('div', { class: 'wb-row' }, tick(c), h('strong', null, c.ref), h('div', { class: 'wb-detail' },
+      h('span', null, `${c.old} → ${c.new}`),
+      c.also?.length > 0 && h('div', { class: 'wb-also' }, `Also changes ${joinNames(c.also)} (same symbol in ${fileName(c.file)}).`),
+      c.problem && h('div', { class: 'wb-problem' }, c.problem)))),
     h('div', { class: 'panel-run' },
-      h('button', { class: 'btn primary small', type: 'button', data: { key: 'write' }, disabled: !chosen.length, onclick: (e) => act(e.currentTarget, () => writeBack(chosen)) }, `Write ${chosen.length} ${chosen.length === 1 ? 'value' : 'values'}`)));
+      h('button', { class: 'btn primary small', type: 'button', data: { key: 'write' }, disabled: !chosen.length || conflicts.length > 0, title: conflicts[0] || undefined, onclick: (e) => act(e.currentTarget, () => writeBack(chosen)) }, `Write ${chosen.length} ${chosen.length === 1 ? 'value' : 'values'}`)));
 }
 
 export async function init(root) {
@@ -427,10 +533,16 @@ export async function init(root) {
     loadStars();
     fillForms();
     return [slidersGroup(), planGroup(), variablesGroup(), sweepGroup(), seekGroup(), tolerancesGroup()];
+  }, () => {
+    const el = document.activeElement;
+    return finding || (root.contains(el) && el.getAttribute('aria-label') === 'Target' && el.hasDraft());
   });
   view.draw();
   wantPlan();
   on('state', () => {
+    if (goal.expr && goal.analysis !== currentAnalysis()) {
+      readGoal();
+    }
     view.later();
     wantPlan();
   });

@@ -1,4 +1,6 @@
 // End-to-end test for the Heat tab and PCB heat map in light and dark themes.
+import { truncateSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { bench } from './harness.mjs';
 
 const assert = (ok, message) => {
@@ -284,7 +286,29 @@ const cooling = async ({ page, shot, until, click, fill }) => {
   await saved('plate', null);
   await until(() => !document.querySelector('#tab-heat [aria-label="Cold plate side"]'));
 
-  await set('Air speed (m/s)', '2');
+  // Enter clears the air speed error when the value is restored without leaving the field.
+  const air = '#tab-heat input[aria-label="Air speed (m/s)"]';
+  await fill(air, '2');
+  await page.keyboard.press('Enter');
+  await saved('air', 2);
+  const typeAir = async (value) => {
+    await page.$eval(air, (el) => {
+      if (document.activeElement !== el) throw new Error('Air speed lost focus');
+      el.select();
+    });
+    await page.keyboard.type(value);
+    await page.keyboard.press('Enter');
+  };
+  await typeAir('-5');
+  await until((sel) => {
+    const el = document.querySelector(sel);
+    const error = document.getElementById(el?.getAttribute('aria-describedby') || '');
+    return el?.getAttribute('aria-invalid') === 'true' && error?.textContent === 'The value must be 0 or more.';
+  }, air);
+  await typeAir('2');
+  assert(await page.$eval(air, (el) => document.activeElement === el && el.value === '2'
+    && !el.hasAttribute('aria-invalid') && !el.hasAttribute('aria-describedby') && !el.classList.contains('wrong')
+    && !el.closest('.cooling-group').querySelector('.number-error')), 'Enter did not clear the air speed error in place');
   await saved('air', 2);
   await set('Box surface (m²)', '0.06');
   await saved('box', 0.06);
@@ -336,8 +360,21 @@ const cooling = async ({ page, shot, until, click, fill }) => {
   await until(() => !/Air in the box|The heatsink takes/.test(document.querySelector('#tab-heat').textContent));
 };
 
+const pcbError = (write, expected) => async ({ page, until, click, server }) => {
+  write(join(server.folder, 'sensor-board.kicad_pcb'));
+  await click('#for-heat');
+  await page.evaluate(() => [...document.querySelectorAll('#tab-heat button')].find((b) => b.textContent === 'Work out temperatures').click());
+  await until(() => document.querySelector('#tab-heat .error-inline'));
+  const text = await page.$eval('#tab-heat .error-inline', (el) => el.textContent);
+  assert(text === expected, `Expected ${JSON.stringify(expected)}, got ${JSON.stringify(text)}`);
+};
+
 await bench('heat light', scenario('light'), { width: 1440, height: 900 });
 await bench('heat dark', scenario('dark'), { theme: 'dark', width: 1440, height: 900 });
 await bench('copper light', copper('light'), { keepBench: true, width: 1440, height: 900 });
 await bench('copper dark', copper('dark'), { keepBench: true, theme: 'dark', width: 1440, height: 900 });
 await bench('cooling', cooling, { width: 1440, height: 900 });
+await bench('heat oversized PCB', pcbError((pcb) => truncateSync(pcb, 64 * 1024 * 1024 + 1),
+  'sensor-board.kicad_pcb is larger than 64 MiB.'));
+await bench('heat malformed PCB', pcbError((pcb) => writeFileSync(pcb, '(kicad_pcb'),
+  'KiSpice cannot read sensor-board.kicad_pcb: incomplete S-expression. Open it in KiCad and save it again.'));

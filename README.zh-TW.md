@@ -18,6 +18,7 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 
 - **量測。** 滑鼠移到 net、接腳或元件上，就看得到電壓、電流或功率，點一下就畫成波形。放上第二支探棒，可以量兩條 net 之間的電壓。
 - **供電。** 在 net 上接電源供應器（可以設限流）、電池、訊號產生器或負載。電表和示波器探棒跟真的一樣，接上去就會影響電路。
+  電路圖上的電池模型，兩端都接了線就會供電。如果又在它兩端接上電壓不同的電源供應器，KiSpice 會警告，但照樣模擬。
 - **調整參數。** 拉動滑桿，結果馬上跟著變。可以做參數掃描、由目標值反推元件值、換成 E 系列的標準值，再寫回電路圖。
   一個變數可以同時連動好幾個值。用蒙地卡羅分析、靈敏度排序和最差情況分析，可以看出元件公差的影響有多大。
 - **分析電路**（0.3 新增）。看訊號的頻譜、雜訊主要來自哪幾顆元件、迴路的增益裕度和相位裕度（不必把迴路斷開），還有每顆元件的功耗和整體效率。
@@ -35,11 +36,11 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 
 ## 版本
 
-本頁介紹的是最新測試版 0.4.0 beta 2，目前的正式版是 0.2.0。
+本頁介紹的是最新測試版 0.4.0 beta 3，目前的正式版是 0.2.0。
 
 | 版本 | 狀態 | 新增的功能 |
 |---|---|---|
-| 0.4 | [測試版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.4.0-beta.2)（包含 0.3 的所有功能） | [看磁場](docs/EMI.md)：**EMI** 分頁和 `kispice emi` |
+| 0.4 | [測試版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.4.0-beta.3)（包含 0.3 的所有功能） | [看磁場](docs/EMI.md)：**EMI** 分頁和 `kispice emi` |
 | 0.3 | [測試版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.3.0-beta.3) | [看溫度](docs/HEAT.md)、雜訊、迴路增益、頻譜、功耗和效率、LTspice 26.2 的元件庫、問題回報（`kispice report`） |
 | 0.2 | [正式版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.2.0) | [S 參數檔](docs/TOUCHSTONE.md)和 [IBIS 檔](docs/IBIS.md) |
 | 0.1 | [正式版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.1.0) | 量測、供電、調整參數、LTspice 模型、實體電路板除錯、檢查規格 |
@@ -53,10 +54,11 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 
 ### 安裝到 KiCad 工具列
 
-1. 到[最新正式版](https://github.com/Hydr0neFN/KiSpice/releases/latest)的頁面下載 `KiSpice-VERSION-kicad.zip`，想試用測試版，請到[所有版本](https://github.com/Hydr0neFN/KiSpice/releases)的頁面下載。裝過舊版的話，要先移除。
+1. 到[最新正式版](https://github.com/Hydr0neFN/KiSpice/releases/latest)頁面下載 `KiSpice-VERSION-kicad.zip`。想試用測試版的話，改到[所有版本](https://github.com/Hydr0neFN/KiSpice/releases)的頁面下載。裝過舊版的話，要先移除。
 2. 在 KiCad 主視窗打開**擴展內容管理員**（Plugin and Content Manager），按**從檔案安裝...**（Install from File...），選剛才下載的 zip 檔。
 3. 到**設定 > 偏好設定... > 外掛程式**（Preferences > Preferences... > Plugins；macOS 在 **KiCad > 設定...** 裡），勾選**啟用 KiCad API**（Enable KiCad API）。
 4. 重新開啟 KiCad，再打開電路圖或 PCB，按鈕就在上方的工具列。第一次使用時，KiCad 需要連網建立執行環境，大約要一分鐘。
+   在 Linux 版的 KiCad 10.0.9 上，打開另一個編輯器之後，按鈕有時候會不見，或是按了沒反應。這時候把 KiCad 整個關掉重開，一開起來就直接打開要用的編輯器；也可以直接在終端機執行 `kispice open`。
 
 ![KiCad 10 的 PCB 編輯器裡的按鈕](docs/images/button.png)
 
@@ -67,19 +69,33 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 需要 Python 3.9 以上，不用另外裝套件。
 
 ```
-pip install git+https://github.com/Hydr0neFN/KiSpice
+pipx install git+https://github.com/Hydr0neFN/KiSpice
 kispice doctor                 # 檢查有沒有裝好
 kispice open PROJECT           # PROJECT 可以是專案資料夾或 .kicad_pro 檔
 ```
 
-這樣會裝到 `main` 分支上最新的程式碼。要裝特定版本，就在網址後面加上 tag，例如 `KiSpice@v0.4.0-beta.2`。
+新版的 Debian 和 Ubuntu 不讓你直接用 `pip` 安裝，所以這裡用 `pipx`。這樣會裝到 `main` 分支的最新版。要裝特定版本，就在網址後面加上 tag，例如 `KiSpice@v0.4.0-beta.3`。
+
+### 移除
+
+在 KiSpice 頁面按右上角的 **?**，再按 **Remove KiSpice...**。也可以在終端機執行：
+
+```
+kispice uninstall
+pipx uninstall kispice
+```
+
+這樣會一次清乾淨：外掛、KiCad 幫外掛建的 Python 環境、快取、暫存檔，還有 KiCad 設定裡跟 KiSpice 有關的項目。移除前要先關掉 KiCad。從頁面移除的話，KiSpice 會等你關掉才動手；用指令移除的話，它什麼都不會刪，只會提醒你先關 KiCad。
+工作台檔（`*.kispice.json`）、模型和備份預設都會保留，想一起刪的話，在頁面上打勾，或在指令後面加 `--delete`（可以填 `bench`、`models`、`backups`）。電路圖還在用的模型不會刪，電路圖本身也不會動到。KiCad API 的開關會維持原樣（**設定 > 偏好設定... > 外掛程式**）。
+
+如果只在擴展內容管理員按**卸載**（Uninstall），Python 環境（約 50 MB）和 KiSpice 的快取還會留在電腦裡。快取的位置：Linux 是 `~/.cache/kispice`，macOS 是 `~/Library/Caches/kispice`，Windows 是 `%LOCALAPPDATA%\kispice\cache`。舊版也會在瀏覽器裡留下資料，把 `127.0.0.1` 的網站資料清掉就可以了。
 
 ## 快速上手
 
 ```
 git clone https://github.com/Hydr0neFN/KiSpice
 cd KiSpice
-python3 -m kispice open examples/sensor-board
+kispice open examples/sensor-board
 ```
 
 這個範例是一塊小的感測器板。工作台上已經接好 12 V 輸入，感測器接頭也餵了 100 Hz 的訊號。介面目前只有英文。
@@ -98,11 +114,16 @@ python3 -m kispice open examples/sensor-board
 
 | 元件 | 模型 |
 |---|---|
-| R、C、L、保險絲、磁珠、跳線、開關 | 理想元件，數值照電路圖。寫成 `10uF 16V` 或 `4k7 1%` 也看得懂 |
+| R、C、L、跳線、開關 | 理想元件，數值照電路圖，電感另外串 1 mΩ 電阻。寫成 `10uF 16V` 或 `4k7 1%` 也看得懂 |
+| 保險絲、磁珠 | 通用模型，畫面上會註明是典型值。保險絲當成 50 mΩ 的電阻；磁珠的直流電阻取典型值，100 MHz 阻抗照元件值標的數字，沒標就用 600 Ω |
 | 二極體、LED、電晶體、運算放大器、比較器、線性穩壓器 | 通用模型，用典型值。常見型號的參數取自 [datasheet](docs/PART-DATA.md) |
 | 電路圖裡已經填了模擬欄位的元件 | 照欄位指定的模型 |
 | 你自己指定模型的元件（哪一種都可以） | LTspice 元件庫的模型、SPICE 檔、S 參數檔、IBIS 檔、自己寫的 SPICE 敘述，或當成定電流負載 |
 | 其他 IC | 當成開路。KiSpice 會標示出來，不會自己編一個模型 |
+
+`Amplifier_Operational` 元件庫的符號一律用運算放大器模型，就算說明寫的是 JFET input 也一樣。
+使用內建模型的運算放大器和比較器，只要有電源接腳懸空，KiSpice 就會發出警告。如果電源接腳畫在另一個單元（unit）上，記得把那個單元也放進電路圖並接好線。
+Checks 和 `kispice op` 會把設為不參與模擬的元件和 DNP 元件分開列出。
 
 LTspice 26 的元件庫有 9,967 個模型，KiSpice 可以用其中 5,702 個。其餘的幾乎都是編譯過或加密的，例如 LT1013。這些模型只有 LTspice 自己能跑，KiSpice 也不會去解密。
 在 Windows 版 LTspice 26.2 上，KiSpice 會直接讀取 `LTspiceLib.db`，並把你電腦上的 `lib` 內容展開到本機快取（不會上傳或公開）；有需要也可以把 `KISPICE_LTSPICE` 設成 `lib` 資料夾或 `LTspiceLib.db` 的路徑。
@@ -110,7 +131,7 @@ LTspice 的電路圖（`.asc`）也能跑：[先匯入 KiCad](docs/LTSPICE.md#an
 
 ## 結果準不準
 
-- 模型有多準，結果就有多準。KiSpice 會標出每個模型的來源。檢查規格時，只要用到通用模型，就會顯示「unverified」，不會顯示「pass」。
+- 結果準不準，要看模型準不準。KiSpice 會標出每個模型的來源。檢查規格時，只要用到通用模型，就不算通過：網頁會顯示「in range」，並註明「Not proved」；命令列則顯示「UNVERIFIED」。
 - 同樣的電路用 LTspice 26 和 KiSpice 各跑一次：工作點 390 個裡有 387 個、暫態分析 101 個裡有 95 個，兩邊差距不到 2%。
   另外把 LTspice 內附的 198 張範例電路圖匯入 KiCad 比對工作點，KiSpice 有 176 張和 LTspice 一致，KiCad 的模擬器則是 18 張。不一致的都列在[比對結果](docs/LTSPICE.md#compared-with-ltspice)裡。
 - 浮接的 net 沒有確定的電壓，KiSpice 就不顯示數字。ngspice 算出來的電壓如果有效位數不足，KiSpice 也會警告。這兩種狀況 ngspice 本身都不會提醒你。
@@ -159,8 +180,8 @@ kispice import bead.s2p PROJECT --ref FB                 # 用 S 參數檔產生
 
 ## 回報問題
 
-在網頁上點 **Help > Report a problem**，或執行 `kispice report path/to/project`，就會打包出一個 zip 回報檔。
-打包時，KiSpice 會先清掉家目錄和專案資料夾的路徑、使用者名稱、電腦名稱和 token，也不會自己把資料傳出去。把回報檔附到 issue 之前，請先打開檢查一遍。
+按網頁右上角的 **?**，選 **Report a problem**，或執行 `kispice report path/to/project`，就會打包出一個 zip 回報檔。
+打包時，KiSpice 會先清掉家目錄和專案資料夾的路徑、使用者名稱、電腦名稱和 token，也不會自動上傳任何資料。把回報檔附到 issue 之前，請先打開檢查一遍。
 
 ## 文件（英文）
 

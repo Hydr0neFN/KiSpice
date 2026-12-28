@@ -19,10 +19,12 @@ from kispice.expr import ExprError, Wave, evaluate, parse
 from kispice.kicad import cli as kicad_cli
 from kispice.kicad.design import Component, Design, Pin
 from kispice.ngspice.deck import Builder, Deck
+from kispice.ngspice.engine import Run
 from kispice.parts import discrete, ics
 from kispice.parts.model import Model, Param, Writer, smooth_positive
 from kispice.project import Project
 from kispice.sim import checks, studies
+from kispice.sim.analysis import Point, Result
 from kispice.terminal import ERROR
 from tests import ngrun
 
@@ -221,6 +223,11 @@ class ExprEdgesAndCyclesTest(unittest.TestCase):
         with self.assertRaises(ExprError) as cm:
             _eval("unity(db(a))", {"a": gain})
         self.assertIn("needs a ratio, not dB", str(cm.exception))
+        # High-pass trace rises through -3 dB and never falls above its peak
+        hp = Wave(freqs, [1j * f / 1000.0 / (1.0 + 1j * f / 1000.0) for f in freqs], "frequency")
+        with self.assertRaises(ExprError) as cm:
+            _eval("bw(a)", {"a": hp})
+        self.assertIn("high-pass", str(cm.exception))
 
     def test_rise_fall_first_complete_pair(self) -> None:
         # Sine starting at 0 (middle of -1..+1): crosses +0.8 (90 %) before it ever crosses -0.8 (10 %).
@@ -238,6 +245,89 @@ class ExprEdgesAndCyclesTest(unittest.TestCase):
         with self.assertRaises(ExprError) as cm:
             _eval("rise(x)", {"x": partial})
         self.assertEqual(str(cm.exception), "the trace has no 10 % point before the 90 % point")
+
+    def test_step_metrics_reject_near_flat_and_keep_small_step(self) -> None:
+        # drawsim P5 + stress P1: exact DC, 3.333 V roundoff (4.31e-14 V) and 5 V noisy rail (111.9 fV).
+        xs = [i * 1e-3 for i in range(11)]
+        exact = Wave(xs, [5.0] * len(xs), "time")
+        noisy_3333 = Wave(xs, [3.333 + (2.155e-14 if i % 2 else -2.155e-14) for i in range(len(xs))], "time")
+        noisy_5 = Wave(xs, [5.0 + (5.595e-14 if i % 2 else -5.595e-14) for i in range(len(xs))], "time")
+        for label, wave in (("exact", exact), ("3.333V roundoff", noisy_3333), ("5V noisy rail", noisy_5)):
+            for fn in ("rise(x)", "fall(x)", "overshoot(x)", "settle(x)"):
+                with self.assertRaises(ExprError, msg="%s %s" % (label, fn)) as cm:
+                    _eval(fn, {"x": wave})
+                self.assertEqual(str(cm.exception), "the trace does not change")
+
+        # Genuine small steps must still measure: 1 uV on 5 V and zero-referenced 1 uV step.
+        step_on_5 = Wave([i * 1e-3 for i in range(11)], [5.0] * 3 + [5.0 + 1e-6 * (1.0 - math.exp(-i)) for i in range(8)], "time")
+        self.assertGreater(_eval("rise(x)", {"x": step_on_5}), 0.0)
+        self.assertGreater(_eval("settle(x)", {"x": step_on_5}), 0.0)
+        self.assertGreaterEqual(_eval("overshoot(x)", {"x": step_on_5}), 0.0)
+        fall_on_5 = Wave([i * 1e-3 for i in range(11)], [5.0 + 1e-6] * 3 + [5.0 + 1e-6 * math.exp(-i) for i in range(8)], "time")
+        self.assertGreater(_eval("fall(x)", {"x": fall_on_5}), 0.0)
+        zero_step = Wave([i * 1e-3 for i in range(11)], [0.0] * 3 + [1e-6 * (1.0 - math.exp(-i)) for i in range(8)], "time")
+        self.assertGreater(_eval("rise(x)", {"x": zero_step}), 0.0)
+
+    def test_complex_interpolation_uses_magnitude_and_phase(self) -> None:
+        # randac P1: two AC points of magnitude 21 separated by 150 degrees must stay at 21 V between them.
+        import cmath
+        w = Wave(
+            [100.0, 1000.0],
+            [cmath.rect(21.0, math.radians(-75.0)), cmath.rect(21.0, math.radians(75.0))],
+            "frequency",
+        )
+        mid = _eval("at(a, 316.22776601683796)", {"a": w})  # sqrt(100 * 1000)
+        self.assertAlmostEqual(abs(mid), 21.0, places=9)
+        self.assertAlmostEqual(abs(mid), _eval("at(abs(a), 316.22776601683796)", {"a": w}), places=9)
+        self.assertAlmostEqual(cmath.phase(mid), 0.0, places=6)
+
+        # Wrap across +/-180 degrees uses the shorter arc.
+        wrap = Wave([100.0, 1000.0], [cmath.rect(10.0, math.radians(170.0)), cmath.rect(10.0, math.radians(-170.0))], "frequency")
+        wmid = _eval("at(a, 316.22776601683796)", {"a": wrap})
+        self.assertAlmostEqual(abs(wmid), 10.0, places=9)
+        self.assertAlmostEqual(abs(math.degrees(cmath.phase(wmid))), 180.0, places=6)
+
+    def test_bw_notes_when_few_points_in_band(self) -> None:
+        # randac P3: coarse sweep with fewer than 5 points in the -3 dB band produces a note; fine sweep does not.
+        from kispice.expr import collect_notes
+        coarse_f = [100.0, 1000.0, 10000.0]
+        coarse_g = Wave(coarse_f, [1.0 / (1.0 + 1j * f / 1000.0) for f in coarse_f], "frequency")
+        with collect_notes() as notes:
+            bw = _eval("bw(a)", {"a": coarse_g})
+        self.assertGreater(bw, 0.0)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("point", notes[0])
+        self.assertIn("band", notes[0])
+
+        fine_f = [10.0 * (10.0 ** (i / 50.0)) for i in range(251)]
+        fine_g = Wave(fine_f, [1.0 / (1.0 + 1j * f / 1000.0) for f in fine_f], "frequency")
+        with collect_notes() as fine_notes:
+            _eval("bw(a)", {"a": fine_g})
+        self.assertEqual(fine_notes, [])
+
+    def test_freq_period_duty_accept_optional_window(self) -> None:
+        # buckloss P7: startup at 100 Hz (0..50 ms, 30% duty), steady at 500 Hz (50..100 ms, 60% duty).
+        xs = [i * 1e-5 for i in range(10001)]
+        ys = []
+        for t in xs:
+            if t < 50e-3:
+                ys.append(1.0 if (t % 10e-3) < 3e-3 else 0.0)
+            else:
+                ys.append(1.0 if ((t - 50e-3) % 2e-3) < 1.2e-3 else 0.0)
+        wave = Wave(xs, ys, "time")
+        self.assertAlmostEqual(_eval("freq(x, 0, 50m)", {"x": wave}), 100.0, delta=2.0)
+        self.assertAlmostEqual(_eval("period(x, 0, 50m)", {"x": wave}), 10e-3, delta=0.2e-3)
+        self.assertAlmostEqual(_eval("duty(x, 0, 50m)", {"x": wave}), 0.3, delta=0.03)
+        self.assertAlmostEqual(_eval("freq(x, 60m, 90m)", {"x": wave}), 500.0, delta=10.0)
+        self.assertAlmostEqual(_eval("period(x, 60m, 90m)", {"x": wave}), 2e-3, delta=0.05e-3)
+        self.assertAlmostEqual(_eval("duty(x, 60m, 90m)", {"x": wave}), 0.6, delta=0.03)
+        # Single-argument compatibility still works.
+        self.assertGreater(_eval("freq(x)", {"x": wave}), 0.0)
+        # Window with too few crossings refuses cleanly.
+        for fn in ("freq(x, 60m, 63m)", "period(x, 60m, 63m)", "duty(x, 60m, 63m)"):
+            with self.assertRaises(ExprError, msg=fn) as cm:
+                _eval(fn, {"x": wave})
+            self.assertIn("less than two full periods", str(cm.exception))
 
     def test_period_freq_damped_step_and_duty(self) -> None:
         # Step from 0 to 1 V with ringing peaking near 1.73 V and settling toward 1 V.
@@ -370,6 +460,98 @@ class GoalSeekJumpTest(unittest.TestCase):
         self.assertIsNone(res["jump"])
         self.assertAlmostEqual(res["value"], 2.0, delta=1e-9)
 
+    def test_unreachable_low_target_is_not_found(self) -> None:
+        # Mimics rclp bw(V(/OUT)) ranging from 21.3 Hz to 21.3 kHz over C1 = 10 nF..10 uF.
+        fn = lambda c: 1.0 / (2.0 * math.pi * 747.0 * c)
+        for target in (2.0, 5.0):
+            with self.subTest(target=target):
+                res = self._solve_fn(fn, target, low=10e-9, high=10e-6)
+                self.assertFalse(res["found"])
+                self.assertIsNone(res["jump"])
+        res50 = self._solve_fn(fn, 50.0, low=10e-9, high=10e-6)
+        self.assertTrue(res50["found"])
+        self.assertLess(abs(res50["result"] - 50.0) / 50.0, 0.01)
+
+    def test_sensitivity_worst_case_includes_nominal_and_flags_interior_peak(self) -> None:
+        design = _simple_design()
+        b = bench.normalize({"vars": [{"name": "X", "value": 1.0}]})
+        m1 = _resistor_model("R1", 1000.0)
+        m2 = _resistor_model("R2", 1000.0)
+        b["parts"] = {"R1": {"tolerance": "10%"}, "R2": {"tolerance": "10%"}}
+        project = _fake_project(design, {"R1": m1, "R2": m2}, b)
+
+        # Bandpass peak at nominal: nominal=1.0, both corners < 1.0.
+        def peak_batch(sim, proj, jobs, expressions, analysis=None, folder=None, cancel=None, progress=None):
+            def val(job):
+                x = job.get("R1.R", 1000.0) / 1000.0
+                y = job.get("R2.R", 1000.0) / 1000.0
+                return 1.0 / (1.0 + 10.0 * ((x * y - 1.0) ** 2))
+            return [SimpleNamespace(values=[val(j)], problems=[""]) for j in jobs]
+
+        with mock.patch.object(studies, "batch", side_effect=peak_batch), mock.patch.object(
+            studies, "influences_of", return_value=["R1", "R2"]
+        ):
+            res = studies.sensitivity(None, project, "V(/OUT)")  # type: ignore[arg-type]
+        self.assertFalse(res["worst_ok"])
+        self.assertEqual(res["worst"][1], 1.0)
+        self.assertLess(res["worst"][0], 1.0)
+
+        # Monotonic divider: nominal is inside [low_end, high_end].
+        def mono_batch(sim, proj, jobs, expressions, analysis=None, folder=None, cancel=None, progress=None):
+            def val(job):
+                r1 = job.get("R1.R", 1000.0)
+                r2 = job.get("R2.R", 1000.0)
+                return r2 / (r1 + r2)
+            return [SimpleNamespace(values=[val(j)], problems=[""]) for j in jobs]
+
+        with mock.patch.object(studies, "batch", side_effect=mono_batch), mock.patch.object(
+            studies, "influences_of", return_value=["R1", "R2"]
+        ):
+            res = studies.sensitivity(None, project, "V(/OUT)")  # type: ignore[arg-type]
+        self.assertTrue(res["worst_ok"])
+        self.assertLessEqual(res["worst"][0], res["nominal"])
+        self.assertGreaterEqual(res["worst"][1], res["nominal"])
+
+    def test_goal_seek_reports_other_crossing(self) -> None:
+        # Parabola crossing 0.707 twice in [0.1, 3.0]: near 0.667 and near 2.0.
+        fn = lambda x: 1.0 - 0.293 * ((x - 1.3335) / 0.6665) ** 2
+        res = self._solve_fn(fn, 0.707, low=0.1, high=3.0)
+        self.assertTrue(res["found"])
+        self.assertEqual(len(res["others"]), 1)
+        crossings = sorted([res["value"], res["others"][0]])
+        self.assertAlmostEqual(crossings[0], 0.667, delta=0.08)
+        self.assertAlmostEqual(crossings[1], 2.0, delta=0.08)
+
+        # Monotonic crossing has no other crossings.
+        mono = self._solve_fn(lambda x: 5.0 * x, 2.5)
+        self.assertEqual(mono["others"], [])
+
+    def test_reversed_e_series_sweep_matches_reversed_forward(self) -> None:
+        fwd = studies.points(1e3, 10e3, 0, series="E12")
+        rev = studies.points(10e3, 1e3, 0, series="E12")
+        self.assertEqual(rev, list(reversed(fwd)))
+        with self.assertRaises(Exception):
+            studies.points(1e3, 1e3, 0, series="E12")
+        with self.assertRaises(Exception):
+            studies.points(0.0, 1e3, 0, series="E12")
+
+    def test_e_series_picks_closest_result(self) -> None:
+        # 10 V divider with fixed 10k lower leg: target 9.162 V gives R ~= 109.1k.
+        # E12 100k -> 9.091 V (err 71 mV), E12 120k -> 9.231 V (err 69 mV).
+        design = _simple_design()
+        b = bench.normalize({"parts": {"R1": {"params": {"R": 100000.0}}}})
+        project = _fake_project(design, {"R1": _resistor_model("R1", 100000.0)}, b)
+
+        def fake_batch(sim, proj, jobs, expressions, analysis=None, folder=None, cancel=None, progress=None):
+            return [SimpleNamespace(values=[10.0 * j["R1.R"] / (j["R1.R"] + 10e3)], problems=[""]) for j in jobs]
+
+        with mock.patch.object(studies, "batch", side_effect=fake_batch):
+            res = studies.solve(None, project, "R1.R", "V(/OUT)", 9.162, low=1e4, high=1e6)  # type: ignore[arg-type]
+        self.assertTrue(res["found"])
+        by_series = {row["series"]: row["value"] for row in res["standard"]}
+        self.assertEqual(by_series["E12"], 120000.0)
+        self.assertEqual(by_series["E24"], 110000.0)
+
 
 class ValuesParsingTest(unittest.TestCase):
     def test_ambiguous_thousands_comma(self) -> None:
@@ -420,6 +602,17 @@ class ValuesParsingTest(unittest.TestCase):
         for part in ("1N4148", "74HC00", "LM358", "2N7002"):
             for kind in ("R", "C", "L"):
                 self.assertIsNone(values.parse_part_value(kind, part).value, "%s as %s" % (part, kind))
+
+        neg = values.parse_part_value("R", "-10k")
+        self.assertAlmostEqual(neg.value, 10000.0)
+        self.assertIn("minus sign", neg.note.lower())
+        neg_m = values.parse_part_value("R", "-10m")
+        self.assertAlmostEqual(neg_m.value, 0.01)
+        self.assertIn("milliohm", neg_m.note)
+        self.assertIn("minus sign", neg_m.note.lower())
+        self.assertEqual(values.parse_part_value("R", "10k").note, "")
+        self.assertEqual(values.parse_part_value("R", "10k -1%").note, "")
+        self.assertEqual(values.parse_part_value("R", "R-10k").note, "")
 
     def test_spaced_digit_groups(self) -> None:
         # (a) whole value with groups of 3 digits, including non-breaking and thin spaces
@@ -478,6 +671,93 @@ class ValuesParsingTest(unittest.TestCase):
         self.assertIsNone(values.parse_part_value("C", "1g").value)
         self.assertIsNone(values.parse_part_value("L", "1g").value)
 
+    def test_fullwidth_values_and_unsupported_separators(self) -> None:
+        # taiwan P4 & N1: full-width ASCII folds 1-to-1; invalid units and bad separators never match fragments.
+        self.assertAlmostEqual(values.parse_number("１０ｋ"), 10000.0)
+        self.assertAlmostEqual(values.parse_number("１０ｋΩ"), 10000.0)
+        self.assertAlmostEqual(values.parse_number("４．７ｋ"), 4700.0)
+        self.assertAlmostEqual(values.parse_number("４．７µF"), 4.7e-6)
+        self.assertAlmostEqual(values.parse_part_value("R", "４．７ｋ").value, 4700.0)
+        self.assertAlmostEqual(values.parse_part_value("C", "４．７µF").value, 4.7e-6)
+        self.assertAlmostEqual(values.parse_part_value("R", "１０ｋΩ").value, 10000.0)
+        with self.assertRaises(ValueError):
+            values.parse_number("10ｋＯ")
+        self.assertIsNone(values.parse_part_value("R", "10ｋＯ").value)
+        for bad in ("4·7k", "4。7k", "4․7k", "4٫7k", "0402 4·7k"):
+            with self.subTest(bad=bad):
+                pv = values.parse_part_value("R", bad)
+                self.assertIsNone(pv.value)
+                self.assertEqual(pv.status, "ambiguous")
+        self.assertIsNone(values.parse_part_value("C", "4·7µF").value)
+
+    def test_restyle_keeps_ratings_and_omega(self) -> None:
+        # values P9: restyle preserves ratings, tolerances, omega and length-changing chars before the token.
+        self.assertEqual(values.restyle("R", "10kΩ 0.1W 1%", 22000.0), "22kΩ 0.1W 1%")
+        self.assertEqual(values.restyle("R", "10k\u2126 1%", 22000.0), "22k\u2126 1%")
+        self.assertEqual(values.restyle("R", "±1% 10kΩ", 22000.0), "±1% 22kΩ")
+        self.assertEqual(values.restyle("R", "10k±1% 0.25W", 4700.0), "4.7k±1% 0.25W")
+        self.assertEqual(values.restyle("C", "10µF 50V", 22e-6), "22µF 50V")
+        self.assertEqual(values.restyle("R", "4k7 0.25W", 2200.0), "2k2 0.25W")
+        self.assertEqual(values.restyle("R", "10Ω 1%", 22000.0), "22kΩ 1%")
+        self.assertEqual(values.restyle("R", "100 Ω 0.25W", 22000.0), "22k Ω 0.25W")
+
+    def test_set_rejects_ratings_and_tolerances(self) -> None:
+        # values P3, P4, N1: --set must not evaluate ratings or ± tolerances as arithmetic.
+        from kispice import terminal
+        design = _simple_design()
+        design.components["C1"] = Component("C1", "0.1uF", part="C")
+        b = bench.normalize({})
+        project = _fake_project(design, {"R1": _resistor_model("R1", 10000.0), "C1": Model("C1", "C", "ideal", "C", params={"C": Param(1e-7, "F")})}, b)
+        project.set_bench = lambda new_bench, save=False: setattr(project, "bench", new_bench)
+        with mock.patch.object(terminal, "Project", return_value=project):
+            for bad in ("C1=0.1uF/50V", "R1=4k7/0.25W", "R1=10k±1%", "R1=10k+/-1%", "R1=10k+1%", "R1=10k/1/4W", "C1=０．１ｕＦ／５０Ｖ", "R1=10ｋＯ"):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        terminal.open_project(SimpleNamespace(project="p", set=[bad]))
+            # Plain math expressions and full-width valid values still work.
+            for good in ("R1=10k/2", "R1=１０ｋ", "R1=１０ｋΩ", "R1=４．７ｋ"):
+                with self.subTest(good=good):
+                    terminal.open_project(SimpleNamespace(project="p", set=[good]))
+
+    def test_resistor_uppercase_e_is_ambiguous_with_note(self) -> None:
+        for text, dec_text, exp_text in (("1E3", "1.3", "1 k"), ("4E7", "4.7", "40 M")):
+            got = values.parse_part_value("R", text)
+            self.assertEqual(got.status, "ambiguous", text)
+            self.assertIsNone(got.value, text)
+            self.assertIn(dec_text, got.note, text)
+            self.assertIn(exp_text, got.note, text)
+            self.assertIn("KiCad", got.note, text)
+        # Clear scientific notation and explicit ohm unit are unchanged without a note
+        for text, expected in (("1e3", 1000.0), ("1E+3", 1000.0), ("1E-3", 0.001), ("100E", 100.0), ("4R7", 4.7), ("4E0", 4.0)):
+            got = values.parse_part_value("R", text)
+            self.assertEqual(got.status, "exact", text)
+            self.assertAlmostEqual(got.value, expected, msg=text)
+            self.assertEqual(got.note, "", text)
+
+    def test_capacitor_code_with_k_is_ambiguous_with_note(self) -> None:
+        for text in ("104K", "103K", "472k"):
+            got = values.parse_part_value("C", text)
+            self.assertEqual(got.status, "ambiguous", text)
+            self.assertIsNone(got.value, text)
+            self.assertIn("kilofarads", got.note, text)
+        # Explicit unit F stays valid
+        cap = values.parse_part_value("C", "10kF")
+        self.assertEqual(cap.status, "exact")
+        self.assertAlmostEqual(cap.value, 10000.0)
+        # Resistors still accept k/K
+        self.assertAlmostEqual(values.parse_part_value("R", "10K").value, 10000.0)
+
+    def test_scientific_negative_exponent_accepted_for_c_and_l(self) -> None:
+        for kind, text, expected in (("C", "1e-7", 1e-7), ("L", "4.7e-6", 4.7e-6), ("C", "2.2E-12", 2.2e-12)):
+            got = values.parse_part_value(kind, text)
+            self.assertEqual(got.status, "exact", text)
+            self.assertAlmostEqual(got.value, expected, msg=text)
+            self.assertEqual(got.note, "", text)
+        # Bare numbers without exponent or prefix stay ambiguous
+        bare = values.parse_part_value("C", "104")
+        self.assertEqual(bare.status, "ambiguous")
+        self.assertIsNone(bare.value)
+
 
 class StressAndChecksTest(unittest.TestCase):
     def test_dc_sweep_uses_peak_power_and_current_while_tran_uses_mean(self) -> None:
@@ -535,6 +815,46 @@ class StressAndChecksTest(unittest.TestCase):
         rows = checks.stress(project, result)  # type: ignore[arg-type]
         self.assertTrue(any(r["ref"] == "Q1" and r["what"] == "collector-emitter voltage" and r["level"] == "bad" for r in rows))
         self.assertTrue(any(r["ref"] == "M1" and r["what"] == "drain current" and r["level"] == "bad" for r in rows))
+
+    def test_zener_power_stress_op_dc_tran(self) -> None:
+        design = Design("zener")
+        d1 = Component("D1", "BZX84C5V1", lib="Device", part="D_Zener")
+        d1.pins = {"1": Pin("D1", "1", "K", net="/V"), "2": Pin("D1", "2", "A", net="GND")}
+        design.components = {"D1": d1}
+        design.nets = {"/V": [d1.pins["1"]], "GND": [d1.pins["2"]]}
+        design.set_ground("GND")
+
+        zm = Model("D1", "zener", "generic", two_pin=True, pins=("2", "1"), limits={"watts": 0.25}, write=lambda w, mm: None)
+        project = _fake_project(design, {"D1": zm}, bench.normalize({}))
+        # Reverse overload in OP: 5.1 V * 0.1 A = 0.51 W > 0.25 W
+        op_bad = SimpleNamespace(kind="op", design=design, models={"D1": zm}, values={}, deck=SimpleNamespace(supplies={}),
+                                 _voltage=lambda ref: -5.1, _current=lambda ref: -0.1)
+        rows = checks.stress(project, op_bad)  # type: ignore[arg-type]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["ref"], rows[0]["what"], rows[0]["level"]), ("D1", "power", "bad"))
+        self.assertIn("D1 power: 510 mW, limit 250 mW", rows[0]["text"])
+
+        # Below limit: 5.1 V * 0.02 A = 0.102 W < 0.25 W
+        op_ok = SimpleNamespace(kind="op", design=design, models={"D1": zm}, values={}, deck=SimpleNamespace(supplies={}),
+                                _voltage=lambda ref: -5.1, _current=lambda ref: -0.02)
+        self.assertEqual(checks.stress(project, op_ok), [])  # type: ignore[arg-type]
+
+        # Package estimate label
+        zm_est = Model("D1", "zener", "generic", two_pin=True, pins=("2", "1"), limits={"watts": 0.2, "watts_estimate": 1.0}, write=lambda w, mm: None)
+        est_res = SimpleNamespace(kind="op", design=design, models={"D1": zm_est}, values={}, deck=SimpleNamespace(supplies={}),
+                                  _voltage=lambda ref: -5.1, _current=lambda ref: -0.1)
+        est_rows = checks.stress(_fake_project(design, {"D1": zm_est}, bench.normalize({})), est_res)  # type: ignore[arg-type]
+        self.assertIn("(package estimate)", est_rows[0]["text"])
+
+        # DC sweep uses max, transient uses time-average
+        v_wave = Wave([0.0, 1.0, 2.0], [-5.0, -5.0, -5.0], "sweep")
+        i_wave = Wave([0.0, 1.0, 2.0], [0.0, -0.02, -0.1], "sweep")
+        dc_res = SimpleNamespace(kind="dc", design=design, models={"D1": zm}, values={}, deck=SimpleNamespace(supplies={}),
+                                 _voltage=lambda ref: v_wave, _current=lambda ref: i_wave)
+        self.assertAlmostEqual(checks.stress(project, dc_res)[0]["value"], 0.5, delta=1e-6)  # type: ignore[arg-type]
+        tran_res = SimpleNamespace(kind="tran", design=design, models={"D1": zm}, values={}, deck=SimpleNamespace(supplies={}),
+                                   _voltage=lambda ref: v_wave, _current=lambda ref: i_wave)
+        self.assertEqual(checks.stress(project, tran_res), [])  # type: ignore[arg-type]  # mean = 0.175 W < 0.8 * 0.25 W
 
     def test_bench_rejects_bad_check_analysis_and_run_checks_keeps_other_rows(self) -> None:
         with self.assertRaises(bench.BenchError):
@@ -602,6 +922,18 @@ class StressAndChecksTest(unittest.TestCase):
         self.assertIn("SIG1", row["text"])
         self.assertIn("/X", row["text"])
 
+    def test_check_rejects_inverted_bounds_after_evaluating_them(self) -> None:
+        project = _fake_project(_simple_design(), {"R1": _resistor_model("R1", 1000.0)}, bench.normalize({}))
+        result = SimpleNamespace(ok=True, values={"CAP": 5.0}, deck=SimpleNamespace(left_out=[]), value=lambda expr: 5.0)
+        for low, high in ((6, 5), ("{CAP + 1}", "{CAP}")):
+            with self.subTest(low=low, high=high):
+                row = checks.judge(project, result, {"expr": "V(/VIN)", "min": low, "max": high})
+                self.assertEqual((row["status"], row["text"], row["value"]), ("error", "the minimum is above the maximum", None))
+        for low, high in ((5, 5), (5, None), (None, 5)):
+            with self.subTest(low=low, high=high):
+                row = checks.judge(project, result, {"expr": "V(/VIN)", "min": low, "max": high})
+                self.assertEqual((row["status"], row["value"]), ("pass", 5.0))
+
 
 class ResistorFloorAndCliTest(unittest.TestCase):
     def _written_r(self, ohms: float) -> str:
@@ -627,15 +959,101 @@ class ResistorFloorAndCliTest(unittest.TestCase):
         key = "v(a)" if "v(a)" in vec else "a"
         self.assertAlmostEqual(vec[key][-1], 5e-3, delta=1e-5)
 
+    def _op_point(self, volts, attempt="", log=()):
+        design = _simple_design()
+        design.components["R1"].value = "1"
+        models = {"R1": _resistor_model("R1", 1.0)}
+        b = bench.normalize({"sources": [{"id": "PSU1", "type": "psu", "plus": "/VIN", "volts": volts, "limit": 40.0}]})
+        project = _fake_project(design, models, b)
+        project.notes, project.other_numbers, project.imported = [], lambda: [], None
+        deck = Builder(design, models, b).build({"type": "op"})
+        # A 1 ohm load draws the same number of amps as volts.
+        vectors = {deck.nodes["/VIN"]: volts, deck.supplies["PSU1"][0]: volts}
+        for pin, (name, sign) in deck.currents.items():
+            vectors[name] = volts * sign * (1 if pin == "R1.1" else -1)
+        run = Run(Path("."), {"ok": True, "log": log})
+        plot = mock.MagicMock()
+        plot.__contains__.side_effect = vectors.__contains__
+        plot.read.side_effect = lambda name: [vectors[name]]
+        run.plots = [plot]
+        result = Result(design, models, deck, run, {})
+        result.attempt = attempt
+        return project, Point(result, result)
+
+    def _op_output(self, project, point, *options):
+        args = cli_main.parser().parse_args(["op", "proj", *options])
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli_main, "open_project", return_value=project), \
+             mock.patch.object(cli_main, "Simulator"), \
+             mock.patch.object(cli_main, "operating_point", return_value=point) as op, \
+             mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            rc = cli_main.op(args)
+        op.assert_called_once()
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_op_reports_stress_and_solver_diagnostics(self) -> None:
+        message = "Warning: test warning from accepted run"
+        project, point = self._op_point(40.0, "more iterations", [
+            "stdout No. of Data Rows : 1", "stderr Warning: rshunt ignored", "stderr " + message, "stdout " + message,
+            "stderr Warning: singular matrix, gmin stepping failed",
+        ])
+        project.notes.append("Check the schematic note")
+        resistor = "R1 power: 1.6 kW, limit 250 mW"
+        supply = "PSU1 is in current limit at the DC operating point: 40 A. A net is overloaded or shorted"
+        rc, out, err = self._op_output(project, point)
+        self.assertEqual(rc, 0)
+        self.assertCountEqual(err.splitlines(), [
+            "warning: Check the schematic note", "warning: " + resistor, "warning: " + supply,
+            "warning: ngspice stopped with the normal settings. It ran with more iterations.",
+            "warning: ngspice: test warning from accepted run",
+        ])
+        rows = [line.split() for line in out.splitlines()]
+        self.assertIn(["/VIN", "40", "V"], rows)
+        self.assertIn(["PSU1", "40", "V", "40", "A", "1.6", "kW"], rows)
+        self.assertIn(["R1", "1", "1.6", "kW"], rows)
+
+        rc, out, err = self._op_output(project, point, "--json")
+        self.assertEqual((rc, err), (0, ""))
+        data = json.loads(out)
+        self.assertEqual(data["warnings"], [{"level": "warning", "code": "schematic", "text": "Check the schematic note", "refs": [], "nets": []}])
+        self.assertCountEqual(data["stress"], [
+            {"ref": "R1", "what": "power", "value": 1600.0, "limit": 0.25, "unit": "W", "level": "bad", "text": resistor},
+            {"ref": "PSU1", "what": "current limit", "value": 40.0, "limit": 40.0, "unit": "A", "level": "bad", "text": supply},
+        ])
+        self.assertEqual(data["attempt"], "more iterations")
+        self.assertEqual(data["log"], [message, "Warning: singular matrix, gmin stepping failed"])
+        self.assertEqual(data["voltages"]["/VIN"], 40.0)
+        self.assertEqual(data["supplies"]["PSU1"], {"volts": 40.0, "amps": 40.0, "watts": 1600.0})
+        self.assertEqual(data["powers"]["R1"], 1600.0)
+
+    def test_op_reports_advisory_stress_without_retry(self) -> None:
+        project, point = self._op_point(0.44, log=["stderr test solver warning"])
+        rc, _, err = self._op_output(project, point)
+        self.assertEqual(rc, 0)
+        self.assertCountEqual(err.splitlines(), [
+            "warning: R1 power: 194 mW, limit 250 mW", "warning: ngspice: test solver warning",
+        ])
+
+    def test_op_without_diagnostics_is_quiet(self) -> None:
+        project, point = self._op_point(0.1)
+        rc, out, err = self._op_output(project, point)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn(["/VIN", "100", "mV"], [line.split() for line in out.splitlines()])
+        rc, out, err = self._op_output(project, point, "--json")
+        self.assertEqual((rc, err), (0, ""))
+        data = json.loads(out)
+        self.assertEqual((data["warnings"], data["stress"], data["attempt"], data["log"]), ([], [], "", []))
+
     def test_op_error_exit_code_and_small_voltage_format(self) -> None:
         answer = {
             "voltages": {"/ZERO": 1.738e-18, "/NEG": -0.0, "/TINY": 5e-13, "/POS": 1e-12},
             "supplies": {"PSU1": {"volts": 1e-15, "amps": 0.0, "watts": 0.0}},
             "powers": {},
         }
-        point = SimpleNamespace(floating=set(), answer=lambda: answer)
         warnings = [{"level": "error", "text": "No power source"}]
-        proj = SimpleNamespace(design=SimpleNamespace(components={}))
+        proj = SimpleNamespace(design=SimpleNamespace(components={}), bench=bench.normalize({}))
+        result = SimpleNamespace(kind="op", design=proj.design, models={}, values={}, deck=Deck(), attempt="", run=Run(Path("."), {"ok": True}))
+        point = SimpleNamespace(floating=set(), lost=set(), result=result, answer=lambda: answer)
         args_text = cli_main.parser().parse_args(["op", "proj"])
         args_json = cli_main.parser().parse_args(["op", "proj", "--json"])
         with mock.patch.object(cli_main, "open_project", return_value=proj), \
@@ -670,7 +1088,7 @@ class ResistorFloorAndCliTest(unittest.TestCase):
                 cli = ["fake-kicad-cli"]
                 version = "9.0.0"
 
-                def run(self, *args, cache=None):
+                def run(self, *args, cache=None, cwd=None):
                     out = Path(args[args.index("-o") + 1])
                     out.write_text("<export/>", encoding="utf-8")
 

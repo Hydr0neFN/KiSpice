@@ -1034,6 +1034,35 @@ class TestStraightTrackEndToEnd(unittest.TestCase):
             self.assertGreater(sum(b >= 0.1 * top for b in exact), 15)
             self.assertLess(worst, 0.02, "harmonic %d: %.2f %%" % (k, worst * 100.0))
 
+    def test_fmt_freq_promotes_unit_on_rounding_to_1000(self) -> None:
+        self.assertEqual(emi_sim._fmt_freq(999999.0), "1 MHz")
+        self.assertEqual(emi_sim._fmt_freq(999400.0), "999 kHz")
+        self.assertEqual(emi_sim._fmt_freq(999.9), "1 kHz")
+        self.assertEqual(emi_sim._fmt_freq(999999999.0), "1 GHz")
+
+    def test_below_floor_kcl_failure_reports_no_measurable_current(self) -> None:
+        design = _design({"U1": [("1", "N1"), ("2", "N2")], "U2": [("1", "N1"), ("2", "N2")]})
+        board = _rect_loop_board()
+        ts, vs = _trapezoid_wave(1e6, amp=1.0, periods=10, tr_frac=0.05)
+        # Tiny numerical imbalance at the even harmonic (2 MHz) where current is zero
+        w_pos = Wave(ts, vs, "time")
+        w1 = Wave(ts, [-v for v in vs], "time")
+        w2 = Wave(ts, [v + 1e-10 * math.sin(2.0 * math.pi * 2e6 * t) for t, v in zip(ts, vs)], "time")
+        res = _FakeResult(design, {"U1.1": w1, "U1.2": w_pos, "U2.1": w2, "U2.2": w1})
+        cap = emi_sim.capture(res, board, frequency=1e6, lines=[2e6])
+        self.assertEqual(cap.lines[0].refused, "No measurable current at this frequency (below the numerical floor).")
+
+        # Together with fundamental (1 MHz): 1 MHz valid, 2 MHz below floor
+        cap2 = emi_sim.capture(res, board, frequency=1e6, lines=[1e6, 2e6])
+        self.assertEqual(cap2.lines[0].refused, "")
+        self.assertEqual(cap2.lines[1].refused, "No measurable current at this frequency (below the numerical floor).")
+
+        # Real imbalance at 1 MHz still reports KCL mismatch
+        w_bad = Wave(ts, [v + 0.5 * math.sin(2.0 * math.pi * 1e6 * t) for t, v in zip(ts, vs)], "time")
+        res_bad = _FakeResult(design, {"U1.1": w1, "U1.2": w_pos, "U2.1": w_bad, "U2.2": w1})
+        cap_bad = emi_sim.capture(res_bad, board, frequency=1e6, lines=[1e6])
+        self.assertIn("Currents do not add up:", cap_bad.lines[0].refused)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import re
 import tempfile
 import threading
@@ -271,6 +272,7 @@ class HeatReportPage(unittest.TestCase):
         self.assertIn("63.0 to 70.0", doc)
         self.assertIn("peak 98.4", doc)
         self.assertIn("Parts without power (1): J1", doc)
+        self.assertIn("Margin (K)", re.findall(r'<th class="num">([^<]+)</th>', doc))
         self.assertIn("12.3", doc)
         self.assertIn("+5V", doc)
         self.assertIn("PSU1-", doc)
@@ -285,6 +287,15 @@ class HeatReportPage(unittest.TestCase):
             doc.index("<h2>What this is based on</h2>"),
         ]
         self.assertEqual(order, sorted(order))
+
+    def test_report_docs_describe_offline_link(self):
+        doc = page(_sample_answer(), _make_project(), _sample_bench())
+        self._assert_valid_offline_html(doc)
+        links = re.findall(r'href="(https?://[^"]+)"', doc)
+        self.assertEqual(links, ["https://github.com/Hydr0neFN/KiSpice/blob/main/docs/HEAT.md"])
+        docs = (EXAMPLE.parents[1] / "docs" / "HEAT.md").read_text(encoding="utf-8")
+        report = docs.split("## Report\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("loads nothing from the network (its one link goes to this page on GitHub)", report)
 
     def test_shares_of_the_hottest_parts(self):
         answer = _sample_answer()
@@ -573,6 +584,21 @@ class HeatReportCommand(unittest.TestCase):
             self.assertIn("data:image/png;base64,", text)
             self.assertIn("An estimate, not a measurement.", text)
             self.assertNotIn("<script", text.lower())
+
+    def test_cli_html_missing_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out, err = io.StringIO(), io.StringIO()
+            cwd = Path.cwd()
+            try:
+                os.chdir(folder)
+                with mock.patch.object(heat_feature, "heat", return_value=0) as heat, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = main(["heat", str(EXAMPLE), "--html", "no/x.html"])
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(code, 2)
+            self.assertEqual(err.getvalue(), "error: no does not exist\n")
+            self.assertEqual(out.getvalue(), "")
+            heat.assert_not_called()
 
 
 if __name__ == "__main__":

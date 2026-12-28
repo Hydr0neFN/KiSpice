@@ -15,6 +15,7 @@ from kispice.expr import ExprError
 from kispice.kicad.design import Component, Design, Pin
 from kispice.kicad.spicefile import KicadNetlist
 from kispice.ngspice.deck import Builder
+from kispice.parts.attach import LtspiceLibrary, bind
 from kispice.parts.model import Model, Param
 from kispice.sim.analysis import NotMeasured, Simulator, operating_point
 from kispice.sim import balance, heat
@@ -66,6 +67,27 @@ def _fake_project(design: Design, models: dict, b: dict) -> SimpleNamespace:
 
     proj.deck = make_deck
     return proj
+
+
+class StorageNoteTest(unittest.TestCase):
+    def test_opposite_storage_changes_do_not_cancel_the_note(self) -> None:
+        watts = {"PSU1": 9.0, "LOAD1": 8.75, "L1": 0.5, "C1": -0.25}
+        result = SimpleNamespace(
+            kind="tran",
+            deck=SimpleNamespace(sense=None, supplies=["PSU1"], loads=["LOAD1"]),
+            design=SimpleNamespace(components={"L1": Component("L1", "10u"), "C1": Component("C1", "100u")}),
+            models={ref: Model(ref, ref[0], "ideal", write=lambda w, m: None) for ref in ("L1", "C1")},
+            axis=lambda: ("time", [0.0, 1e-3]),
+            _power=watts.__getitem__,
+        )
+        stored = {"L1": 0.338, "C1": -0.355}
+        with mock.patch.object(balance, "_stored", side_effect=lambda run, ref, *args: stored[ref]):
+            answer = power_balance(result)
+        self.assertEqual(answer.notes, ["Stored energy changed; use a settled window covering whole cycles before treating these powers as losses. "
+                                        "Largest change: C1 (-0.355 W)."])
+        self.assertEqual({p["ref"]: p["watts"] for p in answer.parts}, {"L1": 0.5, "C1": -0.25})
+        self.assertEqual((answer.input, answer.loads, answer.losses, answer.error), (9.0, 8.75, 0.25, 0.0))
+        self.assertAlmostEqual(answer.efficiency, 8.75 / 9.0)
 
 
 @unittest.skipUnless(ngrun.available(), "ngspice is not installed")
@@ -228,7 +250,7 @@ class BalanceTest(unittest.TestCase):
         def note(run, low, high):
             answer = power_balance(run, low=low, high=high)
             self.assertLess(abs(answer.error), 1e-3 * max(answer.input, answer.loads))
-            return " ".join(n for n in answer.notes if "not settled" in n)
+            return " ".join(n for n in answer.notes if n.startswith("Stored energy changed;"))
 
         for name in ("ESR", "ESR and Rpar", "file"):  # a model of the user has another kind and no parameters
             if name == "ESR and Rpar":
@@ -238,8 +260,8 @@ class BalanceTest(unittest.TestCase):
             with self.subTest(model=name):
                 run = self.sim.run(_fake_project(design, {"R1": _res("R1", 100.0), "C1": cap}, bench), {"type": "tran", "stop": "4m", "step": "2u"})
                 self.addCleanup(run.run.delete)
-                self.assertIn("capacitors take", note(run, 0.0, 0.25e-3))
-                self.assertIn("the most from C1", note(run, 3.4e-3, 3.5e-3))
+                self.assertIn("Largest change: C1 (+", note(run, 0.0, 0.25e-3))
+                self.assertIn("Largest change: C1 (-", note(run, 3.4e-3, 3.5e-3))
                 # Whole periods of the settled circuit: the capacitor takes a third of the input, all of it in its ESR.
                 self.assertEqual(note(run, 2e-3, 4e-3), "")
                 parts = {p["ref"]: p["watts"] for p in power_balance(run, low=2e-3, high=4e-3).parts}
@@ -259,7 +281,7 @@ class BalanceTest(unittest.TestCase):
             with self.subTest(coil=name), mock.patch.object(Component, "prefix", "L"):
                 run = self.sim.run(_fake_project(design, {"R1": _res("R1", 100.0), "C1": coil}, bench), {"type": "tran", "stop": "4m", "step": "2u"})
                 self.addCleanup(run.run.delete)
-                self.assertIn("capacitors take", note(run, 0.0, 0.25e-3))
+                self.assertIn("Largest change: C1 (+", note(run, 0.0, 0.25e-3))
                 self.assertEqual(note(run, 2e-3, 4e-3), "")
                 self._check_store(run, "C1", ohms)
 
@@ -284,7 +306,7 @@ class BalanceTest(unittest.TestCase):
                 self.addCleanup(run.run.delete)
                 answer = power_balance(run)
                 self.assertAlmostEqual(answer.input, 1.1, delta=0.001)
-                self.assertEqual([n for n in answer.notes if "not settled" in n], [])
+                self.assertEqual([n for n in answer.notes if n.startswith("Stored energy changed;")], [])
 
     def _check_store(self, run, ref, ohms, share=0.05):
         """The stored power and the loss of the resistance are the whole power of the part."""
@@ -360,6 +382,27 @@ class BalanceTest(unittest.TestCase):
         b["sources"].clear()
         self.assertEqual(power_balance(point.result).answer(), before)
 
+    def test_a_block_with_two_pins_and_an_inner_ground(self) -> None:
+        # 1 kohm from the first pin to the second, and 1 kohm from the second pin to ground inside the block: the two currents are not the same.
+        design = Design("halver", nodes={"GND": "0", "IN": "in", "OUT": "out"}, ground="GND")
+        for ref, nets in (("X1", ("IN", "OUT")), ("R1", ("OUT", "GND"))):
+            design.components[ref] = Component(ref=ref, value="", pins={str(i): Pin(ref, str(i), "", "passive", net) for i, net in enumerate(nets, 1)})
+        _wire_nets(design)
+        text = ".subckt halver a b\nR1 a b 1k\nR2 b 0 1k\n.ends"
+        models = {"X1": bind(design.components["X1"], {"type": "spice", "text": text}, Path("."), LtspiceLibrary()), "R1": _res("R1", 10e3)}
+        self.assertTrue(models["X1"].two_pin and models["X1"].leaks)
+        bench = benchmod.normalize({"sources": [{"id": "PSU1", "type": "psu", "plus": "IN", "minus": "GND", "volts": 10.0, "rout": 0}]})
+        proj = _fake_project(design, models, bench)
+        point = operating_point(self.sim, proj)
+        self.assertAlmostEqual(point.powers["X1"], 50.11e-3, delta=2e-5)
+        for signals in (None, ["I(X1.2)", "P(X1)"], ["I(X1)", "P(X1)"]):
+            run = self.sim.run(proj, {"type": "tran", "stop": "1m"}, signals)
+            with self.subTest(signals=signals):
+                self.assertAlmostEqual(run.trace("I(X1.2)").y[-1], -0.4762e-3, delta=1e-6)
+                self.assertAlmostEqual(run.trace("I(X1)").y[-1], 5.2381e-3, delta=1e-6)
+                self.assertAlmostEqual(run.trace("P(X1)").y[-1], 50.11e-3, delta=2e-5)
+            run.run.delete()
+
     def test_a_large_circuit_needs_the_currents_of_all_parts(self) -> None:
         design = Design("large", nodes={"GND": "0", "IN": "in"}, ground="GND")
         models = {}
@@ -386,6 +429,151 @@ class BalanceTest(unittest.TestCase):
         args = parser().parse_args(["power", "proj", "--tran", "5m", "--from", "1m", "--to", "5m", "--load", "R1", "--load", "R2", "--json"])
         self.assertEqual((args.work.__module__, args.tran, args.low, args.high, args.load, args.json),
                          ("kispice.features.balance", "5m", "1m", "5m", ["R1", "R2"], True))
+
+    def test_power_help_mentions_solver_shunts(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as cm:
+                parser().parse_args(["power", "--help"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("Error is unaccounted power. It can include 1 TΩ solver shunts that give nodes a DC path.", " ".join(buf.getvalue().split()))
+
+    def test_meters_accounted_at_op(self) -> None:
+        design = Design("low_iq")
+        r1 = Component("R1", "1M", part="R")
+        r1.pins = {"1": Pin("R1", "1", "1", net="VBAT"), "2": Pin("R1", "2", "2", net="MID1")}
+        r2 = Component("R2", "1M", part="R")
+        r2.pins = {"1": Pin("R2", "1", "1", net="MID1"), "2": Pin("R2", "2", "2", net="GND")}
+        r3 = Component("R3", "2M", part="R")
+        r3.pins = {"1": Pin("R3", "1", "1", net="VBAT"), "2": Pin("R3", "2", "2", net="MID2")}
+        r4 = Component("R4", "1M", part="R")
+        r4.pins = {"1": Pin("R4", "1", "1", net="MID2"), "2": Pin("R4", "2", "2", net="GND")}
+        design.components = {"R1": r1, "R2": r2, "R3": r3, "R4": r4}
+        _wire_nets(design)
+        design.set_ground("GND")
+        b = benchmod.normalize({
+            "sources": [{"id": "PSU1", "type": "psu", "plus": "VBAT", "volts": 3.0, "rout": 1e-6}],
+            "instruments": [
+                {"id": "M1", "type": "dmm", "plus": "MID1", "minus": "GND"},
+                {"id": "M2", "type": "dmm", "plus": "MID2", "minus": "GND"},
+            ],
+        })
+        proj = _fake_project(design, {r: _res(r, ohms) for r, ohms in (("R1", 1e6), ("R2", 1e6), ("R3", 2e6), ("R4", 1e6))}, b)
+        point = operating_point(self.sim, proj)
+        bal = power_balance(point.result, load_refs=["R2", "R4"])
+        by_ref = {p["ref"]: p for p in bal.parts}
+        self.assertIn("M1", by_ref)
+        self.assertIn("M2", by_ref)
+        self.assertFalse(by_ref["M1"]["load"])
+        self.assertFalse(by_ref["M2"]["load"])
+        expected_m1 = point.voltages["MID1"] ** 2 / 10e6
+        expected_m2 = point.voltages["MID2"] ** 2 / 10e6
+        self.assertAlmostEqual(by_ref["M1"]["watts"], expected_m1, delta=1e-12)
+        self.assertAlmostEqual(by_ref["M2"]["watts"], expected_m2, delta=1e-12)
+        self.assertLess(abs(bal.error), 1e-9)
+        self.assertAlmostEqual(bal.losses, bal.input - bal.loads, delta=1e-15)
+
+    def test_capacitive_probe_in_transient(self) -> None:
+        design = Design("probe_tran")
+        r1 = Component("R1", "100", part="R")
+        r1.pins = {"1": Pin("R1", "1", "1", net="IN"), "2": Pin("R1", "2", "2", net="OUT")}
+        r2 = Component("R2", "1k", part="R")
+        r2.pins = {"1": Pin("R2", "1", "1", net="OUT"), "2": Pin("R2", "2", "2", net="GND")}
+        design.components = {"R1": r1, "R2": r2}
+        _wire_nets(design)
+        design.set_ground("GND")
+        b = benchmod.normalize({
+            "sources": [{"id": "SIG1", "type": "generator", "plus": "IN", "shape": "sine", "offset": 0, "amplitude": 5.0, "frequency": 250000.0, "rout": 1e-3}],
+            "instruments": [
+                {"id": "P1", "type": "scope1", "plus": "OUT", "minus": "GND"},
+            ],
+        })
+        proj = _fake_project(design, {"R1": _res("R1", 100.0), "R2": _res("R2", 1000.0)}, b)
+        res = self.sim.run(proj, {"type": "tran", "stop": "2u", "step": "10n"})
+        self.addCleanup(res.run.delete)
+        # Window 0 to 1 us: sine goes from 0 V to peak (~4.55 V), unequal endpoints
+        bal = power_balance(res, load_refs=["R2"], low=0.0, high=1e-6)
+        by_ref = {p["ref"]: p for p in bal.parts}
+        self.assertIn("P1", by_ref)
+        self.assertFalse(by_ref["P1"]["load"])
+        # Compute expected mean(V^2/R) and C*(V_end^2 - V_start^2)/(2*dt)
+        from kispice.expr import _window, integral
+        part = _window(res.trace("V(OUT)"), 0.0, 1e-6)
+        span = part.x[-1] - part.x[0]
+        ys = [float(y) for y in part.y]
+        exp_r = integral(part.x, [y * y for y in ys]) / (span * 1e6)
+        exp_c = 0.5 * 100e-12 * (ys[-1] ** 2 - ys[0] ** 2) / span
+        self.assertAlmostEqual(by_ref["P1"]["watts"], exp_r + exp_c, delta=1e-6)
+        self.assertGreater(abs(exp_c), 1e-4)  # ensure capacitive term is non-trivial
+        self.assertLess(abs(bal.error), 1e-3 * bal.input)
+        self.assertAlmostEqual(bal.losses, bal.input - bal.loads, delta=1e-12)
+        self.assertTrue(any("P1" in n and "Stored energy changed;" in n for n in bal.notes), bal.notes)
+
+    def test_power_tran_preserves_saved_max_step(self) -> None:
+        import contextlib
+        import io
+        from kispice.features import balance as balance_feature
+
+        seen = []
+        fake_answer = {"input": 1.0, "loads": 0.9, "losses": 0.1, "efficiency": 0.9, "error": 0.0, "parts": [], "unknown": [], "notes": []}
+
+        def fake_run(proj, analysis, expressions):
+            seen.append(dict(analysis))
+            return SimpleNamespace(ok=True, run=SimpleNamespace(delete=lambda: None))
+
+        fake_sim = SimpleNamespace(run=fake_run, close=lambda: None)
+        proj_tran = SimpleNamespace(bench={"analysis": {"type": "tran", "stop": 1e-3, "max_step": 5e-9, "start": 0.0, "step": None, "uic": False, "startup": False}, "vars": []})
+        proj_op = SimpleNamespace(bench={"analysis": {"type": "op"}, "vars": []})
+        fake_bal = SimpleNamespace(answer=lambda: fake_answer)
+
+        for proj, stop, expected in (
+            (proj_tran, "1m", {"type": "tran", "stop": "1m", "max_step": 5e-9, "start": 0.0, "step": None, "uic": False, "startup": False}),
+            (proj_tran, "2m", {"type": "tran", "stop": "2m", "max_step": 5e-9, "start": 0.0, "step": None, "uic": False, "startup": False}),
+            (proj_op, "1m", {"type": "tran", "stop": "1m"}),
+        ):
+            seen.clear()
+            args = parser().parse_args(["power", "proj", "--tran", stop])
+            with mock.patch.object(balance_feature, "open_project", return_value=proj), mock.patch.object(
+                balance_feature, "Simulator", return_value=fake_sim
+            ), mock.patch.object(balance_feature, "power_balance", return_value=fake_bal), contextlib.redirect_stdout(io.StringIO()):
+                balance_feature.power_cmd(args)
+            self.assertEqual(seen, [expected])
+
+    def test_power_cmd_tran_bench_note_and_window_refusal(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+        from kispice.features import balance as bal_feat
+
+        proj_tran = SimpleNamespace(bench=benchmod.normalize({"analysis": {"type": "tran", "stop": "1m"}}))
+        proj_op = SimpleNamespace(bench=benchmod.normalize({"analysis": {"type": "op"}}))
+        fake_answer = {"input": 1.0, "loads": 0.9, "losses": 0.1, "efficiency": 0.9, "error": 0.0, "parts": [], "unknown": [], "notes": []}
+        fake_bal = SimpleNamespace(answer=lambda: dict(fake_answer, notes=[]))
+        fake_point = SimpleNamespace(result=SimpleNamespace())
+        fake_sim = SimpleNamespace(close=lambda: None)
+
+        for flag in (["--from", "0.2m"], ["--to", "1m"]):
+            args = parser().parse_args(["power", "proj"] + flag)
+            with mock.patch.object(bal_feat, "open_project", return_value=proj_tran):
+                with self.assertRaises(ValueError) as cm:
+                    bal_feat.power_cmd(args)
+            self.assertIn("--tran", str(cm.exception))
+
+        args = parser().parse_args(["power", "proj"])
+        err_tran, err_op = io.StringIO(), io.StringIO()
+        with mock.patch.object(bal_feat, "Simulator", return_value=fake_sim), \
+             mock.patch.object(bal_feat, "operating_point", return_value=fake_point), \
+             mock.patch.object(bal_feat, "power_balance", return_value=fake_bal), \
+             redirect_stdout(io.StringIO()):
+            with mock.patch.object(bal_feat, "open_project", return_value=proj_tran), redirect_stderr(err_tran):
+                bal_feat.power_cmd(args)
+            with mock.patch.object(bal_feat, "open_project", return_value=proj_op), redirect_stderr(err_op):
+                bal_feat.power_cmd(args)
+        self.assertIn("DC operating point", err_tran.getvalue())
+        self.assertIn("--tran", err_tran.getvalue())
+        self.assertEqual(err_op.getvalue(), "")
 
 
 if __name__ == "__main__":

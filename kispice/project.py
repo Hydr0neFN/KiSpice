@@ -9,6 +9,7 @@ import re
 import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from xml.etree.ElementTree import ParseError
 
 from . import bench as benchmod
 from . import kicad
@@ -23,17 +24,33 @@ from .parts.attach import LtspiceLibrary, bind, schematic_models
 from .parts.choose import Context, choose
 from .parts.imported import Imported, Setting, is_imported, restore_blocks
 from .parts.model import Model, num
-from .safety import Refused, normalize, read_text, refuse_network
+from .safety import Refused, normalize, read_text, refuse_network, trust
 
 
 LTSPICE = LtspiceLibrary()
+_SIM_PARAM_LIB = re.compile(r'(?:^|\s)lib=(?:"([^"]*)"|\'([^\']*)\'|(\S+))')
+
+
+def _declared_library(comp: Component) -> str:
+    """Return a part's effective SPICE library field: Sim.Library, Spice_Lib_File, or lib= in Sim.Params."""
+    fields = comp.fields
+    direct = (fields.get("Sim.Library", "") or "").strip() or (fields.get("Spice_Lib_File", "") or "").strip()
+    if direct:
+        return direct
+    match = _SIM_PARAM_LIB.search(fields.get("Sim.Params", "") or "")
+    if not match:
+        return ""
+    return (match.group(1) or match.group(2) or match.group(3) or "").strip()
 
 
 class Project:
     """A project that KiSpice has open."""
 
-    def __init__(self, path: Path, info: Optional[kicad.KiCad] = None, use_bench: bool = True):
+    def __init__(self, path: Path, info: Optional[kicad.KiCad] = None, use_bench: bool = True, board_file: Optional[Path] = None):
         self.root = find_root(Path(path))
+        self.board_file: Optional[Path] = Path(board_file).expanduser().resolve() if board_file is not None else None
+        if self.board_file is not None:
+            trust(self.board_file)
         self.info = info or kicad.find()
         self.lock = threading.RLock()
         self.schematic: Schematic
@@ -53,6 +70,7 @@ class Project:
         self.library: List[str] = []
         self.given: Dict[str, Any] = {}  # what the texts of an imported schematic give to a new bench: vars, analysis and temperature
         self.reload()
+        self.bench_mark = kicad.fingerprint([self.bench_path])  # the bench file as read or written
         if use_bench and self.bench_path.exists():
             self.bench = benchmod.load(self.bench_path)
             self.bench_is_new = False
@@ -70,7 +88,7 @@ class Project:
 
     @property
     def board_path(self) -> Path:
-        return self.root.with_suffix(".kicad_pcb")
+        return self.board_file if self.board_file is not None else self.root.with_suffix(".kicad_pcb")
 
     def mark(self) -> str:
         """Return a text that changes with the files of the schematic and with the settings of the project."""
@@ -105,7 +123,17 @@ class Project:
             text = json.dumps(settings, sort_keys=True)
             read_mark = kicad.fingerprint(schematic.files, text, schematic.marks)
             exports = kicad.Exports(self.root, schematic.files, self.info, schematic.marks, text, schematic.trees)
-            design = load_xml(exports.netlist(), self.root.stem)
+            cached = exports.netlist_path.exists()
+            xml = exports.netlist()
+            try:
+                design = load_xml(xml, self.root.stem)
+            except ParseError:
+                if not cached:
+                    raise kicad.KiCadError("KiCad exported an unreadable netlist for %s." % self.root) from None
+                try:
+                    design = exports.replace_netlist(lambda fresh: load_xml(fresh, self.root.stem))
+                except ParseError:
+                    raise kicad.KiCadError("KiCad exported an unreadable netlist for %s." % self.root) from None
             notes = restore_blocks(schematic, design, self.root, LTSPICE)
             schematic.attach(design)
             self.schematic, self.exports, self.design = schematic, exports, design
@@ -117,20 +145,45 @@ class Project:
                 self.imported = Imported(design, schematic.pages, self.root, LTSPICE)
                 self.notes += self.imported.notes
             if any(c.explicit_model() for c in own) or self.imported is None and self._has_directives():
-                names = dict.fromkeys(c.fields.get("Sim.Library", "").strip().replace("${KIPRJMOD}", str(self.folder)) for c in own)
-                files = [self.folder / name for name in names if name and not re.search(r"\$|://", name)]
+                files: List[Path] = []
+                seen_files: Set[Path] = set()
+                for c in own:
+                    raw = _declared_library(c)
+                    if not raw:
+                        continue
+                    expanded = raw.replace("${KIPRJMOD}", str(self.folder))
+                    if re.search(r"\$|://", expanded):
+                        continue
+                    refuse_network(expanded)
+                    path = self.folder / expanded
+                    if path not in seen_files:
+                        seen_files.add(path)
+                        files.append(path)
+                    if not path.exists():
+                        self.notes.append("%s: declared SPICE library %s was not found." % (c.ref, raw))
                 try:
-                    netlist = read_netlist(exports.spice(files), design)
-                    absent = no_package(netlist.models)
-                    if absent:
-                        raise kicad.KiCadError("An IBIS file of the schematic has no value for %s." % ", ".join(absent))
-                    self.netlist = netlist
-                    if self.imported:  # it reads the texts itself
-                        parts = {ref: p for ref, p in self.netlist.parts.items() if not is_imported(design.components[ref])}
-                        self.netlist = KicadNetlist(parts, self.netlist.models, self.netlist.includes, self.netlist.params)
-                    self._check_library()
+                    spice = exports.spice(files)
                 except kicad.KiCadError as exc:
-                    self.notes.append("KiCad cannot write the SPICE netlist, so KiSpice uses its own models. %s" % exc)
+                    if self.imported is not None:
+                        self.notes.append("KiCad could not export the SPICE netlist. No models from KiCad's SPICE export were loaded. "
+                                          "Imported LTspice models and bench overrides are still available. %s" % exc)
+                    else:
+                        self.notes.append("KiCad could not export the SPICE netlist. No schematic SPICE models were loaded; "
+                                          "KiSpice is using its own models where available. %s" % exc)
+                else:
+                    try:
+                        netlist = read_netlist(spice, design)
+                        absent = no_package(netlist.models)
+                        if absent:
+                            raise kicad.KiCadError("An IBIS file of the schematic has no value for %s. No schematic SPICE models were loaded; "
+                                                   "KiSpice is using its own models where available." % ", ".join(absent))
+                        self.netlist = netlist
+                        if self.imported:  # it reads the texts itself
+                            parts = {ref: p for ref, p in self.netlist.parts.items() if not is_imported(design.components[ref])}
+                            self.netlist = KicadNetlist(parts, self.netlist.models, self.netlist.includes, self.netlist.params)
+                        self._check_library()
+                    except kicad.KiCadError as exc:
+                        self.notes.append(str(exc))
                 self.netlist.files += files
             before, self.given = self.given, self._given()
             self._follow(before)
@@ -146,6 +199,8 @@ class Project:
         for ref, text in missing.items():
             del self.netlist.parts[ref]
             self.notes.append("%s: %s" % (ref, text))
+        for part in self.netlist.parts.values():
+            self.notes.extend(part.notes)
         out = self.netlist.dropped
         if out:
             self.notes.append("KiSpice does not use this text of the schematic: %s%s." % ("; ".join(out[:6]), "" if len(out) < 7 else "; and %d more lines" % (len(out) - 6)))
@@ -315,6 +370,7 @@ class Project:
                 self.apply_bench()
                 if save:
                     benchmod.save(self.bench_path, new)
+                    self.bench_mark = kicad.fingerprint([self.bench_path])
                     self.bench_is_new = False
             except Exception:
                 self.bench = old

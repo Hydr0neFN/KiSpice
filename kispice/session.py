@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import math
+import os
 import queue
 import re
 import shutil
@@ -23,7 +24,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 from . import bench as benchmod
 from . import kicad, log
 from .bench import BenchError
-from .expr import FUNCTIONS, ExprError, Wave, _window, number, parse, unit_of, unwrap_degrees
+from .expr import FUNCTIONS, ExprError, Wave, _window, collect_notes, number, parse, unit_of, unwrap_degrees
 from .kicad import KiCadError, writeback
 from .kicad.design import Component
 from .kicad.link import LinkError
@@ -55,7 +56,7 @@ USER_ERRORS = (EngineError, DeckError, BenchError, ExprError, KiCadError, LinkEr
 
 
 class Conflict(Exception):
-    """The page sent a bench that is older than the bench of the server."""
+    """The bench changed before this edit could be saved."""
 
 
 class Job:
@@ -154,10 +155,11 @@ class Session:
         base.mkdir(parents=True, exist_ok=True)
         _remove_old(base)
         self.folder = Path(tempfile.mkdtemp(prefix="session-", dir=str(base)))
-        self._bench_mark = kicad.fingerprint([project.bench_path])
+        self._bench_seen = project.bench_mark
         self._board_mark = kicad.fingerprint([project.board_path])
         self._pending: Dict[str, str] = {}
         self._bad = ""
+        _remember_project(project.root)
         if watch:
             threading.Thread(target=self._watch, daemon=True).start()
 
@@ -281,13 +283,16 @@ class Session:
     def _apply(self, raw: Any, save: bool = True) -> None:
         p = self.project
         with p.lock:
+            if save and p.bench_path.exists() and kicad.fingerprint([p.bench_path]) != p.bench_mark:  # a deleted file is written again
+                raise Conflict("The bench file changed on disk. Check it before trying again.")
             new = benchmod.normalize(raw)
             problems = benchmod.check_values(new)
             if problems:
                 raise BenchError("; ".join(problems[:4]))
             before = {k: p.bench[k] for k in _CIRCUIT}
             p.set_bench(new, save)
-            self._bench_mark = kicad.fingerprint([p.bench_path])
+            if save:
+                self._bench_seen = p.bench_mark
             self.rev += 1
             changed = any(p.bench[k] != before[k] for k in _CIRCUIT)
             if changed:
@@ -616,15 +621,22 @@ class Session:
         out: Dict[str, Any] = {"run": run_id, "expr": text, "names": list(names), "units": {n: unit_of("%s(%s)" % (n, text), ac) for n in names}, "rows": []}
         for label, wave, error in rows:
             found: Dict[str, Optional[float]] = {}
+            notes: Dict[str, List[str]] = {}
             if wave is not None and len(wave) > 1:
                 part = _window(wave, low, high) if low is not None or high is not None else wave
                 for n in names:
                     try:
-                        value = FUNCTIONS[n][2](part)
+                        with collect_notes() as found_notes:
+                            value = FUNCTIONS[n][2](part)
                         found[n] = float(abs(value) if isinstance(value, complex) else value)  # type: ignore[arg-type]
+                        if found_notes:
+                            notes[n] = found_notes
                     except (ExprError, ValueError, ZeroDivisionError, OverflowError, IndexError, TypeError):
                         found[n] = None
-            out["rows"].append({"label": label, "error": error, "values": found})
+            row: Dict[str, Any] = {"label": label, "error": error, "values": found}
+            if notes:
+                row["notes"] = notes
+            out["rows"].append(row)
         return out
 
     def at(self, run_id: int, texts: Sequence[str], places: Sequence[float]) -> List[Dict[str, Any]]:
@@ -658,11 +670,16 @@ class Session:
         out = []
         for text in texts:
             row: Dict[str, Any] = {"expr": text, "unit": unit_of(text, run.analysis["type"] == "ac"), "values": [], "error": ""}
+            notes: List[str] = []
             for step in run.steps:
                 try:
                     if step.result is None:
                         raise ExprError(step.error or "this step has no traces")
-                    value = step.result.value(text)
+                    with collect_notes() as found_notes:
+                        value = step.result.value(text)
+                    for note in found_notes:
+                        if note not in notes:
+                            notes.append(note)
                     if isinstance(value, Wave):
                         if len(value) != 1:
                             raise ExprError("The expression gives a trace. Use max(), min(), avg(), at() or last() to get one number.")
@@ -671,6 +688,8 @@ class Session:
                 except ExprError as exc:
                     row["values"].append(None)
                     row["error"] = str(exc)
+            if notes:
+                row["notes"] = notes
             out.append(row)
         return out
 
@@ -710,6 +729,7 @@ class Session:
                           for i, g in enumerate(p.schematic.pages)],
                 "board": p.board_path.exists(), "ground": d.ground, "grounds": d.grounds(), "bench": p.bench, "new": p.bench_is_new, "vars": _safe_values(p.bench),
                 "tunables": self._tunables(), "parts": [self._part(ref) for ref in d.components], "unpowered": benchmod.unpowered(d, p.models, p.bench),
+                "schematic_batteries": [ref for ref, _, _ in benchmod.schematic_batteries(d, p.models)],
                 "suggested": len(benchmod.suggest_sources(d, p.models, p.bench)), "notes": p.notes, "messages": self.messages[-20:], "undo": len(self._undo), "redo": len(self._redo),
                 "runs": [r.view() for r in self.runs.values()], "jobs": [j.view() for j in self.jobs.values() if j.status == "running"], "checks": self.check_rows(),
             }
@@ -772,6 +792,7 @@ class Session:
         with p.lock:
             view = _view_box(self.sheet_svg(index))
             page = p.schematic.pages[index]
+            page_index = {pg.path: i for i, pg in enumerate(p.schematic.pages)}
             nets = page.group_nets
             net = lambda g: nets[g] if 0 <= g < len(nets) else None
             return {
@@ -780,6 +801,7 @@ class Session:
                 "pins": [{"ref": q.ref, "num": q.number, "name": q.name, "x": q.x, "y": q.y, "net": q.net, "hidden": q.hidden} for q in page.pins],
                 "wires": [[w.x1, w.y1, w.x2, w.y2, net(w.group)] for w in page.wires],
                 "labels": [{"kind": l.kind, "text": l.text, "x": l.x, "y": l.y, "net": net(l.group)} for l in page.labels],
+                "sheets": [{"name": sb.name, "path": sb.path, "index": page_index[sb.path], "box": sb.box} for sb in page.sheets if sb.path in page_index],
                 "junctions": page.junctions,
                 "texts": _text_boxes(self.sheet_svg(index)),
             }
@@ -906,7 +928,7 @@ class Session:
                     self._design_changed()
                     self._bad = ""
                     self.note("info", "%s changed. KiSpice read the circuit again." % what)
-                except USER_ERRORS as exc:
+                except (Conflict,) + USER_ERRORS as exc:
                     self._bad = mark
                     self.note("error", "%s changed, and KiSpice cannot read the circuit: %s" % (what, _text(exc)))
         mark = kicad.fingerprint([p.board_path])
@@ -915,11 +937,12 @@ class Session:
             self.emit("board", {})
         with p.lock:
             mark = kicad.fingerprint([p.bench_path])
-            if mark != self._bench_mark and self._settled("bench", mark):
-                self._bench_mark = mark
+            if mark != self._bench_seen and self._settled("bench", mark):
+                self._bench_seen = mark
                 if p.bench_path.exists():
                     try:
                         self._apply(benchmod.load(p.bench_path), save=False)
+                        p.bench_mark = mark
                         self.note("info", "The bench file changed. KiSpice read it again.")
                     except USER_ERRORS as exc:
                         self.note("error", "KiSpice cannot read the changed bench file: %s" % _text(exc))
@@ -930,7 +953,7 @@ class Session:
 _UNITS = {"volts": "V", "limit": "A", "rout": "ohm", "ramp": "s", "offset": "V", "amplitude": "V", "frequency": "Hz", "phase": "deg", "duty": "", "edge": "s", "delay": "s",
           "ohms": "ohm", "amps": "A", "low": "A", "high": "A", "width": "s", "period": "s"}
 _SHAPE_KEYS = {"dc": ("offset", "rout"), "sine": ("offset", "amplitude", "frequency", "phase", "delay", "rout"), "square": ("offset", "amplitude", "frequency", "duty", "edge", "delay", "rout"),
-               "triangle": ("offset", "amplitude", "frequency", "duty", "delay", "rout"), "pwl": ("rout",), "csv": ("rout",)}
+               "triangle": ("offset", "amplitude", "frequency", "duty", "delay", "rout"), "pwl": ("delay", "rout"), "csv": ("delay", "rout")}
 
 
 def _safe(value: Any, known: Dict[str, float]) -> float:
@@ -1065,6 +1088,36 @@ def _plain(x: Any) -> Any:
     if isinstance(x, complex):
         return [x.real, x.imag]
     return str(x)
+
+
+def _remember_project(root: Path) -> None:
+    """Add the absolute project path to C/projects.json (no doubles, newest first, at most 200)."""
+    try:
+        target = kicad.cache_dir() / "projects.json"
+        path = str(Path(root).resolve())
+        items: List[str] = []
+        if target.is_file():
+            try:
+                loaded = json.loads(target.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    items = [x for x in loaded if isinstance(x, str)]
+            except (OSError, ValueError):
+                items = []
+        updated = [path] + list(dict.fromkeys(x for x in items if x != path))[:199]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".kispice-", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(updated, out, ensure_ascii=False, indent=2)
+            os.replace(tmp, str(target))
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except Exception:
+        pass
 
 
 def _finite(x: Any) -> Any:

@@ -95,6 +95,7 @@ The numbers below are typical values or ratings from the data sheet of one maker
 | BAT85 | bv | 30 V | p1 | Vishay | https://www.vishay.com/docs/85513/bat85s.pdf |
 | BAT85 | cj | 10e-12 F | p1 | Vishay | https://www.vishay.com/docs/85513/bat85s.pdf |
 | BAT85 | tt | 5e-9 s | p1 | Vishay | https://www.vishay.com/docs/85513/bat85s.pdf |
+| BAT85 | points (Vf at 0.1 / 1 / 10 mA, 27 °C) | 0.164 / 0.227 / 0.309 V | SPICE model | Nexperia | https://www.nexperia.com/products/diodes-and-rectifiers/schottky-diodes-and-rectifiers/BAT85.html |
 | SD103B | bv | 30 V | p1 | Vishay | https://www.vishay.com/docs/85754/sd103a.pdf |
 | SD103C | bv | 20 V | p1 | Vishay | https://www.vishay.com/docs/85754/sd103a.pdf |
 | SD103A, SD103B, SD103C | cj | 50e-12 F | p1-2 | Vishay | https://www.vishay.com/docs/85754/sd103a.pdf |
@@ -116,7 +117,7 @@ The numbers below are typical values or ratings from the data sheet of one maker
 | D44H | ic_max | 10.0 A | p1 | onsemi | https://www.onsemi.com/download/data-sheet/pdf/mjd44h11-d.pdf |
 | MJE3055 | ic_max | 10.0 A | p1 | onsemi | https://www.onsemi.com/download/data-sheet/pdf/mje2955t-d.pdf |
 | S9012 | ic_max | 0.5 A | p2 | onsemi | https://www.onsemi.com/download/data-sheet/pdf/ss9012-d.pdf |
-| S9014 | ic_max | 0.1 A | p2 | onsemi | https://www.onsemi.com/download/data-sheet/pdf/ss9012-d.pdf |
+| S9014 | ic_max | 0.1 A | p2 | onsemi | https://www.onsemi.com/download/data-sheet/pdf/ss9014-d.pdf |
 | BC327 | ic_max | 0.8 A | p1 | onsemi | https://www.onsemi.com/download/data-sheet/pdf/bc327-d.pdf |
 | BSS138 | vds_max | 50 V | p2 | onsemi | https://www.onsemi.com/download/data-sheet/pdf/bss138-d.pdf |
 | BSS138 | ron | 0.7 ohm | p2 | onsemi | https://www.onsemi.com/download/data-sheet/pdf/bss138-d.pdf |

@@ -3,6 +3,7 @@
 The files are made here from circuits with known values, so ngspice can compare the model with the circuit that the file was made from.
 """
 import cmath
+import json
 import math
 import os
 import random
@@ -406,6 +407,25 @@ class Circuits(Files):
         rows = ["# GHZ S RI R 50"] + ["%d %.4f %.4f" % (f, numbers.uniform(-0.7, 0.7), numbers.uniform(-0.7, 0.7)) for f in range(1, 80)]
         self.assertRegex(touchstone.build(self.put("chaos.s1p", "\n".join(rows))).problem, r"^KiSpice finds no good model for this file\. The best one differs from it by up to \d+ %\.$")
 
+    def test_a_failed_fit_has_no_notes(self):
+        path = self.put("failed.s1p", s_text(lambda f: [0.1], [1e6, 1e6, 2e6, 3e6]))  # the duplicate adds a note too
+        store = self.folder / "fits"
+        problem = "KiSpice finds no good model for this file. The best one differs from it by up to 42 %."
+        note = "The DC resistance (RDC) is a guess."
+        failed = touchstone.Circuit(["1", "2"], [], {"RDC": "1"}, [note], "series", 0.42, 2 * math.pi * 3e6, problem)
+        with mock.patch.object(touchstone, "_choose", return_value=failed) as choose:
+            with self.subTest("new fit"):
+                made = touchstone.build(path, store=store)
+                self.assertEqual((made.problem, made.notes), (problem, []))
+            with self.subTest("saved fit"):
+                kept, = store.glob("*.json")
+                old = json.loads(kept.read_text("utf-8"))
+                old["notes"] = [note]
+                kept.write_text(json.dumps(old), "utf-8")
+                made = touchstone.build(path, store=store)
+                self.assertEqual((made.problem, made.notes), (problem, []))
+            choose.assert_called_once()
+
 
 class Parts(Files):
     """A file at a part of the schematic."""
@@ -440,6 +460,7 @@ class Parts(Files):
         self.assertEqual((model.issue, model.mapping["pins"], model.mapping["rows"], model.two_pin), ("", ["1", "2"], [["1", "2"]], True))
         self.assertEqual((list(model.params), model.params["RDC"].unit), (["RDC"], "ohm"))
         self.assertAlmostEqual(model.params["RDC"].value, 0.15, delta=0.01)
+        self.assertIn("the DC resistance (RDC) is a guess", " ".join(model.notes))
         self.assertEqual(self.lines(comp, model), ["X_X1 n0 n1 sp_bead"])
         model.params["RDC"].value = 0.2
         self.assertEqual(self.lines(comp, model), ["X_X1 n0 n1 sp_bead rdc=0.2"])

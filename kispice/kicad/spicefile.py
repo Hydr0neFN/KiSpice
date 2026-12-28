@@ -23,6 +23,8 @@ class KicadPart:
     element: str
     pins: List[str]
     tail: str
+    bare_diode: bool = False
+    notes: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -122,7 +124,21 @@ def read_netlist(path: Path, design: Design) -> KicadNetlist:
             if t.lower() not in nets or count >= len(comp.pins):
                 break
             count += 1
-        out.parts[comp.ref] = KicadPart(comp.ref, tokens[0], _pins(comp, tokens[1:1 + count]), _tail(line, 1 + count))
+        node_tokens = tokens[1:1 + count]
+        pins = _pins(comp, node_tokens)
+        notes: List[str] = []
+        raw_seq = comp.fields.get("Spice_Node_Sequence", "").strip()
+        if raw_seq and not comp.fields.get("Sim.Pins", "").strip():
+            seq = raw_seq.split()
+            if len(seq) < len(node_tokens):
+                reused = [p for p in dict.fromkeys(pins) if p and pins.count(p) > 1]
+                if reused:
+                    pin = reused[0]
+                    entries = "entry" if len(seq) == 1 else "entries"
+                    times = "twice" if pins.count(pin) == 2 else "%d times" % pins.count(pin)
+                    notes.append("%s: Spice_Node_Sequence has %d %s for %d model terminals; KiCad maps pin %s %s. Check the pin sequence." % (
+                        comp.ref, len(seq), entries, len(node_tokens), pin, times))
+        out.parts[comp.ref] = KicadPart(comp.ref, tokens[0], pins, _tail(line, 1 + count), notes=notes)
     return out
 
 
