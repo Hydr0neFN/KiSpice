@@ -12,7 +12,7 @@ _GROUND_LIKE = re.compile(r"(^|[/_+-])([A-Z]{0,4}GND[A-Z0-9]{0,4}|VSS[A-Z]?|0V|E
 _UNCONNECTED_NET = re.compile(r"^unconnected-\(.*\)$")
 _RESERVED = {"time", "temper", "hertz", "gnd", "null", "pi", "e", "c", "i", "yes", "no", "true", "false", "all", "boltz", "echarge", "kelvin", "planck"}
 _STOCK_SIM_DEVICES = frozenset({"D", "NPN", "PNP"})
-_EXPLICIT_MODEL_FIELDS = ("Sim.Library", "Sim.Name", "Sim.Params", "Spice_Primitive", "Spice_Model")
+_EXPLICIT_MODEL_FIELDS = ("Sim.Library", "Sim.Name", "Sim.Params", "Spice_Primitive", "Spice_Model", "Spice_Lib_File")
 
 
 def letters_of(ref: str) -> str:

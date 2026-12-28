@@ -1137,7 +1137,7 @@ function drawKey(ctx, run, { x, y, end }, ink, soft) {
   const steps = stepsOnPlot();
   const items = [];
   if (steps.length > 1 && run?.kind === 'montecarlo') {
-    items.push([[1], 'nominal', false], [[0.35], `${steps.length - 1} runs with tolerances`, false]);
+    items.push([[1], 'nominal', false], [[0.35], `${steps.length - 1} random runs`, false]);
   } else if (steps.length > 1) {
     const count = Math.min(steps.length, 6);
     items.push([[], steps[0].label, false], [Array.from({ length: count }, (_, i) => stepOpacity(i, count)), steps.at(-1).label, false]);

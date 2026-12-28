@@ -412,6 +412,56 @@ class TestPartDB(unittest.TestCase):
         unknown = zener("5V1", "")
         self.assertNotIn("watts", unknown.limits)
 
+    def test_bat85_forward_voltage_at_10ma(self):
+        from kispice.kicad.design import Component, Pin
+        from kispice.parts import choose
+        from kispice.parts.model import Writer
+        from tests import ngrun
+
+        pins = {"1": Pin("D1", "1", "K", "passive", "0"), "2": Pin("D1", "2", "A", "passive", "anode")}
+        comp = Component("D1", "BAT85", lib="Diode", part="BAT85", pins=pins)
+        model = choose.choose(comp)
+        self.assertEqual(model.p("Vf"), 0.227)
+        if ngrun.installed():
+            from kispice.ngspice.deck import OPTIONS, TRAN_OPTIONS, options_line
+            lines = ["* bat85", options_line("temp=27", OPTIONS["normal"], TRAN_OPTIONS["normal"]), "I1 0 anode 10m"]
+            model.write(Writer("D1", "d1", lambda n: pins[n].net, lines, lambda block: ""), model)
+            lines.append(".op")
+            lines.append(".end")
+            vec, log, ok = ngrun.run("\n".join(lines))
+            self.assertTrue(ok, log)
+            vf = vec["anode"][0]
+            self.assertAlmostEqual(vf, 0.309, delta=0.02)
+            self.assertLessEqual(vf, 0.40)
+
+    def test_match_provenance_titles(self):
+        from kispice.kicad.design import Component, Pin
+        from kispice.parts import choose
+
+        dpins = {"1": Pin("D1", "1", "K", "passive", "k"), "2": Pin("D1", "2", "A", "passive", "a")}
+        opins = {
+            "1": Pin("U1", "1", "OUT", "output", "out"),
+            "2": Pin("U1", "2", "-", "input", "inm"),
+            "3": Pin("U1", "3", "+", "input", "inp"),
+            "4": Pin("U1", "4", "V-", "power_in", "vee"),
+            "8": Pin("U1", "8", "V+", "power_in", "vcc"),
+        }
+        cases = [
+            (Component("D1", "~", lib="Diode", part="1N4148", pins=dpins), "Value empty; using 1N4148 symbol model"),
+            (Component("D1", "", lib="Diode", part="1N4148", pins=dpins), "Value empty; using 1N4148 symbol model"),
+            (Component("D1", "DOESNOTEXIST", lib="Diode", part="1N4148", pins=dpins), "Value not recognized; using 1N4148 symbol model"),
+            (Component("D1", "1N4148-BAD", lib="Diode", part="1N4148", pins=dpins), "Generic 1N4148-family model"),
+            (Component("D1", "1N4148W", lib="Diode", part="1N4148", pins=dpins), "Generic 1N4148-family model"),
+            (Component("U1", "LM358XZZ", lib="Amplifier_Operational", part="LM358", pins=opins), "Generic LM358-family model"),
+            (Component("U1", "LM358DR", lib="Amplifier_Operational", part="LM358", pins=opins), "Generic LM358-family model"),
+        ]
+        for comp, expected in cases:
+            with self.subTest(value=comp.value, part=comp.part):
+                model = choose.choose(comp)
+                self.assertIn(expected, model.title)
+                self.assertNotIn("typical values of", model.title)
+                self.assertIsNotNone(model.write)
+
 
 if __name__ == "__main__":
     unittest.main()

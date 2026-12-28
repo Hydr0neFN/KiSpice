@@ -327,7 +327,14 @@ def diode(comp: Component, override: Dict[str, Any], sort: str) -> Model:
             data = {"points": points, "cj": 50e-12 if schottky or rectifier else 4e-12, "tt": 5e-9 if schottky else 1e-6 if rectifier else 10e-9, "bv": float(bv.group(1)) if bv else 100.0}
             m.title = "Schottky diode, generic" if schottky else "Rectifier diode, generic" if rectifier else "Silicon diode, generic"
         else:
-            m.title = "Diode with typical values of %s" % names[0]
+            info = partdb.match_info("diode", str(override.get("value") or "") or comp.value, comp.part)
+            if info and info["kind"] == "exact":
+                m.title = "Diode with %s" % info["text"]
+            elif info:
+                m.title = "Diode: %s" % info["text"]
+                m.notes.append(info["text"])
+            else:
+                m.title = "Diode with typical values of %s" % names[0]
         mid = data["points"][1]
         m.params["Vf"] = Param(mid[1], "V", 0.1, 1.5, False, "Forward voltage at %s" % with_unit(mid[0], "A"))
         m.limits["volts_reverse"] = data["bv"]
@@ -425,9 +432,14 @@ def bjt(comp: Component, override: Dict[str, Any]) -> Model:
     if rows is None or signs is None:
         return open_model(comp, "KiSpice cannot read the type or the pins of this transistor. Choose a model.", "bjt", True, "Transistor")
     signs = (signs + signs[-1:] * len(rows))[: len(rows)] if len(rows) > 1 else signs[:1]
-    data = partdb.bjt(names) or {"bf": 150, "vaf": 80, "vbe": 0.68, "cje": 15e-12, "cjc": 5e-12, "tf": 0.5e-9, "ic_max": 0.5}
-    known = partdb.bjt(names) is not None
-    m = Model(comp.ref, "bjt", "generic", "%s transistor, %s" % ("NPN" if signs[0] > 0 else "PNP", "typical values of " + names[0] if known else "generic"))
+    data = partdb.bjt(names)
+    info = partdb.match_info("bjt", str(override.get("value") or "") or comp.value, comp.part) if data is not None else None
+    if data is None:
+        data = {"bf": 150, "vaf": 80, "vbe": 0.68, "cje": 15e-12, "cjc": 5e-12, "tf": 0.5e-9, "ic_max": 0.5}
+    bjt_label = info["text"] if info else "generic"
+    m = Model(comp.ref, "bjt", "generic", "%s transistor, %s" % ("NPN" if signs[0] > 0 else "PNP", bjt_label))
+    if info and info["kind"] != "exact":
+        m.notes.append(info["text"])
     m.params["beta"] = Param(data["bf"], "", 10, 1000, True, "Current gain")
     m.params["Vbe"] = Param(data["vbe"], "V", 0.5, 0.9, False, "Base-emitter voltage at 10 mA")
     m.limits["amps"] = data["ic_max"]
@@ -489,7 +501,10 @@ def mosfet(comp: Component, override: Dict[str, Any]) -> Model:
     amps = re.search(r"(\d+(?:\.\d+)?)\s*(m)?A\s*I[dD]", comp.description)
     volts = re.search(r"(\d+(?:\.\d+)?)\s*V\s*V[dD][sS]", comp.description)
     ron = re.search(r"(\d+(?:\.\d+)?)\s*(m)?ohm", text, re.I)
-    m = Model(comp.ref, "mosfet", "generic", "%s-channel MOSFET, %s" % ("N" if signs[0] > 0 else "P", "typical values of " + names[0] if found else "generic"))
+    info = partdb.match_info("mosfet", str(override.get("value") or "") or comp.value, comp.part) if found else None
+    m = Model(comp.ref, "mosfet", "generic", "%s-channel MOSFET, %s" % ("N" if signs[0] > 0 else "P", info["text"] if info else "generic"))
+    if info and info["kind"] != "exact":
+        m.notes.append(info["text"])
     if amps:
         m.limits["amps"] = float(amps.group(1)) * (1e-3 if amps.group(2) else 1.0)
         if not found:

@@ -364,10 +364,15 @@ function sheetHasItem(data, item) {
 
 function benchChipInfo(entry) {
   if (entry.type === 'psu' || entry.type === 'battery') return { icon: entry.type === 'battery' ? 'battery' : 'supply', value: fmt(entry.volts, 'V', 3) };
-  if (entry.type === 'generator') return { icon: 'generator', value: fmt(entry.frequency, 'Hz', 3) };
+  if (entry.type === 'generator') {
+    if (entry.shape === 'csv') return { icon: 'generator', value: 'CSV' };
+    if (entry.shape === 'pwl') return { icon: 'generator', value: 'PWL' };
+    if (entry.shape === 'dc') return { icon: 'generator', value: fmt(entry.offset, 'V', 3) };
+    return { icon: 'generator', value: fmt(entry.frequency, 'Hz', 3) };
+  }
   if (entry.type === 'r') return { icon: 'load', value: fmt(entry.ohms, 'ohm', 3) };
   if (entry.type === 'cc') return { icon: 'load', value: fmt(entry.amps, 'A', 3) };
-  if (entry.type === 'step') return { icon: 'load', value: fmt(entry.high, 'A', 3) };
+  if (entry.type === 'step') return { icon: 'load', value: `${fmt(entry.low, 'A', 3)} / ${fmt(entry.high, 'A', 3)}`, title: 'Low / high current' };
   return { icon: 'meter', value: '' };
 }
 
@@ -837,7 +842,7 @@ export async function init(root) {
         const btn = h('button', {
           type: 'button',
           class: 'view-chip bench',
-          title: `${entry.id} on ${netLabel(entry.plus)}`,
+          title: info.title ? `${entry.id} on ${netLabel(entry.plus)} (${info.title})` : `${entry.id} on ${netLabel(entry.plus)}`,
           onclick: (e) => {
             e.stopPropagation();
             openTab('power', { id: entry.id });
@@ -1106,11 +1111,33 @@ export async function init(root) {
     }
   });
 
+  const sheetBoxAt = (mx, my) => {
+    let best = null;
+    let bestArea = Infinity;
+    for (const s of activeData?.sheets || []) {
+      const [x1, y1, x2, y2] = normBox(s.box);
+      if (mx >= x1 && mx <= x2 && my >= y1 && my <= y2) {
+        const area = (x2 - x1) * (y2 - y1);
+        if (area < bestArea) {
+          best = s;
+          bestArea = area;
+        }
+      }
+    }
+    return best;
+  };
+
   root.addEventListener('dblclick', (e) => {
     if (e.target.closest?.('.view-controls, .also-on, .view-chip.bench')) return;
     const [lx, ly] = localPos(e);
     const hit = hitAt(lx, ly);
-    if (hit && hit.ref) openTab('parts', { ref: hit.ref });
+    if (hit) {
+      if (hit.ref) openTab('parts', { ref: hit.ref });
+      return;
+    }
+    const [mx, my] = localToMm(lx, ly);
+    const sheet = sheetBoxAt(mx, my);
+    if (sheet) setSheet(sheet.index);
   });
 
   root.addEventListener('contextmenu', (e) => {

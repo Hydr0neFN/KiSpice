@@ -346,6 +346,21 @@ const mainScenario = async ({ page, shot, until, api, click, forgive }) => {
     await c.startRun();
   });
   await until(async () => (await import('/js/plot.js')).debugState().curves === 3);
+
+  // Monte Carlo legend says "random runs", not "runs with tolerances"
+  await page.evaluate(async () => {
+    const c = await import('/js/core.js');
+    const out = await c.runJob('/api/montecarlo', { exprs: ['V(/OUT)'], count: 5, seed: 1, analysis: { type: 'tran', stop: '2m', start: 0 } });
+    await c.readRuns();
+    c.showRun(out.result.run);
+  });
+  await until(async () => (await import('/js/plot.js')).debugState().key.includes('4 random runs'));
+  const mcInfo = await page.evaluate(async () => {
+    const [p, c] = await Promise.all([import('/js/plot.js'), import('/js/core.js')]);
+    const r = c.app.runs.find((x) => x.id === c.app.run);
+    return { key: p.debugState().key, kind: r?.kind, steps: r?.steps?.length, panes: p.debugState().panes.length, curves: p.debugState().curves };
+  });
+  assert(mcInfo.kind === 'montecarlo' && mcInfo.key.includes('nominal') && mcInfo.key.includes('4 random runs') && !mcInfo.key.some((k) => k.includes('tolerances')), `Monte Carlo legend: ${JSON.stringify(mcInfo)}`);
   forgive(/422|Failed to load resource/);
 
   // ltspice P4: PNG export button sits beside CSV.

@@ -1,4 +1,7 @@
 // Schematic and PCB views: overlays, probing, modes, pan/zoom, menus, board canvas, both view and fit.
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { bench } from './harness.mjs';
 
 const assert = (ok, what) => {
@@ -235,7 +238,35 @@ const overlays = async ({ page, shot, until }) => {
   await soon(async () => cross((await boxes('#sheet .view-chip.own-value'))[0], (await drawn()).symbols.find((s) => s.text === 'R4')), 'The word open is not on R4');
 
   // A new source is visible in the first view, also beside the PCB
-  await edit((b) => { b.sources.push({ id: 'SIG1', type: 'generator', shape: 'sine', plus: '/SENSE_IN', minus: 'GND', amplitude: 0.1, frequency: 1000 }); });
+  await edit((b) => { b.sources.push({ id: 'SIG1', type: 'generator', shape: 'sine', plus: '/SENSE_IN', minus: 'GND', amplitude: 0.1, frequency: 1000, offset: 2.5, points: [], file: '' }); });
+  await until(() => document.querySelectorAll('#sheet .view-chip.bench').length === 2);
+  const chipText = (id) => page.evaluate((target) => [...document.querySelectorAll('#sheet .view-chip.bench')].find((el) => el.querySelector('b')?.textContent === target)?.textContent || '', id);
+  const chipTitle = (id) => page.evaluate((target) => [...document.querySelectorAll('#sheet .view-chip.bench')].find((el) => el.querySelector('b')?.textContent === target)?.title || '', id);
+  assert(/1\s*kHz/.test(await chipText('SIG1')), `sine chip text: ${await chipText('SIG1')}`);
+  await edit((b) => { b.sources.find((s) => s.id === 'SIG1').shape = 'csv'; });
+  await until(() => [...document.querySelectorAll('#sheet .view-chip.bench')].some((el) => el.querySelector('b')?.textContent === 'SIG1' && el.textContent.includes('CSV')));
+  assert(!/Hz/.test(await chipText('SIG1')), `csv chip kept frequency: ${await chipText('SIG1')}`);
+  await edit((b) => { b.sources.find((s) => s.id === 'SIG1').shape = 'pwl'; });
+  await until(() => [...document.querySelectorAll('#sheet .view-chip.bench')].some((el) => el.querySelector('b')?.textContent === 'SIG1' && el.textContent.includes('PWL')));
+  await edit((b) => { b.sources.find((s) => s.id === 'SIG1').shape = 'dc'; });
+  await until(() => [...document.querySelectorAll('#sheet .view-chip.bench')].some((el) => el.querySelector('b')?.textContent === 'SIG1' && /2\.5\s*V/.test(el.textContent)));
+  await edit((b) => { b.sources.find((s) => s.id === 'SIG1').shape = 'sine'; });
+  await until(() => [...document.querySelectorAll('#sheet .view-chip.bench')].some((el) => el.querySelector('b')?.textContent === 'SIG1' && /1\s*kHz/.test(el.textContent)));
+
+  // A pulsed load chip shows low / high current in OP without changing the solved current
+  const beforeLoad = await page.evaluate(() => import('/js/core.js').then((c) => c.app.op?.supplies?.PSU1?.amps));
+  await edit((b) => { b.loads.push({ id: 'LOAD1', type: 'step', plus: '+5V', minus: 'GND', on: true, low: 2e-6, high: 8e-3, width: 1e-3, period: 10e-3 }); });
+  await until(() => [...document.querySelectorAll('#sheet .view-chip.bench')].some((el) => el.querySelector('b')?.textContent === 'LOAD1'));
+  const loadText = await chipText('LOAD1');
+  const loadTitle = await chipTitle('LOAD1');
+  assert(/2\s*µA\s*\/\s*8\s*mA/.test(loadText), `pulsed load chip text: ${loadText}`);
+  assert(loadTitle.includes('Low / high current'), `pulsed load chip title: ${loadTitle}`);
+  await page.evaluate(() => import('/js/core.js').then((c) => c.readOp()));
+  const afterLoad = await page.evaluate(() => import('/js/core.js').then((c) => c.app.op?.supplies?.PSU1?.amps));
+  if (typeof beforeLoad === 'number' && typeof afterLoad === 'number') {
+    assert(Math.abs((afterLoad - beforeLoad) - 2e-6) < 1e-6, `pulsed load OP current delta: ${afterLoad - beforeLoad}`);
+  }
+  await edit((b) => { b.loads = b.loads.filter((l) => l.id !== 'LOAD1'); });
   await until(() => document.querySelectorAll('#sheet .view-chip.bench').length === 2);
   const seen = (what) => soon(async () => {
     const [view] = await boxes('#sheet');
@@ -262,6 +293,58 @@ const overlays = async ({ page, shot, until }) => {
   }
 };
 
+const sharedSheets = async ({ page, until }) => {
+  await until(() => import('/js/core.js').then((c) => c.app.state?.pages?.length === 3 && Boolean(c.sheetData)));
+  const data = await page.evaluate(() => import('/js/core.js').then((c) => c.sheetData(0)));
+  equal(data.sheets?.length, 2, 'expected two child sheet boxes on root');
+  const byName = Object.fromEntries(data.sheets.map((s) => [s.name, s]));
+  assert(byName.Low && byName.High && byName.Low.index !== byName.High.index, 'Low and High must map to different sheet indices');
+  const centerOf = (box, view) => page.evaluate(([b, v]) => {
+    const r = document.querySelector('#sheet .sheet-stage').getBoundingClientRect();
+    const mx = (b[0] + b[2]) / 2;
+    const my = (b[1] + b[3]) / 2;
+    return [r.left + ((mx - v[0]) / v[2]) * r.width, r.top + ((my - v[1]) / v[3]) * r.height];
+  }, [box, view]);
+  for (const name of ['Low', 'High']) {
+    await page.evaluate(() => import('/js/core.js').then((c) => c.setSheet(0)));
+    await until(() => import('/js/core.js').then((c) => c.app.sheet === 0));
+    await new Promise((r) => setTimeout(r, 150));
+    const [x, y] = await centerOf(byName[name].box, data.view);
+    await page.mouse.click(x, y, { count: 2 });
+    await until((want) => import('/js/core.js').then((c) => c.app.sheet === want), byName[name].index);
+  }
+};
+
+function makeSharedSheetProject() {
+  const dir = mkdtempSync(join(tmpdir(), 'kispice-sheets-'));
+  const rootUuid = '11111111-0000-4000-8000-000000000000';
+  const lowUuid = 'aaaaaaaa-0000-4000-8000-000000000001';
+  const highUuid = 'bbbbbbbb-0000-4000-8000-000000000002';
+  const subUuid = 'cccccccc-0000-4000-8000-000000000001';
+  writeFileSync(join(dir, 'root.kicad_pro'), '{}');
+  writeFileSync(join(dir, 'sub.kicad_sch'), `(kicad_sch (version 20250114) (generator "eeschema") (uuid "${subUuid}") (paper "A4")
+    (lib_symbols (symbol "R" (symbol "R_1_1"
+      (pin passive line (at 0 3.81 270) (length 1.27) (name "") (number "1"))
+      (pin passive line (at 0 -3.81 90) (length 1.27) (name "") (number "2")))))
+    (symbol (lib_id "R") (at 50 50 0) (unit 1) (uuid "dddddddd-0000-4000-8000-000000000001")
+      (property "Reference" "R?") (property "Value" "1k")
+      (instances (project "root"
+        (path "/${rootUuid}/${lowUuid}" (reference "R1") (unit 1))
+        (path "/${rootUuid}/${highUuid}" (reference "R2") (unit 1)))))
+    (sheet_instances (path "/" (page "2"))))`);
+  writeFileSync(join(dir, 'root.kicad_sch'), `(kicad_sch (version 20250114) (generator "eeschema") (uuid "${rootUuid}") (paper "A4")
+    (sheet (at 20 30) (size 40 20) (uuid "${lowUuid}") (property "Sheetname" "Low") (property "Sheetfile" "sub.kicad_sch"))
+    (sheet (at 80 30) (size 40 20) (uuid "${highUuid}") (property "Sheetname" "High") (property "Sheetfile" "sub.kicad_sch"))
+    (sheet_instances (path "/" (page "1"))))`);
+  return dir;
+}
+
 await bench('views light', scenario('light'), { width: 1440, height: 900 });
 await bench('views dark', scenario('dark'), { theme: 'dark', width: 1440, height: 900 });
 await bench('views overlays', overlays, { width: 1440, height: 900 });
+const sharedDir = makeSharedSheetProject();
+try {
+  await bench('views shared sheets', sharedSheets, { width: 1440, height: 900, project: sharedDir });
+} finally {
+  rmSync(sharedDir, { recursive: true, force: true });
+}

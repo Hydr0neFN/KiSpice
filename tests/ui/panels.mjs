@@ -1,5 +1,6 @@
 // End-to-end test for Power, Tune, Parts, Debug and Checks tabs in light and dark themes.
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { bench } from './harness.mjs';
 
@@ -646,5 +647,104 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   await until(() => import('/js/core.js').then((c) => c.app.tab === 'heat'));
 };
 
+const powerBadges = async ({ page, until }) => {
+  const readBadges = async (id) => {
+    await until((target) => document.querySelector(`#tab-power .entry[data-id="${target}"] .entry-read`), id);
+    return page.$eval(`#tab-power .entry[data-id="${id}"] .entry-read`, (el) => ({
+      badges: [...el.querySelectorAll('.badge')].map((b) => b.textContent),
+      text: el.textContent,
+    }));
+  };
+  const setBench = (fn) => page.evaluate(new Function('fn', `return import('/js/core.js').then(async (c) => {
+    await c.editBench((b) => { (${fn})(b); });
+    await c.readOp();
+  });`), fn.toString());
+
+  await until(() => document.querySelector('#top .project').textContent === 'badges');
+  await page.evaluate(() => document.querySelector('#for-power').click());
+
+  // Positive rail delivering power (3 V into 1 kΩ = 3 mA < 10 mA limit): no badge
+  await setBench((b) => {
+    b.vars = [{ name: 'vrail', value: 3, unit: 'V' }, { name: 'ilim', value: 0.01, unit: 'A' }];
+    b.sources = [{ id: 'PSU1', type: 'psu', plus: '/RAIL', minus: 'GND', on: true, volts: 'vrail', limit: 'ilim', rout: 0, ramp: 0 }];
+    b.loads = [{ id: 'LOAD1', type: 'r', plus: '/RAIL', minus: 'GND', on: true, ohms: 1000 }];
+  });
+  let r = await readBadges('PSU1');
+  assert(r.badges.length === 0, `positive delivering supply should have no badge: ${JSON.stringify(r)}`);
+
+  // Positive rail loaded into expression current limit: "current limit", not "absorbs power"
+  await setBench((b) => { b.loads[0].ohms = 100; });
+  await until(() => document.querySelector('#tab-power .entry[data-id="PSU1"] .entry-read .badge'));
+  r = await readBadges('PSU1');
+  assert(r.badges.includes('current limit') && !r.badges.includes('absorbs power'), `positive limited supply badges: ${JSON.stringify(r)}`);
+
+  // Negative rail loaded into expression current limit: "current limit", not "absorbs power" or "takes current"
+  await setBench((b) => {
+    b.vars[0].value = -3;
+    b.loads[0].ohms = 100;
+  });
+  await until(() => document.querySelector('#tab-power .entry[data-id="PSU1"] .entry-read')?.textContent.includes('−'));
+  r = await readBadges('PSU1');
+  assert(r.badges.includes('current limit') && !r.badges.includes('absorbs power') && !r.badges.includes('takes current'), `negative limited supply badges: ${JSON.stringify(r)}`);
+
+  // Negative rail delivering power (below limit): no badge
+  await setBench((b) => { b.loads[0].ohms = 1000; });
+  await until(() => !document.querySelector('#tab-power .entry[data-id="PSU1"] .entry-read .badge'));
+  r = await readBadges('PSU1');
+  assert(r.badges.length === 0, `negative delivering supply should have no badge: ${JSON.stringify(r)}`);
+
+  // Back-fed positive supply: "absorbs power", not "current limit"
+  await setBench((b) => {
+    b.vars = [];
+    b.sources = [
+      { id: 'PSU1', type: 'psu', plus: '/RAIL', minus: 'GND', on: true, volts: 5, limit: 0.1, rout: 0.1, ramp: 0 },
+      { id: 'PSU2', type: 'psu', plus: '/RAIL', minus: 'GND', on: true, volts: 2, limit: 0.01, rout: 10, ramp: 0 },
+    ];
+    b.loads = [];
+  });
+  await until(() => document.querySelector('#tab-power .entry[data-id="PSU2"] .entry-read .badge'));
+  r = await readBadges('PSU2');
+  assert(r.badges.includes('absorbs power') && !r.badges.includes('current limit'), `back-fed positive supply badges: ${JSON.stringify(r)}`);
+
+  // Back-fed negative supply: "absorbs power", not "current limit"
+  await setBench((b) => {
+    b.sources = [
+      { id: 'PSU1', type: 'psu', plus: '/RAIL', minus: 'GND', on: true, volts: -5, limit: 0.1, rout: 0.1, ramp: 0 },
+      { id: 'PSU2', type: 'psu', plus: '/RAIL', minus: 'GND', on: true, volts: -2, limit: 0.01, rout: 10, ramp: 0 },
+    ];
+  });
+  await until(() => document.querySelector('#tab-power .entry[data-id="PSU2"] .entry-read')?.textContent.includes('−'));
+  r = await readBadges('PSU2');
+  assert(r.badges.includes('absorbs power') && !r.badges.includes('current limit'), `back-fed negative supply badges: ${JSON.stringify(r)}`);
+};
+
+function makeBadgeProject() {
+  const dir = mkdtempSync(join(tmpdir(), 'kispice-badges-'));
+  writeFileSync(join(dir, 'badges.kicad_pro'), '{}');
+  writeFileSync(join(dir, 'badges.kicad_sch'), `(kicad_sch (version 20250114) (generator "eeschema") (uuid "11111111-0000-4000-8000-000000000001") (paper "A4")
+    (lib_symbols
+      (symbol "R" (symbol "R_1_1"
+        (pin passive line (at 0 3.81 270) (length 1.27) (name "") (number "1"))
+        (pin passive line (at 0 -3.81 90) (length 1.27) (name "") (number "2"))))
+      (symbol "GND" (power) (symbol "GND_0_1"
+        (pin power_in line (at 0 0 270) (length 0) (name "GND") (number "1")))))
+    (symbol (lib_id "R") (at 50 50 0) (unit 1) (uuid "22222222-0000-4000-8000-000000000002")
+      (property "Reference" "R1") (property "Value" "100k")
+      (instances (project "badges" (path "/11111111-0000-4000-8000-000000000001" (reference "R1") (unit 1)))))
+    (symbol (lib_id "GND") (at 50 60 0) (unit 1) (uuid "33333333-0000-4000-8000-000000000003")
+      (property "Reference" "#PWR01") (property "Value" "GND")
+      (instances (project "badges" (path "/11111111-0000-4000-8000-000000000001" (reference "#PWR01") (unit 1)))))
+    (wire (pts (xy 50 53.81) (xy 50 60)) (uuid "44444444-0000-4000-8000-000000000004"))
+    (label "RAIL" (at 50 46.19 0) (uuid "55555555-0000-4000-8000-000000000005"))
+    (sheet_instances (path "/" (page "1"))))`);
+  return dir;
+}
+
 await bench('panels light', scenario('light'), { width: 1440, height: 900 });
 await bench('panels dark', scenario('dark'), { theme: 'dark', width: 1440, height: 900 });
+const badgeDir = makeBadgeProject();
+try {
+  await bench('power badges', powerBadges, { width: 1440, height: 900, project: badgeDir });
+} finally {
+  rmSync(badgeDir, { recursive: true, force: true });
+}

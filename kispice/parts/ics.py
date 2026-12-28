@@ -103,7 +103,8 @@ def opamp(comp: Component, override: Dict[str, Any]) -> Model:
         if found:
             data["gbw"] = float(found.group(1)) * {"k": 1e3, "M": 1e6, "G": 1e9}[found.group(2)]
             data["sr"] = data["gbw"] * 1e-6
-    m = Model(comp.ref, "opamp", "generic", "Op-amp, %s" % ("typical values of " + names[0] if known else "generic"))
+    info = partdb.match_info("opamp", str(override.get("value") or "") or comp.value, comp.part) if known else None
+    m = Model(comp.ref, "opamp", "generic", "Op-amp, %s" % (info["text"] if info else "generic"))
     m.params = {
         "GBW": Param(data["gbw"], "Hz", data["gbw"] / 10, data["gbw"] * 10, True, "Gain-bandwidth product"),
         "SR": Param(data["sr"], "V/us", data["sr"] / 10, data["sr"] * 10, True, "Slew rate"),
@@ -118,6 +119,8 @@ def opamp(comp: Component, override: Dict[str, Any]) -> Model:
     }
     m.limits.update({"vos_max": data["vos_max"], "vcm_high": data["vcmh"], "vcm_low": data["vcml"], "supply_min": data["vs_min"], "supply_max": data["vs_max"]})
     m.notes.append("Generic op-amp%s. No noise, no phase margin data and no input range limit in the model." % ("" if known else " with default values: the part number is unknown"))
+    if info and info["kind"] != "exact":
+        m.notes.append(info["text"])
 
     m.outputs = tuple(out for _, _, out in units)
 
@@ -157,7 +160,8 @@ def comparator(comp: Component, override: Dict[str, Any]) -> Model:
         oc = any(comp.pins[u[2]].type == "open_collector" for u in units) or bool(re.search(r"open.?(collector|drain)", comp.description, re.I))
         data = {"out": "oc" if oc else "pp", "delay": 0.3e-6, "ib": 1e-9, "iq": 0.2e-3, "imax": 20e-3, "voh": 0.05, "vcmh": 0.0, "vcml": 0.0, "vos_max": 5e-3}
     open_collector = data["out"] == "oc"
-    m = Model(comp.ref, "comparator", "generic", "Comparator, %s, %s output" % ("typical values of " + names[0] if known else "generic", "open-collector" if open_collector else "push-pull"))
+    info = partdb.match_info("comparator", str(override.get("value") or "") or comp.value, comp.part) if known else None
+    m = Model(comp.ref, "comparator", "generic", "Comparator, %s, %s output" % (info["text"] if info else "generic", "open-collector" if open_collector else "push-pull"))
     m.params = {
         "Delay": Param(data["delay"], "s", 1e-9, 1e-4, True, "Propagation delay"),
         "Vos": Param(0.0, "V", -10e-3, 10e-3, False, "Input offset voltage"),
@@ -169,6 +173,8 @@ def comparator(comp: Component, override: Dict[str, Any]) -> Model:
     }
     m.limits.update({"vos_max": data["vos_max"], "vcm_high": data["vcmh"], "vcm_low": data["vcml"]})
     m.notes.append("Generic comparator%s." % ("" if known else " with default values: the part number is unknown"))
+    if info and info["kind"] != "exact":
+        m.notes.append(info["text"])
     ground = first_pin(comp, "GND") if first_pin(comp, "V-", "VEE", "VSS") else None
 
     def write(w: Writer, mm: Model) -> None:

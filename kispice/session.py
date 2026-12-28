@@ -792,6 +792,7 @@ class Session:
         with p.lock:
             view = _view_box(self.sheet_svg(index))
             page = p.schematic.pages[index]
+            page_index = {pg.path: i for i, pg in enumerate(p.schematic.pages)}
             nets = page.group_nets
             net = lambda g: nets[g] if 0 <= g < len(nets) else None
             return {
@@ -800,6 +801,7 @@ class Session:
                 "pins": [{"ref": q.ref, "num": q.number, "name": q.name, "x": q.x, "y": q.y, "net": q.net, "hidden": q.hidden} for q in page.pins],
                 "wires": [[w.x1, w.y1, w.x2, w.y2, net(w.group)] for w in page.wires],
                 "labels": [{"kind": l.kind, "text": l.text, "x": l.x, "y": l.y, "net": net(l.group)} for l in page.labels],
+                "sheets": [{"name": sb.name, "path": sb.path, "index": page_index[sb.path], "box": sb.box} for sb in page.sheets if sb.path in page_index],
                 "junctions": page.junctions,
                 "texts": _text_boxes(self.sheet_svg(index)),
             }

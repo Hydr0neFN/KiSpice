@@ -28,6 +28,19 @@ from .safety import Refused, normalize, read_text, refuse_network, trust
 
 
 LTSPICE = LtspiceLibrary()
+_SIM_PARAM_LIB = re.compile(r'(?:^|\s)lib=(?:"([^"]*)"|\'([^\']*)\'|(\S+))')
+
+
+def _declared_library(comp: Component) -> str:
+    """Return a part's effective SPICE library field: Sim.Library, Spice_Lib_File, or lib= in Sim.Params."""
+    fields = comp.fields
+    direct = (fields.get("Sim.Library", "") or "").strip() or (fields.get("Spice_Lib_File", "") or "").strip()
+    if direct:
+        return direct
+    match = _SIM_PARAM_LIB.search(fields.get("Sim.Params", "") or "")
+    if not match:
+        return ""
+    return (match.group(1) or match.group(2) or match.group(3) or "").strip()
 
 
 class Project:
@@ -132,8 +145,22 @@ class Project:
                 self.imported = Imported(design, schematic.pages, self.root, LTSPICE)
                 self.notes += self.imported.notes
             if any(c.explicit_model() for c in own) or self.imported is None and self._has_directives():
-                names = dict.fromkeys(c.fields.get("Sim.Library", "").strip().replace("${KIPRJMOD}", str(self.folder)) for c in own)
-                files = [self.folder / name for name in names if name and not re.search(r"\$|://", name)]
+                files: List[Path] = []
+                seen_files: Set[Path] = set()
+                for c in own:
+                    raw = _declared_library(c)
+                    if not raw:
+                        continue
+                    expanded = raw.replace("${KIPRJMOD}", str(self.folder))
+                    if re.search(r"\$|://", expanded):
+                        continue
+                    refuse_network(expanded)
+                    path = self.folder / expanded
+                    if path not in seen_files:
+                        seen_files.add(path)
+                        files.append(path)
+                    if not path.exists():
+                        self.notes.append("%s: declared SPICE library %s was not found." % (c.ref, raw))
                 try:
                     spice = exports.spice(files)
                 except kicad.KiCadError as exc:

@@ -204,6 +204,14 @@ function hasInputWithoutSignal() {
     && p.pins?.some((pin) => pin.net && pin.net !== ground && !powered.has(pin.net) && (pin.type === 'input' || /in/i.test(pin.net))));
 }
 
+function resolvedBenchValue(id, key, raw) {
+  const found = app.state?.tunables?.find((t) => t.path === `${id}.${key}`);
+  if (typeof found?.value === 'number' && Number.isFinite(found.value)) return found.value;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  const parsed = parseNumber(raw);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function paintLive(id) {
   const rec = liveNodes.get(id);
   if (!rec) return;
@@ -212,11 +220,15 @@ function paintLive(id) {
   if (kind === 'source') {
     const s = app.op?.ok ? app.op.supplies?.[item.id] : null;
     if (s) {
-      if (item.type === 'psu' && typeof item.limit === 'number' && item.limit > 0 && s.amps >= 0.98 * item.limit) {
-        nodes.push(h('span', { class: 'badge bad' }, 'current limit'));
+      if (item.type === 'psu' && typeof s.amps === 'number' && Number.isFinite(s.amps)) {
+        const limit = resolvedBenchValue(item.id, 'limit', item.limit);
+        const volts = resolvedBenchValue(item.id, 'volts', item.volts);
+        if (limit !== null && limit > 0 && volts && Math.sign(volts) * s.amps >= 0.98 * limit) {
+          nodes.push(h('span', { class: 'badge bad' }, 'current limit'));
+        }
       }
-      if (s.amps < -1e-9) {
-        nodes.push(h('span', { class: 'badge warn' }, 'takes current'));
+      if (typeof s.watts === 'number' && s.watts < -1e-9) {
+        nodes.push(h('span', { class: 'badge warn' }, 'absorbs power'));
       }
       nodes.push(h('span', { class: 'hint' }, s.amps === null ? `${fmt(s.volts, 'V', 4)}, ${noCurrentText()}` : `${fmt(s.volts, 'V', 4)}, ${fmt(s.amps, 'A', 4)}, ${fmt(s.watts, 'W', 4)}`));
     }

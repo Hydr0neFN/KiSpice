@@ -87,7 +87,7 @@ pipx uninstall kispice
 
 This removes the plugin with its Python environment, the cache, the temporary files and the entries in the settings of KiCad. Close KiCad first: the page waits until it is closed, the command stops. Your bench files, models and backups stay unless you choose to delete them (models stay while a schematic uses them). Your schematics are never touched. The KiCad API switch stays as it is (**Preferences > Plugins**).
 
-Uninstall in the Plugin and Content Manager alone leaves the Python environment that KiCad made (about 50 MB) and the cache of KiSpice. For browser entries of older versions, clear the site data of `127.0.0.1`.
+Uninstall in the Plugin and Content Manager alone leaves the Python environment that KiCad made (about 50 MB) and the cache of KiSpice (`~/.cache/kispice`, macOS `~/Library/Caches/kispice`, Windows `%LOCALAPPDATA%\kispice\cache`). For browser entries of older versions, clear the site data of `127.0.0.1`.
 
 ## First steps
 
