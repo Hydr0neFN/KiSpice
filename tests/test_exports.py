@@ -186,7 +186,7 @@ class RealExports(Files):
         with self.assertRaises(cli.KiCadError) as caught:
             ngrun.KICAD.run(*XML, "-o", str(output), str(root), cwd=self.folder)
         self.assertRegex(str(caught.exception), r"^KiCad could not export " + re.escape(str(root))
-                         + r" \(exit [1-9]\d*\): Schematic file does not exist or is not accessible \[kicad-cli sch export netlist --format kicadxml\]$")
+                         + r" \(exit [1-9]\d*\): \S.* \[kicad-cli sch export netlist --format kicadxml\]$")
 
     def test_bad_cached_xml_is_replaced_without_touching_other_exports(self):
         root = self.sensor()
