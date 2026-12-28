@@ -261,6 +261,8 @@ class LegacyLibraryParts(unittest.TestCase):
         deck_ramp = Builder(design, models, b_ramp).build(b_ramp["analysis"])
         self.assertNotIn(hint, deck_ramp.warnings)
 
+        if not KICAD:
+            self.skipTest("KiCad is not installed: the hints are checked, the run is not")
         sim = Simulator()
         try:
             res = sim.run(p_ramp, b_ramp["analysis"], expressions=("V(OUT)",))
