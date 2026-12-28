@@ -1666,9 +1666,11 @@ class KiCadsOwn(Files):
             with self.subTest(name), mock.patch.dict(os.environ, env):
                 root = self.write_project(name, "2pF NA NA")
                 notes = " ".join(Project(root).notes)
-                self.assertIn("KiCad could not export the SPICE netlist. No schematic SPICE models were loaded;", notes)
-                self.assertIn(str(root.resolve()), notes)
-                self.assertIn("kicad-cli sch export netlist --format spice", notes)
+                self.assertIn("No schematic SPICE models were loaded;", notes)
+                if int(kicad.find().version.split(".")[0]) >= 10:  # KiCad 9 writes a circuit with wrong values
+                    self.assertIn("KiCad could not export the SPICE netlist.", notes)
+                    self.assertIn(str(root.resolve()), notes)
+                    self.assertIn("kicad-cli sch export netlist --format spice", notes)
                 self.assertIn("R_pkg", notes)
                 self.assertNotIn("lock file", notes)
 

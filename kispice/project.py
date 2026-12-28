@@ -175,7 +175,8 @@ class Project:
                         netlist = read_netlist(spice, design)
                         absent = no_package(netlist.models)
                         if absent:
-                            raise kicad.KiCadError("An IBIS file of the schematic has no value for %s." % ", ".join(absent))
+                            raise kicad.KiCadError("An IBIS file of the schematic has no value for %s. No schematic SPICE models were loaded; "
+                                                   "KiSpice is using its own models where available." % ", ".join(absent))
                         self.netlist = netlist
                         if self.imported:  # it reads the texts itself
                             parts = {ref: p for ref, p in self.netlist.parts.items() if not is_imported(design.components[ref])}

@@ -208,6 +208,29 @@ class NoiseTest(unittest.TestCase):
             rss = math.sqrt(sum(p["rms"] ** 2 for p in res.parts))
             self.assertLess(abs(rss - res.onoise_total) / res.onoise_total, 0.01, "Q=%s parts rss" % q)
 
+    def test_shares_at_a_sharp_resonance_do_not_depend_on_the_points(self) -> None:
+        """The noise of R1 has a sharp peak, the noise of R2 is flat: both need the same integration."""
+        design = Design("rlc")
+        r1, r2 = Component("R1", "6.4", part="R"), Component("R2", "200", part="R")
+        l1, c1, c2 = Component("L1", "10m", part="L"), Component("C1", "24.2n", part="C"), Component("C2", "10p", part="C")
+        for comp, a, b in ((r1, "IN", "N1"), (l1, "N1", "OUT"), (c1, "OUT", "GND"), (r2, "OUT", "FAR"), (c2, "FAR", "GND")):
+            comp.pins = {"1": Pin(comp.ref, "1", "1", net=a), "2": Pin(comp.ref, "2", "2", net=b)}
+            design.components[comp.ref] = comp
+        _wire_nets(design)
+        design.set_ground("GND")
+        coil = Model("L1", "L", "ideal", two_pin=True, pins=("1", "2"))
+        coil.write = lambda w, mm: w.add("L", "", "%s %s 10m" % (w.node("1"), w.node("2")))
+        b = benchmod.normalize({"sources": [{"id": "V1", "type": "generator", "plus": "IN", "shape": "dc", "offset": 0, "rout": 1e-3}]})
+        proj = _fake_project(design, {"R1": _res_model("R1", 6.4), "R2": _res_model("R2", 200.0), "L1": coil,
+                                      "C1": _cap_model("C1", 24.2e-9), "C2": _cap_model("C2", 10e-12)}, b)
+        few, coarse, fine = ({p["ref"]: p["share"] for p in noise(self.sim, proj, "FAR", "V1", 100.0, 1e5, points=n).parts} for n in (2, 200, 5000))
+        self.assertAlmostEqual(sum(few.values()), 1.0, delta=0.001)  # also with few points, the shares give the whole
+        self.assertGreater(fine["R1"], 0.1)
+        self.assertGreater(fine["R2"], 0.1)
+        for ref in ("R1", "R2"):
+            self.assertAlmostEqual(coarse[ref], fine[ref], delta=0.03)
+        self.assertAlmostEqual(sum(coarse.values()), 1.0, delta=0.001)
+
         # CLI parser default points must also be 200.
         args = parser().parse_args(["noise", "proj", "/OUT", "--source", "SIG1", "--band", "10", "100k"])
         self.assertEqual(args.points, 200)
