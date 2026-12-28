@@ -12,7 +12,7 @@ from ..expr import ExprError, number
 from ..session import Session
 from ..sim.analysis import Simulator, failure, operating_point
 from ..sim.balance import power_balance
-from ..terminal import PASS, Command, open_project, show, table, unit_text
+from ..terminal import PASS, Command, analysis_in, open_project, show, table, unit_text
 
 
 def _time(s: Session, q: Query, name: str) -> Optional[float]:
@@ -48,8 +48,9 @@ def power_cmd(args: argparse.Namespace) -> int:
     high = number(args.high, known) if args.high is not None else None
     sim = Simulator()
     try:
-        if args.tran:
-            result = sim.run(project, {"type": "tran", "stop": args.tran}, None)
+        analysis = analysis_in(args, project.bench["analysis"])
+        if analysis is not None:
+            result = sim.run(project, analysis, None)
             try:
                 if not result.ok:
                     raise failure("ngspice stopped before the end", project, result.deck, result.run)

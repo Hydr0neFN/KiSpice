@@ -82,16 +82,18 @@ def batch(sim: Simulator, project: Project, jobs: Sequence[Dict[str, float]], ex
 def points(low: float, high: float, count: int, log: bool = False, series: str = "") -> List[float]:
     """Return the values of a sweep. series gives only the values of an E-series between low and high."""
     if series:
-        if not 0 < low < high:
-            raise DeckError("A sweep over standard values needs 0 < start < stop.")
+        if low <= 0 or high <= 0 or low == high:
+            raise DeckError("A sweep over standard values needs 0 < start and 0 < stop, with start different from stop.")
         from ..values import series as decade
 
-        first, last = math.floor(math.log10(low)), math.floor(math.log10(high))
+        reverse = low > high
+        lo, hi = (high, low) if reverse else (low, high)
+        first, last = math.floor(math.log10(lo)), math.floor(math.log10(hi))
         out = [float("%.6g" % (v * 10.0 ** d)) for d in range(first, last + 1) for v in decade(series)]
-        out = [v for v in out if low * 0.999999 <= v <= high * 1.000001]
+        out = [v for v in out if lo * 0.999999 <= v <= hi * 1.000001]
         if len(out) > 400:
             raise DeckError("This sweep has %d steps. The limit is 400." % len(out))
-        return out
+        return list(reversed(out)) if reverse else out
     if not 2 <= count <= 400:
         raise DeckError("A sweep needs 2 to 400 steps.")
     if log:
@@ -153,13 +155,15 @@ def sensitivity(sim: Simulator, project: Project, expression: str, analysis: Opt
         rows.append({"path": e[0], "nominal": e[1], "spread": e[2], "relative": e[3], "effect": effect, "error": run.problems[0]})
     known = [r["effect"] or 0.0 for r in rows]
     rows.sort(key=lambda r: -abs(r["effect"] or 0.0))
-    out = {"expr": expression, "nominal": base, "rows": rows, "fixed": fixed, "rss": math.sqrt(sum(x * x for x in known)), "linear": sum(abs(x) for x in known), "worst": None}
+    out = {"expr": expression, "nominal": base, "rows": rows, "fixed": fixed, "rss": math.sqrt(sum(x * x for x in known)), "linear": sum(abs(x) for x in known), "worst": None, "worst_ok": None}
     if entries:
         up = {e[0]: _shifted(e, 1.0 if k >= 0 else -1.0) for e, k in zip(entries, known)}
         down = {e[0]: _shifted(e, -1.0 if k >= 0 else 1.0) for e, k in zip(entries, known)}
         ends = [r.values[0] for r in batch(sim, project, [down, up], [expression], analysis, None, cancel)]
         if None not in ends:
-            out["worst"] = [min(ends), max(ends)]  # type: ignore[type-var]
+            low_end, high_end = min(ends), max(ends)  # type: ignore[type-var]
+            out["worst"] = [min(low_end, base), max(high_end, base)]
+            out["worst_ok"] = low_end <= base <= high_end
     return out
 
 
@@ -231,7 +235,7 @@ def solve(sim: Simulator, project: Project, path: str, expression: str, target: 
     if len(tried) < 2:
         raise ExprError(problem or "The measurement has no result in this range.")
     # An error counts against the target. For a target near 0 it counts against the range of the results.
-    scale = lambda: max(abs(target), 0.1 * (max(tried.values()) - min(tried.values())), 1e-12)
+    scale = lambda: max(abs(target), 1e-3 * (max(tried.values()) - min(tried.values())), 1e-12)
     best: Optional[Tuple[float, float]] = None
     for _ in range(14):
         order = sorted(tried)
@@ -249,9 +253,27 @@ def solve(sim: Simulator, project: Project, path: str, expression: str, target: 
         measure([a * (b / a) ** t if log else a + (b - a) * t for t in spread])
     value = min(tried, key=lambda v: (abs(tried[v] - target), abs(v - best[0]) if best else 0.0))
     found = abs(tried[value] - target) <= 1e-2 * scale()
+    others: List[float] = []
+    if found and best is not None:
+        order = sorted(tried)
+        groups: List[List[Tuple[float, float]]] = []
+        for a, b in zip(order, order[1:]):
+            if (tried[a] - target) * (tried[b] - target) <= 0:
+                if groups and a <= groups[-1][-1][1]:
+                    groups[-1].append((a, b))
+                else:
+                    groups.append([(a, b)])
+        for group in groups:
+            lo, hi = group[0][0], group[-1][1]
+            if lo <= value <= hi or (best[0] <= hi and lo <= best[1]):
+                continue
+            a, b = min(group, key=lambda p: abs(tried[p[0]] - target) + abs(tried[p[1]] - target))
+            ya, yb = tried[a] - target, tried[b] - target
+            t = ya / (ya - yb) if ya != yb else 0.5
+            others.append(a * (b / a) ** t if log and a > 0 and b > 0 else a + (b - a) * t)
     jump = list(best) if best and not found else None
     out: Dict[str, Any] = {"path": path, "expr": expression, "target": target, "value": value, "result": tried[value], "found": found,
-                           "jump": jump, "range": [min(tried.values()), max(tried.values())], "standard": []}
+                           "jump": jump, "range": [min(tried.values()), max(tried.values())], "others": others, "standard": []}
     if found and log and model is not None and model.kind in ("R", "C", "L"):
         for name in ("E12", "E24", "E96"):
             v = nearest(value, name)

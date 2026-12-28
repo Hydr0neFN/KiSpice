@@ -493,6 +493,98 @@ class CliIntegrationTests(unittest.TestCase):
             cols.append(terminal._cell_width(prefix))
         self.assertEqual(len(set(cols)), 1, lines)
 
+    def test_run_tran_keeps_saved_step_and_accepts_step_flag(self) -> None:
+        folder = _copy_example("buck-converter")
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        path = folder / "buck-converter.kispice.json"
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved["analysis"] = {"type": "tran", "stop": "1m", "max_step": 5e-9}
+        path.write_text(json.dumps(saved), encoding="utf-8")
+
+        # Same explicit stop preserves saved max_step.
+        code, out, err = _run_cli(["run", str(folder), "--tran", "1m", "--json"], folder)
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["analysis"]["max_step"], 5e-9)
+
+        # Changed stop preserves saved max_step too.
+        code, out, err = _run_cli(["run", str(folder), "--tran", "20u", "--json"], folder)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["analysis"]["max_step"], 5e-9)
+
+        # Explicit --step overrides max_step.
+        code, out, err = _run_cli(["run", str(folder), "--tran", "20u", "--step", "10n", "--json"], folder)
+        self.assertEqual(code, 0, err)
+        self.assertAlmostEqual(json.loads(out)["analysis"]["max_step"], 10e-9)
+
+        # Non-transient bench gets transient defaults.
+        saved["analysis"] = {"type": "op"}
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        code, out, err = _run_cli(["run", str(folder), "--tran", "20u", "--json"], folder)
+        self.assertEqual(code, 0, err)
+        self.assertIsNone(json.loads(out)["analysis"]["max_step"])
+
+        # Bad --step and --step without --tran exit 2.
+        for bad in (
+            ["run", str(folder), "--step", "1u"],
+            ["run", str(folder), "--tran", "20u", "--step", "0"],
+            ["run", str(folder), "--tran", "20u", "--step=-1u"],
+            ["run", str(folder), "--tran", "20u", "--step", "abc"],
+            ["run", str(folder), "--tran", "20u", "--step", "inf"],
+        ):
+            with self.subTest(argv=bad):
+                code, _, err = _run_cli(bad, folder)
+                self.assertEqual(code, 2, err)
+                self.assertTrue(err.startswith("error:"), repr(err))
+
+        # Help text documents --step on run.
+        subparsers = next(a for a in cli.parser()._actions if a.choices).choices
+        step_action = next(a for a in subparsers["run"]._actions if "--step" in a.option_strings)
+        self.assertEqual(step_action.help, "Longest time step for --tran, for example 1u.")
+
+    def test_csv_rewrite_preserves_existing_file_on_write_failure(self) -> None:
+        from kispice.terminal import write_text_out
+
+        with tempfile.TemporaryDirectory(prefix="kispice-atomic-") as tmp:
+            folder = Path(tmp)
+            target = folder / "out.csv"
+            original = "time,V(/OUT)\n" + ("0.0,1.23456789\n" * 4000)
+            target.write_text(original, encoding="utf-8", newline="")
+            original_bytes = target.read_bytes()
+
+            real_fdopen = os.fdopen
+
+            class _FailingWriter:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def write(self, data):
+                    self._inner.write(data[:1024])
+                    self._inner.flush()
+                    raise OSError(errno.EFBIG, "File too large")
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return self._inner.__exit__(*exc)
+
+            def failing_fdopen(fd, *args, **kwargs):
+                return _FailingWriter(real_fdopen(fd, *args, **kwargs))
+
+            with mock.patch("kispice.terminal.os.fdopen", side_effect=failing_fdopen):
+                with self.assertRaises(OSError) as caught:
+                    write_text_out(str(target), "x" * 70000)
+            self.assertEqual(caught.exception.errno, errno.EFBIG)
+            self.assertEqual(target.read_bytes(), original_bytes)
+            self.assertEqual([p.name for p in folder.iterdir()], ["out.csv"])
+
+            # '-' still streams to stdout.
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                write_text_out("-", "a,b\n1,2\n")
+            self.assertEqual(buf.getvalue(), "a,b\n1,2\n")
+
 
 if __name__ == "__main__":
     unittest.main()

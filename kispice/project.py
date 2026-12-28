@@ -171,6 +171,8 @@ class Project:
         for ref, text in missing.items():
             del self.netlist.parts[ref]
             self.notes.append("%s: %s" % (ref, text))
+        for part in self.netlist.parts.values():
+            self.notes.extend(part.notes)
         out = self.netlist.dropped
         if out:
             self.notes.append("KiSpice does not use this text of the schematic: %s%s." % ("; ".join(out[:6]), "" if len(out) < 7 else "; and %d more lines" % (len(out) - 6)))

@@ -316,6 +316,8 @@ function seekResult() {
     result.found ? h('p', null, `${label} = ${x(result.value)} gives ${y(result.result)}.`)
       : result.jump ? h('p', { class: 'warn' }, `The result jumps over the target between ${x(result.jump[0])} and ${x(result.jump[1])}.`)
         : h('p', { class: 'warn' }, `The result stays between ${y(result.range[0])} and ${y(result.range[1])}.`),
+    result.found && result.others?.length > 0 && h('p', { class: 'hint' },
+      result.others.length === 1 ? `Another crossing is near ${x(result.others[0])}.` : `Other crossings are near ${result.others.map(x).join(', ')}.`),
     oldNote(seek),
     result.standard.length > 0 && h('table', null,
       h('thead', null, h('tr', null, h('th', null, 'Series'), h('th', { class: 'num' }, label), h('th', { class: 'num' }, 'Result'), h('th', null, ''))),
@@ -392,7 +394,9 @@ function effectsResult() {
   });
   return h('div', { class: 'study-result' },
     oldNote(effects),
-    worst && h('p', null, `Worst case: ${fmt(worst[0], unit, 3)} to ${fmt(worst[1], unit, 3)}. Nominal: ${fmt(result.nominal, unit, 3)}. It assumes that the result only rises or only falls with each value.`),
+    worst && h('p', null,
+      `Worst case: ${fmt(worst[0], unit, 3)} to ${fmt(worst[1], unit, 3)}. Nominal: ${fmt(result.nominal, unit, 3)}. It assumes that the result only rises or only falls with each value.`,
+      result.worst_ok === false && ' Nominal is outside this range: the result has a peak inside the tolerances. Run Monte Carlo.'),
     rows.length ? [h('p', { class: 'chart-name' }, `Change of ${result.expr} when the value is at the top of its tolerance.`), h('div', { class: 'chart-box' }, bars(rows, { unit }))]
       : h('p', { class: 'hint' }, 'No part with a tolerance has an effect on this measurement.'),
     good.length > rows.length && h('p', { class: 'hint' }, `${good.length - rows.length} more values have a smaller effect.`),

@@ -123,14 +123,18 @@ def op(args: argparse.Namespace) -> int:
 
 
 def run(args: argparse.Namespace) -> int:
-    given = analysis_in(args)
     if args.points is not None:
         if not args.ac:
             raise ValueError("--points can only be used with --ac.")
         if not 1 <= args.points <= 1000:
             raise ValueError("--points must be between 1 and 1000.")
+    if args.step is not None and not args.tran:
+        raise ValueError("--step can only be used with --tran.")
+    project = open_project(args)
+    given = analysis_in(args, project.bench["analysis"])
+    if args.points is not None:
         given["points"] = args.points
-    session = Session(open_project(args), watch=False)
+    session = Session(project, watch=False)
     try:
         analysis = session.analysis_of(given)
         if analysis["type"] == "op":
@@ -242,7 +246,8 @@ def junit(name: str, rows: List[Dict[str, Any]], seconds: float, allow_generic: 
 
 
 def deck(args: argparse.Namespace) -> int:
-    built = open_project(args).deck(analysis_in(args))
+    project = open_project(args)
+    built = project.deck(analysis_in(args, project.bench["analysis"]))
     sys.stdout.write(built.text())
     for text in built.warnings:
         print("warning: %s" % text, file=sys.stderr)
@@ -387,7 +392,7 @@ def parser() -> argparse.ArgumentParser:
     p = command("op", op, "Print the operating point: voltages, supply currents and power.")
     p.add_argument("--json", action="store_true", help="print the result as JSON")
     p = command("run", run, "Run an analysis and print measurements.")
-    add_analysis(p)
+    add_analysis(p, step=True)
     p.add_argument("--points", type=int, default=None, metavar="N", help="points per decade for --ac (1 to 1000, default: 50)")
     p.add_argument("--measure", action="append", metavar="EXPR", help='number to print, for example "max(V(OUT))"')
     p.add_argument("--trace", action="append", metavar="EXPR", help="trace for the CSV file (default: the probes of the bench)")

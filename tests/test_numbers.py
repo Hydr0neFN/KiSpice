@@ -455,6 +455,81 @@ class GoalSeekJumpTest(unittest.TestCase):
         self.assertIsNone(res["jump"])
         self.assertAlmostEqual(res["value"], 2.0, delta=1e-9)
 
+    def test_unreachable_low_target_is_not_found(self) -> None:
+        # Mimics rclp bw(V(/OUT)) ranging from 21.3 Hz to 21.3 kHz over C1 = 10 nF..10 uF.
+        fn = lambda c: 1.0 / (2.0 * math.pi * 747.0 * c)
+        for target in (2.0, 5.0):
+            with self.subTest(target=target):
+                res = self._solve_fn(fn, target, low=10e-9, high=10e-6)
+                self.assertFalse(res["found"])
+                self.assertIsNone(res["jump"])
+        res50 = self._solve_fn(fn, 50.0, low=10e-9, high=10e-6)
+        self.assertTrue(res50["found"])
+        self.assertLess(abs(res50["result"] - 50.0) / 50.0, 0.01)
+
+    def test_sensitivity_worst_case_includes_nominal_and_flags_interior_peak(self) -> None:
+        design = _simple_design()
+        b = bench.normalize({"vars": [{"name": "X", "value": 1.0}]})
+        m1 = _resistor_model("R1", 1000.0)
+        m2 = _resistor_model("R2", 1000.0)
+        b["parts"] = {"R1": {"tolerance": "10%"}, "R2": {"tolerance": "10%"}}
+        project = _fake_project(design, {"R1": m1, "R2": m2}, b)
+
+        # Bandpass peak at nominal: nominal=1.0, both corners < 1.0.
+        def peak_batch(sim, proj, jobs, expressions, analysis=None, folder=None, cancel=None, progress=None):
+            def val(job):
+                x = job.get("R1.R", 1000.0) / 1000.0
+                y = job.get("R2.R", 1000.0) / 1000.0
+                return 1.0 / (1.0 + 10.0 * ((x * y - 1.0) ** 2))
+            return [SimpleNamespace(values=[val(j)], problems=[""]) for j in jobs]
+
+        with mock.patch.object(studies, "batch", side_effect=peak_batch), mock.patch.object(
+            studies, "influences_of", return_value=["R1", "R2"]
+        ):
+            res = studies.sensitivity(None, project, "V(/OUT)")  # type: ignore[arg-type]
+        self.assertFalse(res["worst_ok"])
+        self.assertEqual(res["worst"][1], 1.0)
+        self.assertLess(res["worst"][0], 1.0)
+
+        # Monotonic divider: nominal is inside [low_end, high_end].
+        def mono_batch(sim, proj, jobs, expressions, analysis=None, folder=None, cancel=None, progress=None):
+            def val(job):
+                r1 = job.get("R1.R", 1000.0)
+                r2 = job.get("R2.R", 1000.0)
+                return r2 / (r1 + r2)
+            return [SimpleNamespace(values=[val(j)], problems=[""]) for j in jobs]
+
+        with mock.patch.object(studies, "batch", side_effect=mono_batch), mock.patch.object(
+            studies, "influences_of", return_value=["R1", "R2"]
+        ):
+            res = studies.sensitivity(None, project, "V(/OUT)")  # type: ignore[arg-type]
+        self.assertTrue(res["worst_ok"])
+        self.assertLessEqual(res["worst"][0], res["nominal"])
+        self.assertGreaterEqual(res["worst"][1], res["nominal"])
+
+    def test_goal_seek_reports_other_crossing(self) -> None:
+        # Parabola crossing 0.707 twice in [0.1, 3.0]: near 0.667 and near 2.0.
+        fn = lambda x: 1.0 - 0.293 * ((x - 1.3335) / 0.6665) ** 2
+        res = self._solve_fn(fn, 0.707, low=0.1, high=3.0)
+        self.assertTrue(res["found"])
+        self.assertEqual(len(res["others"]), 1)
+        crossings = sorted([res["value"], res["others"][0]])
+        self.assertAlmostEqual(crossings[0], 0.667, delta=0.08)
+        self.assertAlmostEqual(crossings[1], 2.0, delta=0.08)
+
+        # Monotonic crossing has no other crossings.
+        mono = self._solve_fn(lambda x: 5.0 * x, 2.5)
+        self.assertEqual(mono["others"], [])
+
+    def test_reversed_e_series_sweep_matches_reversed_forward(self) -> None:
+        fwd = studies.points(1e3, 10e3, 0, series="E12")
+        rev = studies.points(10e3, 1e3, 0, series="E12")
+        self.assertEqual(rev, list(reversed(fwd)))
+        with self.assertRaises(Exception):
+            studies.points(1e3, 1e3, 0, series="E12")
+        with self.assertRaises(Exception):
+            studies.points(0.0, 1e3, 0, series="E12")
+
 
 class ValuesParsingTest(unittest.TestCase):
     def test_ambiguous_thousands_comma(self) -> None:

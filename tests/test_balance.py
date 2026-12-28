@@ -511,6 +511,36 @@ class BalanceTest(unittest.TestCase):
         self.assertAlmostEqual(bal.losses, bal.input - bal.loads, delta=1e-12)
         self.assertTrue(any("P1" in n and "Stored energy changed;" in n for n in bal.notes), bal.notes)
 
+    def test_power_tran_preserves_saved_max_step(self) -> None:
+        import contextlib
+        import io
+        from kispice.features import balance as balance_feature
+
+        seen = []
+        fake_answer = {"input": 1.0, "loads": 0.9, "losses": 0.1, "efficiency": 0.9, "error": 0.0, "parts": [], "unknown": [], "notes": []}
+
+        def fake_run(proj, analysis, expressions):
+            seen.append(dict(analysis))
+            return SimpleNamespace(ok=True, run=SimpleNamespace(delete=lambda: None))
+
+        fake_sim = SimpleNamespace(run=fake_run, close=lambda: None)
+        proj_tran = SimpleNamespace(bench={"analysis": {"type": "tran", "stop": 1e-3, "max_step": 5e-9, "start": 0.0, "step": None, "uic": False, "startup": False}, "vars": []})
+        proj_op = SimpleNamespace(bench={"analysis": {"type": "op"}, "vars": []})
+        fake_bal = SimpleNamespace(answer=lambda: fake_answer)
+
+        for proj, stop, expected in (
+            (proj_tran, "1m", {"type": "tran", "stop": "1m", "max_step": 5e-9, "start": 0.0, "step": None, "uic": False, "startup": False}),
+            (proj_tran, "2m", {"type": "tran", "stop": "2m", "max_step": 5e-9, "start": 0.0, "step": None, "uic": False, "startup": False}),
+            (proj_op, "1m", {"type": "tran", "stop": "1m"}),
+        ):
+            seen.clear()
+            args = parser().parse_args(["power", "proj", "--tran", stop])
+            with mock.patch.object(balance_feature, "open_project", return_value=proj), mock.patch.object(
+                balance_feature, "Simulator", return_value=fake_sim
+            ), mock.patch.object(balance_feature, "power_balance", return_value=fake_bal), contextlib.redirect_stdout(io.StringIO()):
+                balance_feature.power_cmd(args)
+            self.assertEqual(seen, [expected])
+
 
 if __name__ == "__main__":
     unittest.main()

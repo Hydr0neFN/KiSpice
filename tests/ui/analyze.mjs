@@ -220,6 +220,17 @@ const scenario = async ({ page, shot, until, click, fill, forgive }) => {
   page.on('request', countExports);
   await clickInGroup(page, 'spectrum', 'CSV');
 
+  // Reversed bounds (start after end) are refused with a clear message and no plot.
+  await set(`${spectrumGroup} input[title="Spectrum start time"]`, '4m');
+  await set(to, '1m');
+  const reversed = page.waitForResponse((r) => new URL(r.url()).pathname === spectrumPath);
+  await clickInGroup(page, 'spectrum', 'Compute spectrum');
+  assert((await reversed).status() === 422, 'The 4 to 1 ms reversed spectrum should fail');
+  await until((sel) => /Spectrum start time must be less than end time\./.test(document.querySelector(sel)?.textContent || ''), `${spectrumGroup} .error-inline`);
+  forgive(new RegExp(`^422 POST ${spectrumPath}$|^console: Failed to load resource: the server responded with a status of 422(?: \\([^)]+\\))?$`));
+  assert(!await page.$(`${spectrumGroup} .study-result`), 'Expected no spectrum plot for reversed bounds');
+  await set(`${spectrumGroup} input[title="Spectrum start time"]`, '1m');
+
   await set(to, '3m');
   await clickInGroup(page, 'spectrum', 'Compute spectrum');
   await showSpectrum();

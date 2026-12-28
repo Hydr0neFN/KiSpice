@@ -344,6 +344,51 @@ class RealExports(Files):
         self.assertEqual(project.models["U2"].origin, "ltspice")
         self.assertEqual(project.models["U2"].title, "LTspice model MyRef")
 
+    def test_short_legacy_node_sequence_warns_only_when_pin_reused(self) -> None:
+        from kispice.kicad.design import Component, Design, Pin
+        from kispice.kicad.spicefile import read_netlist
+
+        def build_design(seq: str, pin1_net: str = "GND", sim_pins: str = "") -> Design:
+            fields = {"Spice_Primitive": "X", "Spice_Model": "DIV3", "Spice_Lib_File": "div.lib"}
+            if seq:
+                fields["Spice_Node_Sequence"] = seq
+            if sim_pins:
+                fields["Sim.Pins"] = sim_pins
+            pins = {
+                "1": Pin("U1", "1", "", "passive", pin1_net),
+                "2": Pin("U1", "2", "", "passive", "VIN"),
+                "3": Pin("U1", "3", "", "passive", "OUT_BADSEQ"),
+            }
+            return Design("seq", components={"U1": Component(ref="U1", value="DIV3", fields=fields, pins=pins)}, ground="GND")
+
+        with tempfile.TemporaryDirectory(prefix="kispice-seq-") as tmp:
+            net = Path(tmp) / "export.cir"
+            net.write_text(".title t\nXU1 VIN OUT_BADSEQ OUT_BADSEQ DIV3\n.end\n", encoding="utf-8")
+
+            # Short legacy sequence reusing pin 3 twice -> exact warning.
+            parsed = read_netlist(net, build_design("2 3"))
+            self.assertEqual(parsed.parts["U1"].pins, ["2", "3", "3"])
+            self.assertEqual(parsed.parts["U1"].notes, [
+                "U1: Spice_Node_Sequence has 2 entries for 3 model terminals; KiCad maps pin 3 twice. Check the pin sequence."
+            ])
+
+            # Corrected 3-entry sequence -> no warning.
+            net.write_text(".title t\nXU1 VIN OUT_BADSEQ GND DIV3\n.end\n", encoding="utf-8")
+            parsed_ok = read_netlist(net, build_design("2 3 1"))
+            self.assertEqual(parsed_ok.parts["U1"].pins, ["2", "3", "1"])
+            self.assertEqual(parsed_ok.parts["U1"].notes, [])
+
+            # Distinct pins tied to the same net -> no warning even with repeated net tokens.
+            net.write_text(".title t\nXU1 VIN OUT_BADSEQ OUT_BADSEQ DIV3\n.end\n", encoding="utf-8")
+            parsed_tied = read_netlist(net, build_design("2 3 1", pin1_net="OUT_BADSEQ"))
+            self.assertEqual(parsed_tied.parts["U1"].notes, [])
+            parsed_short_tied = read_netlist(net, build_design("2 3", pin1_net="OUT_BADSEQ"))
+            self.assertEqual(parsed_short_tied.parts["U1"].notes, [])
+
+            # Sim.Pins overrides legacy Spice_Node_Sequence -> no warning.
+            parsed_sim_pins = read_netlist(net, build_design("2 3", sim_pins="1=a 2=b 3=c"))
+            self.assertEqual(parsed_sim_pins.parts["U1"].notes, [])
+
 
 def _legacy_schematic():
     root = "11111111-0000-4000-8000-000000000001"

@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import math
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 from kispice.__main__ import parser
 from kispice.expr import ExprError, Wave
+from kispice.features import spectrum as spectrum_feature
 from kispice.sim.spectrum import WINDOWS, _WINDOW_COEFFS, _estimate_shift, fft, spectrum, spectrum_csv
 
 
@@ -240,6 +245,81 @@ class SpectrumTest(unittest.TestCase):
         deck_64 = Builder(design, {}, bench).build({"type": "tran", "stop": 0.05, "start": 0.0, "step": None, "max_step": None, "uic": False, "sine_steps": 64})
         self.assertIn("6.25e-05", deck_default.commands[0])
         self.assertIn("1.5625e-05", deck_64.commands[0])
+
+    def test_reversed_or_equal_bounds_are_refused(self) -> None:
+        times = [i * 1e-4 for i in range(256)]
+        ys = [math.sin(2.0 * math.pi * 1000.0 * t) for t in times]
+        wave = Wave(times, ys, "time")
+        for low, high in ((0.015, 0.005), (0.01, 0.01)):
+            with self.subTest(low=low, high=high):
+                with self.assertRaisesRegex(ExprError, "Spectrum start time must be less than end time."):
+                    spectrum(wave, low=low, high=high)
+        # Ordered and omitted bounds still work.
+        self.assertGreater(len(spectrum(wave, low=0.005, high=0.015).peaks), 0)
+        self.assertGreater(len(spectrum(wave).peaks), 0)
+
+    def test_spectrum_cmd_step_saved_tran_and_peak_heading(self) -> None:
+        n = 512
+        times = [i * 0.01 / n for i in range(n + 1)]
+        wave = Wave(times, [math.sin(2.0 * math.pi * 1000.0 * t) for t in times], "time")
+        seen = []
+
+        def fake_run(proj, analysis, expressions):
+            seen.append(dict(analysis))
+            return SimpleNamespace(ok=True, trace=lambda expr: wave, run=SimpleNamespace(delete=lambda: None))
+
+        fake_sim = SimpleNamespace(run=fake_run, close=lambda: None)
+        proj_tran = SimpleNamespace(bench={"analysis": {"type": "tran", "stop": 0.05, "max_step": 1e-6, "start": 0.0, "step": None, "uic": False, "startup": False}})
+        proj_op = SimpleNamespace(bench={"analysis": {"type": "op"}})
+
+        # Saved transient without --tran uses saved analysis and shows "Amplitude (peak)".
+        out = io.StringIO()
+        args = parser().parse_args(["spectrum", "proj", "V(/OUT)"])
+        with mock.patch.object(spectrum_feature, "open_project", return_value=proj_tran), mock.patch.object(
+            spectrum_feature, "Simulator", return_value=fake_sim
+        ), contextlib.redirect_stdout(out):
+            code = spectrum_feature.spectrum_cmd(args)
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, [dict(proj_tran.bench["analysis"], sine_steps=64)])
+        self.assertIn("Amplitude (peak)", out.getvalue())
+
+        # Explicit --tran preserves saved max_step.
+        seen.clear()
+        args = parser().parse_args(["spectrum", "proj", "V(/OUT)", "--tran", "20m"])
+        with mock.patch.object(spectrum_feature, "open_project", return_value=proj_tran), mock.patch.object(
+            spectrum_feature, "Simulator", return_value=fake_sim
+        ), contextlib.redirect_stdout(io.StringIO()):
+            spectrum_feature.spectrum_cmd(args)
+        self.assertEqual(seen, [dict(proj_tran.bench["analysis"], stop="20m", sine_steps=64)])
+
+        # --tran with --step sets max_step.
+        seen.clear()
+        args = parser().parse_args(["spectrum", "proj", "V(/OUT)", "--tran", "50m", "--step", "1u"])
+        with mock.patch.object(spectrum_feature, "open_project", return_value=proj_op), mock.patch.object(
+            spectrum_feature, "Simulator", return_value=fake_sim
+        ), contextlib.redirect_stdout(io.StringIO()):
+            spectrum_feature.spectrum_cmd(args)
+        self.assertEqual(seen, [{"type": "tran", "stop": "50m", "max_step": 1e-6, "sine_steps": 64}])
+
+        # Non-transient bench without --tran and explicit --ac/--dc are refused.
+        for bad_proj, argv, pattern in (
+            (proj_op, ["spectrum", "proj", "V(/OUT)"], "spectrum needs --tran STOP"),
+            (proj_tran, ["spectrum", "proj", "V(/OUT)", "--ac", "10", "1k"], "spectrum needs --tran STOP"),
+            (proj_tran, ["spectrum", "proj", "V(/OUT)", "--dc", "V1", "0", "5", "1"], "spectrum needs --tran STOP"),
+            (proj_tran, ["spectrum", "proj", "V(/OUT)", "--step", "1u"], "--step can only be used with --tran"),
+            (proj_op, ["spectrum", "proj", "V(/OUT)", "--tran", "50m", "--step", "0"], "positive finite time"),
+            (proj_op, ["spectrum", "proj", "V(/OUT)", "--tran", "50m", "--step=-1u"], "positive finite time"),
+            (proj_op, ["spectrum", "proj", "V(/OUT)", "--tran", "50m", "--step", "abc"], "positive finite time"),
+        ):
+            with self.subTest(argv=argv):
+                args = parser().parse_args(argv)
+                with mock.patch.object(spectrum_feature, "open_project", return_value=bad_proj):
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        spectrum_feature.spectrum_cmd(args)
+
+        subparsers = next(a for a in parser()._actions if a.choices).choices
+        step_action = next(a for a in subparsers["spectrum"]._actions if "--step" in a.option_strings)
+        self.assertEqual(step_action.help, "Longest time step for --tran, for example 1u.")
 
 
 if __name__ == "__main__":

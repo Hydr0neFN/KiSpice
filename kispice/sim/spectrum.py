@@ -205,6 +205,8 @@ def spectrum(wave: Wave, low: Optional[float] = None, high: Optional[float] = No
         raise ExprError("Spectrum needs a real transient trace.")
     if len(wave) < MIN_SAMPLES:
         raise ExprError("Spectrum needs at least %d samples (got %d)." % (MIN_SAMPLES, len(wave)))
+    if low is not None and high is not None and low >= high:
+        raise ExprError("Spectrum start time must be less than end time.")
     part = _window(wave, low, high) if low is not None or high is not None else wave
     if len(part) < MIN_SAMPLES:
         raise ExprError("Spectrum needs at least %d samples in the window (got %d)." % (MIN_SAMPLES, len(part)))
