@@ -286,7 +286,29 @@ const cooling = async ({ page, shot, until, click, fill }) => {
   await saved('plate', null);
   await until(() => !document.querySelector('#tab-heat [aria-label="Cold plate side"]'));
 
-  await set('Air speed (m/s)', '2');
+  // Enter clears the air speed error when the value is restored without leaving the field.
+  const air = '#tab-heat input[aria-label="Air speed (m/s)"]';
+  await fill(air, '2');
+  await page.keyboard.press('Enter');
+  await saved('air', 2);
+  const typeAir = async (value) => {
+    await page.$eval(air, (el) => {
+      if (document.activeElement !== el) throw new Error('Air speed lost focus');
+      el.select();
+    });
+    await page.keyboard.type(value);
+    await page.keyboard.press('Enter');
+  };
+  await typeAir('-5');
+  await until((sel) => {
+    const el = document.querySelector(sel);
+    const error = document.getElementById(el?.getAttribute('aria-describedby') || '');
+    return el?.getAttribute('aria-invalid') === 'true' && error?.textContent === 'The value must be 0 or more.';
+  }, air);
+  await typeAir('2');
+  assert(await page.$eval(air, (el) => document.activeElement === el && el.value === '2'
+    && !el.hasAttribute('aria-invalid') && !el.hasAttribute('aria-describedby') && !el.classList.contains('wrong')
+    && !el.closest('.cooling-group').querySelector('.number-error')), 'Enter did not clear the air speed error in place');
   await saved('air', 2);
   await set('Box surface (m²)', '0.06');
   await saved('box', 0.06);

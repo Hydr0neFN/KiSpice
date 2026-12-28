@@ -5,6 +5,76 @@ const assert = (ok, message) => {
   if (!ok) throw new Error(message);
 };
 
+const tuneTarget = async ({ page, until, api, click, fill }) => {
+  await page.evaluate(() => import('/js/core.js').then((c) => c.editBench((b) => {
+    b.analysis = { type: 'ac', source: 'SIG1', start: 10, stop: '100k', points: 20 };
+  })));
+  await click('#plot-toggle');
+  await click('#for-tune');
+  await fill('#tab-tune input[aria-label="Value to find"]', 'C5');
+  await click('.picker-list [role="option"] ::-p-text(C5)');
+
+  const measure = '#tab-tune input[aria-label="Measurement to reach"]';
+  const target = '#tab-tune input[aria-label="Target"]';
+  const find = '#tab-tune button::-p-text(Find it)';
+  const posts = [];
+  const isSolve = (req) => req.method() === 'POST' && new URL(req.url()).pathname === '/api/solve';
+  const countSolve = (req) => { if (isSolve(req)) posts.push(JSON.parse(req.postData())); };
+  page.on('request', countSolve);
+
+  for (const delayed of [false, true]) {
+    if (delayed) {
+      await fill(measure, 'max(V(/OUT))');
+      await page.evaluate(() => document.activeElement.blur());
+      await until((sel) => document.querySelector(sel)?.value.endsWith('V'), target);
+      await fill(target, '2');
+      await page.keyboard.press('Enter');
+      await page.evaluate(() => {
+        const real = window.fetch;
+        const held = new Promise((resolve) => {
+          window.releaseExplain = () => { window.fetch = real; resolve(); };
+        });
+        window.fetch = async (url, opts) => {
+          const answer = await real(url, opts);
+          if (url.startsWith('/api/explain?expr=bw(')) await held;
+          return answer;
+        };
+      });
+    }
+    await fill(measure, 'bw(V(/OUT))');
+    await fill(target, '1 kHz'); // Clicking Is commits So that. Do not wait for a redraw.
+    await page.keyboard.press('Enter');
+    const count = posts.length;
+    const reply = page.waitForResponse((r) => isSolve(r.request()));
+    await click(find);
+    if (delayed) {
+      await new Promise((r) => setTimeout(r, 250)); // Keep the reply held through a redraw check.
+      assert(await page.$eval(target, (e) => e.value === '1 kHz' && !e.hasAttribute('aria-invalid')), 'Pending explanation lost the Target draft');
+      assert(posts.length === count, 'Find it ran before the measurement unit was known');
+      await page.evaluate(() => window.releaseExplain());
+    }
+    const { id } = await (await reply).json();
+    assert(posts.length === count + 1 && posts.at(-1).path === 'C5' && posts.at(-1).target === 1000, `Wrong solve request: ${JSON.stringify(posts.at(-1))}`);
+    await until((sel) => document.querySelector(sel)?.value.replace('\u00a0', ' ') === '1 kHz'
+      && [...document.querySelectorAll('#tab-tune .chart-name')].some((el) => el.textContent === 'bw(V(/OUT)) for each C5. Dashed: the target.')
+      && !document.querySelector('#tab-tune .progress-row'), target);
+    const job = await api('GET', `/api/jobs/${id}`);
+    assert(job.result?.target === 1000, `Wrong solve result target: ${job.result?.target}`);
+  }
+
+  await fill(target, '1 V');
+  await page.keyboard.press('Enter');
+  await click(find);
+  await until((sel) => {
+    const el = document.querySelector(sel);
+    const error = document.getElementById(el?.getAttribute('aria-describedby') || '');
+    return document.activeElement === el && el?.getAttribute('aria-invalid') === 'true'
+      && error?.textContent === '1 V is a voltage. This box needs Hz.';
+  }, target);
+  assert(posts.length === 2, 'Find it submitted a solve with an invalid Target');
+  page.off('request', countSolve);
+};
+
 const scenario = async ({ page, shot, until, api, click, fill, forgive }) => {
   const core = (fn, ...args) => page.evaluate(new Function('args', `return import('/js/core.js').then((core) => (${fn})(core, ...args))`), args);
 
@@ -321,4 +391,7 @@ const scenario = async ({ page, shot, until, api, click, fill, forgive }) => {
   await until(() => !document.querySelector('dialog[open]'));
 };
 
-await bench('basics', scenario, { keepBench: false });
+await bench('basics', async (context) => {
+  await scenario(context);
+  await tuneTarget(context);
+}, { keepBench: false });

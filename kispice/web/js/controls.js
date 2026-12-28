@@ -85,10 +85,10 @@ export function keepPlace(root, work) {
 /**
  * The drawing of a panel. render() returns its content.
  * draw() draws now: for an action of the user. later() waits while the user types in the panel or holds a mouse button on it: a click needs the same
- * button at both ends. An answer of the server uses later().
+ * button at both ends. An answer of the server uses later(). wait() can hold that redraw for a panel's own edit.
  * A button that changes its name needs data-key.
  */
-export function panel(root, render) {
+export function panel(root, render, wait = () => false) {
   let timer = 0; // the next look at a user who is busy, while a drawing waits
   let presses = 0;
   let held = 0; // the number of the press that holds the panel, or 0
@@ -100,7 +100,7 @@ export function panel(root, render) {
   // Look again and again: there are many ways to end the typing, and some fields keep their events for themselves.
   const later = () => {
     clearTimeout(timer);
-    if (held || isEditing(root)) timer = setTimeout(later, 100);
+    if (held || isEditing(root) || wait()) timer = setTimeout(later, 100);
     else draw();
   };
   const release = () => {
@@ -186,12 +186,15 @@ addEventListener('scroll', pruneFloatingErrors, true);
 /**
  * A box for a number with a unit. onChange gets a number, or a text such as "{2*K}".
  * value: a number or such a text. empty: the text for no value (then onChange can get null).
+ * unit: a string or a getter. A getter can return null while the unit is not known. Edits wait for the unit.
  */
 export function numberBox({ value = null, unit = '', title = '', onChange, empty = null, digits = 5, min = undefined, max = Infinity, showUnit = true }) {
-  const floor = min === undefined ? (NON_NEGATIVE.has(canonicalUnit(unit)) ? 0 : -Infinity) : min;
-  const plain = typeof value === 'string' ? parseNumber(value, unit) : NaN; // a bench file can hold "50m"
+  const dynamic = typeof unit === 'function';
+  const getUnit = dynamic ? unit : () => unit;
+  const floorFor = (name) => min === undefined ? (NON_NEGATIVE.has(canonicalUnit(name)) ? 0 : -Infinity) : min;
+  const plain = typeof value === 'string' ? parseNumber(value, getUnit()) : NaN; // a bench file can hold "50m"
   let present = Number.isNaN(plain) ? value : plain;
-  const show = () => (typeof present === 'string' ? present : present === null || present === undefined ? '' : fmt(present, showUnit ? unit : '', digits));
+  const show = () => (typeof present === 'string' ? present : present === null || present === undefined ? '' : fmt(present, showUnit ? getUnit() : '', digits));
   const input = h('input', { class: 'number', type: 'text', inputmode: 'text', spellcheck: 'false', autocomplete: 'off', title, 'aria-label': title, value: show(), placeholder: empty ?? '' });
   let errEl = null;
   const placeError = () => {
@@ -232,7 +235,7 @@ export function numberBox({ value = null, unit = '', title = '', onChange, empty
     errEl.textContent = text;
     placeError();
   };
-  const commit = () => {
+  const commit = (name) => {
     const text = input.value.trim();
     if (text === '' && empty !== null) {
       wrong('');
@@ -244,7 +247,8 @@ export function numberBox({ value = null, unit = '', title = '', onChange, empty
       if (text !== present) onChange((present = text));
       return true;
     }
-    const { value: number, error } = checkNumber(text, unit);
+    const { value: number, error } = checkNumber(text, name);
+    const floor = floorFor(name);
     if (Number.isNaN(number)) wrong(error);
     else if (number < floor || number > max) wrong(`The value must be ${Number.isFinite(max) ? `between ${editText(floor)} and ${editText(max)}` : `${editText(floor)} or more`}.`);
     else {
@@ -254,21 +258,29 @@ export function numberBox({ value = null, unit = '', title = '', onChange, empty
     }
     return false;
   };
-  let before = '';
+  let before = dynamic ? input.value : '';
+  const display = () => {
+    input.value = show();
+    if (dynamic) before = input.value;
+  };
+  input.hasDraft = () => input.value !== before || input.classList.contains('wrong');
   input.addEventListener('focus', () => {
-    if (!input.classList.contains('wrong')) input.value = before = editText(present, unit);
+    if (dynamic ? !input.hasDraft() : !input.classList.contains('wrong')) input.value = before = editText(present, getUnit());
     input.select();
   });
   input.addEventListener('blur', () => {
-    if (input.value === before || commit()) {
+    const name = getUnit();
+    if (name !== null && (input.value === before || commit(name))) {
       wrong('');
-      input.value = show();
+      display();
     }
   });
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
-      if (input.value === before || commit()) {
-        input.value = before = editText(present, unit);
+      const name = getUnit();
+      if (name !== null && (input.value === before || commit(name))) {
+        wrong('');
+        input.value = before = editText(present, name);
         input.select();
       }
     } else if (e.key === 'Escape') {
@@ -276,13 +288,15 @@ export function numberBox({ value = null, unit = '', title = '', onChange, empty
       wrong('');
       input.blur();
     } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && typeof present !== 'string') {
-      const number = parseNumber(input.value, unit);
+      const name = getUnit();
+      if (name === null) return;
+      const number = parseNumber(input.value, name);
       if (Number.isNaN(number)) return;
       const step = 10 ** (Math.floor(Math.log10(Math.abs(number) || 1)) - 1);
       const next = Number((number + (e.key === 'ArrowUp' ? step : -step)).toPrecision(6));
-      if (next >= floor && next <= max) {
-        input.value = editText(next, unit);
-        commit();
+      if (next >= floorFor(name) && next <= max) {
+        input.value = editText(next, name);
+        commit(name);
         before = input.value;
       }
     } else return;
@@ -293,11 +307,17 @@ export function numberBox({ value = null, unit = '', title = '', onChange, empty
     present = next;
     if (document.activeElement !== input) {
       wrong('');
-      input.value = show();
+      display();
     }
   };
   input.validate = () => {
-    if (input.classList.contains('wrong') || document.activeElement === input || input.value !== show()) return commit();
+    const name = getUnit();
+    if (name === null) return false;
+    if (dynamic) {
+      if (input.hasDraft() && !commit(name)) return false;
+      if (document.activeElement === input) before = input.value;
+      else display();
+    } else if (input.classList.contains('wrong') || document.activeElement === input || input.value !== show()) return commit(name);
     return true;
   };
   return input;

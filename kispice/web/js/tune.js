@@ -13,6 +13,8 @@ let stars = new Set();
 const sweep = { path: '', low: null, high: null, count: 10, log: true, series: '', row: null, error: '' };
 const goal = { expr: '', unit: '', error: '' }; // the measurement of "Find a value" and of "Tolerances"
 const seek = { path: '', target: 2, row: null, error: '', result: null, circuit: 0, used: null };
+let goalRequest = null;
+let finding = false;
 const effects = { row: null, error: '', result: null, circuit: 0 };
 const monte = { count: 100, row: null, error: '', result: null, values: [], circuit: 0 };
 const plan = { changes: [], locks: [], chosen: [] }; // chosen: the parts with a tick
@@ -214,21 +216,32 @@ function take(state, news) {
 }
 
 /** Find the unit of the measurement, or what is wrong in it. */
-const readGoal = single(async () => {
-  try {
-    const { unit } = await api('GET', `/api/explain?expr=${encodeURIComponent(goal.expr)}`);
-    take(goal, { unit, error: '' });
-  } catch (error) {
-    take(goal, { unit: '', error: error.message });
-  }
-});
+function readGoal() {
+  const { expr } = goal;
+  if (goalRequest?.expr === expr) return goalRequest.done;
+  const request = { expr };
+  goalRequest = request;
+  request.done = (async () => {
+    let news;
+    try {
+      const { unit } = await api('GET', `/api/explain?expr=${encodeURIComponent(expr)}`);
+      news = { unit, error: '' };
+    } catch (error) {
+      news = { unit: '', error: error.message };
+    }
+    if (goalRequest !== request) return;
+    goalRequest = null;
+    take(goal, news);
+  })();
+  return request.done;
+}
 
 const goalBox = (title) => h('input', {
   type: 'text', class: ['code', goal.error && 'wrong'], value: goal.expr, 'aria-label': title, title: goal.error || title, spellcheck: 'false', autocomplete: 'off',
   onchange: (e) => {
     goal.expr = e.target.value.trim();
-    view.later(); // two boxes show this text
     readGoal();
+    view.later(); // two boxes show this text
   },
 });
 
@@ -315,14 +328,34 @@ function seekResult() {
     h('div', { class: 'chart-box' }, line(result.tried, { xUnit: item.unit, yUnit: result.unit, log: Boolean(item.log), target: result.target, mark: result.found ? { x: result.value, y: result.result } : null })));
 }
 
+async function runSeek(target) {
+  if (finding || seek.row) return;
+  const { expr } = goal;
+  finding = true;
+  try {
+    await readGoal();
+    if (!target.isConnected || goal.expr !== expr || goalRequest || goal.error) return;
+    if (!target.validate()) {
+      target.focus();
+      return;
+    }
+  } finally {
+    finding = false;
+  }
+  seek.used = null;
+  return study(seek, '/api/solve', { path: seek.path, expr, target: seek.target });
+}
+
 function seekGroup() {
+  const unit = () => goalRequest || goal.error ? null : goal.unit;
+  const target = numberBox({ value: seek.target, unit, min: -Infinity, title: 'Target', onChange: (v) => { seek.target = v; } });
   return h('div', { class: 'group' },
     h('header', null, h('h3', null, 'Find a value')),
     h('div', { class: 'panel-form' },
       h('label', null, 'Change'), picker({ value: seek.path, options: choices, title: 'Value to find', onChange: (path) => { seek.path = path; } }),
       h('label', null, 'So that'), goalBox('Measurement to reach'),
-      h('label', null, 'Is'), numberBox({ value: seek.target, unit: goal.unit, min: -Infinity, title: 'Target', onChange: (v) => { seek.target = v; } })),
-    h('div', { class: 'panel-run' }, studyButton(seek, 'Find it', () => { seek.used = null; return study(seek, '/api/solve', { path: seek.path, expr: goal.expr, target: seek.target }); }, 'primary')),
+      h('label', null, 'Is'), target),
+    h('div', { class: 'panel-run' }, studyButton(seek, 'Find it', () => runSeek(target), 'primary')),
     studyState(seek),
     seekResult());
 }
@@ -427,6 +460,9 @@ export async function init(root) {
     loadStars();
     fillForms();
     return [slidersGroup(), planGroup(), variablesGroup(), sweepGroup(), seekGroup(), tolerancesGroup()];
+  }, () => {
+    const el = document.activeElement;
+    return finding || (root.contains(el) && el.getAttribute('aria-label') === 'Target' && el.hasDraft());
   });
   view.draw();
   wantPlan();
