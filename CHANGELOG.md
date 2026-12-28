@@ -60,7 +60,8 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - **CSV signals (generator):** KiSpice reads units from the header, such as `(ms)` or `[mV]`, the `Start` and `Increment` columns of an oscilloscope, semicolons with a decimal comma, and tabs. It counts skipped rows, and names the line of a time that goes back or of a value that is not a number. The delay works for CSV and PWL, and the operating point uses the value at 0 s.
 - **Measurements:** `at()` on an AC trace interpolates magnitude and phase. Rise time, fall time, overshoot and settling time refuse a trace that does not change. `bw()` notes a sweep that is too coarse and explains a high-pass trace.
 - **Power balance:** each meter and probe has its own row, so its input resistance no longer looks like an error.
-- **Loop gain:** crossings of -180 degrees below -120 dB no longer give a gain margin.
+- **Loop gain:** crossings of -180 degrees below -120 dB no longer give a gain margin. Notes explain more than one crossing of 0 dB, a negative gain margin of a stable loop, and why a pin without a model cannot take the probe.
+- **Debug:** old rows of the first power-on go away when the operating point fails, and the result of a fault search is marked after a change of the bench.
 - **EMI:** a harmonic without a measurable current says so. `--csv` and `--png` print the reason when every line is refused. A wrong number names its option. A frequency no longer shows as `1e+03 kHz`.
 - **Heat:** an RthJA of 0 or less is refused, and a study says when the board temperature sets a limit of the result. `kispice heat` prints the notes of the parts.
 - **Regulators:** `TPS7A02`, `TPS7A20` and `LD1117S33` use their own dropout, quiescent current and current limit, and an unknown voltage code is reported. `LM317L`, `LM317M` and `TL317` use their own estimated current limit.
@@ -69,7 +70,7 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - **Design variants of KiCad 10:** a note says that KiSpice simulates only the default variant.
 - **Model files:** an encrypted PSpice file with a long header is recognized. A name that is not readable as UTF-8 is refused with the way to convert the file. An `.include` file with only parameters is loaded, a missing one is reported, and a `.subckt` that is there twice with different content gives a warning.
 - **Write to the schematic:** a tuned value keeps the ohm sign, the rating and the tolerance. KiSpice tells which other sheets share the value and refuses two different values for one of them. It refuses sub-sheets of a project in the KiCad 6 format.
-- **Values:** full-width digits, prefixes and decimal points work. `--set` refuses ratings such as `0.1uF/50V` in place of a calculation with them.
+- **Values:** full-width digits, prefixes and decimal points work. A value such as `-10k` gives a note that KiSpice ignored the minus sign. `--set` refuses ratings such as `0.1uF/50V` in place of a calculation with them.
 - **Tune:** Goal seek no longer reports a low target as found when it is out of reach, and dims the old result when the target is invalid. A sweep of the E series can go down. The worst case of the sensitivity includes the nominal value.
 - **Page:** when the connection to KiSpice drops, Run and Stop are off until it is back. Run stops at an invalid analysis setting and shows it. A double-click on a sheet opens that sheet also when two sheets use one file. The labels in the schematic show the shape of a generator and both currents of a pulsed load. The marks **current limit** and **absorbs power** are also right for negative supplies.
 - **LTspice:** the notes name an ignored option, and missing standard files give one note.
