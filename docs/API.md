@@ -59,6 +59,8 @@ What a bench can hold, with the default values.
 
 The design, the bench and the models.
 
+`schematic_batteries` lists the references of fitted, modeled schematic batteries with two distinct connected terminal nets.
+
 ```json
 {
   "rev": 1, "circuit": 1, "name": "sensor-board", "file": "/home/me/sensor-board/sensor-board.kicad_sch",
@@ -71,6 +73,7 @@ The design, the bench and the models.
     }
   ],
   "board": true, "ground": "GND", "grounds": ["GND"], "bench": {"...": "see Changing the bench"}, "new": false, "vars": {},
+  "schematic_batteries": [],
   "tunables": [
     {
       "path": "temperature", "label": "Temperature", "raw": 27, "value": 27.0, "unit": "degC", "low": -40.0, "high": 125.0,
@@ -469,6 +472,7 @@ Result: `{"pin", "f", "db", "phase", "crossover", "phase_margin", "gain_margin",
 ### GET /api/checks
 
 These are the rows for the current bench. `status` is `pass`, `fail`, `unverified` (in range, but it depends on typical models), `error` or `new`. A check is `new` when it has no result yet. For electrical checks, `stale` is true when the circuit changed after the check.
+For an electrical check, a minimum above the maximum is an error after evaluating the bounds.
 
 A check in `bench.checks` has either `expr` or `heat` (`"*"` or a part reference), never both. Temperature checks accept optional `max` (degC), optional `margin` (K, 0 or more, default 0) and optional `analysis` (`op` or `tran`), and forbid `min`. Their result rows include `"heat"`, `"expr"` (`"T(all parts)"` or `"T(REF)"`), `"unit": "degC"`, `"value"` (worst part temperature) and `"max"` (its limit after `margin`). `stale` becomes true when the circuit, `bench.heat` or the board changes.
 

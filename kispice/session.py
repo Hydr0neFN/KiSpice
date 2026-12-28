@@ -715,6 +715,7 @@ class Session:
                           for i, g in enumerate(p.schematic.pages)],
                 "board": p.board_path.exists(), "ground": d.ground, "grounds": d.grounds(), "bench": p.bench, "new": p.bench_is_new, "vars": _safe_values(p.bench),
                 "tunables": self._tunables(), "parts": [self._part(ref) for ref in d.components], "unpowered": benchmod.unpowered(d, p.models, p.bench),
+                "schematic_batteries": [ref for ref, _, _ in benchmod.schematic_batteries(d, p.models)],
                 "suggested": len(benchmod.suggest_sources(d, p.models, p.bench)), "notes": p.notes, "messages": self.messages[-20:], "undo": len(self._undo), "redo": len(self._redo),
                 "runs": [r.view() for r in self.runs.values()], "jobs": [j.view() for j in self.jobs.values() if j.status == "running"], "checks": self.check_rows(),
             }

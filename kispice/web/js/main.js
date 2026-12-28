@@ -191,7 +191,9 @@ function bannerContent() {
     const names = state.unpowered.filter((u) => u.volts).map((u) => netLabel(u.net));
     return { text: `${names.length ? `${names.slice(0, 4).join(', ')}${names.length > 4 ? ' and more' : ''}` : 'Some supply nets'} ${names.length === 1 ? 'has' : 'have'} no supply yet.`, button: [`Add ${state.suggested === 1 ? 'the supply' : `${state.suggested} supplies`}`, (b) => act(b, () => core.api('POST', '/api/supplies', {}))] };
   }
-  if (!state.bench.sources.some((s) => s.on) && !state.parts.some((p) => p.origin === 'kicad')) return { text: 'Nothing powers this circuit. Select a net, then use Attach.' };
+  if (!state.schematic_batteries?.length && !state.bench.sources.some((s) => s.on) && !state.parts.some((p) => p.origin === 'kicad')) {
+    return { text: 'Nothing powers this circuit. Select a net, then use Attach.' };
+  }
   const bad = op?.preflight?.find((p) => p.level === 'error');
   if (bad) return { kind: 'error', text: bad.text, button: ['Show', () => openTab('checks')] };
   return null;

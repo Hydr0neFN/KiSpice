@@ -583,6 +583,17 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   await page.evaluate(() => [...document.querySelectorAll('#tab-checks button')].find((b) => b.textContent === 'Run all').click());
   await until(() => document.querySelector('#tab-checks .check-row .badge')?.textContent === 'fail');
 
+  // An inverted electrical range is an error, not a failed measurement.
+  await core((c) => c.editBench((b) => b.checks.push({ name: 'Inverted range', expr: 'V(+5V)', min: 6, max: 5 })));
+  await until(() => document.querySelector('#tab-checks button[title="Remove Inverted range"]'));
+  await page.evaluate(() => [...document.querySelectorAll('#tab-checks button')].find((b) => b.textContent === 'Run all').click());
+  await until(() => {
+    const row = document.querySelector('#tab-checks button[title="Remove Inverted range"]')?.closest('.check-row');
+    return row?.querySelector('.badge').textContent === 'error' && row.querySelector('.check-text')?.textContent === 'the minimum is above the maximum' && row.querySelector('.check-val').textContent === 'no data';
+  });
+  await click('#tab-checks button[title="Remove Inverted range"]');
+  await until(() => document.querySelectorAll('#tab-checks .check-row').length === 1);
+
   // Temperature limit check: add, run all -> fail, lower margin -> pass, reload -> still present.
   await core((c) => c.editBench((b) => {
     b.heat = { ambient: 25, cell: 2, traces: false, parts: { R1: { power: 1.0, ja: 50, limit: 100 } } };
@@ -594,18 +605,26 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   await until(() => [...document.querySelectorAll('.picker-list [role="option"]')].some((o) => o.textContent.startsWith('R1')));
   await page.evaluate(() => [...document.querySelectorAll('.picker-list [role="option"]')].find((o) => o.textContent.startsWith('R1')).dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })));
   await until(() => document.querySelector('dialog input[aria-label="Check name"]').value === 'R1');
-  await set('dialog input[title="Highest temperature (degC)"]', '100', false);
   await set('dialog input[title="Margin (K)"]', '40', false);
   await page.evaluate(() => [...document.querySelectorAll('dialog footer button')].find((b) => b.textContent === 'Add').click());
   await until(() => document.querySelectorAll('#tab-checks .check-row').length === 2);
+  const heatLimit = (text) => until((wanted) => document.querySelectorAll('#tab-checks .check-row')[1]?.querySelector('.check-meta .hint')?.textContent.replaceAll('\u00a0', ' ') === wanted, text);
+  await heatLimit('Part limit · margin 40 K');
+  await click('#tab-checks button[title="Edit R1"]');
+  await until(() => document.querySelector('dialog[open] input[title="Highest temperature (degC)"]'));
+  await set('dialog input[title="Highest temperature (degC)"]', '100', false);
+  await page.evaluate(() => [...document.querySelectorAll('dialog footer button')].find((b) => b.textContent === 'Save').click());
+  await heatLimit('≤ 100 °C · margin 40 K');
   await page.evaluate(() => [...document.querySelectorAll('#tab-checks button')].find((b) => b.textContent === 'Run all').click());
   await until(() => document.querySelectorAll('#tab-checks .check-row')[1]?.querySelector('.badge')?.textContent === 'fail');
+  await heatLimit('≤ 60 °C');
 
   await page.evaluate(() => document.querySelectorAll('#tab-checks .check-row')[1].querySelector('button[title="Edit R1"]').click());
   await until(() => document.querySelector('dialog[open] input[title="Margin (K)"]'));
   await set('dialog input[title="Margin (K)"]', '0', false);
   await page.evaluate(() => [...document.querySelectorAll('dialog footer button')].find((b) => b.textContent === 'Save').click());
   await until(() => import('/js/core.js').then((c) => c.app.state.bench.checks[1]?.margin === 0));
+  await heatLimit('≤ 100 °C · margin 0 K');
   await page.evaluate(() => [...document.querySelectorAll('#tab-checks button')].find((b) => b.textContent === 'Run all').click());
   await until(() => document.querySelectorAll('#tab-checks .check-row')[1]?.querySelector('.badge')?.textContent === 'pass');
 

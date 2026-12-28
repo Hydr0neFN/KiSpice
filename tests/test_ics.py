@@ -3,13 +3,14 @@ import unittest
 from types import SimpleNamespace
 
 from tests import ngrun
+from kispice import bench
 from kispice.expr import Wave
-from kispice.kicad.design import Component, Pin
+from kispice.kicad.design import Component, Design, Pin
 from kispice.ngspice.deck import OPTIONS, TRAN_OPTIONS, options_line
 from kispice.ngspice.engine import Worker
 from kispice.parts import choose, discrete, ics
 from kispice.parts.model import Writer, sink
-from kispice.sim.checks import _reversed_supplies
+from kispice.sim.checks import _reversed_supplies, preflight
 
 KICAD = ngrun.installed()
 
@@ -69,8 +70,43 @@ class Ics(unittest.TestCase):
                 run = self.run_deck(lines + ["Vcc vcc 0 5", "Rp vcc o 10k", "Vm m 0 1", "Vp p 0 %g" % plus], "op")
                 self.assertAlmostEqual(run.plots[0].read("o")[0], volts, delta=0.03, msg=name)
 
+    def test_jfet_input_opamps_as_followers(self):
+        # These five stock symbols inherit their pins from LM741.
+        pins = {"1": ("NULL", "input", "nc1"), "2": ("-", "input", "out"), "3": ("+", "input", "in"),
+                "4": ("V-", "power_in", "vee"), "5": ("NULL", "input", "nc5"), "6": ("", "output", "out"),
+                "7": ("V+", "power_in", "vcc"), "8": ("NC", "no_connect", "nc8")}
+        for name in ("LF355", "LF356", "LF357", "TL071", "TL081"):
+            with self.subTest(name=name):
+                comp = Component("U1", name, lib="Amplifier_Operational", part=name, description="Single JFET-input operational amplifier",
+                                 pins={n: Pin("U1", n, text, kind, net) for n, (text, kind, net) in pins.items()})
+                model = choose.choose(comp)
+                self.assertEqual((model.kind, model.origin), ("opamp", "generic"))
+                self.assertTrue(model.title.startswith("Op-amp, "))
+                self.assertIsNotNone(model.write)
+                self.assertFalse(model.issue)
+                if name == "LF355":
+                    self.assertEqual(model.title, "Op-amp, typical values of LF355")
+                    self.assertEqual((model.p("GBW"), model.p("SR")), (2.5e6, 5))
+                lines = ["Vpos vcc 0 12", "Vneg vee 0 -12", "Vin in 0 5", "Rload out 0 100k"]
+                model.write(Writer("U1", "u1", lambda n: pins[n][2], lines, lambda block: ""), model)
+                run = self.run_deck(lines, "op")
+                self.assertAlmostEqual(run.plots[0].read("out")[0], 5.0, delta=0.01)
+
 
 class SupplyPins(unittest.TestCase):
+    def test_only_a_fitted_comparator_warns_about_missing_power(self):
+        pins = {n: Pin("U1", n, text, kind, "GND" if n == "4" else None) for n, (text, kind) in PINS.items()}
+        comp = Component("U1", "LM393", lib="Comparator", part="LM393", pins=pins)
+        design = Design("comparator", components={"U1": comp}, nets={"GND": [pins["4"]]}, ground="GND")
+        project = SimpleNamespace(design=design, bench=bench.empty(), notes=[], other_numbers=lambda: [], imported=None)
+        project.models = {"U1": choose.choose(comp)}
+        self.assertEqual([r for r in preflight(project) if r["code"] == "missing-power-pins"], [
+            {"level": "warning", "code": "missing-power-pins", "text": "U1: power pin 8 (V+) is not connected. Place the power unit or check its wiring.", "refs": ["U1"], "nets": []},
+        ])
+        for override in ({"model": {"type": "open"}}, {"fitted": False}):
+            project.models = {"U1": choose.choose(comp, override)}
+            self.assertNotIn("missing-power-pins", [r["code"] for r in preflight(project)])
+
     def test_an_input_is_no_supply(self):
         for names, wanted in (("VS- VCC FIL VEE OUT A2 A4 VS+", "VCC VEE"),  # current monitor
                               ("BW VIN V- OUT V+", "V+ V-"), ("V+ V- I+ I- VCC GND", "VCC GND"), ("VIN GND EN OUT", "VIN GND"),
@@ -96,6 +132,11 @@ class LegacyLibraryParts(unittest.TestCase):
         pins = {str(i): Pin(ref, str(i), name, "passive", "n%d" % i) for i, name in enumerate(pin_names, 1)}
         comp = Component(ref, value, lib=lib, part=part or value, description=description, pins=pins)
         return choose.choose(comp, {}, None)
+
+    def test_a_discrete_jfet_still_uses_a_jfet_model(self):
+        model = self.make("Q1", "J113", ("D", "G", "S"), lib="Transistor_FET", description="N-channel JFET")
+        self.assertEqual((model.kind, model.origin), ("jfet", "generic"))
+        self.assertIsNotNone(model.write)
 
     def test_bjts_and_mosfets_by_pin_names(self):
         bc237 = self.make("Q1", "BC237", ("C", "B", "E"))

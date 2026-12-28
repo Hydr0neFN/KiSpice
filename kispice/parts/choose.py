@@ -183,6 +183,8 @@ def _kind(comp: Component) -> str:
         return "tvs"
     if re.match(r"D_ZENER", part) or "zener" in text:
         return "zener"
+    if lib == "Amplifier_Operational":
+        return "opamp"
     if lib == "Transistor_BJT" or re.match(r"Q_(NPN|PNP|DUAL_NPN|DUAL_PNP)", part) or re.search(r"\b(npn|pnp)\b", text) and count <= 8 and prefix in ("Q", "T", "TR", "U"):
         return "bjt"
     if "jfet" in text or re.match(r"Q_[NP]JFET", part):
@@ -191,7 +193,7 @@ def _kind(comp: Component) -> str:
         return "mosfet"
     if lib == "Comparator" or "comparator" in text and "op amp" not in text:
         return "comparator"
-    if lib == "Amplifier_Operational" or re.search(r"op.?amp|operational amplifier", text):
+    if re.search(r"op.?amp|operational amplifier", text):
         return "opamp"
     if lib == "Regulator_Linear" or re.search(r"linear (voltage )?regulator|low.?drop.?out|\bldo\b", text):
         return "regulator"

@@ -18,6 +18,7 @@ To let an AI draw the schematic and lay out the board, see the sister project [K
 
 - **Measure.** Point at a net, a pin or a part to read voltage, current or power. Click to plot it. A second lead gives the voltage between two nets.
 - **Give power.** Attach a supply with a current limit, a battery, a signal generator or a load to a net. Meters and oscilloscope probes load the circuit as the real ones do.
+  A modeled schematic battery on two connected nets powers the circuit; a bench supply across it at a different voltage produces a warning without stopping the run.
 - **Tune.** Move a slider and see the result at once. Sweep a value, find the value that gives a result, take it from an E-series, and write it back to the schematic.
   Variables move several values together. Monte Carlo, a sensitivity list and the worst case show what the tolerances do.
 - **Analyze** (new in 0.3). Get the spectrum of a signal, the noise and the parts that make most of it, the gain and phase margin of a loop that stays closed, and the power of each part with the efficiency.
@@ -118,6 +119,10 @@ Leave KiSpice open while you work in KiCad. When you save the schematic, the PCB
 | A part with simulation fields in the schematic | the model of these fields |
 | Any part, when you choose it | a model of your LTspice library, a SPICE, S-parameter or IBIS file, your own SPICE text, or a constant supply current |
 | All other ICs | open. KiSpice says so and does not invent a model |
+
+A symbol from Amplifier_Operational uses an op-amp model even when its description says JFET input.
+KiSpice warns when a built-in op-amp or comparator has an unconnected supply pin; place and wire the power unit if it is separate.
+Parts excluded from simulation are listed separately from DNP parts in Checks and kispice op.
 
 KiSpice can use 5,702 of the 9,967 models in the library of LTspice 26. Nearly all others are compiled or encrypted (LT1013 is one of them): only LTspice can run them, and KiSpice does
 not decrypt them. On LTspice 26.2 for Windows, KiSpice reads `LTspiceLib.db` directly and unpacks your own `lib` tree into the local cache on your computer (it never sends or publishes it). Set `KISPICE_LTSPICE` to a `lib` folder or to `LTspiceLib.db` if needed. An LTspice schematic (`.asc`) runs too: [import it in KiCad](docs/LTSPICE.md#an-ltspice-schematic), and KiSpice takes its sources and its analysis.

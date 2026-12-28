@@ -20,6 +20,7 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 
 ### Repaired
 
+- JFET-input op-amps use op-amp models. KiSpice recognizes wired schematic batteries and warns about conflicting supplies or missing amplifier power pins. Checks lists excluded parts separately, rejects inverted electrical bounds, and shows temperature margins before a run.
 - PCB files larger than 64 MiB are refused without advice to resave them.
 - **Windows, security:** KiSpice no longer starts a program with a name such as `kicad-cli.bat` from the folder of the project. Before, `kispice` in a downloaded folder could start it when KiCad was not in its usual place.
 - **macOS:** the page opens at once also when the name service of the network is slow. Before, this could take 35 s.

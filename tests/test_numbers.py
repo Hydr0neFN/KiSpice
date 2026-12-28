@@ -604,6 +604,18 @@ class StressAndChecksTest(unittest.TestCase):
         self.assertIn("SIG1", row["text"])
         self.assertIn("/X", row["text"])
 
+    def test_check_rejects_inverted_bounds_after_evaluating_them(self) -> None:
+        project = _fake_project(_simple_design(), {"R1": _resistor_model("R1", 1000.0)}, bench.normalize({}))
+        result = SimpleNamespace(ok=True, values={"CAP": 5.0}, deck=SimpleNamespace(left_out=[]), value=lambda expr: 5.0)
+        for low, high in ((6, 5), ("{CAP + 1}", "{CAP}")):
+            with self.subTest(low=low, high=high):
+                row = checks.judge(project, result, {"expr": "V(/VIN)", "min": low, "max": high})
+                self.assertEqual((row["status"], row["text"], row["value"]), ("error", "the minimum is above the maximum", None))
+        for low, high in ((5, 5), (5, None), (None, 5)):
+            with self.subTest(low=low, high=high):
+                row = checks.judge(project, result, {"expr": "V(/VIN)", "min": low, "max": high})
+                self.assertEqual((row["status"], row["value"]), ("pass", 5.0))
+
 
 class ResistorFloorAndCliTest(unittest.TestCase):
     def _written_r(self, ohms: float) -> str:

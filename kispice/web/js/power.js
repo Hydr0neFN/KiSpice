@@ -387,7 +387,10 @@ function render() {
 
   const { sources, loads, instruments } = app.state.bench;
   const addBtn = h('button', { class: 'btn small', type: 'button', onclick: (e) => openAddMenu(e.currentTarget) }, icon('plus'), 'Add');
-  const own = app.state.parts.filter((p) => /^[VI]$/.test(p.element) && !p.open).map((p) => p.ref);
+  const own = [...new Set([
+    ...app.state.parts.filter((p) => p.kind !== 'battery' && /^[VI]$/.test(p.element) && !p.open).map((p) => p.ref),
+    ...(app.state.schematic_batteries || []),
+  ])];
   const firstTime = app.state.new && !sources.length && !own.length;
 
   const parts = [];

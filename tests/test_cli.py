@@ -8,6 +8,7 @@ import errno
 import io
 import json
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -22,7 +23,14 @@ from tests import ngrun
 from tests.test_emi_feature import _FakeProject, _FakeResult
 
 SENSOR = Path(__file__).resolve().parent.parent / "examples" / "sensor-board"
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
 KICAD = ngrun.installed()
+
+CIRCUIT_SOURCES = [{"id": "PSU1", "type": "psu", "plus": "/VCC", "volts": 12},
+                   {"id": "PSU2", "type": "psu", "plus": "/IN", "volts": 5}]
+POWER_HINT = "Place the power unit or check its wiring."
+PARALLEL_WARNING = "BAT1 and BT1 drive the same nets at different voltages; one can feed the other."
+CELL_DNP = '(dnp no)\n\t\t(uuid "bd511c00-32ed-4aba-b4f7-200442819110")'
 
 
 def _copy_example(name: str, with_bench: bool = True) -> Path:
@@ -176,6 +184,140 @@ class CliOpenTests(unittest.TestCase):
 
 @unittest.skipUnless(KICAD, "KiCad is not installed")
 class CliIntegrationTests(unittest.TestCase):
+    def _fixture(self, name: str) -> Path:
+        tmp = Path(tempfile.mkdtemp(prefix="kispice-cli-"))
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        folder = tmp / name
+        shutil.copytree(FIXTURES / name, folder)
+        return folder
+
+    def _op(self, folder, *, plain=False, **bench):
+        if bench:
+            (folder / (folder.name + ".kispice.json")).write_text(json.dumps(bench), encoding="utf-8")
+        code, out, err = _run_cli(["op"] + ([] if plain else ["--json"]), folder)
+        return code, out if plain else json.loads(out), err
+
+    def test_op_schematic_battery_and_parallel_bench_sources(self):
+        folder = self._fixture("schematic-battery")
+        code, data, err = self._op(folder)
+        self.assertEqual(code, 0, err)
+        self.assertAlmostEqual(data["voltages"]["/VBAT"], 2.999994, delta=1e-6)
+        self.assertEqual(data["supplies"], {})
+        self.assertFalse({"no-source", "parallel-battery"} & {r["code"] for r in data["warnings"]})
+
+        battery = {"id": "BAT1", "type": "battery", "plus": "BT1.1", "volts": "{SET}", "rout": 0.1}
+        bench = {"sources": [battery], "vars": [{"name": "SET", "value": 3.7}]}
+        code, _, err = self._op(folder, plain=True, **bench)
+        self.assertEqual(code, 0, err)
+        self.assertIn("warning: " + PARALLEL_WARNING, err.splitlines())
+        code, data, err = self._op(folder)
+        self.assertEqual(code, 0, err)
+        self.assertAlmostEqual(data["voltages"]["/VBAT"], 3.35, delta=1e-5)
+        self.assertAlmostEqual(data["supplies"]["BAT1"]["amps"], 3.5, delta=0.001)
+        self.assertEqual([r for r in data["warnings"] if r["code"] == "parallel-battery"], [
+            {"level": "warning", "code": "parallel-battery", "text": PARALLEL_WARNING, "refs": ["BT1"], "nets": ["/VBAT", "/GND"]},
+        ])
+
+        for edit, warned in (({"on": False}, False), ({"volts": 3}, False), ({"volts": 3.000000002}, False),
+                             ({"plus": "0", "minus": "vbat", "volts": 3.7}, True),
+                             ({"plus": "0", "minus": "vbat", "volts": -3}, False)):
+            with self.subTest(edit=edit):
+                code, data, err = self._op(folder, sources=[dict(battery, **edit)], vars=bench["vars"])
+                self.assertEqual(code, 0, err)
+                self.assertEqual([r["text"] for r in data["warnings"] if r["code"] == "parallel-battery"], [PARALLEL_WARNING] if warned else [])
+
+        # Put the load on a separate return so the PSU shares only one terminal with the cell.
+        path = folder / "schematic-battery.kicad_sch"
+        sch = path.read_text(encoding="utf-8")
+        path.write_text(sch.replace('"GND" (at 76.2 53.34', '"RETURN" (at 76.2 53.34'), encoding="utf-8")
+        code, data, err = self._op(folder, sources=[{"id": "PSU1", "type": "psu", "plus": "RETURN", "volts": 1}])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("parallel-battery", [r["code"] for r in data["warnings"]])
+
+    def test_op_does_not_add_a_supply_at_the_negative_battery_terminal(self):
+        folder = self._fixture("schematic-battery")
+        path = folder / "schematic-battery.kicad_sch"
+        sch = path.read_text(encoding="utf-8")
+        path.write_text(sch.replace('"GND"', '"-3V"').replace('"VBAT"', '"GND"'), encoding="utf-8")
+        code, data, err = self._op(folder)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["supplies"], {})
+        self.assertAlmostEqual(data["voltages"]["/-3V"], -2.999994, delta=1e-6)
+
+    def test_op_invalid_schematic_batteries_do_not_supply_the_circuit(self):
+        folder = self._fixture("schematic-battery")
+        path = folder / "schematic-battery.kicad_sch"
+        sch = path.read_text(encoding="utf-8")
+        dnp = sch.replace(CELL_DNP, CELL_DNP.replace("dnp no", "dnp yes"))
+        for case, variant, parts in (
+            ("open", sch, {"BT1": {"model": {"type": "open"}}}),
+            ("DNP", dnp, {}),
+            ("excluded", sch.replace('Battery_Cell") (at 50.8 50.8 0) (unit 1)\n\t\t(exclude_from_sim no)',
+                                      'Battery_Cell") (at 50.8 50.8 0) (unit 1)\n\t\t(exclude_from_sim yes)'), {}),
+            ("disconnected", re.sub(r'\t\(label "GND" \(at 50\.8 53\.34[^\n]*\n', '', sch), {}),
+            ("shorted", sch.replace('"GND" (at 50.8 53.34', '"VBAT" (at 50.8 53.34'), {}),
+        ):
+            with self.subTest(case=case):
+                path.write_text(variant, encoding="utf-8")
+                code, data, err = self._op(folder, sources=[], parts=parts)
+                self.assertEqual(code, 2, err)
+                self.assertIn("no-source", [r["code"] for r in data["warnings"]])
+
+        path.write_text(dnp, encoding="utf-8")
+        parts = {"BT1": {"fitted": True, "model": {"type": "generic", "kind": "battery"}, "params": {"V": 4}}}
+        code, data, err = self._op(folder, sources=[], parts=parts)
+        self.assertEqual(code, 0, err)
+        self.assertAlmostEqual(data["voltages"]["/VBAT"], 4, delta=1e-5)
+        code, data, err = self._op(folder, sources=[{"id": "PSU1", "type": "psu", "plus": "VBAT", "volts": 4}], parts=parts)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("parallel-battery", [r["code"] for r in data["warnings"]])
+
+    def test_op_reports_only_missing_power_pins_of_the_power_unit(self):
+        folder = self._fixture("circuit-checks")
+        path = folder / "circuit-checks.kicad_sch"
+        sch = path.read_text(encoding="utf-8")
+        absent = re.sub(r'\t\(symbol \(lib_id "Amplifier_Operational:LM324"\) \(at 83\.82 50\.8 0\) \(unit 5\)\n.*?\n\t\)\n', '', sch, flags=re.S)
+        one = re.sub(r'\t\(label "GND" \(at 83\.82 58\.42[^\n]*\n', '', sch)
+        for variant, message in ((absent, "U1: power pins 4 (V+) and 11 (V-) are not connected. " + POWER_HINT),
+                                 (one, "U1: power pin 11 (V-) is not connected. " + POWER_HINT), (sch, "")):
+            with self.subTest(message=message):
+                path.write_text(variant, encoding="utf-8")
+                code, data, err = self._op(folder, sources=CIRCUIT_SOURCES)
+                self.assertEqual(code, 0, err)
+                rows = [r for r in data["warnings"] if r["code"] == "missing-power-pins"]
+                if message:
+                    self.assertEqual(rows, [{"level": "warning", "code": "missing-power-pins", "text": message, "refs": ["U1"], "nets": []}])
+                    code, _, err = self._op(folder, plain=True)
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("warning: " + message, err.splitlines())
+                else:
+                    self.assertEqual(rows, [])
+                    self.assertAlmostEqual(data["voltages"]["/OUT"], 5, delta=0.01)
+
+    def test_op_lists_excluded_parts_until_overridden(self):
+        folder = self._fixture("circuit-checks")
+        text = "Excluded from simulation: R25"
+        code, _, err = self._op(folder, plain=True, sources=CIRCUIT_SOURCES)
+        self.assertEqual(code, 0, err)
+        self.assertIn("info: " + text, err.splitlines())
+        for parts, volts in (({}, 12), ({"R25": {"model": {"type": "generic", "kind": "R"}}}, 6)):
+            with self.subTest(volts=volts):
+                code, data, err = self._op(folder, sources=CIRCUIT_SOURCES, parts=parts)
+                self.assertEqual(code, 0, err)
+                self.assertAlmostEqual(data["voltages"]["/TAP"], volts, delta=0.001)
+                rows = [r for r in data["warnings"] if r["code"] == "excluded"]
+                self.assertEqual(rows, [] if parts else [{"level": "info", "code": "excluded", "text": text, "refs": ["R25"], "nets": []}])
+                self.assertIn(("unfitted", "info", ["R24"]), [(r["code"], r["level"], r["refs"]) for r in data["warnings"]])
+                self.assertIn(("model", "warning", ["U9"]), [(r["code"], r["level"], r["refs"]) for r in data["warnings"]])
+
+    def test_check_prints_an_error_for_an_inverted_electrical_range(self):
+        folder = self._fixture("schematic-battery")
+        bench = {"sources": [], "checks": [{"name": "Inverted range", "expr": "V(/VBAT)", "min": 4, "max": 3}]}
+        (folder / "schematic-battery.kispice.json").write_text(json.dumps(bench), encoding="utf-8")
+        code, out, err = _run_cli(["check"], folder)
+        self.assertEqual(code, 2, err)
+        self.assertRegex(out, r"^ERROR\s+Inverted range: the minimum is above the maximum\n$")
+
     def _assert_csv(self, text: str, prefix: str) -> None:
         self.assertNotIn("\r", text)
         self.assertTrue(text.startswith(prefix), repr(text[:80]))

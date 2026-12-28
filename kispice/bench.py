@@ -627,10 +627,22 @@ def _groups(design: Design, models: Dict[str, Model]) -> Dict[str, str]:
     return {n: find(n) for n in design.nets}
 
 
-def held_nets(design: Design, models: Dict[str, Model], bench: Optional[Dict[str, Any]] = None) -> Set[str]:
-    """Return the nets that a modelled part or a bench source holds at a voltage. Op-amps are in amplifier_nets."""
-    out: Set[str] = set()
+def schematic_batteries(design: Design, models: Dict[str, Model]) -> Iterable[Tuple[str, str, str]]:
+    """Yield the reference and positive and negative nets of each connected battery."""
     for ref, m in models.items():
+        if m.kind != "battery" or m.write is None:
+            continue
+        plus, minus = (design.components[ref].pins[n].net for n in m.pins)
+        if plus and minus and plus != minus and not (plus.startswith("unconnected-") or minus.startswith("unconnected-")):
+            yield ref, plus, minus
+
+
+def held_nets(design: Design, models: Dict[str, Model], bench: Optional[Dict[str, Any]] = None) -> Set[str]:
+    """Return the nets driven by a modelled part or a bench source. Op-amps are in amplifier_nets."""
+    out = {net for _, plus, minus in schematic_batteries(design, models) for net in (plus, minus)}
+    for ref, m in models.items():
+        if m.kind == "battery":
+            continue
         for number_ in m.outputs if m.kind != "opamp" else ():
             net = design.components[ref].pins[number_].net
             if net:

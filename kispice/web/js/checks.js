@@ -51,6 +51,17 @@ function formatLimits(low, high, unit) {
   return 'no limit';
 }
 
+function formatHeatLimits(def) {
+  const term = (raw, unit) => {
+    const value = typeof raw === 'number' ? raw : parseNumber(raw, unit);
+    return Number.isFinite(value) ? fmt(value, unit, 4) : raw;
+  };
+  const max = def?.max;
+  const margin = def?.margin;
+  const cap = max == null || max === '' ? 'Part limit' : `≤ ${term(max, 'degC')}`;
+  return `${cap} · margin ${term(margin == null || margin === '' ? 0 : margin, 'K')}`;
+}
+
 async function openCheckDialog({ index = -1, initialExpr = '' } = {}) {
   const existing = index >= 0 ? app.state.bench.checks[index] : null;
   const draft = {
@@ -308,7 +319,7 @@ function renderChecksGroup() {
       h('div', { class: 'check-meta' },
         h('span', { class: 'code' }, exprText),
         h('span', { class: 'check-val' }, valText),
-        h('span', { class: 'hint' }, formatLimits(min, max, unit))),
+         h('span', { class: 'hint' }, isHeat && typeof c.max !== 'number' ? formatHeatLimits(def) : formatLimits(min, max, unit))),
       note);
   });
 

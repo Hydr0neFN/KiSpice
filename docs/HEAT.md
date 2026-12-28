@@ -170,7 +170,7 @@ Add a temperature limit in the tab **Checks** (**Add a temperature limit**) or i
 {"name": "Q1", "heat": "Q1", "max": 110, "margin": 0, "analysis": {"type": "tran", "stop": "20m"}}
 ```
 
-For each part in scope, the limit is the lower of `max` and the limit of the part (`heat.parts[REF].limit`, else the typical limit), minus `margin`. A typed `max` that is equal to or below the typical limit removes the typical-limit doubt. `kispice check` and **Run all** run one heat study per distinct analysis (operating point or transient only). AC and DC analyses give an error row.
+For each part in scope, the limit is the lower of `max` and the limit of the part (`heat.parts[REF].limit`, else the typical limit), minus `margin`. Before the first run, Checks shows the configured cap or Part limit and the margin; after a result it shows the effective limit with the margin already subtracted. A typed `max` that is equal to or below the typical limit removes the typical-limit doubt. `kispice check` and **Run all** run one heat study per distinct analysis (operating point or transient only). AC and DC analyses give an error row.
 
 - `fail`: a part in scope is above its limit, or the study ended in thermal runaway.
 - `error`: the study raised an error, the reference is unknown, or no part in scope has a temperature.

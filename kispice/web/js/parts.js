@@ -229,6 +229,7 @@ function limitsText(limits) {
 }
 
 function presentModelSentence(part) {
+  if (part.kind === 'excluded') return 'Excluded from simulation.';
   const m = part.entry?.model;
   if (m?.type === 'ltspice') return `Uses LTspice model ${m.name}.`;
   if (m?.type === 'file' && /\.(s\d+p|ts)$/i.test(m.path)) return `Uses the S-parameters of ${m.path}.`;

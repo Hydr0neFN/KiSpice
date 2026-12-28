@@ -12,6 +12,7 @@ from ..expr import ExprError, Value, Wave, number, parse, signals, unit_of
 from ..kicad.design import is_ground_name
 from ..ngspice.deck import DeckError, describe
 from ..ngspice.engine import Cancelled, EngineError
+from ..parts.ics import amplifiers, supply_pins
 from ..parts.model import first_pin, norm
 from ..project import Project
 from ..values import with_unit
@@ -185,6 +186,8 @@ def judge(project: Project, result: "Result", check: Dict[str, Any]) -> Dict[str
                 row[key] = number(check[key], result.values)
         if row["min"] is None and row["max"] is None:
             raise ExprError("the check has no limit. Give min, max or both")
+        if row["min"] is not None and row["max"] is not None and row["min"] > row["max"]:
+            raise ExprError("the minimum is above the maximum")
         row["value"] = v = one_number(result.value(check["expr"]))
     except ExprError as exc:
         row["text"] = str(exc)
@@ -366,8 +369,6 @@ def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> 
 
 
 def _amplifier(result: "Result", ref: str, m: Any, loose: Set[str]) -> List[Dict[str, Any]]:
-    from ..parts.ics import amplifiers, supply_pins
-
     comp, out = result.design.components[ref], []
     vp, vn = supply_pins(comp)
     if vp is None or vn is None or vp.net is None or vn.net is None:
@@ -438,8 +439,28 @@ def preflight(project: Project, point: Optional["Point"] = None) -> List[Dict[st
                     design.resolve_net(item[end])
                 except KeyError as exc:
                     add("error", "no-net", "%s: %s" % (item["id"], exc.args[0]))
-    if not any(s.get("on", True) for s in bench["sources"]) and not any(m.origin == "kicad" for m in models.values()):
+    batteries = list(benchmod.schematic_batteries(design, models))
+    if not batteries and not any(s.get("on", True) for s in bench["sources"]) and not any(m.origin == "kicad" for m in models.values()):
         add("error", "no-source", "No power source is connected. Add a supply to a power net.")
+    if batteries:
+        try:
+            known = benchmod.values(bench)
+        except ExprError:
+            known = None
+        for s in bench["sources"]:
+            if known is None or not s.get("on", True) or s["type"] not in ("psu", "battery"):
+                continue
+            try:
+                plus = design.resolve_net(s["plus"])
+                minus = design.resolve_net(s["minus"]) if s.get("minus") else design.ground
+                volts = number(s["volts"], known)
+            except (KeyError, ExprError):
+                continue
+            for ref, p, n in batteries:
+                if (plus, minus) not in ((p, n), (n, p)):
+                    continue
+                if not math.isclose(volts if plus == p else -volts, models[ref].p("V"), rel_tol=1e-9, abs_tol=1e-9):
+                    add("warning", "parallel-battery", "%s and %s drive the same nets at different voltages; one can feed the other." % (s["id"], ref), [ref], [p, n])
     for u in benchmod.unpowered(design, models, bench):
         text = "%s feeds %s, but no supply drives it" % (u["net"], _some(u["pins"]))
         add("warning" if u["modelled"] else "info", "unpowered", text, sorted({p.rpartition(".")[0] for p in u["pins"]}), [u["net"]])
@@ -451,9 +472,18 @@ def preflight(project: Project, point: Optional["Point"] = None) -> List[Dict[st
     for ref, m in models.items():
         if m.issue:
             add("warning", "model", "%s: %s" % (ref, m.issue), [ref])
+        if m.write is not None and m.origin == "generic" and m.kind in ("opamp", "comparator"):
+            missing = ["%s (%s)" % (p.number, p.name) for p in supply_pins(design.components[ref])
+                       if p is not None and (not p.net or p.net.startswith("unconnected-"))]
+            if missing:
+                pins = "pins %s are" % " and ".join(missing) if len(missing) > 1 else "pin %s is" % missing[0]
+                add("warning", "missing-power-pins", "%s: power %s not connected. Place the power unit or check its wiring." % (ref, pins), [ref])
     unfitted = [ref for ref, m in models.items() if m.kind == "dnp"]
     if unfitted:
         add("info", "unfitted", "Not fitted: %s" % _some(unfitted, 8), unfitted)
+    excluded = [ref for ref, m in models.items() if m.kind == "excluded"]
+    if excluded:
+        add("info", "excluded", "Excluded from simulation: %s" % _some(excluded, 8), excluded)
     unused = benchmod.unused_variables(bench, project.imported.words if project.imported else ())
     if unused:
         add("info", "unused-variable", "No value uses the variable %s" % _some(unused))
@@ -480,8 +510,6 @@ def blockers(project: Project) -> str:
 
 def _reversed_supplies(project: Project, point: Optional["Point"]) -> List[Dict[str, Any]]:
     """Find op-amps and other parts with V+ below V-. Without an operating point the bench supplies give the voltages."""
-    from ..parts.ics import supply_pins
-
     volts = point.voltages if point is not None else benchmod.supply_voltages(project.design, project.models, project.bench)
     out = []
     for ref, m in project.models.items():
