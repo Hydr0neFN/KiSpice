@@ -599,7 +599,7 @@ class CliIntegrationTests(unittest.TestCase):
         )
         fake_job = SimpleNamespace(status="done", text="", log=[], result={"run": 1, "error": ""}, finished=SimpleNamespace(wait=lambda: None))
         fake_session = SimpleNamespace(
-            project=SimpleNamespace(bench={"probes": ["V(/OUT)"]}),
+            project=SimpleNamespace(bench={"probes": ["V(/OUT)"], "analysis": {"type": "op"}}),
             analysis_of=lambda g: {"type": "tran", "stop": "1m"},
             start_run=lambda a: fake_job,
             values=lambda n, e: [],
