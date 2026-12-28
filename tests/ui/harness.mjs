@@ -45,7 +45,7 @@ async function start(root) {
     const timer = child.kill() ? setTimeout(() => child.kill('SIGKILL'), 5000) : null;
     await closed;
     clearTimeout(timer);
-    rmSync(cache, { recursive: true, force: true });
+    rmSync(cache, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   };
   let text = '';
   let timer;
