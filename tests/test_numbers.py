@@ -538,6 +538,46 @@ class StressAndChecksTest(unittest.TestCase):
         self.assertTrue(any(r["ref"] == "Q1" and r["what"] == "collector-emitter voltage" and r["level"] == "bad" for r in rows))
         self.assertTrue(any(r["ref"] == "M1" and r["what"] == "drain current" and r["level"] == "bad" for r in rows))
 
+    def test_zener_power_stress_op_dc_tran(self) -> None:
+        design = Design("zener")
+        d1 = Component("D1", "BZX84C5V1", lib="Device", part="D_Zener")
+        d1.pins = {"1": Pin("D1", "1", "K", net="/V"), "2": Pin("D1", "2", "A", net="GND")}
+        design.components = {"D1": d1}
+        design.nets = {"/V": [d1.pins["1"]], "GND": [d1.pins["2"]]}
+        design.set_ground("GND")
+
+        zm = Model("D1", "zener", "generic", two_pin=True, pins=("2", "1"), limits={"watts": 0.25}, write=lambda w, mm: None)
+        project = _fake_project(design, {"D1": zm}, bench.normalize({}))
+        # Reverse overload in OP: 5.1 V * 0.1 A = 0.51 W > 0.25 W
+        op_bad = SimpleNamespace(kind="op", design=design, models={"D1": zm}, values={}, deck=SimpleNamespace(supplies={}),
+                                 _voltage=lambda ref: -5.1, _current=lambda ref: -0.1)
+        rows = checks.stress(project, op_bad)  # type: ignore[arg-type]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["ref"], rows[0]["what"], rows[0]["level"]), ("D1", "power", "bad"))
+        self.assertIn("D1 power: 510 mW, limit 250 mW", rows[0]["text"])
+
+        # Below limit: 5.1 V * 0.02 A = 0.102 W < 0.25 W
+        op_ok = SimpleNamespace(kind="op", design=design, models={"D1": zm}, values={}, deck=SimpleNamespace(supplies={}),
+                                _voltage=lambda ref: -5.1, _current=lambda ref: -0.02)
+        self.assertEqual(checks.stress(project, op_ok), [])  # type: ignore[arg-type]
+
+        # Package estimate label
+        zm_est = Model("D1", "zener", "generic", two_pin=True, pins=("2", "1"), limits={"watts": 0.2, "watts_estimate": 1.0}, write=lambda w, mm: None)
+        est_res = SimpleNamespace(kind="op", design=design, models={"D1": zm_est}, values={}, deck=SimpleNamespace(supplies={}),
+                                  _voltage=lambda ref: -5.1, _current=lambda ref: -0.1)
+        est_rows = checks.stress(_fake_project(design, {"D1": zm_est}, bench.normalize({})), est_res)  # type: ignore[arg-type]
+        self.assertIn("(package estimate)", est_rows[0]["text"])
+
+        # DC sweep uses max, transient uses time-average
+        v_wave = Wave([0.0, 1.0, 2.0], [-5.0, -5.0, -5.0], "sweep")
+        i_wave = Wave([0.0, 1.0, 2.0], [0.0, -0.02, -0.1], "sweep")
+        dc_res = SimpleNamespace(kind="dc", design=design, models={"D1": zm}, values={}, deck=SimpleNamespace(supplies={}),
+                                 _voltage=lambda ref: v_wave, _current=lambda ref: i_wave)
+        self.assertAlmostEqual(checks.stress(project, dc_res)[0]["value"], 0.5, delta=1e-6)  # type: ignore[arg-type]
+        tran_res = SimpleNamespace(kind="tran", design=design, models={"D1": zm}, values={}, deck=SimpleNamespace(supplies={}),
+                                   _voltage=lambda ref: v_wave, _current=lambda ref: i_wave)
+        self.assertEqual(checks.stress(project, tran_res), [])  # type: ignore[arg-type]  # mean = 0.175 W < 0.8 * 0.25 W
+
     def test_bench_rejects_bad_check_analysis_and_run_checks_keeps_other_rows(self) -> None:
         with self.assertRaises(bench.BenchError):
             bench.normalize({"checks": [{"expr": "V(/VIN)", "min": 0, "analysis": {"type": "trans"}}]})

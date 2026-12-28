@@ -697,18 +697,24 @@ def emi_cmd(args: argparse.Namespace) -> int:
     if board is None:
         raise ValueError(_NO_BOARD)
 
-    frequency = number(args.frequency) if args.frequency is not None else None
+    def opt_number(flag: str, raw: str) -> float:
+        try:
+            return number(raw)
+        except ValueError as exc:
+            raise ValueError("%s: %s" % (flag, exc)) from None
+
+    frequency = opt_number("--frequency", args.frequency) if args.frequency is not None else None
     if frequency is not None and frequency <= 0.0:
         raise ValueError("frequency must be positive")
-    lines = [number(f) for f in args.line] if args.line else None
+    lines = [opt_number("--line", f) for f in args.line] if args.line else None
     if lines is not None and any(f <= 0.0 for f in lines):
         raise ValueError("line frequency must be positive")
-    height = number(args.height) if args.height is not None else HEIGHT
+    height = opt_number("--height", args.height) if args.height is not None else HEIGHT
     if not (1.0 <= height <= 50.0):
         raise ValueError("height must be between 1 and 50 mm")
     analysis: Dict[str, Any] = {"type": "tran", "stop": args.tran}
     if args.step is not None:
-        max_step = number(args.step)
+        max_step = opt_number("--step", args.step)
         if max_step <= 0.0:
             raise ValueError("step must be positive")
         analysis["max_step"] = max_step
@@ -788,6 +794,16 @@ def emi_cmd(args: argparse.Namespace) -> int:
         for note in cnotes:
             _append_unique(notes, note)
 
+    all_lines = list(ans.get("lines") or [])
+    valid_export = [ln for ln in all_lines if not ln.get("refused") and ln.get("h") is not None]
+    refused_export = [ln for ln in all_lines if ln.get("refused")]
+    if (args.png or args.csv) and not valid_export and refused_export:
+        for ln in refused_export:
+            print("note: %s refused: %s" % (_fmt_freq(ln["freq"]), ln["refused"]), file=sys.stderr)
+        for text in notes:
+            print("note: %s" % text, file=sys.stderr)
+        return UNVERIFIED
+
     png_info: Optional[Tuple[List[Dict[str, Any]], float, float]] = None
     if args.png:
         data, valid, low, hi = _field_png(ans)
@@ -796,10 +812,9 @@ def emi_cmd(args: argparse.Namespace) -> int:
 
     csv_line: Optional[Dict[str, Any]] = None
     if args.csv:
-        valid_lines = [ln for ln in ans.get("lines") or [] if not ln.get("refused") and ln.get("h") is not None]
-        if not valid_lines:
+        if not valid_export:
             raise ValueError("No magnetic field map to write.")
-        csv_line = valid_lines[-1]
+        csv_line = valid_export[-1]
         write_text_out(args.csv, line_csv(ans, csv_line))
 
     if board.stack:
@@ -818,6 +833,11 @@ def emi_cmd(args: argparse.Namespace) -> int:
         for ln in ans.get("lines") or []:
             if ln.get("refused"):
                 print("note: %s refused: %s" % (_fmt_freq(ln["freq"]), ln["refused"]), file=sys.stderr)
+        for entry in (change or {}).get("left") or []:
+            ftxt = _fmt_freq(entry["freq"]) if entry.get("freq") is not None else "h%s" % entry.get("harmonic")
+            print("note: %s not compared: %s" % (ftxt, entry.get("reason", "")), file=sys.stderr)
+        for entry in ans.get("open") or []:
+            print("note: choose a pad for %s (%s) with --pad END=PAD: %s" % (entry["end"], entry["net"], ", ".join(entry["choices"]) or "no pads"), file=sys.stderr)
         for text in notes:
             print("note: %s" % text, file=sys.stderr)
     else:

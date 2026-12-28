@@ -101,11 +101,30 @@ def _check_cancel(cancel: Optional[threading.Event]) -> None:
         raise Cancelled("cancelled")
 
 
+_FREQ_UNITS = ((1.0, "Hz"), (1e3, "kHz"), (1e6, "MHz"), (1e9, "GHz"))
+
+
 def _fmt_freq(freq: float, digits: int = 3) -> str:
-    for size, unit in ((1e9, "GHz"), (1e6, "MHz"), (1e3, "kHz")):
-        if freq >= size:
-            return "%.*g %s" % (digits, freq / size, unit)
-    return "%.*g Hz" % (digits, freq)
+    idx = 0
+    for i, (size, _unit) in enumerate(_FREQ_UNITS):
+        if abs(freq) >= size:
+            idx = i
+    text = "%.*g" % (digits, freq / _FREQ_UNITS[idx][0])
+    if idx + 1 < len(_FREQ_UNITS) and abs(float(text)) >= 1000.0:
+        idx += 1
+        text = "%.*g" % (digits, freq / _FREQ_UNITS[idx][0])
+    return "%s %s" % (text, _FREQ_UNITS[idx][1])
+
+
+def _ac_rms(tx: Sequence[float], vy: Sequence[float]) -> float:
+    if len(tx) < 2:
+        return 0.0
+    span = tx[-1] - tx[0]
+    if span <= 0.0:
+        return 0.0
+    mean_v = sum(0.5 * (tx[i + 1] - tx[i]) * (vy[i] + vy[i + 1]) for i in range(len(tx) - 1)) / span
+    mean_sq = sum(0.5 * (tx[i + 1] - tx[i]) * ((vy[i] - mean_v) ** 2 + (vy[i + 1] - mean_v) ** 2) for i in range(len(tx) - 1)) / span
+    return math.sqrt(max(0.0, mean_sq))
 
 
 def _fmt_time(t: float) -> str:
@@ -690,15 +709,18 @@ def capture(
     _check_cancel(cancel)
 
     # Phasors of all waves at all harmonics, positive INTO THE COPPER.
+    max_ac_rms = 0.0
     pin_phasors: Dict[str, List[complex]] = {}
     for pid, (tx, vy) in pin_waves.items():
         tw, vw = cut(tx, [-v for v in vy], t_win_start, t_win_end)
+        max_ac_rms = max(max_ac_rms, _ac_rms(tw, vw))
         ph = phasors(tw, vw, f0, harmonics).amplitudes if len(tw) >= 2 else {}
         pin_phasors[pid] = [ph.get(h, 0j) for h in harmonics]
 
     bench_phasors: Dict[str, List[complex]] = {}
     for end, (_item, _net, way, tx, vy) in bench_waves.items():
         tw, vw = cut(tx, [way * v for v in vy], t_win_start, t_win_end)
+        max_ac_rms = max(max_ac_rms, _ac_rms(tw, vw))
         ph = phasors(tw, vw, f0, harmonics).amplitudes if len(tw) >= 2 else {}
         bench_phasors[end] = [ph.get(h, 0j) for h in harmonics]
 
@@ -800,9 +822,17 @@ def capture(
                 biggest[3][k] -= total
 
         if failed:
-            failed.sort(key=lambda item: -item[0])
-            msg = "Currents do not add up: %s." % "; ".join(text for _r, text in failed[:3])
-            line_objs.append(Line(harmonic=h, freq=freq, refused=msg))
+            line_peak = max(
+                [abs(pin_phasors[pid][k]) for pid in pin_phasors]
+                + [abs(bench_phasors[end][k]) for end in bench_phasors],
+                default=0.0,
+            )
+            if max_ac_rms > 0.0 and line_peak < 1e-6 * max_ac_rms:
+                line_objs.append(Line(harmonic=h, freq=freq, refused="No measurable current at this frequency (below the numerical floor)."))
+            else:
+                failed.sort(key=lambda item: -item[0])
+                msg = "Currents do not add up: %s." % "; ".join(text for _r, text in failed[:3])
+                line_objs.append(Line(harmonic=h, freq=freq, refused=msg))
         else:
             line_objs.append(Line(harmonic=h, freq=freq, refused=""))
 

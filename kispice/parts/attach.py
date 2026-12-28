@@ -712,6 +712,8 @@ def schematic_models(netlist: KicadNetlist, folder: Path) -> Tuple[List[str], Di
         if reason:
             missing[ref] = "KiSpice does not use the model %s of the schematic: %s." % (name, reason)
             told.add(name.lower())
+        elif kind == "model" and len(got.defs) == 1 and re.fullmatch(r"\.model\s+\S+\s+d(?:\s*\(\s*\))?", " ".join(got.defs[0].lines).strip(), re.I):
+            part.bare_diode = True
     for key, d in own.defs.items():  # a text of the schematic can use them
         if take(d) and key not in told:
             netlist.dropped.append("%s (%s)" % (d.lines[0][:80], take(d)))

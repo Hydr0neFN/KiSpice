@@ -513,6 +513,29 @@ class Study(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(any(part.get("shares") for part in json.loads(text)["parts"]))
 
+    def test_chinese_resistor_ref_uses_resistor_temperature_limit(self):
+        import copy
+
+        p = self.project({"cell": 1.0})
+        design, models = p.design, dict(p.models)
+        comp = design.components["R1"]
+        orig_ref = comp.ref
+        han = copy.deepcopy(comp)
+        han.ref = "R甲1"
+        han_model = copy.deepcopy(models["R1"])
+        han_model.ref = "R甲1"
+        design.components["R甲1"] = han
+        p.models["R甲1"] = han_model
+        r = HeatStudy(self.sim, p).run()
+        self.assertEqual(r.parts["R甲1"].limit, 155.0)
+        self.assertEqual(r.parts[orig_ref].limit, 155.0)
+
+        p2 = self.project({"cell": 1.0, "parts": {"R甲1": {"limit": 100}}})
+        p2.design.components["R甲1"] = copy.deepcopy(han)
+        p2.models["R甲1"] = copy.deepcopy(han_model)
+        r2 = HeatStudy(self.sim, p2).run()
+        self.assertEqual(r2.parts["R甲1"].limit, 100.0)
+
 
 class Output(unittest.TestCase):
     def test_a_picture_has_the_colours_of_the_cells(self):

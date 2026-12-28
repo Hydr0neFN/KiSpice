@@ -457,6 +457,42 @@ class CliIntegrationTests(unittest.TestCase):
             self.assertIn("missing does not exist", err)
             self.assertEqual(list(folder.iterdir()), [])
 
+    def test_legacy_spice_netlist_enabled_n_excludes_part(self) -> None:
+        from kispice.kicad.design import load_xml
+        from kispice.parts import choose as choosemod
+
+        xml_tpl = """<?xml version="1.0" encoding="UTF-8"?>
+<export version="E"><components>
+  <comp ref="R1"><value>1k</value><fields>%s</fields><libsource lib="Device" part="R"/></comp>
+</components><libparts><libpart lib="Device" part="R"><pins>
+  <pin num="1" name="" type="passive"/><pin num="2" name="" type="passive"/>
+</pins></libpart></libparts><nets>
+  <net code="1" name="/IN"><node ref="R1" pin="1"/></net>
+  <net code="2" name="/OUT"><node ref="R1" pin="2"/></net>
+</nets></export>"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "legacy.xml"
+            for val, excluded, title in (("N", True, "Excluded"), ("Y", False, "Resistor 1k"), ("", False, "Resistor 1k")):
+                field = '<field name="Spice_Netlist_Enabled">%s</field>' % val if val else ""
+                p.write_text(xml_tpl % field, encoding="utf-8")
+                comp = load_xml(p).components["R1"]
+                self.assertEqual((comp.exclude_from_sim, comp.dnp), (excluded, False))
+                m = choosemod.choose(comp)
+                self.assertEqual(m.title, title)
+
+    def test_cjk_table_columns_align_by_display_width(self) -> None:
+        from kispice import terminal
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            terminal.table(["Part", "Voltage"], [["R1", "5 V"], ["R甲1", "5 V"], ["R甲乙", "5 V"]])
+        lines = buf.getvalue().splitlines()
+        cols = []
+        for line in (lines[0], lines[2], lines[3], lines[4]):
+            prefix = line.split("Voltage" if line is lines[0] else "5 V")[0]
+            cols.append(terminal._cell_width(prefix))
+        self.assertEqual(len(set(cols)), 1, lines)
+
 
 if __name__ == "__main__":
     unittest.main()

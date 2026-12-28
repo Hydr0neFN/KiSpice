@@ -28,7 +28,10 @@ class Context:
 
 
 def _kicad_model(comp: Component, part: KicadPart) -> Model:
-    m = Model(comp.ref, "kicad", "kicad", "SPICE model of the schematic: %s" % " ".join(part.tail.split())[:80], two_pin=len(part.pins) == 2)
+    title = "Default diode (no breakdown model)" if part.bare_diode else "SPICE model of the schematic: %s" % " ".join(part.tail.split())[:80]
+    m = Model(comp.ref, "kicad", "kicad", title, two_pin=len(part.pins) == 2)
+    if part.bare_diode:
+        m.notes.append("Default diode (no breakdown model).")
     m.pins = tuple(part.pins)
     m.element = part.element[:1].upper()
     m.leaks = m.element == "X"

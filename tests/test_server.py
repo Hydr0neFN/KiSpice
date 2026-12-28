@@ -868,6 +868,29 @@ class ServerAndSessionTests(unittest.TestCase):
         self.assertEqual(answer.getheader("Content-Disposition"), "attachment; filename=\"_.cir\"; filename*=UTF-8''%E6%B8%AC%E8%A9%A6%E6%9D%BF.cir")
         self.assertIn(b".end", answer.read().lower())
 
+    def test_csv_rigol_scale_nan_and_empty_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            rigol = folder / "rigol.csv"
+            rigol.write_text("X,CH1,Start,Increment,\nSecond,Volt,-0.001,0.0005,\n0,1.0,,\n1,2.0,,\n2,3.0,,\n", encoding="utf-8")
+            pts = _read_points({"id": "SIG1", "shape": "csv", "file": "rigol.csv"}, {}, folder)
+            self.assertEqual(len(pts), 3)
+            self.assertAlmostEqual(pts[0][0], -0.001, places=9)
+            self.assertAlmostEqual(pts[1][0], -0.0005, places=9)
+            self.assertAlmostEqual(pts[2][0], 0.0, places=9)
+
+            bad = folder / "nan.csv"
+            for val in ("NaN", "inf", "-inf"):
+                bad.write_text("0,1.0\n1,%s\n" % val, encoding="utf-8")
+                with self.assertRaises(DeckError) as ctx:
+                    _read_points({"id": "SIG1", "shape": "csv", "file": "nan.csv"}, {}, folder)
+                self.assertEqual(str(ctx.exception), "SIG1: line 2 has a value that is not a number.")
+
+            for raw in ("", "   "):
+                with self.assertRaises(DeckError) as ctx:
+                    _read_points({"id": "SIG1", "shape": "csv", "file": raw}, {}, folder)
+                self.assertEqual(str(ctx.exception), "SIG1: choose a CSV file.")
+
 
 if __name__ == "__main__":
     unittest.main()

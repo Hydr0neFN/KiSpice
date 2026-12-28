@@ -698,7 +698,8 @@ class HeatStudy:
                 p.board = self.ambient + grid.under(ref, base)
             p.how = "" if p.high is None else "junction" if k is not None else "board"
             p.limit_typical = own.get("limit") in (None, "")
-            p.limit = self._number(own.get("limit"), LIMITS.get(comp.prefix, IC_LIMIT))
+            default_limit = LIMITS["R"] if m is not None and m.kind == "R" else LIMITS.get(comp.prefix, IC_LIMIT)
+            p.limit = self._number(own.get("limit"), default_limit)
             p.peak = None if ref in self.typed else self.peaks.get(ref)
             if ref in self.waves and p.high is not None and ref not in self.typed:
                 self._curve(p, ref)

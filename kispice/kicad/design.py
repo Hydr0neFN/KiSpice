@@ -11,6 +11,8 @@ from typing import Dict, List, Optional, Set, Tuple
 _GROUND_LIKE = re.compile(r"(^|[/_+-])([A-Z]{0,4}GND[A-Z0-9]{0,4}|VSS[A-Z]?|0V|EARTH|COM)$", re.I)
 _UNCONNECTED_NET = re.compile(r"^unconnected-\(.*\)$")
 _RESERVED = {"time", "temper", "hertz", "gnd", "null", "pi", "e", "c", "i", "yes", "no", "true", "false", "all", "boltz", "echarge", "kelvin", "planck"}
+_STOCK_SIM_DEVICES = frozenset({"D", "NPN", "PNP"})
+_EXPLICIT_MODEL_FIELDS = ("Sim.Library", "Sim.Name", "Sim.Params", "Spice_Primitive", "Spice_Model")
 
 
 def letters_of(ref: str) -> str:
@@ -70,7 +72,10 @@ class Component:
     def explicit_model(self) -> bool:
         """Return True when the schematic gives this part a SPICE model."""
         f = self.fields
-        return any(f.get(k, "").strip() for k in ("Sim.Device", "Sim.Library", "Sim.Name", "Spice_Primitive", "Spice_Model"))
+        if any(f.get(k, "").strip() for k in _EXPLICIT_MODEL_FIELDS):
+            return True
+        device = f.get("Sim.Device", "").strip().upper()
+        return bool(device) and device not in _STOCK_SIM_DEVICES
 
 
 @dataclass
@@ -217,6 +222,8 @@ def load_xml(path: Path, name: str = "") -> Design:
                 comp.keywords = p.get("value") or ""
             elif key.startswith(("Sim.", "Spice_")):
                 comp.fields.setdefault(key, (p.get("value") or "").strip())
+        if comp.fields.get("Spice_Netlist_Enabled", "").strip().upper() == "N":
+            comp.exclude_from_sim = True
         sp = c.find("sheetpath")
         if sp is not None:
             comp.sheet = sp.get("names") or "/"

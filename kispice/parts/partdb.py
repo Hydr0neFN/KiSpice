@@ -440,6 +440,34 @@ def mosfet(names: List[str]) -> Optional[Dict[str, float]]:
     return _corrected(row, _MOSFET_PARTS, found[0])
 
 
+_ZENER_WATTS = [
+    (r"1N53\d\d", 5.0),
+    (r"1N47\d\d", 1.0),
+    (r"1N52\d\d", 0.5),
+    (r"(?:SZ)?MMSZ(?:46|52)\d\d", 0.5),
+    (r"MMBZ52\d\d", 0.225),
+    (r"BZX584", 0.15),
+    (r"BZX384", 0.3),
+    (r"BZX84", 0.25),
+    (r"BZX85", 1.3),
+    (r"BZX(?:55|79)", 0.5),
+    (r"BZT52", 0.5),
+    (r"(?:BZT55|TZM|ZMM)", 0.5),
+    (r"SMAZ", 1.0),
+    (r"SMBZ", 2.0),
+]
+
+
+def zener_watts(names: List[str]) -> Optional[float]:
+    """Return the published power rating in W for known Zener families."""
+    for name in names:
+        clean = re.sub(r"[\s_-]+", "", name.upper())
+        for pattern, watts in _ZENER_WATTS:
+            if re.search(r"(?<![A-Z0-9])%s" % pattern, clean):
+                return watts
+    return None
+
+
 def zener_voltage(names: List[str]) -> Optional[float]:
     """Return the Zener voltage in a part name such as BZX84C5V1, MMSZ5231B, 1N4733A or 5V1."""
     for name in names:

@@ -345,6 +345,73 @@ class TestPartDB(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(partdb._reverse_volts(name), expected)
 
+    def test_stock_sim_placeholders_use_value_model(self):
+        from kispice.kicad.design import Component, Pin, load_xml
+        from kispice.kicad.spicefile import KicadNetlist, KicadPart
+        from kispice.parts import attach, choose as choosemod
+        import tempfile
+
+        def diode_comp(fields, pin_names=("K", "A")):
+            c = Component("D1", "1N4148WS", lib="Device", part="D", fields=fields)
+            c.pins = {"1": Pin("D1", "1", pin_names[0], net="/K"), "2": Pin("D1", "2", pin_names[1], net="/A")}
+            return c
+
+        stock = diode_comp({"Sim.Device": "D", "Sim.Pins": "1=K 2=A"})
+        easy = diode_comp({})
+        self.assertFalse(stock.explicit_model())
+        ms, me = choosemod.choose(stock), choosemod.choose(easy)
+        self.assertEqual((ms.origin, ms.title, ms.limits["volts_reverse"]), ("generic", me.title, me.limits["volts_reverse"]))
+        self.assertEqual(ms.limits["volts_reverse"], 100.0)
+        from kispice.parts.model import Writer
+        lines = []
+        w = Writer("D1", "D1", lambda p: "k" if p == "1" else "a", lines, lambda b: "B")
+        ms.write(w, ms)
+        self.assertTrue(any("BV=120" in line for line in lines), lines)
+
+        swapped = diode_comp({"Sim.Device": "D", "Sim.Pins": "1=A 2=K"}, pin_names=("1", "2"))
+        self.assertEqual(choosemod.choose(swapped).pins, ("1", "2"))
+
+        q1 = Component("Q1", "2N3904", lib="Transistor_BJT", part="2N3904", fields={"Sim.Device": "NPN", "Sim.Pins": "1=C 2=B 3=E"})
+        q1.pins = {"1": Pin("Q1", "1", "E", net="GND"), "2": Pin("Q1", "2", "B", net="/B"), "3": Pin("Q1", "3", "C", net="/C")}
+        self.assertFalse(q1.explicit_model())
+        mq = choosemod.choose(q1)
+        self.assertEqual(mq.origin, "generic")
+        self.assertIn("2N3904", mq.title)
+
+        inline = diode_comp({"Sim.Device": "D", "Sim.Params": "Is=1e-9 Rs=2", "Sim.Pins": "1=K 2=A"})
+        self.assertTrue(inline.explicit_model())
+        lib_d = diode_comp({"Sim.Device": "D", "Sim.Library": "missing.lib", "Sim.Name": "D_EXT", "Sim.Pins": "1=K 2=A"})
+        self.assertTrue(lib_d.explicit_model())
+        with tempfile.TemporaryDirectory() as tmp:
+            nl = KicadNetlist(parts={"D1": KicadPart("D1", "D1", ["2", "1"], "D_EXT")}, includes=["missing.lib"])
+            _, missing = attach.schematic_models(nl, Path(tmp))
+            self.assertIn("D1", missing)
+
+            bare_nl = KicadNetlist(parts={"D1": KicadPart("D1", "D1", ["2", "1"], "MYD")}, models=[".model MYD D"])
+            _, missing2 = attach.schematic_models(bare_nl, Path(tmp))
+            self.assertEqual(missing2, {})
+            self.assertTrue(bare_nl.parts["D1"].bare_diode)
+            mb = choosemod.choose(lib_d, context=choosemod.Context(kicad=bare_nl.parts))
+            self.assertEqual(mb.origin, "kicad")
+            self.assertEqual(mb.title, "Default diode (no breakdown model)")
+
+    def test_zener_watts_ratings_and_estimates(self):
+        from kispice.kicad.design import Component, Pin
+        from kispice.parts import choose as choosemod
+
+        def zener(val, fp=""):
+            c = Component("D1", val, lib="Device", part="D_Zener", footprint=fp)
+            c.pins = {"1": Pin("D1", "1", "K", net="/V"), "2": Pin("D1", "2", "A", net="GND")}
+            return choosemod.choose(c)
+
+        self.assertEqual((zener("BZX84C5V1").limits["watts"], zener("BZX84C5V1").limits.get("watts_estimate")), (0.25, None))
+        self.assertEqual((zener("1N4733A").limits["watts"], zener("1N4733A").limits.get("watts_estimate")), (1.0, None))
+        self.assertEqual((zener("MMSZ5231B").limits["watts"], zener("MMSZ5231B").limits.get("watts_estimate")), (0.5, None))
+        est = zener("5V1", "Diode_SMD:D_SOD-323")
+        self.assertEqual((est.limits["watts"], est.limits.get("watts_estimate")), (0.2, 1.0))
+        unknown = zener("5V1", "")
+        self.assertNotIn("watts", unknown.limits)
+
 
 if __name__ == "__main__":
     unittest.main()

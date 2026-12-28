@@ -179,14 +179,65 @@ def thermistor(comp: Component, override: Dict[str, Any], ntc: bool) -> Model:
 
 # ---- diodes and transistors ------------------------------------------------------------------------------------------------------
 
+_ZENER_PACKAGE_WATTS = [
+    (r"SOD[-_]?523|SC[-_]?79", 0.15),
+    (r"SOD[-_]?323|SC[-_]?76", 0.2),
+    (r"SOT[-_]?23|TO[-_]?236", 0.25),
+    (r"SOD[-_]?123|SOD[-_]?80|MINIMELF|DO[-_]?35", 0.5),
+    (r"DO[-_]?41|DO[-_]?214AC|(?<![A-Z0-9])SMA(?![A-Z0-9])", 1.0),
+    (r"DO[-_]?214AA|(?<![A-Z0-9])SMB(?![A-Z0-9])", 2.0),
+    (r"DO[-_]?214AB|(?<![A-Z0-9])SMC(?![A-Z0-9])|DO[-_]?201", 3.0),
+]
+
+
+def _zener_watts(comp: Component, names: Sequence[str]) -> Tuple[Optional[float], bool]:
+    """Return (watts, is_estimate) from value/description, known part family, or package footprint."""
+    for text in list(names) + [comp.description]:
+        found = re.search(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(m)?W(?![A-Za-z0-9])", text, re.I)
+        if found:
+            w = float(found.group(1)) * (1e-3 if found.group(2) else 1.0)
+            if w > 0:
+                return w, False
+    known = partdb.zener_watts(list(names))
+    if known is not None:
+        return known, False
+    fp = comp.footprint.upper()
+    for pattern, watts in _ZENER_PACKAGE_WATTS:
+        if re.search(pattern, fp):
+            return watts, True
+    return None, False
+
+
 def _diode_card(points: Sequence[Tuple[float, float]], cj: float, tt: float, bv: float, ibv: float = 1e-6, extra_rs: float = 0.0) -> str:
     is_, n, rs = diode_parameters(points)
     return "D(IS=%s N=%s RS=%s CJO=%s TT=%s BV=%s IBV=%s)" % tuple(num(v) for v in (is_, n, rs + extra_rs, cj, tt, bv, ibv))
 
 
+def _sim_pin_map(comp: Component) -> Dict[str, str]:
+    """Return {SPICE_PIN_NAME: pin_number} from Sim.Pins when all named pins exist on the part."""
+    raw = comp.fields.get("Sim.Pins", "").strip()
+    if not raw:
+        return {}
+    out: Dict[str, str] = {}
+    for item in raw.split():
+        if "=" not in item:
+            continue
+        num_str, name = item.split("=", 1)
+        num_str, key = num_str.strip(), norm(name)
+        if num_str in comp.pins and key:
+            out[key] = num_str
+    return out
+
+
 def _diode_pairs(comp: Component) -> Optional[List[Tuple[str, str]]]:
     """Return (anode, cathode) pin pairs."""
     pins = [p for p in comp.pins.values() if p.type != "no_connect"]
+    sim = _sim_pin_map(comp)
+    if len(comp.pins) == 2 and sim:
+        a = next((sim[k] for k in ("A", "ANODE", "+") if k in sim), None)
+        k = next((sim[k] for k in ("K", "C", "CATHODE", "-") if k in sim), None)
+        if a and k and a != k:
+            return [(a, k)]
     by = {norm(p.name): p for p in pins}
     text = " ".join((comp.part, comp.description, comp.value)).lower()
     an = [p.number for p in pins if norm(p.name) in ("A", "+", "ANODE")]
@@ -249,6 +300,11 @@ def diode(comp: Component, override: Dict[str, Any], sort: str) -> Model:
         m.params["Iz"] = Param(5e-3, "A", 1e-4, 0.1, True, "Current at the Zener voltage")
         m.params["Rz"] = Param(8.0 if vz < 20 else 25.0, "ohm", 0.1, 100.0, True, "Dynamic resistance")
         m.limits["tolerance"] = 0.05
+        zwatts, is_est = _zener_watts(comp, names)
+        if zwatts is not None:
+            m.limits["watts"] = zwatts
+            if is_est:
+                m.limits["watts_estimate"] = 1.0
 
         def card(mm: Model) -> str:
             return "D(IS=1e-14 N=1.05 RS=%s CJO=80p TT=10n BV=%s IBV=%s)" % (num(mm.p("Rz")), num(mm.p("Vz") - mm.p("Iz") * mm.p("Rz")), num(mm.p("Iz")))
@@ -352,7 +408,16 @@ def _polarity(comp: Component, text: str, positive: str, negative: str) -> Optio
 def bjt(comp: Component, override: Dict[str, Any]) -> Model:
     names = part_names(comp, override)
     text = " ".join([comp.part, comp.description, comp.keywords])
-    rows = devices(comp, (("C", "COLLECTOR"), ("B", "BASE"), ("E", "EMITTER")))
+    rows = None
+    sim = _sim_pin_map(comp)
+    if len(comp.pins) == 3 and sim:
+        c = next((sim[k] for k in ("C", "COLLECTOR") if k in sim), None)
+        b = next((sim[k] for k in ("B", "BASE") if k in sim), None)
+        e = next((sim[k] for k in ("E", "EMITTER") if k in sim), None)
+        if c and b and e and len({c, b, e}) == 3:
+            rows = [[c, b, e]]
+    if rows is None:
+        rows = devices(comp, (("C", "COLLECTOR"), ("B", "BASE"), ("E", "EMITTER")))
     signs = _polarity(comp, text, "npn", "pnp")
     if signs is None:
         pol = bjt_polarity(names)

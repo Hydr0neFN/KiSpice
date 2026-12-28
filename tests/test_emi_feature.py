@@ -818,6 +818,60 @@ class TestEmiCommand(unittest.TestCase):
         self.assertTrue(csv_path.is_file())
         self.assertIn(f"{csv_path}: 500 kHz", out)
 
+    def test_command_option_errors_name_the_flag(self):
+        for argv, flag in (
+            (["--height", "abc"], "--height"),
+            (["--frequency", "abc"], "--frequency"),
+            (["--line", "abc"], "--line"),
+            (["--line", "500k", "--line", "abc"], "--line"),
+            (["--step", "abc"], "--step"),
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(ValueError) as ctx:
+                    self._run_cmd([str(self.folder), "--tran", "10u"] + argv)
+                self.assertTrue(str(ctx.exception).startswith(f"{flag}: "), ctx.exception)
+
+    def test_command_all_refused_csv_and_png_report_reason_and_return_3(self):
+        refused_ans = {
+            "frequency": 500e3,
+            "periods": 5,
+            "height": 5.0,
+            "side": "front",
+            "grid": {"x0": 0.0, "y0": 0.0, "dx": 1.0, "dy": 1.0, "nx": 2, "ny": 2},
+            "lines": [{"harmonic": 1000, "freq": 500e6, "refused": "500 MHz is above the limit of this method for a board of this size (424 MHz).", "h": None, "hz": None}],
+            "open": [],
+            "loops": [],
+            "notes": [],
+        }
+        png_path = self.folder / "refused.png"
+        csv_path = self.folder / "refused.csv"
+        fake_mod = SimpleNamespace(answer=lambda **kw: refused_ans)
+        with mock.patch.object(emi_feature, "capture", return_value=SimpleNamespace(notes=[])), mock.patch.object(
+            emi_feature, "model", return_value=fake_mod
+        ):
+            for extra, target in ((["--csv", "-"], None), (["--csv", str(csv_path)], csv_path), (["--png", str(png_path)], png_path)):
+                with self.subTest(extra=extra):
+                    code, out, err = self._run_cmd([str(self.folder), "--tran", "10u", "--frequency", "500k", "--line", "500M"] + extra)
+                    self.assertEqual(code, 3)
+                    self.assertEqual(out, "")
+                    self.assertIn("500 MHz refused:", err)
+                    self.assertIn("above the limit", err)
+                    if target is not None:
+                        self.assertFalse(target.exists())
+
+        mixed_ans = dict(refused_ans, lines=[
+            {"harmonic": 1, "freq": 500e3, "refused": "", "h": [[1.0, 2.0], [3.0, 4.0]], "hz": [[0.5, 1.0], [1.5, 2.0]]},
+            refused_ans["lines"][0],
+        ])
+        mixed_csv = self.folder / "mixed.csv"
+        with mock.patch.object(emi_feature, "capture", return_value=SimpleNamespace(notes=[])), mock.patch.object(
+            emi_feature, "model", return_value=SimpleNamespace(answer=lambda **kw: mixed_ans)
+        ):
+            code, out, _err = self._run_cmd([str(self.folder), "--tran", "10u", "--frequency", "500k", "--line", "500k", "--line", "500M", "--csv", str(mixed_csv)])
+        self.assertEqual(code, 3)
+        self.assertTrue(mixed_csv.is_file())
+        self.assertIn("500 kHz", out)
+
 
 @unittest.skipUnless(ngrun.installed(), "KiCad is not installed")
 class TestBuckExample(unittest.TestCase):

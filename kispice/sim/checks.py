@@ -330,6 +330,15 @@ def stress(project: Project, result: "Result", floating: Iterable[str] = ()) -> 
                 compare(ref, "current", (_peak(result._current(ref)) if m.kind != "led" else level(result._current(ref))) / m.count, lim["amps"], "A")
             elif m.kind == "diode" and lim.get("volts_reverse"):
                 compare(ref, "reverse voltage", -_low(result._voltage(ref)), lim["volts_reverse"], "V")
+            elif m.kind == "zener" and lim.get("watts") and m.two_pin:
+                v, cur = result._voltage(ref), result._current(ref)
+                power = Wave(v.x, [abs(float(vy) * float(iy)) for vy, iy in zip(v.y, cur.y)], v.axis) if isinstance(v, Wave) and isinstance(cur, Wave) else abs(float(v) * float(cur))
+                watts = level(power)
+                limit = lim["watts"]
+                if limit > 0 and watts > limit * 0.8:
+                    suffix = " (package estimate)" if lim.get("watts_estimate") else ""
+                    add(ref, "power", watts, limit, "W", "bad" if watts > limit else "warn",
+                        "%s power: %s, limit %s%s" % (ref, with_unit(watts, "W", 3), with_unit(limit, "W", 3), suffix))
             elif m.kind == "mosfet":
                 if lim.get("volts_ds"):
                     v2 = between(ref, ("D", "D1", "DRAIN"), ("S", "S1", "SOURCE"))

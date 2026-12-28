@@ -23,6 +23,7 @@ class KicadPart:
     element: str
     pins: List[str]
     tail: str
+    bare_diode: bool = False
 
 
 @dataclass

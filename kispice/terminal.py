@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Collection, Dict, Optional, Sequence
 
@@ -80,10 +81,23 @@ def check_file_options(args: argparse.Namespace) -> None:
                 raise ValueError("%s does not exist" % parent)
 
 
+def _cell_width(text: str) -> int:
+    total = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            continue
+        total += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return total
+
+
+def _pad(text: str, width: int) -> str:
+    return text + " " * max(0, width - _cell_width(text))
+
+
 def table(head: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
-    widths = [max([len(h)] + [len(r[i]) for r in rows]) for i, h in enumerate(head)]
+    widths = [max([_cell_width(h)] + [_cell_width(r[i]) for r in rows]) for i, h in enumerate(head)]
     for row in [head, ["-" * w for w in widths]] + list(rows):
-        print("  ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip())
+        print("  ".join(_pad(c, w) for c, w in zip(row, widths)).rstrip())
 
 
 def unit_text(value: Optional[float], unit: str) -> str:

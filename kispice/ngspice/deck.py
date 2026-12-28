@@ -222,6 +222,21 @@ def _header_scales(line: str, delim: str) -> Tuple[float, float]:
     return t_scale, v_scale
 
 
+def _step_columns(line: str, delim: str) -> Optional[Tuple[int, int]]:
+    """Return the columns of Start and Increment when a scope file counts samples in place of a time."""
+    cells = {cell.strip().lower(): i for i, cell in enumerate(next(csv.reader([line], delimiter=delim), [])) if i >= 2}
+    return (cells["start"], cells["increment"]) if "start" in cells and "increment" in cells else None
+
+
+def _start_and_increment(line: str, delim: str, dec_comma: bool, cols: Tuple[int, int]) -> Optional[Tuple[float, float]]:
+    row = next(csv.reader([line], delimiter=delim), [])
+    try:
+        start, step = (float(row[i].strip().replace(",", ".") if dec_comma else row[i]) for i in cols)
+    except (ValueError, IndexError):
+        return None
+    return (start, step) if math.isfinite(start) and math.isfinite(step) else None
+
+
 def _parse_csv_pair(line: str, delim: str, dec_comma: bool) -> Tuple[float, float]:
     row = next(csv.reader([line], delimiter=delim))
     a, b = row[0].strip(), row[1].strip()
@@ -250,6 +265,8 @@ def _read_points(item: Dict[str, Any], known: Dict[str, float], folder: Optional
     line_nos: List[int] = []
     if item["shape"] == "csv":
         raw = item.get("file") or ""
+        if not str(raw).strip():
+            raise DeckError("%s: choose a CSV file." % item["id"])
         path = Path(raw)
         skipped = 0
         first_skipped = 0
@@ -261,6 +278,8 @@ def _read_points(item: Dict[str, Any], known: Dict[str, float], folder: Optional
             dec_comma = False
             header_raw = ""
             t_scale, v_scale = 1.0, 1.0
+            steps: Optional[Tuple[float, float]] = None
+            step_cols: Optional[Tuple[int, int]] = None
             with open(str(path), newline="", encoding="utf-8-sig") as f:
                 for lineno, raw_line in enumerate(f, 1):
                     if not raw_line.strip():
@@ -272,6 +291,10 @@ def _read_points(item: Dict[str, Any], known: Dict[str, float], folder: Optional
                             cand_delim, cand_dec = "\t", False
                         else:
                             cand_delim, cand_dec = ",", False
+                        if step_cols is not None:
+                            steps, step_cols = _start_and_increment(raw_line, cand_delim, cand_dec, step_cols), None
+                        elif steps is None:
+                            step_cols = _step_columns(raw_line, cand_delim)
                         try:
                             t, v = _parse_csv_pair(raw_line, cand_delim, cand_dec)
                         except (ValueError, IndexError):
@@ -279,8 +302,6 @@ def _read_points(item: Dict[str, Any], known: Dict[str, float], folder: Optional
                             continue
                         delim, dec_comma = cand_delim, cand_dec
                         t_scale, v_scale = _header_scales(header_raw, delim)
-                        points.append((t * t_scale, v * v_scale))
-                        line_nos.append(lineno)
                     else:
                         try:
                             t, v = _parse_csv_pair(raw_line, delim, dec_comma)
@@ -289,8 +310,13 @@ def _read_points(item: Dict[str, Any], known: Dict[str, float], folder: Optional
                                 first_skipped = lineno
                             skipped += 1
                             continue
-                        points.append((t * t_scale, v * v_scale))
-                        line_nos.append(lineno)
+                    t, v = (steps[0] + t * steps[1] if steps else t * t_scale), v * v_scale
+                    if not (math.isfinite(t) and math.isfinite(v)):
+                        raise DeckError("%s: line %d has a value that is not a number." % (item["id"], lineno))
+                    points.append((t, v))
+                    line_nos.append(lineno)
+        except DeckError:
+            raise
         except OSError as exc:
             raise DeckError("%s: the file %s cannot be read: %s" % (item["id"], path.name, exc.strerror)) from exc
         except ValueError as exc:
