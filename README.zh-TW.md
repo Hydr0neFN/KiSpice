@@ -88,7 +88,7 @@ pipx uninstall kispice
 這樣會一次清乾淨：外掛、KiCad 幫外掛建的 Python 環境、快取、暫存檔，還有 KiCad 設定裡跟 KiSpice 有關的項目。移除前要先關掉 KiCad。從頁面移除的話，KiSpice 會等你關掉才動手；用指令移除的話，它什麼都不會刪，只會提醒你先關 KiCad。
 工作台檔（`*.kispice.json`）、模型和備份預設都會保留，想一起刪的話，在頁面上打勾，或在指令後面加 `--delete`（可以填 `bench`、`models`、`backups`）。電路圖還在用的模型不會刪，電路圖本身也不會動到。KiCad API 的開關會維持原樣（**設定 > 偏好設定... > 外掛程式**）。
 
-如果只在擴展內容管理員按**卸載**（Uninstall），Python 環境（約 50 MB）和 KiSpice 的快取還會留在電腦裡。快取放在 `~/.cache/kispice`，macOS 是 `~/Library/Caches/kispice`，Windows 是 `%LOCALAPPDATA%\kispice\cache`。舊版也會在瀏覽器裡留下資料，把 `127.0.0.1` 的網站資料清掉就可以了。
+如果只在擴展內容管理員按**卸載**（Uninstall），Python 環境（約 50 MB）和 KiSpice 的快取還會留在電腦裡。快取的位置：Linux 是 `~/.cache/kispice`，macOS 是 `~/Library/Caches/kispice`，Windows 是 `%LOCALAPPDATA%\kispice\cache`。舊版也會在瀏覽器裡留下資料，把 `127.0.0.1` 的網站資料清掉就可以了。
 
 ## 快速上手
 
@@ -122,8 +122,8 @@ kispice open examples/sensor-board
 | 其他 IC | 當成開路。KiSpice 會標示出來，不會自己編一個模型 |
 
 `Amplifier_Operational` 元件庫的符號一律用運算放大器模型，就算說明寫的是 JFET input 也一樣。
-內建模型的運算放大器和比較器，只要有電源接腳沒接，KiSpice 就會警告。電源接腳如果是另外一個單元，記得把那個單元也放進電路圖並接好線。
-在 Checks 和 `kispice op` 裡，設成不參與模擬的元件和 DNP 元件會分開列。
+使用內建模型的運算放大器和比較器，只要有電源接腳懸空，KiSpice 就會發出警告。如果電源接腳畫在另一個單元（unit）上，記得把那個單元也放進電路圖並接好線。
+Checks 和 `kispice op` 會把設為不參與模擬的元件和 DNP 元件分開列出。
 
 LTspice 26 的元件庫有 9,967 個模型，KiSpice 可以用其中 5,702 個。其餘的幾乎都是編譯過或加密的，例如 LT1013。這些模型只有 LTspice 自己能跑，KiSpice 也不會去解密。
 在 Windows 版 LTspice 26.2 上，KiSpice 會直接讀取 `LTspiceLib.db`，並把你電腦上的 `lib` 內容展開到本機快取（不會上傳或公開）；有需要也可以把 `KISPICE_LTSPICE` 設成 `lib` 資料夾或 `LTspiceLib.db` 的路徑。
