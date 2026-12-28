@@ -23,7 +23,7 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - **Debug, First power-on:** more space for the expected value in a narrow window. The text colors for good and warning have more contrast.
 - The power balance hint explains energy stored or released by coils and capacitors over the averaging window.
 - `--tran STOP` of `run`, `power`, `spectrum` and `deck` keeps the other transient settings of the bench, such as the longest step. A saved start time after the new STOP is left out. `kispice spectrum` without an analysis uses the saved transient of the bench.
-- **Ambiguous values:** a resistor `1E3` or `4E7` and a capacitor `104K` can mean two values. KiSpice shows both and asks for a clear value. `1e3`, `100E`, `4R7` and `10kF` work as before.
+- **Ambiguous values:** a resistor `1E3` or `4E7` and a capacitor `104K` can mean two values. KiSpice says why, shows both values of the resistor, and asks for a clear value. `1e3`, `100E`, `4R7` and `10kF` work as before.
 - **Noise:** 200 points per decade by default, and the total also fits a sharp resonance.
 - **Spectrum:** the command line uses 64 steps per period of a sine source. A note tells when the strongest peak has fewer than 32 steps per period. A start time after the end time is refused. The table says **Amplitude (peak)**.
 - `kispice run` prints the warnings of the circuit and of ngspice, and tells when it needed other solver settings.
