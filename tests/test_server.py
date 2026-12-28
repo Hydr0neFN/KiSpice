@@ -656,7 +656,7 @@ class ServerAndSessionTests(unittest.TestCase):
         self.assertEqual(single[0]["also"], ["R201"])
         with self.assertRaises(writeback.WriteBackError) as ctx:
             writeback.apply(project, ["R101", "R201"])
-        self.assertEqual(str(ctx.exception), "R101 and R201 share one schematic Value. Choose one value to write.")
+        self.assertEqual(str(ctx.exception), "R101 and R201 share a symbol in channel.kicad_sch. Select one value to write, or give both the same value.")
         self.assertEqual(sub_sch.read_text(encoding="utf-8"), sub_text)
         self.assertEqual(project.bench, bench_before)
         self.assertFalse((folder / writeback.BACKUPS).exists())
@@ -667,6 +667,61 @@ class ServerAndSessionTests(unittest.TestCase):
         res = writeback.apply(project, ["R101", "R201"])
         self.assertIn('"33k"', sub_sch.read_text(encoding="utf-8"))
         self.assertEqual(len(res["changes"]), 2)
+
+    def test_sheets_writeback_shared_symbol_conflict_and_alias(self) -> None:
+        folder, session = self._make_session()
+        project = session.project
+        ch_sch = folder / "channel.kicad_sch"
+        uid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        ch_text = '(kicad_sch (version 20231120) (symbol (uuid "%s") (property "Value" "1k")))\n' % uid
+        ch_sch.write_text(ch_text, encoding="utf-8")
+
+        project.schematic.pages.append(Page("/ch1/", "/ch1", ch_sch, "2", symbols=[PlacedSymbol("R98", 1, uid, "Device:R", "1k", 0, 0, (0, 0, 1, 1))]))
+        project.schematic.pages.append(Page("/ch2/", "/ch2", ch_sch, "3", symbols=[PlacedSymbol("R99", 1, uid, "Device:R", "1k", 0, 0, (0, 0, 1, 1))]))
+        project.schematic.files.append(ch_sch)
+        project._mark = project.mark()
+        for ref in ("R98", "R99"):
+            comp = copy.copy(project.design.components["R4"])
+            comp.ref = ref
+            comp.value = "1k"
+            project.design.components[ref] = comp
+        project.models["R98"] = Model("R98", "R", "resistor", "test", params={"R": Param(3000.0, "ohm")})
+        project.models["R99"] = Model("R99", "R", "resistor", "test", params={"R": Param(4000.0, "ohm")})
+        project.bench["parts"] = {"R98": {"params": {"R": 3000.0}}, "R99": {"params": {"R": 4000.0}}}
+        bench_before = copy.deepcopy(project.bench)
+
+        planned = {c["ref"]: c for c in writeback.plan(project)}
+        self.assertEqual(planned["R98"]["also"], ["R99"])
+        self.assertEqual(planned["R99"]["also"], ["R98"])
+
+        with self.assertRaises(writeback.WriteBackError) as ctx:
+            writeback.apply(project, ["R98", "R99"])
+        self.assertEqual(
+            str(ctx.exception),
+            "R98 and R99 share a symbol in channel.kicad_sch. Select one value to write, or give both the same value.",
+        )
+        self.assertEqual(ch_sch.read_text(encoding="utf-8"), ch_text)
+        self.assertFalse((folder / writeback.BACKUPS).exists())
+        self.assertEqual(project.bench, bench_before)
+
+        def fake_reload() -> None:
+            project._mark = project.mark()
+
+        with mock.patch.object(project, "reload", side_effect=fake_reload):
+            writeback.apply(project, ["R98"])
+        self.assertIn('(property "Value" "3k")', ch_sch.read_text(encoding="utf-8"))
+        self.assertNotIn("R98", project.bench["parts"])
+        self.assertIn("R99", project.bench["parts"])
+
+        ch_sch.write_text(ch_text, encoding="utf-8")
+        project._mark = project.mark()
+        project.models["R98"].params["R"].value = 3000.0
+        project.models["R99"].params["R"].value = 3000.0
+        project.bench["parts"] = {"R98": {"params": {"R": 3000.0}}, "R99": {"params": {"R": 3000.0}}}
+        with mock.patch.object(project, "reload", side_effect=fake_reload):
+            writeback.apply(project, ["R98", "R99"])
+        self.assertIn('(property "Value" "3k")', ch_sch.read_text(encoding="utf-8"))
+        self.assertEqual(project.bench["parts"], {})
 
     def test_l2_upload_does_not_follow_dangling_link(self) -> None:
         folder, session = self._make_session()

@@ -38,12 +38,14 @@ function chrome() {
 }
 
 async function start(root) {
-  const child = spawn(process.env.KISPICE_PYTHON || 'python3', ['-m', 'kispice', 'open', root, '--no-browser', '--no-link', '--idle', '120'], { cwd: ROOT, env: { ...process.env, PYTHONPATH: ROOT } });
+  const cache = mkdtempSync(join(tmpdir(), 'kispice-ui-cache-'));
+  const child = spawn(process.env.KISPICE_PYTHON || 'python3', ['-m', 'kispice', 'open', root, '--no-browser', '--no-link', '--idle', '120'], { cwd: ROOT, env: { ...process.env, PYTHONPATH: ROOT, KISPICE_CACHE: cache } });
   const closed = new Promise((done) => child.once('close', done));
   const stop = async () => {
     const timer = child.kill() ? setTimeout(() => child.kill('SIGKILL'), 5000) : null;
     await closed;
     clearTimeout(timer);
+    rmSync(cache, { recursive: true, force: true });
   };
   let text = '';
   let timer;

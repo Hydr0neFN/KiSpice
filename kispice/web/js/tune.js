@@ -453,36 +453,46 @@ const readPlan = single(async () => {
 
 const wantPlan = () => app.tab === 'tune' && readPlan().catch(report);
 
-function sharedConflicts(changes, chosen) {
-  const byUuid = new Map();
-  for (const c of changes) {
-    if (!chosen.includes(c.ref) || c.problem) continue;
-    for (const u of c.uuids || []) {
-      const key = `${c.file}\0${u}`;
-      if (!byUuid.has(key)) byUuid.set(key, []);
-      byUuid.get(key).push(c);
+const joinNames = (names) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
+
+function sharedConflicts(refs) {
+  const groups = new Map();
+  for (const c of plan.changes) {
+    if (!refs.includes(c.ref) || c.problem) continue;
+    for (const uuid of c.uuids || []) {
+      const key = `${c.file}\0${uuid}`;
+      if (!groups.has(key)) groups.set(key, { file: c.file, items: [] });
+      groups.get(key).items.push(c);
     }
   }
-  const msgs = [];
-  for (const group of byUuid.values()) {
-    if (new Set(group.map((c) => c.new)).size > 1) {
-      const names = [...new Set(group.map((c) => c.ref))].sort();
-      const joined = names.length === 2 ? `${names[0]} and ${names[1]}` : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
-      const msg = `${joined} share one schematic Value. Choose one value to write.`;
-      if (!msgs.includes(msg)) msgs.push(msg);
-    }
+  const seen = new Set();
+  const out = [];
+  for (const { file, items } of groups.values()) {
+    if (new Set(items.map((c) => c.new)).size <= 1) continue;
+    const names = [...new Set(items.map((c) => c.ref))].sort();
+    const id = `${file}\0${names.join('\0')}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(`${joinNames(names)} share a symbol in ${fileName(file)}. Select one value to write, or give ${names.length === 2 ? 'both' : 'them'} the same value.`);
   }
-  return msgs;
+  return out;
 }
 
 async function writeBack(refs) {
   const selected = plan.changes.filter((c) => refs.includes(c.ref));
   const files = [...new Set(selected.map((c) => fileName(c.file)))];
-  const also = [...new Set(selected.flatMap((c) => c.also || []))].filter((r) => !refs.includes(r)).sort();
-  const alsoNote = also.length ? ` This also changes ${also.join(', ')}.` : '';
+  const alsoByFile = new Map();
+  for (const c of selected) {
+    const extra = (c.also || []).filter((ref) => !refs.includes(ref));
+    if (!extra.length) continue;
+    const name = fileName(c.file);
+    if (!alsoByFile.has(name)) alsoByFile.set(name, new Set());
+    for (const ref of extra) alsoByFile.get(name).add(ref);
+  }
+  const alsoNotes = [...alsoByFile.entries()].map(([name, set]) => `This also changes ${joinNames([...set].sort())} (same symbol in ${name}).`);
   const ok = await dialog({
     title: 'Write to the schematic',
-    body: `Write ${refs.join(', ')} into ${files.join(', ')}.${alsoNote} KiSpice keeps a backup copy first.`,
+    body: [`Write ${refs.join(', ')} into ${files.join(', ')}. KiSpice keeps a backup copy first.`, ...alsoNotes].join(' '),
     buttons: [{ label: 'Cancel', value: null }, { label: 'Write', value: true, kind: 'primary' }],
   });
   if (!ok) return;
@@ -495,7 +505,7 @@ async function writeBack(refs) {
 function planGroup() {
   if (!plan.changes.length) return null;
   const { chosen } = plan;
-  const conflicts = sharedConflicts(plan.changes, chosen);
+  const conflicts = sharedConflicts(chosen);
   const tick = (c) => h('input', {
     type: 'checkbox', disabled: Boolean(c.problem), checked: chosen.includes(c.ref), 'aria-label': `Write ${c.ref}`,
     onchange: (e) => take(plan, { chosen: plan.changes.map((o) => o.ref).filter((ref) => (ref === c.ref ? e.target.checked : chosen.includes(ref))) }),
@@ -503,10 +513,13 @@ function planGroup() {
   return h('div', { class: 'group' },
     h('header', null, h('h3', null, 'Write to the schematic')),
     plan.locks.length > 0 && h('div', { class: 'note warning wb-note' }, icon('warn'), h('p', null, 'KiCad has the schematic open. Close the schematic editor first, or write and then load the file again.')),
-    conflicts.map((msg) => h('div', { class: 'note warning wb-note' }, icon('warn'), h('p', null, msg))),
-    plan.changes.map((c) => h('div', { class: 'wb-row' }, tick(c), h('strong', null, c.ref), h('div', { class: 'wb-detail' }, h('span', null, `${c.old} → ${c.new}`), c.also?.length > 0 && h('div', { class: 'wb-also hint' }, `Also changes ${c.also.join(', ')}`), c.problem && h('div', { class: 'wb-problem' }, c.problem)))),
+    conflicts.map((text) => h('div', { class: 'note error wb-note', role: 'alert' }, icon('warn'), h('p', null, text))),
+    plan.changes.map((c) => h('div', { class: 'wb-row' }, tick(c), h('strong', null, c.ref), h('div', { class: 'wb-detail' },
+      h('span', null, `${c.old} → ${c.new}`),
+      c.also?.length > 0 && h('div', { class: 'wb-also' }, `Also changes ${joinNames(c.also)} (same symbol in ${fileName(c.file)}).`),
+      c.problem && h('div', { class: 'wb-problem' }, c.problem)))),
     h('div', { class: 'panel-run' },
-      h('button', { class: 'btn primary small', type: 'button', data: { key: 'write' }, disabled: !chosen.length || conflicts.length > 0, onclick: (e) => act(e.currentTarget, () => writeBack(chosen)) }, `Write ${chosen.length} ${chosen.length === 1 ? 'value' : 'values'}`)));
+      h('button', { class: 'btn primary small', type: 'button', data: { key: 'write' }, disabled: !chosen.length || conflicts.length > 0, title: conflicts[0] || undefined, onclick: (e) => act(e.currentTarget, () => writeBack(chosen)) }, `Write ${chosen.length} ${chosen.length === 1 ? 'value' : 'values'}`)));
 }
 
 export async function init(root) {

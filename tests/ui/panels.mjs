@@ -206,12 +206,65 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
 
   const schPath = join(server.folder, 'sensor-board.kicad_sch');
   const schBefore = readFileSync(schPath, 'utf8');
+  assert(await page.evaluate(() => !document.querySelector('#tab-tune .wb-also')), 'Non-shared resistor should have no shared-symbol note');
   await page.evaluate(() => [...document.querySelectorAll('#tab-tune button')].find((b) => /^Write \d+ value/.test(b.textContent)).click());
   await until(() => document.querySelector('dialog[open]'));
+  const singleDialog = await page.evaluate(() => document.querySelector('dialog[open]').textContent);
+  assert(!singleDialog.includes('This also changes'), `Non-shared resistor confirmation should not warn about another ref: ${singleDialog}`);
   await page.evaluate(() => [...document.querySelectorAll('dialog footer button')].find((b) => b.textContent === 'Write').click());
   await until(() => /Backup:/.test(document.querySelector('#toasts')?.textContent || ''));
   const schAfter = readFileSync(schPath, 'utf8');
   assert(schBefore !== schAfter, 'Expected writeback to update the schematic file');
+
+  // Shared sheet symbol: conflicting values blocked, single selection warns before write and Cancel preserves both, identical values allowed.
+  let postedWrite = 0;
+  let sharedPlan = [
+    { ref: 'R3', kind: 'R', number: 3000, old: '1k', new: '3k', file: '/tmp/channel.kicad_sch', uuids: ['uuid-shared'], also: ['R4'], problem: '' },
+    { ref: 'R4', kind: 'R', number: 4000, old: '1k', new: '4k', file: '/tmp/channel.kicad_sch', uuids: ['uuid-shared'], also: ['R3'], problem: '' },
+  ];
+  await page.setRequestInterception(true);
+  const intercept = (req) => {
+    if (req.url().endsWith('/api/writeback')) {
+      if (req.method() === 'POST') {
+        postedWrite += 1;
+        req.respond({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'unexpected write' }) });
+        return;
+      }
+      req.respond({ status: 200, contentType: 'application/json', body: JSON.stringify({ changes: sharedPlan, locks: [] }) });
+      return;
+    }
+    req.continue();
+  };
+  page.on('request', intercept);
+  try {
+    await core((c) => c.readState());
+    await until(() => [...document.querySelectorAll('#tab-tune .wb-row strong')].some((el) => el.textContent === 'R3'));
+    const wbRowsText = await page.evaluate(() => [...document.querySelectorAll('#tab-tune .wb-row')].map((el) => el.textContent).join(' | '));
+    assert(wbRowsText.includes('Also changes R4') && wbRowsText.includes('channel.kicad_sch'), `Expected shared-symbol alias on plan rows: ${wbRowsText}`);
+    const conflictText = await page.evaluate(() => document.querySelector('#tab-tune [role="alert"]')?.textContent || '');
+    assert(conflictText.includes('R3 and R4 share a symbol in channel.kicad_sch. Select one value to write, or give both the same value.'), `Expected shared-symbol conflict alert: ${conflictText}`);
+    assert(await page.evaluate(() => document.querySelector('#tab-tune button[data-key="write"]').disabled), 'Expected Write button to be disabled on shared-symbol conflict');
+
+    await page.evaluate(() => document.querySelector('#tab-tune input[aria-label="Write R4"]').click());
+    await until(() => !document.querySelector('#tab-tune button[data-key="write"]').disabled);
+    await page.evaluate(() => document.querySelector('#tab-tune button[data-key="write"]').click());
+    await until(() => document.querySelector('dialog[open]'));
+    const sharedDialog = await page.evaluate(() => document.querySelector('dialog[open]').textContent);
+    assert(sharedDialog.includes('This also changes R4 (same symbol in channel.kicad_sch).'), `Expected confirmation to name R4: ${sharedDialog}`);
+    await page.evaluate(() => [...document.querySelectorAll('dialog footer button')].find((b) => b.textContent === 'Cancel').click());
+    await until(() => !document.querySelector('dialog[open]'));
+    assert(postedWrite === 0, 'Cancel must not send a write request');
+    assert(await page.evaluate(() => document.querySelector('#tab-tune input[aria-label="Write R3"]').checked && !document.querySelector('#tab-tune input[aria-label="Write R4"]').checked), 'Cancel must preserve selection');
+
+    sharedPlan = sharedPlan.map((c) => ({ ...c, number: 3000, new: '3k' }));
+    await page.evaluate(() => document.querySelector('#tab-tune input[aria-label="Write R4"]').click());
+    await core((c) => c.readState());
+    await until(() => document.querySelector('#tab-tune button[data-key="write"]').textContent === 'Write 2 values');
+    assert(await page.evaluate(() => !document.querySelector('#tab-tune [role="alert"]') && !document.querySelector('#tab-tune button[data-key="write"]').disabled), 'Identical values for shared symbol should be allowed');
+  } finally {
+    page.off('request', intercept);
+    await page.setRequestInterception(false);
+  }
 
   // ---- Parts ----
   await page.evaluate(() => document.querySelector('#for-parts').click());
@@ -471,12 +524,36 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   await page.setRequestInterception(false);
   await page.evaluate(() => [...document.querySelectorAll('#tab-debug button')].find((b) => b.textContent === 'Find the fault').click());
   await until(() => document.querySelector('#tab-debug .reading-notes'));
+  assert(!(await page.$('#tab-debug .find-old')), 'Fresh search result must not say the bench changed');
+
+  // Changing the bench marks the old fault search result as stale.
+  await core((c) => c.editBench((b) => { b.parts = b.parts || {}; b.parts.R4 = { params: { R: 82000 } }; }));
+  await core((c) => c.readState());
+  await until(() => document.querySelector('#tab-debug .find-old'));
+  await core((c) => c.editBench((b) => { if (b.parts) delete b.parts.R4; }));
+  await core((c) => c.readState());
 
   // Point 5 (order 1): Clear the readings removes the finished result and error.
   await page.evaluate(() => [...document.querySelectorAll('#tab-debug button')].find((b) => b.textContent === 'Clear the readings').click());
   await until(() => document.querySelector('dialog[open]'));
   await page.evaluate(() => [...document.querySelectorAll('dialog footer button')].find((b) => b.textContent === 'Clear').click());
   await until(() => !document.querySelector('#tab-debug .study-result') && !document.querySelector('#tab-debug .error-inline'));
+
+  // A failed bring-up op removes the old table rows under its error.
+  await until(() => document.querySelector('#tab-debug .bringup-table'));
+  await page.setRequestInterception(true);
+  const failBringup = (request) => (new URL(request.url()).pathname === '/api/debug/bringup'
+    ? request.respond({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'Operating point failed.' }) })
+    : request.continue());
+  page.on('request', failBringup);
+  await page.evaluate(() => { document.querySelector('#for-parts').click(); document.querySelector('#for-debug').click(); });
+  await until(() => /Operating point failed/.test(document.querySelector('#tab-debug .error-inline')?.textContent || ''));
+  assert(!(await page.$('#tab-debug .bringup-table')), 'A failed bring-up op must clear old table rows');
+  forgive(/^500 GET \/api\/debug\/bringup$|^console: Failed to load resource: the server responded with a status of 500(?: \([^)]+\))?$/);
+  page.off('request', failBringup);
+  await page.setRequestInterception(false);
+  await page.evaluate(() => { document.querySelector('#for-parts').click(); document.querySelector('#for-debug').click(); });
+  await until(() => document.querySelector('#tab-debug .bringup-table'));
 
   // Point 6: 300 mV off mark fits in td.mark, and 11.77 fits in its input box.
   await set('#tab-debug input[title="Measured V(+12V)"]', '11.4');

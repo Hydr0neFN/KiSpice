@@ -79,6 +79,7 @@
 .wb-row { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: start; gap: 4px 8px; padding: 5px 0; border-top: 1px solid var(--line-weak); }
 .wb-row:first-of-type { border-top: 0; }
 .wb-detail { min-width: 0; overflow-wrap: anywhere; }
+.wb-also { color: var(--ink-2); font-size: 12px; margin-top: 2px; }
 .wb-problem { color: var(--bad); font-size: 12px; margin-top: 2px; }
 .wb-note { margin-bottom: 6px; }
 .wb-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line-weak); }

@@ -2,8 +2,10 @@
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -16,10 +18,15 @@ NO_TESTS = 5  # the exit code of unittest since Python 3.12 when it runs no test
 def run(name: str) -> Tuple[str, int, float, str]:
     """Return the name, the exit code, the time in seconds and the output of one test file."""
     start = time.monotonic()
-    done = subprocess.run(
-        [sys.executable, "-m", "unittest", "discover", "-s", str(TESTS), "-p", name + ".py"],
-        cwd=str(TESTS.parent), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-    )
+    cache = tempfile.mkdtemp(prefix="kispice-test-cache-")
+    try:
+        env = dict(os.environ, KISPICE_CACHE=cache)
+        done = subprocess.run(
+            [sys.executable, "-m", "unittest", "discover", "-s", str(TESTS), "-p", name + ".py"],
+            cwd=str(TESTS.parent), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+        )
+    finally:
+        shutil.rmtree(cache, ignore_errors=True)
     return name, done.returncode, time.monotonic() - start, done.stdout.decode("utf-8", "replace")
 
 

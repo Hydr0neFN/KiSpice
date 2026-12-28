@@ -170,6 +170,10 @@ def loop_gain(sim: Simulator, project: Project, pin: str, start: Any, stop: Any,
             gain_margin = None
 
         notes: List[str] = list(deck.warnings) + warnings
+        if len(unity) > 1:
+            notes.append("%d crossings of 0 dB in the band: the lowest phase margin is shown." % len(unity))
+        if gain_margin is not None and gain_margin < 0.0 and not warnings:
+            notes.append("The gain margin is negative, but the loop gain does not go around -1 in the band. A filter or a conditionally stable loop can be stable with a negative gain margin.")
         if max(mags, default=0.0) < 1.0:
             notes.append("|T| is below 1 across the band: this pin may not be in a feedback loop.")
         elif not unity:

@@ -8,6 +8,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from kispice import bench as benchmod
 from kispice.__main__ import parser
@@ -304,6 +305,52 @@ class LoopTest(unittest.TestCase):
             loop_gain(self.sim, proj, "U1.4", 10.0, 1e6, 10)
         with self.assertRaisesRegex(DeckError, "supply"):
             loop_gain(self.sim, proj, "U1.1", 10.0, 1e6, 10)
+
+    def test_loop_notes_for_multiple_crossings_negative_gm_and_unmodeled_pin(self) -> None:
+        proj = _amp_project()
+        # Mock a loop whose AC ratio produces two 0 dB crossings and negative GM without encircling -1.
+        freqs = [1e-3 * 10.0 ** (k / 20.0) for k in range(221)]
+        turns = lambda s: 1e8 * (1 + s / 100) ** 2 / ((1 + s) ** 3 * (1 + s / 1e7))
+        ac_couple = lambda s: 100 * (s / 10) / (1 + s / 10) / ((1 + s / 1e3) * (1 + s / 1e5))
+
+        def run_with_ratio(fn):
+            class FakePlot:
+                def __init__(self, vals):
+                    self._vals = vals
+                def read(self, name):
+                    return self._vals[name]
+            class FakeRun:
+                def __init__(self, plots):
+                    self.plots = plots
+                def close(self):
+                    pass
+            class FakeDeck:
+                loop_node = "x_loop"
+                warnings = []
+            # With v1=-1, i1=0, v2=0, i2=t/(1+t): tian_ratio returns t.
+            # Solve denom = 2*(i1*v2 - v1*i2) + v1 + i2 = -1 + 3*i2; inner = 1 - 1/denom; T = -1/inner
+            # Simpler: mock tian_ratio directly to return fn(1j * f).
+            p = FakePlot({"frequency": freqs, "x_loop": [0j] * len(freqs), "v__loop#branch": [0j] * len(freqs)})
+            with mock.patch("kispice.sim.loop.small_signal", return_value=(FakeDeck(), FakeRun([p, p]))), \
+                 mock.patch("kispice.sim.loop.tian_ratio", side_effect=[fn(1j * f) for f in freqs]):
+                return loop_gain(self.sim, proj, "U1.3", 10.0, 1e8, 20)
+
+        res_multi = run_with_ratio(ac_couple)
+        self.assertGreater(len(res_multi.unity_crossings), 1)
+        self.assertTrue(any("2 crossings of 0 dB" in n for n in res_multi.notes), res_multi.notes)
+
+        res_gm = run_with_ratio(turns)
+        self.assertLess(res_gm.gain_margin, 0.0)
+        self.assertTrue(any("gain margin is negative" in n.lower() for n in res_gm.notes), res_gm.notes)
+
+        # Unmodeled pin whose write() does not touch that pin explains why the probe could not be inserted.
+        orig_write = proj.models["U1"].write
+        proj.models["U1"].write = lambda w, m: None
+        try:
+            with self.assertRaisesRegex(DeckError, "does not use this pin"):
+                loop_gain(self.sim, proj, "U1.3", 10.0, 1e6, 10)
+        finally:
+            proj.models["U1"].write = orig_write
 
     def test_cli_parser(self) -> None:
         args = parser().parse_args(["loop", "proj", "U1.3", "--band", "10", "10M", "--points", "50", "--csv", "l.csv", "--json"])

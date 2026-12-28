@@ -603,6 +603,17 @@ class ValuesParsingTest(unittest.TestCase):
             for kind in ("R", "C", "L"):
                 self.assertIsNone(values.parse_part_value(kind, part).value, "%s as %s" % (part, kind))
 
+        neg = values.parse_part_value("R", "-10k")
+        self.assertAlmostEqual(neg.value, 10000.0)
+        self.assertIn("minus sign", neg.note.lower())
+        neg_m = values.parse_part_value("R", "-10m")
+        self.assertAlmostEqual(neg_m.value, 0.01)
+        self.assertIn("milliohm", neg_m.note)
+        self.assertIn("minus sign", neg_m.note.lower())
+        self.assertEqual(values.parse_part_value("R", "10k").note, "")
+        self.assertEqual(values.parse_part_value("R", "10k -1%").note, "")
+        self.assertEqual(values.parse_part_value("R", "R-10k").note, "")
+
     def test_spaced_digit_groups(self) -> None:
         # (a) whole value with groups of 3 digits, including non-breaking and thin spaces
         for kind, text, expected in (

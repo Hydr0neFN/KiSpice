@@ -968,7 +968,7 @@ class Builder:
             if timer_astable_nets(self.design, self.models, flat_psus)[0]:
                 deck.warnings.append(TIMER_ASTABLE_HINT)
         if self.loop_pin and not self.loop_inserted:
-            raise DeckError("Could not insert the loop probe at %s." % self.loop_pin)
+            raise DeckError("Could not insert the loop probe at %s: the model of %s does not use this pin." % (self.loop_pin, self.loop_pin.rsplit(".", 1)[0]))
         if analysis["type"] == "ac" and not self.loop_pin and not analysis.get("source") and not any(map(_AC.match, deck.lines)):
             on = [s for s in bench["sources"] if s.get("on", True)]
             on.sort(key=lambda s: s["type"] != "generator")

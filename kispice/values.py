@@ -286,6 +286,9 @@ def parse_part_value(kind: str, text: str) -> PartValue:
     out.value = _scaled(number, pre)
     if kind == "R" and pre == "m":
         out.note = "m is read as milliohm."
+    if m.start() > 0 and masked[m.start() - 1] == "-" and (m.start() == 1 or masked[m.start() - 2] in " \t,;(["):
+        minus_note = "The minus sign was ignored: %r is read as %s." % (text.strip(), format_eng(out.value))
+        out.note = "%s %s" % (out.note, minus_note) if out.note else minus_note
     rest = (s[: m.start()] + s[m.end():]).strip(" ,;/()[]")
     out.status = "extracted" if rest else "exact"
     return out

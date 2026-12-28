@@ -126,6 +126,10 @@ def locks(project: Project) -> List[Path]:
     return [p for p in (f.with_name("~%s.lck" % f.name) for f in names) if p.exists()]
 
 
+def _join_names(names: Sequence[str]) -> str:
+    return names[0] if len(names) == 1 else "%s and %s" % (", ".join(names[:-1]), names[-1])
+
+
 def apply(project: Project, refs: Sequence[str]) -> Dict[str, Any]:
     """Write the new values of the given parts. Return the changes and the backup folder. The project reads the schematic again."""
     with project.lock:
@@ -141,19 +145,19 @@ def apply(project: Project, refs: Sequence[str]) -> Dict[str, Any]:
         for c in changes:
             if c["problem"]:
                 raise WriteBackError("%s: %s." % (c["ref"], c["problem"]))
-        by_uuid: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
+        by_symbol: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
         for c in changes:
             for u in c["uuids"]:
-                by_uuid.setdefault((c["file"], u), []).append((c["ref"], c["new"]))
-        for pairs in by_uuid.values():
-            if len({new for _, new in pairs}) > 1:
-                names = sorted({ref for ref, _ in pairs})
-                joined = " and ".join(names) if len(names) == 2 else ", ".join(names[:-1]) + " and " + names[-1]
-                raise WriteBackError("%s share one schematic Value. Choose one value to write." % joined)
-        files: Dict[Path, List[Tuple[str, str]]] = {}
-        for c in changes:
-            files.setdefault(Path(c["file"]), []).extend((u, c["new"]) for u in c["uuids"])
-        texts = {path: _patch(path, dict(new)) for path, new in files.items()}
+                by_symbol.setdefault((c["file"], u), []).append(c)
+        for (file, _), group in by_symbol.items():
+            if len({c["new"] for c in group}) > 1:
+                names = sorted({c["ref"] for c in group})
+                target = "both" if len(names) == 2 else "them"
+                raise WriteBackError("%s share a symbol in %s. Select one value to write, or give %s the same value." % (_join_names(names), Path(file).name, target))
+        files: Dict[Path, Dict[str, str]] = {}
+        for (file, u), group in by_symbol.items():
+            files.setdefault(Path(file), {})[u] = group[0]["new"]
+        texts = {path: _patch(path, new) for path, new in files.items()}
         backup, saved = _backup(project, list(files))
         temps: List[Tuple[Path, str]] = []
         replaced: List[Path] = []

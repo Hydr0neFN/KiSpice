@@ -631,6 +631,25 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertEqual(data["attempt"], "gminstep")
         self.assertEqual(data["log"], ["singular matrix"])
 
+    def test_run_py_isolates_kispice_cache(self) -> None:
+        from tests import run as test_run
+
+        with tempfile.TemporaryDirectory(prefix="kispice-user-cache-") as user_cache:
+            seen = {}
+
+            def fake_subproc(cmd, cwd=None, stdout=None, stderr=None, env=None):
+                seen["cache"] = (env or {}).get("KISPICE_CACHE")
+                seen["exists_during"] = bool(seen["cache"] and Path(seen["cache"]).is_dir())
+                return SimpleNamespace(returncode=0, stdout=b"OK\n")
+
+            with mock.patch.dict(os.environ, {"KISPICE_CACHE": user_cache}), \
+                 mock.patch.object(test_run.subprocess, "run", side_effect=fake_subproc):
+                name, code, _, _ = test_run.run("test_fake")
+            self.assertEqual((name, code), ("test_fake", 0))
+            self.assertTrue(seen["exists_during"])
+            self.assertNotEqual(seen["cache"], user_cache)
+            self.assertFalse(Path(seen["cache"]).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

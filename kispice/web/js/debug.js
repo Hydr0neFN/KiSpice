@@ -10,7 +10,7 @@ let fetchTimer = null;
 let findRunId = 0;
 let findStarting = false;
 
-const findState = { row: null, error: '', result: null };
+const findState = { row: null, error: '', result: null, rev: 0 };
 
 function readingLabel(expr) {
   const m = /^V\(([^()]+)\)$/.exec(expr || '');
@@ -58,6 +58,7 @@ const fetchBringup = single(async () => {
     bringupError = '';
     if (changed) view.later();
   } catch (err) {
+    bringupRows = [];
     bringupError = err.message || String(err);
     view.later();
   }
@@ -157,7 +158,7 @@ function renderBringup() {
   return h('div', { class: 'group' },
     h('header', null, h('h3', null, 'First power-on'), clearBtn),
     bringupError && h('p', { class: 'error-inline' }, bringupError),
-    sections.length ? sections : h('p', { class: 'panel-empty' }, 'Waiting for operating point.'),
+    sections.length ? sections : !bringupError && h('p', { class: 'panel-empty' }, 'Waiting for operating point.'),
     h('p', { class: 'hint', style: { 'margin-top': '8px' } }, 'Measure with the board powered as on this bench. Use the same ground.'));
 }
 
@@ -197,6 +198,10 @@ function renderFindResult() {
 
   if (res.left > 0) {
     out.push(h('p', { class: 'hint search-left' }, `The time ran out: ${res.left} of ${res.total} faults are not calculated yet. Click Find the fault again to go on.`));
+  }
+
+  if (findState.rev !== app.state.rev) {
+    out.push(h('p', { class: 'hint find-old' }, 'The bench changed after this search. Run Find the fault again to update it.'));
   }
 
   if (res.coverage && typeof res.coverage.of === 'number') {
@@ -256,10 +261,12 @@ async function runFind() {
     view.later();
   };
   let job = null;
+  let startRev = app.state.rev;
   try {
     await editBench(() => false);
     if (gen !== findRunId) return;
     if (!Object.keys(app.state.bench.readings || {}).length) return;
+    startRev = app.state.rev;
     findStarting = false;
     job = await runStudy(local, sync, '/api/debug/find', { seconds: 60 });
   } finally {
@@ -273,6 +280,7 @@ async function runFind() {
   }
   if (!job || gen !== findRunId) return;
   findState.result = job.result;
+  findState.rev = startRev;
   view.later();
 }
 
