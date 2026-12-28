@@ -266,6 +266,8 @@ class HeatStudy:
                 value = self._number(entry[key], 0.0)
             except ExprError as exc:
                 raise ExprError("%s: %s: %s" % (name, key, exc)) from exc
+            if key == "ja" and value <= 0:
+                raise ValueError("%s: RthJA must be above 0. Leave blank for auto." % name)
             if not low <= value <= high:
                 raise ValueError("%s: %s must be between %g and %g" % (name, key, low, high))
 
@@ -713,6 +715,19 @@ class HeatStudy:
                 p.blind = True
             if self.others.get(ref, 0.0) >= 1.0:
                 p.notes.append("RthJA knows nothing of the other parts. They add %.0f K here." % self.others[ref])
+            if way == "air" and k is not None and p.power is not None and not failed and grid is not None and base is not None and ref in self.on_board:
+                watts = p.power - self.cooling.sunk.get(ref, 0.0)
+                board = grid.under(ref, base)
+                floor = self.ambient + board
+                other = self.others.get(ref, board)
+                clamped = []
+                if floor > self.ambient + k.low * watts + other:
+                    clamped.append("lower")
+                if floor > self.ambient + k.high * watts + other:
+                    clamped.append("upper")
+                if clamped:
+                    ends = "both ends" if len(clamped) == 2 else "the %s end" % clamped[0]
+                    p.notes.append("Board under this part is %.1f °C; it sets %s of the reported range instead of the RthJA estimate." % (floor, ends))
             place = self._in_air(ref)
             if ref in self.networks and (way == "board" and p.typical or place == "lying"):
                 p.notes.append("The thermal network ends at the case, so it counts for the pulses only.")

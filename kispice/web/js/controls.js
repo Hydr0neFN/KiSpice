@@ -188,7 +188,7 @@ addEventListener('scroll', pruneFloatingErrors, true);
  * value: a number or such a text. empty: the text for no value (then onChange can get null).
  * unit: a string or a getter. A getter can return null while the unit is not known. Edits wait for the unit.
  */
-export function numberBox({ value = null, unit = '', title = '', onChange, empty = null, digits = 5, min = undefined, max = Infinity, showUnit = true, draft = null, onDraft = null, raw = null, rawUnit = null, onAccept = null, deferBlurTo = null }) {
+export function numberBox({ value = null, unit = '', title = '', onChange, empty = null, digits = 5, min = undefined, max = Infinity, minOpen = false, minError = '', showUnit = true, draft = null, onDraft = null, raw = null, rawUnit = null, onAccept = null, deferBlurTo = null }) {
   const dynamic = typeof unit === 'function';
   const getUnit = dynamic ? unit : () => unit;
   const floorFor = (name) => min === undefined ? (NON_NEGATIVE.has(canonicalUnit(name)) ? 0 : -Infinity) : min;
@@ -263,6 +263,7 @@ export function numberBox({ value = null, unit = '', title = '', onChange, empty
     const { value: number, error } = checkNumber(text, name);
     const floor = floorFor(name);
     if (Number.isNaN(number)) wrong(error);
+    else if (minOpen && number <= floor) wrong(minError || `The value must be above ${editText(floor)}.`);
     else if (number < floor || number > max) wrong(`The value must be ${Number.isFinite(max) ? `between ${editText(floor)} and ${editText(max)}` : `${editText(floor)} or more`}.`);
     else {
       wrong('');

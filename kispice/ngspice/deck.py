@@ -15,6 +15,7 @@ from ..expr import ExprError, number
 from ..kicad.design import Component, Design
 from ..kicad.spicefile import KicadNetlist, spice_net_name
 from ..ltspice.translate import number as spice_number
+from ..parts.ics import TIMER_ASTABLE_HINT, timer_astable_nets
 from ..parts.model import Block, Model, Writer, num, rise, sink, smooth_positive
 from ..safety import check_deck, check_file, full_paths, join_lines, normalize, refuse_network
 from ..values import net_voltage, with_unit
@@ -953,6 +954,19 @@ class Builder:
                     sign = -1 if (net_voltage(pin.net) or 1) < 0 else 1
                     node = deck.meters.get(pin.id, ("", self.design.nodes[pin.net]))[1]  # not on the net, see _source()
                     deck.lines.append(".nodeset v(%s)=%s" % (node, num(sign * model.p("Vout"))))
+        if analysis["type"] == "tran" and not self.startup:
+            flat_psus = set()
+            for item in bench["sources"]:
+                if not item.get("on", True) or item.get("type") != "psu":
+                    continue
+                try:
+                    ramp = self.number(item.get("ramp") or 0.0, item["id"] + " ramp")
+                    if ramp <= 0:
+                        flat_psus.add(self.design.resolve_net(item["plus"]))
+                except (KeyError, DeckError):
+                    continue
+            if timer_astable_nets(self.design, self.models, flat_psus)[0]:
+                deck.warnings.append(TIMER_ASTABLE_HINT)
         if self.loop_pin and not self.loop_inserted:
             raise DeckError("Could not insert the loop probe at %s." % self.loop_pin)
         if analysis["type"] == "ac" and not self.loop_pin and not analysis.get("source") and not any(map(_AC.match, deck.lines)):

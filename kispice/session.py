@@ -24,7 +24,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 from . import bench as benchmod
 from . import kicad, log
 from .bench import BenchError
-from .expr import FUNCTIONS, ExprError, Wave, _window, number, parse, unit_of, unwrap_degrees
+from .expr import FUNCTIONS, ExprError, Wave, _window, collect_notes, number, parse, unit_of, unwrap_degrees
 from .kicad import KiCadError, writeback
 from .kicad.design import Component
 from .kicad.link import LinkError
@@ -621,15 +621,22 @@ class Session:
         out: Dict[str, Any] = {"run": run_id, "expr": text, "names": list(names), "units": {n: unit_of("%s(%s)" % (n, text), ac) for n in names}, "rows": []}
         for label, wave, error in rows:
             found: Dict[str, Optional[float]] = {}
+            notes: Dict[str, List[str]] = {}
             if wave is not None and len(wave) > 1:
                 part = _window(wave, low, high) if low is not None or high is not None else wave
                 for n in names:
                     try:
-                        value = FUNCTIONS[n][2](part)
+                        with collect_notes() as found_notes:
+                            value = FUNCTIONS[n][2](part)
                         found[n] = float(abs(value) if isinstance(value, complex) else value)  # type: ignore[arg-type]
+                        if found_notes:
+                            notes[n] = found_notes
                     except (ExprError, ValueError, ZeroDivisionError, OverflowError, IndexError, TypeError):
                         found[n] = None
-            out["rows"].append({"label": label, "error": error, "values": found})
+            row: Dict[str, Any] = {"label": label, "error": error, "values": found}
+            if notes:
+                row["notes"] = notes
+            out["rows"].append(row)
         return out
 
     def at(self, run_id: int, texts: Sequence[str], places: Sequence[float]) -> List[Dict[str, Any]]:
@@ -663,11 +670,16 @@ class Session:
         out = []
         for text in texts:
             row: Dict[str, Any] = {"expr": text, "unit": unit_of(text, run.analysis["type"] == "ac"), "values": [], "error": ""}
+            notes: List[str] = []
             for step in run.steps:
                 try:
                     if step.result is None:
                         raise ExprError(step.error or "this step has no traces")
-                    value = step.result.value(text)
+                    with collect_notes() as found_notes:
+                        value = step.result.value(text)
+                    for note in found_notes:
+                        if note not in notes:
+                            notes.append(note)
                     if isinstance(value, Wave):
                         if len(value) != 1:
                             raise ExprError("The expression gives a trace. Use max(), min(), avg(), at() or last() to get one number.")
@@ -676,6 +688,8 @@ class Session:
                 except ExprError as exc:
                     row["values"].append(None)
                     row["error"] = str(exc)
+            if notes:
+                row["notes"] = notes
             out.append(row)
         return out
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ..kicad.design import Component, Pin
 from ..values import normalize
@@ -399,10 +399,38 @@ def shunt_reference(comp: Component, override: Dict[str, Any]) -> Model:
     return m
 
 
-def timer555(comp: Component, override: Dict[str, Any]) -> Model:
-    p = {k: first_pin(comp, *v) for k, v in {
+TIMER_ASTABLE_HINT = "A DC start can leave this 555 at equilibrium. To test power-up, set the supply ramp (try 1 ms)."
+
+
+def timer555_pins(comp: Component) -> Dict[str, Optional[Pin]]:
+    """Return the named pins of a 555 timer."""
+    return {k: first_pin(comp, *v) for k, v in {
         "trig": ("TRIG", "TR", "{TRIG}", "TRIGGER"), "out": ("OUT", "Q", "OUTPUT"), "rst": ("{RST}", "R", "RESET", "{RESET}", "RST"), "cont": ("CONT", "CV", "CTRL", "CTL"),
         "thr": ("THRES", "THR", "THRESHOLD"), "dis": ("DISCH", "DIS", "DISCHARGE"), "vcc": ("VCC", "VDD", "V+"), "gnd": ("GND", "VSS", "V-")}.items()}
+
+
+def timer_astable_nets(design: Any, models: Dict[str, Model], flat_psu_nets: Iterable[str]) -> Tuple[List[str], List[str]]:
+    """Return (refs, vcc_nets) of built-in 555 timers with TRIG and THRES tied and a constant PSU on VCC."""
+    flat = set(flat_psu_nets)
+    if not flat:
+        return [], []
+    refs: List[str] = []
+    nets: List[str] = []
+    for ref, m in models.items():
+        if m.write is None or m.kind != "timer" or m.origin != "generic":
+            continue
+        pins = timer555_pins(design.components[ref])
+        trig, thr, vcc = pins["trig"], pins["thr"], pins["vcc"]
+        if trig is None or thr is None or vcc is None or not trig.net or trig.net != thr.net or vcc.net not in flat:
+            continue
+        refs.append(ref)
+        if vcc.net not in nets:
+            nets.append(vcc.net)
+    return refs, nets
+
+
+def timer555(comp: Component, override: Dict[str, Any]) -> Model:
+    p = timer555_pins(comp)
     if any(v is None for v in p.values()):
         return open_model(comp, "KiSpice cannot read the pins of this timer. Choose a model.", "timer", True, "Timer 555")
     cmos = bool(re.search(r"CMOS|TLC555|7555|LMC555", comp.description + " ".join(part_names(comp, override)), re.I))

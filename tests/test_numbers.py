@@ -241,6 +241,89 @@ class ExprEdgesAndCyclesTest(unittest.TestCase):
             _eval("rise(x)", {"x": partial})
         self.assertEqual(str(cm.exception), "the trace has no 10 % point before the 90 % point")
 
+    def test_step_metrics_reject_near_flat_and_keep_small_step(self) -> None:
+        # drawsim P5 + stress P1: exact DC, 3.333 V roundoff (4.31e-14 V) and 5 V noisy rail (111.9 fV).
+        xs = [i * 1e-3 for i in range(11)]
+        exact = Wave(xs, [5.0] * len(xs), "time")
+        noisy_3333 = Wave(xs, [3.333 + (2.155e-14 if i % 2 else -2.155e-14) for i in range(len(xs))], "time")
+        noisy_5 = Wave(xs, [5.0 + (5.595e-14 if i % 2 else -5.595e-14) for i in range(len(xs))], "time")
+        for label, wave in (("exact", exact), ("3.333V roundoff", noisy_3333), ("5V noisy rail", noisy_5)):
+            for fn in ("rise(x)", "fall(x)", "overshoot(x)", "settle(x)"):
+                with self.assertRaises(ExprError, msg="%s %s" % (label, fn)) as cm:
+                    _eval(fn, {"x": wave})
+                self.assertEqual(str(cm.exception), "the trace does not change")
+
+        # Genuine small steps must still measure: 1 uV on 5 V and zero-referenced 1 uV step.
+        step_on_5 = Wave([i * 1e-3 for i in range(11)], [5.0] * 3 + [5.0 + 1e-6 * (1.0 - math.exp(-i)) for i in range(8)], "time")
+        self.assertGreater(_eval("rise(x)", {"x": step_on_5}), 0.0)
+        self.assertGreater(_eval("settle(x)", {"x": step_on_5}), 0.0)
+        self.assertGreaterEqual(_eval("overshoot(x)", {"x": step_on_5}), 0.0)
+        fall_on_5 = Wave([i * 1e-3 for i in range(11)], [5.0 + 1e-6] * 3 + [5.0 + 1e-6 * math.exp(-i) for i in range(8)], "time")
+        self.assertGreater(_eval("fall(x)", {"x": fall_on_5}), 0.0)
+        zero_step = Wave([i * 1e-3 for i in range(11)], [0.0] * 3 + [1e-6 * (1.0 - math.exp(-i)) for i in range(8)], "time")
+        self.assertGreater(_eval("rise(x)", {"x": zero_step}), 0.0)
+
+    def test_complex_interpolation_uses_magnitude_and_phase(self) -> None:
+        # randac P1: two AC points of magnitude 21 separated by 150 degrees must stay at 21 V between them.
+        import cmath
+        w = Wave(
+            [100.0, 1000.0],
+            [cmath.rect(21.0, math.radians(-75.0)), cmath.rect(21.0, math.radians(75.0))],
+            "frequency",
+        )
+        mid = _eval("at(a, 316.22776601683796)", {"a": w})  # sqrt(100 * 1000)
+        self.assertAlmostEqual(abs(mid), 21.0, places=9)
+        self.assertAlmostEqual(abs(mid), _eval("at(abs(a), 316.22776601683796)", {"a": w}), places=9)
+        self.assertAlmostEqual(cmath.phase(mid), 0.0, places=6)
+
+        # Wrap across +/-180 degrees uses the shorter arc.
+        wrap = Wave([100.0, 1000.0], [cmath.rect(10.0, math.radians(170.0)), cmath.rect(10.0, math.radians(-170.0))], "frequency")
+        wmid = _eval("at(a, 316.22776601683796)", {"a": wrap})
+        self.assertAlmostEqual(abs(wmid), 10.0, places=9)
+        self.assertAlmostEqual(abs(math.degrees(cmath.phase(wmid))), 180.0, places=6)
+
+    def test_bw_notes_when_few_points_in_band(self) -> None:
+        # randac P3: coarse sweep with fewer than 5 points in the -3 dB band produces a note; fine sweep does not.
+        from kispice.expr import collect_notes
+        coarse_f = [100.0, 1000.0, 10000.0]
+        coarse_g = Wave(coarse_f, [1.0 / (1.0 + 1j * f / 1000.0) for f in coarse_f], "frequency")
+        with collect_notes() as notes:
+            bw = _eval("bw(a)", {"a": coarse_g})
+        self.assertGreater(bw, 0.0)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("point", notes[0])
+        self.assertIn("band", notes[0])
+
+        fine_f = [10.0 * (10.0 ** (i / 50.0)) for i in range(251)]
+        fine_g = Wave(fine_f, [1.0 / (1.0 + 1j * f / 1000.0) for f in fine_f], "frequency")
+        with collect_notes() as fine_notes:
+            _eval("bw(a)", {"a": fine_g})
+        self.assertEqual(fine_notes, [])
+
+    def test_freq_period_duty_accept_optional_window(self) -> None:
+        # buckloss P7: startup at 100 Hz (0..50 ms, 30% duty), steady at 500 Hz (50..100 ms, 60% duty).
+        xs = [i * 1e-5 for i in range(10001)]
+        ys = []
+        for t in xs:
+            if t < 50e-3:
+                ys.append(1.0 if (t % 10e-3) < 3e-3 else 0.0)
+            else:
+                ys.append(1.0 if ((t - 50e-3) % 2e-3) < 1.2e-3 else 0.0)
+        wave = Wave(xs, ys, "time")
+        self.assertAlmostEqual(_eval("freq(x, 0, 50m)", {"x": wave}), 100.0, delta=2.0)
+        self.assertAlmostEqual(_eval("period(x, 0, 50m)", {"x": wave}), 10e-3, delta=0.2e-3)
+        self.assertAlmostEqual(_eval("duty(x, 0, 50m)", {"x": wave}), 0.3, delta=0.03)
+        self.assertAlmostEqual(_eval("freq(x, 60m, 90m)", {"x": wave}), 500.0, delta=10.0)
+        self.assertAlmostEqual(_eval("period(x, 60m, 90m)", {"x": wave}), 2e-3, delta=0.05e-3)
+        self.assertAlmostEqual(_eval("duty(x, 60m, 90m)", {"x": wave}), 0.6, delta=0.03)
+        # Single-argument compatibility still works.
+        self.assertGreater(_eval("freq(x)", {"x": wave}), 0.0)
+        # Window with too few crossings refuses cleanly.
+        for fn in ("freq(x, 60m, 63m)", "period(x, 60m, 63m)", "duty(x, 60m, 63m)"):
+            with self.assertRaises(ExprError, msg=fn) as cm:
+                _eval(fn, {"x": wave})
+            self.assertIn("less than two full periods", str(cm.exception))
+
     def test_period_freq_damped_step_and_duty(self) -> None:
         # Step from 0 to 1 V with ringing peaking near 1.73 V and settling toward 1 V.
         f0 = 1000.0

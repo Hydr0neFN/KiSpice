@@ -330,6 +330,34 @@ class CompareBoard(unittest.TestCase):
                 _find_other(str(missing))
             self.assertIn("no-such-file.kicad_pro", str(ctx.exception))
 
+    def test_compare_with_bare_kicad_pcb_uses_project_schematic(self):
+        # share P1: --with b.kicad_pcb (no b.kicad_sch) uses PROJECT's schematic + b.kicad_pcb.
+        import contextlib, io, json, shutil
+        from kispice.__main__ import main
+        from kispice.features.heat_compare import _check_project_path
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pro = self._copy_example(base / "proj")
+            pcb = pro.with_suffix(".kicad_pcb")
+            second = base / "proj" / "b.kicad_pcb"
+            shutil.copy2(pcb, second)
+
+            # API path validator accepts the bare .kicad_pcb.
+            self.assertEqual(_check_project_path(str(second)), second.resolve())
+
+            out_cmp, err_cmp = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_cmp), contextlib.redirect_stderr(err_cmp):
+                rc_cmp = main(["heat-compare", str(pro), "--with", str(second), "--cell", "2", "--no-traces", "--power", "U1=0.5", "--json"])
+            out_heat, err_heat = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_heat), contextlib.redirect_stderr(err_heat):
+                rc_heat = main(["heat", str(pro), "--cell", "2", "--no-traces", "--power", "U1=0.5", "--json"])
+            self.assertEqual(rc_cmp, rc_heat)
+            ans = json.loads(out_cmp.getvalue())
+            self.assertEqual(ans["label_a"], "b")
+            for row in ans["rows"]:
+                if row["change"] is not None:
+                    self.assertAlmostEqual(row["change"], 0.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

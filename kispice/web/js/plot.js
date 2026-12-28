@@ -1387,11 +1387,16 @@ function measureParts(step) {
     const db = inDb && IN_DB.has(id);
     const [scale, unit] = PERCENT_MEAS.has(id) ? [100, '%'] : [1, db ? 'dB' : data.units[id]];
     const values = data.rows.map(({ values: v }) => (Number.isFinite(v[id]) && !(db && v[id] <= 0) ? (db ? 20 * Math.log10(v[id]) : v[id] * scale) : null));
-    const value = values[shownStep(data.rows)] ?? null;
+    const shown = shownStep(data.rows);
+    const value = values[shown] ?? null;
     if (value === null) return null;
+    const notes = data.rows[shown]?.notes?.[id] || [];
     const all = values.filter((v) => v !== null);
     return h('div', { class: 'plot-meas-row' },
-      h('span', { class: 'plot-meas-name', title: MEAS_HINTS[id] || MEAS_NAMES[id] || id }, MEAS_NAMES[id] || id, id === 'pm' && h('small', null, 'for a loop gain only')),
+      h('span', { class: 'plot-meas-name', title: [MEAS_HINTS[id] || MEAS_NAMES[id] || id, ...notes].join(' ') },
+        MEAS_NAMES[id] || id,
+        id === 'pm' && h('small', null, 'for a loop gain only'),
+        notes.map((text) => h('small', null, text))),
       h('span', { class: 'plot-meas-vals' }, h('span', { class: 'plot-meas-val' }, short(value, unit, 4)),
         many && h('span', { class: 'plot-meas-range' }, `${short(Math.min(...all), unit, 3)} – ${short(Math.max(...all), unit, 3)}`)),
       h('button', { class: 'plot-meas-check', title: 'Add a check of this value', onclick: () => openTab('checks', { expr: `${id}(${db ? `db(${selectedExpr})` : selectedExpr})` }) }, icon('plus')));

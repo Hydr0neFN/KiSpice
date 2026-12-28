@@ -194,6 +194,81 @@ class LegacyLibraryParts(unittest.TestCase):
             m = self.make(ref, val, ("1", "2", "3"))
             self.assertEqual((m.origin, m.title), ("open", "No model"), val)
 
+    def test_astable_555_warns_without_supply_ramp_and_runs_with_ramp(self):
+        from kispice.expr import crossings
+        from kispice.ngspice.deck import Builder
+        from kispice.sim.analysis import Simulator
+
+        pin_defs = [
+            ("1", "GND", "power_in", "GND"),
+            ("2", "TRIG", "input", "TIM"),
+            ("3", "OUT", "output", "OUT"),
+            ("4", "RST", "input", "VCC"),
+            ("5", "CONT", "input", "CONT"),
+            ("6", "THRES", "input", "TIM"),
+            ("7", "DISCH", "open_collector", "DIS"),
+            ("8", "VCC", "power_in", "VCC"),
+        ]
+        u1_pins = {num: Pin("U1", num, name, kind, net) for num, name, kind, net in pin_defs}
+        ra_pins = {"1": Pin("R1", "1", "1", "passive", "VCC"), "2": Pin("R1", "2", "2", "passive", "DIS")}
+        rb_pins = {"1": Pin("R2", "1", "1", "passive", "DIS"), "2": Pin("R2", "2", "2", "passive", "TIM")}
+        ct_pins = {"1": Pin("C1", "1", "1", "passive", "TIM"), "2": Pin("C1", "2", "2", "passive", "GND")}
+        cc_pins = {"1": Pin("C2", "1", "1", "passive", "CONT"), "2": Pin("C2", "2", "2", "passive", "GND")}
+        comps = {
+            "U1": Component("U1", "NE555", lib="Timer", part="NE555", pins=u1_pins),
+            "R1": Component("R1", "10k", lib="Device", part="R", pins=ra_pins),
+            "R2": Component("R2", "68k", lib="Device", part="R", pins=rb_pins),
+            "C1": Component("C1", "1u", lib="Device", part="C", pins=ct_pins),
+            "C2": Component("C2", "10n", lib="Device", part="C", pins=cc_pins),
+        }
+        nets = {}
+        for comp in comps.values():
+            for pin in comp.pins.values():
+                nets.setdefault(pin.net, []).append(pin)
+        design = Design("astable555", components=comps, nets=nets, ground="GND")
+        design.set_ground("GND")
+        models = {ref: choose.choose(comp) for ref, comp in comps.items()}
+        hint = "A DC start can leave this 555 at equilibrium. To test power-up, set the supply ramp (try 1 ms)."
+
+        import threading
+
+        def make_bench(ramp):
+            b = bench.empty()
+            b["analysis"] = {"type": "tran", "start": 0.0, "stop": 0.5, "step": 0.0, "startup": False}
+            b["sources"] = [{"id": "PSU1", "type": "psu", "plus": "VCC", "minus": "GND", "volts": 5.0, "limit": 1.0, "rout": 0.01, "ramp": ramp, "on": True}]
+            return b
+
+        def make_project(b):
+            return SimpleNamespace(
+                design=design, models=models, bench=b, notes=[], other_numbers=lambda: [], imported=None,
+                lock=threading.RLock(), choose_models=lambda _: models,
+                deck=lambda analysis, sense=None, options="", bench=b, models=models, float_test=False, heat=None:
+                    Builder(design, models, bench, heat=heat).build(analysis, sense=sense, options=options, float_test=float_test),
+            )
+
+        # Ramp off: hint in preflight and deck warnings; no hint on OP.
+        b_flat = make_bench(0.0)
+        p_flat = make_project(b_flat)
+        self.assertIn(hint, [r["text"] for r in preflight(p_flat)])
+        self.assertNotIn(hint, [r["text"] for r in preflight(p_flat, analysis={"type": "op"})])
+        deck_flat = Builder(design, models, b_flat).build(b_flat["analysis"])
+        self.assertIn(hint, deck_flat.warnings)
+
+        # Ramp 1 ms: no hint and at least three rising edges over 500 ms.
+        b_ramp = make_bench(1e-3)
+        p_ramp = make_project(b_ramp)
+        self.assertNotIn(hint, [r["text"] for r in preflight(p_ramp)])
+        deck_ramp = Builder(design, models, b_ramp).build(b_ramp["analysis"])
+        self.assertNotIn(hint, deck_ramp.warnings)
+
+        sim = Simulator()
+        try:
+            res = sim.run(p_ramp, b_ramp["analysis"], expressions=("V(OUT)",))
+        finally:
+            sim.close()
+        edges = crossings(res.trace("V(OUT)"), 2.5, 1)
+        self.assertGreaterEqual(len(edges), 3, edges)
+
 
 if __name__ == "__main__":
     unittest.main()

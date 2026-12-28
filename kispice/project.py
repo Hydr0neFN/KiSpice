@@ -24,7 +24,7 @@ from .parts.attach import LtspiceLibrary, bind, schematic_models
 from .parts.choose import Context, choose
 from .parts.imported import Imported, Setting, is_imported, restore_blocks
 from .parts.model import Model, num
-from .safety import Refused, normalize, read_text, refuse_network
+from .safety import Refused, normalize, read_text, refuse_network, trust
 
 
 LTSPICE = LtspiceLibrary()
@@ -33,8 +33,11 @@ LTSPICE = LtspiceLibrary()
 class Project:
     """A project that KiSpice has open."""
 
-    def __init__(self, path: Path, info: Optional[kicad.KiCad] = None, use_bench: bool = True):
+    def __init__(self, path: Path, info: Optional[kicad.KiCad] = None, use_bench: bool = True, board_file: Optional[Path] = None):
         self.root = find_root(Path(path))
+        self.board_file: Optional[Path] = Path(board_file).expanduser().resolve() if board_file is not None else None
+        if self.board_file is not None:
+            trust(self.board_file)
         self.info = info or kicad.find()
         self.lock = threading.RLock()
         self.schematic: Schematic
@@ -72,7 +75,7 @@ class Project:
 
     @property
     def board_path(self) -> Path:
-        return self.root.with_suffix(".kicad_pcb")
+        return self.board_file if self.board_file is not None else self.root.with_suffix(".kicad_pcb")
 
     def mark(self) -> str:
         """Return a text that changes with the files of the schematic and with the settings of the project."""

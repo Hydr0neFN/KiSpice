@@ -12,7 +12,7 @@ from ..expr import ExprError, Value, Wave, number, parse, signals, unit_of
 from ..kicad.design import is_ground_name, is_unconnected_net
 from ..ngspice.deck import DeckError, describe
 from ..ngspice.engine import Cancelled, EngineError
-from ..parts.ics import amplifiers, supply_pins
+from ..parts.ics import TIMER_ASTABLE_HINT, amplifiers, supply_pins, timer_astable_nets
 from ..parts.model import first_pin, norm
 from ..project import Project
 from ..values import with_unit
@@ -426,7 +426,7 @@ def _regulator(result: "Result", ref: str, m: Any) -> List[Dict[str, Any]]:
 
 # ---- problems before a run -------------------------------------------------------------------------------------------------------
 
-def preflight(project: Project, point: Optional["Point"] = None) -> List[Dict[str, Any]]:
+def preflight(project: Project, point: Optional["Point"] = None, analysis: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """Return what can make a simulation wrong: missing ground, power or models. point adds what the operating point shows."""
     design, models, bench = project.design, project.models, project.bench
     out: List[Dict[str, Any]] = []
@@ -496,6 +496,25 @@ def preflight(project: Project, point: Optional["Point"] = None) -> List[Dict[st
     unused = benchmod.unused_variables(bench, project.imported.words if project.imported else ())
     if unused:
         add("info", "unused-variable", "No value uses the variable %s" % _some(unused))
+    run_analysis = analysis or bench["analysis"]
+    if run_analysis["type"] == "tran" and not run_analysis.get("startup"):
+        try:
+            known = benchmod.values(bench)
+        except ExprError:
+            known = None
+        if known is not None:
+            flat_psus: Set[str] = set()
+            for s in bench["sources"]:
+                if not s.get("on", True) or s.get("type") != "psu":
+                    continue
+                try:
+                    if number(s.get("ramp") or 0.0, known) <= 0:
+                        flat_psus.add(design.resolve_net(s["plus"]))
+                except (KeyError, ExprError):
+                    continue
+            refs, nets = timer_astable_nets(design, models, flat_psus)
+            if refs:
+                add("warning", "timer-dc-start", TIMER_ASTABLE_HINT, refs, nets)
     out += _reversed_supplies(project, point)
     if point is not None:
         nets = sorted(n for n in point.floating if len(design.nets[n]) > 1 and not is_ground_name(n)

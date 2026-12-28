@@ -270,6 +270,64 @@ class Study(unittest.TestCase):
         self.assertLess(q1.high, q1.board + 0.5)
         self.assertEqual(q1.state, "too hot")
 
+    def test_rthja_board_floor_note_endpoints_and_no_note_when_standing_or_tie(self):
+        # Single typed RthJA cooler than its own board rise: floor sets both ends.
+        r_both = self.run_study({"cell": 1.0, "ambient": 25, "parts": {"Q1": {"power": 1.0, "ja": 10, "limit": 200}}})[1]
+        q_both = r_both.parts["Q1"]
+        self.assertAlmostEqual(q_both.high, q_both.board, places=6)
+        expected_both = "Board under this part is %.1f °C; it sets both ends of the reported range instead of the RthJA estimate." % q_both.board
+        self.assertIn(expected_both, q_both.notes)
+
+        # Floor between lower and upper endpoints of a lying TO-220 (typical RthJA 50..65 K/W).
+        p = self.project({"cell": 1.0, "ambient": 25, "parts": {"U1": {"power": 2}, "Q1": {"power": 0.4, "limit": 200}}})
+        r = self.swap(p, "Q1", "Package_TO_SOT_THT:TO-220-3_Horizontal_TabDown").run()
+        q1 = r.parts["Q1"]
+        clamp_notes = [n for n in q1.notes if "sets" in n and "reported range" in n]
+        self.assertGreater(q1.high, q1.low)
+        if q1.board > q1.low:
+            self.assertEqual(len(clamp_notes), 1)
+            self.assertIn("sets the lower end", clamp_notes[0])
+        # Standing package never gets a board floor clamp note.
+        p_stand = self.project({"cell": 1.0, "ambient": 25, "parts": {"U1": {"power": 3}, "Q1": {"power": 0.002, "ja": 100, "limit": 200}}})
+        r_stand = self.swap(p_stand, "Q1", "Package_TO_SOT_THT:TO-220-3_Vertical").run()
+        self.assertFalse(any("sets" in n and "reported range" in n for n in r_stand.parts["Q1"].notes))
+        # Bare project (no board) gives air estimate only with no clamp note.
+        _, r_bare = self.run_study({"ambient": 25, "parts": {"Q1": {"power": 0.5, "ja": 50}}}, bare=True)
+        self.assertFalse(any("sets" in n and "reported range" in n for n in r_bare.parts["Q1"].notes))
+
+    def test_rthja_must_be_above_zero(self):
+        # thermal P2: literal zero, expression zero, negative and text are refused; small positive and blank work.
+        for bad in (0, 0.0, "{2-2}", -5):
+            with self.assertRaises(ValueError, msg=repr(bad)) as cm:
+                self.run_study({"cell": 1.0, "parts": {"Q1": {"power": 0.5, "ja": bad}}}, bare=True)
+            self.assertEqual(str(cm.exception), "Q1: RthJA must be above 0. Leave blank for auto.")
+        with self.assertRaises(ExprError):
+            self.run_study({"cell": 1.0, "parts": {"Q1": {"power": 0.5, "ja": "abc"}}}, bare=True)
+        _, ok_small = self.run_study({"cell": 1.0, "ambient": 25, "parts": {"Q1": {"power": 0.5, "ja": 0.01}}}, bare=True)
+        self.assertAlmostEqual(ok_small.parts["Q1"].high, 25.005, places=6)
+        _, ok_blank = self.run_study({"cell": 1.0, "ambient": 25, "parts": {"Q1": {"power": 0.5, "ja": ""}}}, bare=True)
+        self.assertIsNotNone(ok_blank.parts["Q1"].high)
+        # power: 0 still works.
+        _, ok_pwr = self.run_study({"cell": 1.0, "ambient": 25, "parts": {"Q1": {"power": 0, "ja": 50}}}, bare=True)
+        self.assertAlmostEqual(ok_pwr.parts["Q1"].high, 25.0, places=6)
+
+    def test_heat_cli_text_prints_part_notes_once(self):
+        # thermal N1: text output shows per-part notes once after the parts table; JSON stays unchanged.
+        from kispice.features.heat import _heat_table
+        p = self.project({"cell": 1.0, "ambient": 25, "parts": {"U1": {"power": 1}}})
+        answer = self.swap(p, "U1", "Package_TO_SOT_THT:TO-220-3_Horizontal_TabDown").run().answer()
+        # Inject a duplicate to prove deduplication per part.
+        u1 = next(x for x in answer["parts"] if x["ref"] == "U1")
+        msg = next(n for n in u1["notes"] if "The tab lies on the board" in n)
+        u1["notes"].append(msg)
+        out_txt = io.StringIO()
+        with contextlib.redirect_stdout(out_txt):
+            _heat_table(answer)
+        text = out_txt.getvalue()
+        self.assertIn("note: U1: " + msg, text)
+        self.assertEqual(text.count("note: U1: " + msg), 1)
+        self.assertFalse(any("U1:" in n for n in answer["notes"]))
+
     def test_a_part_that_stands_in_the_air_does_not_heat_the_board(self):
         for own in ({}, {"jc": 1}, {"ja": 62}, {"pairs": [[1, 0.01]]}):
             p = self.project({"cell": 1.0, "ambient": 25, "parts": {"U1": dict(own, power=1)}})
