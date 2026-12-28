@@ -455,7 +455,7 @@ on both sides of the jump.
 
 ### POST /api/noise {"output", "source", "start", "stop", "points"}
 
-Starts a job that runs ngspice noise analysis with `output` (a net, pin or pair of nets), `source` (an active bench source or a schematic voltage or current source), and frequency band `start` to `stop` with `points` per decade (default 20).
+Starts a job that runs ngspice noise analysis with `output` (a net, pin or pair of nets), `source` (an active bench source or a schematic voltage or current source), and frequency band `start` to `stop` with `points` per decade (default 200).
 
 Result: `{"output", "source", "output_unit", "input_unit", "output_total_unit", "input_total_unit", "frequency", "onoise", "inoise", "onoise_total", "inoise_total", "parts": [{"ref", "rms", "share"}], "silent", "notes"}`. `share` is the part of the noise power, so all shares add up to 1. `silent` lists the parts whose model does not have the noise of the real part.
 

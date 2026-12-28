@@ -201,6 +201,7 @@ _UNCLEAR_VOLTS = re.compile(r"-(10|12|15|18|24)(V?)(?!\d)")
 _WHOLE_VOLTS = ("LM29", "LM320", "LM340", "LM108", "LM25", "L49", "MIC29", "78", "79", "LM78", "LM79", "L78", "L79", "MC78", "MC79", "UA78", "UA79")
 _REG_7879 = re.compile(r"^(?:L|LM|MC|UA|KA|NJM|UPC|TA)?7[89]([LMS]?)\d\d(?![0-9])", re.I)
 _REG_340 = re.compile(r"^LM340T-(?:5|12|15)(?![0-9])", re.I)
+_TPS7A_FAMILY = re.compile(r"^TPS7A(?:02|20)", re.I)
 
 
 def is_fixed_regulator(name: str) -> bool:
@@ -233,6 +234,13 @@ def fixed_voltage(text: str, is_name: bool) -> Optional[float]:
     s = s.upper()
     neg = bool(re.match(r"LM320(?![0-9])", s))
     sign = -1.0 if neg else 1.0
+    if _TPS7A_FAMILY.match(s):
+        m = re.match(r"TPS7A(?:02|20)[-_]?(\d)[.VP]?(\d{1,2})(?![0-9])", s)
+        if m:
+            volts = float("%s.%s" % m.groups())
+            if 0.8 <= volts <= 6.0:
+                return sign * volts
+        return None
     m = re.search(r"78[A-Z]{0,2}(\d\d)(?!\d)", s)
     if m and 3 <= int(m.group(1)) <= 24:
         return 3.3 if m.group(1) == "33" else float(m.group(1))
@@ -284,9 +292,12 @@ def regulator(comp: Component, override: Dict[str, Any], reference: bool = False
     # A type that the user wrote into the Value field counts more than the description, which belongs to the symbol.
     changed = names[0].upper() != comp.part.upper()
     fixed = fixed_voltage(names[0], True) if changed else None
+    if changed and fixed is None and not (adj is not None and adj.net is not None) and _TPS7A_FAMILY.match(normalize(names[0])):
+        return open_model(comp, "Output voltage unknown; use a full part number or choose a model.", "regulator", True, title)
     if fixed is None and not (changed and _UNCLEAR_VOLTS.search(names[0].upper())):
         fixed = fixed_voltage(text, False) or next((v for v in (fixed_voltage(n, True) for n in names) if v), None)
     table = partdb.adjustable(names) or (partdb.adjustable([re.sub(r"[-_]?ADJ.*", "", n) for n in names]) if adj else None)
+    patch = partdb.adjustable_patch(names)
     amps = re.search(r"(\d+(?:\.\d+)?)\s*(m|u)?A\b", text)
     letter_imax = None if reference else _7879_imax(names)
     if letter_imax is not None:
@@ -305,7 +316,7 @@ def regulator(comp: Component, override: Dict[str, Any], reference: bool = False
         m.params = {"Vref": Param(table["vref"], "V", table["vref"] * 0.9, table["vref"] * 1.1, False, "Reference voltage"),
                     "Iadj": Param(table["iadj"], "A", 0.0, 200e-6, False, "Current of the adjust pin")}
         drop, iq = table["drop"], table["iq"]
-        imax = imax if amps else table["imax"]
+        imax = patch["imax"] if "imax" in patch else (table["imax"] if changed else (imax if amps else table["imax"]))
         ref_to_out = table["ref_to"] == "out"
         sign = -1.0 if table["vref"] < 0 else 1.0
         adjustable = True
@@ -315,13 +326,19 @@ def regulator(comp: Component, override: Dict[str, Any], reference: bool = False
         m.title = "%s %s V" % (title, num(fixed))
         m.params = {"Vout": Param(abs(fixed), "V", abs(fixed) * 0.9, abs(fixed) * 1.1, False, "Output voltage")}
         drop, iq, ref_to_out, adjustable = (0.3 if low_drop else 2.0), (5e-3 if not low_drop else 60e-6), False, False
+        if "drop" in patch:
+            drop = patch["drop"]
+        if "iq" in patch:
+            iq = patch["iq"]
+        if "imax" in patch:
+            imax = patch["imax"]
         sign = -1.0 if fixed < 0 else 1.0
     else:
         return open_model(comp, "The output voltage is not in the part name or the description. Choose a model, or attach a supply to the output net.", "regulator", True, title)
     m.params.update({
         "Vdrop": Param(drop, "V", 0.05, 3.0, False, "Dropout voltage"),
         "Imax": Param(imax, "A", 1e-3, 10.0, True, "Current limit"),
-        "Iq": Param(iq, "A", 1e-6, 20e-3, True, "Supply current"),
+        "Iq": Param(iq, "A", 1e-9, 20e-3, True, "Supply current"),
         "Ro": Param(0.02 if imax > 0.05 else 0.5, "ohm", 1e-3, 10.0, True, "Output resistance"),
     })
     m.limits.update({"tolerance": 0.02 if not reference else 0.002, "watts": 1.0})

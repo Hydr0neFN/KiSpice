@@ -167,6 +167,24 @@ class Units(unittest.TestCase):
         self.assertEqual(design.components["R1"].units, [("A", ["1", "2"])])
 
 
+class DnpProperty(unittest.TestCase):
+    def test_only_valueless_dnp_property_marks_component_dnp(self):
+        xml = """<export version="E"><components>
+            <comp ref="R1"><value>10k</value><property name="dnp"/></comp>
+            <comp ref="R2"><value>10k</value><property name="dnp" value="true"/></comp>
+            <comp ref="R3"><value>10k</value><property name="dnp" value="false"/></comp>
+            <comp ref="R4"><value>10k</value><property name="dnp" value=""/></comp>
+        </components><libparts/><nets/></export>"""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "net.xml"
+            path.write_text(xml, encoding="utf-8")
+            design = load_xml(path)
+        self.assertTrue(design.components["R1"].dnp)
+        self.assertFalse(design.components["R2"].dnp)
+        self.assertFalse(design.components["R3"].dnp)
+        self.assertFalse(design.components["R4"].dnp)
+
+
 class SheetTexts(unittest.TestCase):
     def test_boxes_of_level_and_turned_texts(self):
         text = '<text x="%s" y="20"\ntextLength="4" font-size="2" lengthAdjust="spacingAndGlyphs"\ntext-anchor="%s" opacity="0">R&amp;D 1</text>'

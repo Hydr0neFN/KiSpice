@@ -216,7 +216,7 @@ def load_xml(path: Path, name: str = "") -> Design:
             comp.fields[f.get("name") or ""] = (f.text or "").strip()
         for p in c.iterfind("property"):
             key = p.get("name") or ""
-            if key == "dnp":
+            if key == "dnp" and "value" not in p.attrib:
                 comp.dnp = True
             elif key == "ki_keywords":
                 comp.keywords = p.get("value") or ""

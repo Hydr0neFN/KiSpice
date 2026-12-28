@@ -80,6 +80,67 @@ class LibraryTest(unittest.TestCase):
         good.write_text(".model test_diode D(Is=1e-14)\n")
         self.assertEqual(list_models(good), [{"name": "test_diode", "kind": "model", "mtype": "D", "pins": []}])
 
+    def test_cdnencstart_behind_long_header_is_encrypted(self):
+        header = "* " + ("License notice line.\n* " * 25) + "\n"
+        path = self.root / "cdn.lib"
+        path.write_text(header + "$CDNENCSTART\nABCDEF\n$CDNENCFINISH\n", encoding="utf-8")
+        self.assertEqual(library.load(path).status, "encrypted")
+        with self.assertRaises(LookupError) as caught:
+            list_models(path)
+        self.assertEqual(str(caught.exception), "This model file is encrypted and KiSpice cannot use it.")
+
+    def test_legacy_non_ascii_model_names_are_refused(self):
+        from kispice.parts.attach import read_model
+
+        # Big5 (cp950) file with a non-ASCII subckt name and an ASCII diode.
+        raw_big5 = ("* 測試註解\n.subckt 測試分壓 1 2 3\nR1 1 2 1k\nR2 2 3 1k\n.ends 測試分壓\n.model MY_TW_DIODE D(Is=1e-14)\n").encode("cp950")
+        p_big5 = self.root / "big5_tw.lib"
+        p_big5.write_bytes(raw_big5)
+        listed = list_models(p_big5)
+        self.assertEqual([m["name"] for m in listed], ["MY_TW_DIODE"])
+        # The ASCII diode in the same file is still usable.
+        found = read_model(p_big5, "MY_TW_DIODE")
+        self.assertEqual(found.name, "MY_TW_DIODE")
+        # Attempting to read the legacy-decoded non-ASCII name fails cleanly.
+        garbled = next(d.name for d in library.load(p_big5).defs.values() if not d.name.isascii())
+        with self.assertRaises(LookupError) as caught:
+            read_model(p_big5, garbled)
+        self.assertEqual(str(caught.exception), "Cannot determine the encoding of model names in big5_tw.lib. Convert to UTF-8 and retry.")
+
+        # A file containing only a legacy-encoded non-ASCII model fails on list_models too.
+        p_only = self.root / "only_big5.lib"
+        p_only.write_bytes(".subckt 測試分壓 1 2 3\nR1 1 2 1k\n.ends 測試分壓\n".encode("cp950"))
+        with self.assertRaises(LookupError) as caught:
+            list_models(p_only)
+        self.assertEqual(str(caught.exception), "Cannot determine the encoding of model names in only_big5.lib. Convert to UTF-8 and retry.")
+
+        # UTF-8 preserves and lists the original name.
+        p_utf8 = self.root / "utf8_tw.lib"
+        p_utf8.write_text(".subckt 測試分壓 1 2 3\nR1 1 2 1k\nR2 2 3 1k\n.ends 測試分壓\n", encoding="utf-8")
+        self.assertEqual([m["name"] for m in list_models(p_utf8)], ["測試分壓"])
+
+    def test_top_level_include_with_only_param_and_missing_include(self):
+        # Top-level .include with only .param must be loaded and its globals kept.
+        nested = self.root / "nested.inc"
+        nested.write_text(".param R2VAL=3k\n", encoding="utf-8")
+        params = self.root / "params.inc"
+        params.write_text(".include nested.inc\n.param RVAL=2k\n", encoding="utf-8")
+        top = self.root / "top_param.lib"
+        top.write_text(".include params.inc\n.subckt top a b\nR1 a b {RVAL}\n.ends top\n", encoding="utf-8")
+        got = library.extract("top", [library.load(top)], [])
+        self.assertEqual(got.missing, [])
+        self.assertIn(".param RVAL=2k", got.globals)
+        self.assertIn(".param R2VAL=3k", got.globals)
+        self.assertIn(str(params), got.files)
+        self.assertIn(str(nested), got.files)
+
+        # Missing top-level .include must be reported even when the model itself is found in the first file.
+        miss = self.root / "top_miss.lib"
+        miss.write_text(".include nowhere.inc\n.subckt top a b\nR1 a b 1k\n.ends top\n", encoding="utf-8")
+        got_miss = library.extract("top", [library.load(miss)], [])
+        self.assertIn("nowhere.inc", got_miss.missing)
+        self.assertIn("nowhere.inc", got_miss.absent)
+
     def test_symbol(self):
         symbol = library.read_asy(self.root / "sym" / "AMP.asy")
         self.assertEqual([p[0] for p in sorted(symbol.pins, key=lambda p: p[1])], ["In+", "In-", "Out"])

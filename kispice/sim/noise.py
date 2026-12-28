@@ -169,7 +169,7 @@ def _map_device(dev: str, by_tag: Dict[str, str]) -> str:
     return dev
 
 
-def _device_totals(plot: Any, deck: Deck) -> List[Dict[str, Any]]:
+def _device_totals(plot: Any, deck: Deck, total: Optional[float] = None) -> List[Dict[str, Any]]:
     """Extract per-device RMS output noise totals without double-counting sub-components."""
     raw: Dict[str, float] = {}
     for name in plot.names:
@@ -202,17 +202,42 @@ def _device_totals(plot: Any, deck: Deck) -> List[Dict[str, Any]]:
         prev = by_ref.get(ref, 0.0)
         by_ref[ref] = math.hypot(prev, val)
 
-    total = float(plot.read("onoise_total")[0]) if "onoise_total" in plot else 0.0
+    ng_total = float(plot.read("onoise_total")[0]) if "onoise_total" in plot else 0.0
+    scale = (total / ng_total) if (total is not None and math.isfinite(ng_total) and ng_total > 0.0 and math.isfinite(total) and total > 0.0) else 1.0
     rows = [
-        {"ref": ref, "rms": rms, "share": (rms / total) ** 2 if total > 0.0 else 0.0}
+        {"ref": ref, "rms": rms * scale, "share": (rms / ng_total) ** 2 if ng_total > 0.0 else 0.0}
         for ref, rms in by_ref.items()
     ]
     rows.sort(key=lambda r: -r["rms"])
     return rows
 
 
+def _rms_total(freq: List[float], density: List[float]) -> float:
+    """Integrate a noise density spectrum over frequency using a piecewise power law."""
+    total = 0.0
+    for i in range(len(freq) - 1):
+        f0, f1 = freq[i], freq[i + 1]
+        if not (f0 > 0.0 and f1 > f0):
+            continue
+        s0, s1 = density[i] ** 2, density[i + 1] ** 2
+        if not (math.isfinite(s0) and math.isfinite(s1)) or s0 < 0.0 or s1 < 0.0:
+            continue
+        if s0 > 0.0 and s1 > 0.0:
+            x0, x1 = s0 * f0, s1 * f1
+            ratio = math.log(f1 / f0)
+            u = math.log(x1 / x0)
+            if abs(u) < 1e-4:
+                seg = x0 * ratio * (1.0 + u * (0.5 + u * (1.0 / 6.0 + u / 24.0)))
+            else:
+                seg = (x1 - x0) * (ratio / u)
+        else:
+            seg = 0.5 * (s0 + s1) * (f1 - f0)
+        total += seg
+    return math.sqrt(total)
+
+
 def noise(sim: Simulator, project: Project, output: str, source: str, start: Any, stop: Any,
-          points: int = 20, cancel: Optional[threading.Event] = None) -> NoiseResult:
+          points: int = 200, cancel: Optional[threading.Event] = None) -> NoiseResult:
     """Run ngspice noise analysis and return densities, totals, per-part shares and silent parts."""
     f_start = number(start) if not isinstance(start, (int, float)) else float(start)
     f_stop = number(stop) if not isinstance(stop, (int, float)) else float(stop)
@@ -235,9 +260,13 @@ def noise(sim: Simulator, project: Project, output: str, source: str, start: Any
             freq = [float(v.real if isinstance(v, complex) else v) for v in spec_plot.read("frequency")]
             onoise = [float(v.real if isinstance(v, complex) else v) for v in spec_plot.read("onoise_spectrum")]
             inoise = [float(v.real if isinstance(v, complex) else v) for v in spec_plot.read("inoise_spectrum")]
-            onoise_total = float(tot_plot.read("onoise_total")[0])
-            inoise_total = float(tot_plot.read("inoise_total")[0])
-            parts = _device_totals(tot_plot, deck)
+            if len(freq) >= 2:
+                onoise_total = _rms_total(freq, onoise)
+                inoise_total = _rms_total(freq, inoise)
+            else:
+                onoise_total = float(tot_plot.read("onoise_total")[0])
+                inoise_total = float(tot_plot.read("inoise_total")[0])
+            parts = _device_totals(tot_plot, deck, total=onoise_total)
         finally:
             run.close()
         src_token = deck.commands[0].split()[2].lower()

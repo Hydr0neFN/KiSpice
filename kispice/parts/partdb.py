@@ -331,13 +331,27 @@ def _find(table: List[Tuple[str, Any]], names: List[str]) -> Optional[Tuple[str,
     return None
 
 
-def _corrected(row: Dict[str, Any], parts: List[Tuple[str, Dict[str, Any]]], name: str) -> Dict[str, Any]:
-    """Return a family row with the numbers of one part over it."""
-    out = dict(row)
+def _part_patch(parts: List[Tuple[str, Dict[str, Any]]], name: str) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
     for pattern, patch in parts:
         if re.match(r"(?:%s)(?![0-9])" % pattern, name, re.I):
             out.update(patch)
     return out
+
+
+def _corrected(row: Dict[str, Any], parts: List[Tuple[str, Dict[str, Any]]], name: str) -> Dict[str, Any]:
+    """Return a family row with the numbers of one part over it."""
+    out = dict(row)
+    out.update(_part_patch(parts, name))
+    return out
+
+
+def adjustable_patch(names: List[str]) -> Dict[str, Any]:
+    """Return per-part overrides from _ADJUSTABLE_PARTS for the resolved adjustable regulator name."""
+    found = _find(_ADJUSTABLE, names)
+    if not found:
+        return {}
+    return _part_patch(_ADJUSTABLE_PARTS, found[0])
 
 
 _RECT_BV = (50.0, 100.0, 200.0, 400.0, 600.0, 800.0, 1000.0)

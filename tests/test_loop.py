@@ -187,6 +187,15 @@ class MarginTest(unittest.TestCase):
         self.assertLess(unity[0]["margin"], 0)
         self.assertTrue(any("positive" in n for n in notes))
 
+    def test_gain_margin_ignores_noise_floor_crossings(self) -> None:
+        # Crossings below -120 dB are solver noise (e.g. a pin in no loop).
+        _, half_noise, _ = margins([10.0, 100.0, 1e3], [-150.0, -160.0, -170.0], [-160.0, -180.0, -200.0])
+        self.assertEqual(half_noise, [])
+        # A crossing above -120 dB is kept as a real gain margin.
+        _, half_real, _ = margins([10.0, 100.0, 1e3], [-110.0, -119.0, -130.0], [-160.0, -180.0, -200.0])
+        self.assertEqual(len(half_real), 1)
+        self.assertAlmostEqual(half_real[0]["margin"], 119.0)
+
     def test_loop_csv_uses_lf_line_endings(self) -> None:
         text = loop_csv({"f": [10.0, 100.0], "db": [20.0, 0.0], "phase": [-45.0, -135.0]})
         self.assertNotIn("\r", text)

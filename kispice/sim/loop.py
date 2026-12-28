@@ -92,7 +92,8 @@ def margins(freqs: Sequence[float], db: Sequence[float], phase: Sequence[float])
     """
     unity = [{"f": f, "phase": p, "margin": 180.0 - abs(_turn(p)) if rises else _turn(180.0 + p)} for f, p, rises in _crossings(freqs, db, 0.0, phase)]
     turns = range(math.floor((min(phase) + 180.0) / 360.0), math.ceil((max(phase) + 180.0) / 360.0) + 1) if phase else range(0)
-    half = sorted(c for k in turns for c in _crossings(freqs, phase, 360.0 * k - 180.0, db))
+    # Ignore -180 deg crossings below -120 dB (numerical noise on a pin that is in no loop).
+    half = sorted(c for k in turns for c in _crossings(freqs, phase, 360.0 * k - 180.0, db) if c[1] >= -120.0)
     notes = []
     around = sum(1 if rises else -1 for _, m, rises in half if m > 0.0)  # how often T goes around -1 (Nyquist)
     # The count is complete when the band shows the whole curve: it starts at low gain or near the DC phase, and it ends at low gain.

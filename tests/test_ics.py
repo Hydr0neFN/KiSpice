@@ -270,5 +270,115 @@ class LegacyLibraryParts(unittest.TestCase):
         self.assertGreaterEqual(len(edges), 3, edges)
 
 
+class RegulatorPartData(unittest.TestCase):
+    def _fixed(self, value, part, description):
+        comp = Component("U1", value, part=part, lib="Regulator_Linear", description=description)
+        comp.pins = {
+            "1": Pin("U1", "1", "VI", "power_in", "/IN"),
+            "2": Pin("U1", "2", "GND", "power_in", "GND"),
+            "3": Pin("U1", "3", "VO", "power_out", "/OUT"),
+        }
+        return ics.regulator(comp, {})
+
+    def _adj(self, value, part="LM317_TO-220", description="1.5A 35V Adjustable Linear Regulator"):
+        comp = Component("U1", value, part=part, lib="Regulator_Linear", description=description)
+        comp.pins = {
+            "1": Pin("U1", "1", "ADJ", "input", "/ADJ"),
+            "2": Pin("U1", "2", "VO", "power_out", "/OUT"),
+            "3": Pin("U1", "3", "VI", "power_in", "/IN"),
+        }
+        return ics.regulator(comp, {})
+
+    def _op_run(self, worker, model, vin, rload, r_top=None, r_bot=None):
+        nodes = {"1": "adj", "2": "out", "3": "in"} if r_top else {"1": "in", "2": "0", "3": "out"}
+        wlines = []
+        model.write(Writer("U1", "u1", nodes.__getitem__, wlines, lambda block: ""), model)
+        lines = ["* regulator", options_line("temp=27", OPTIONS["normal"], TRAN_OPTIONS["normal"]), "V1 in 0 %s" % vin] + wlines
+        if rload is not None:
+            lines.append("Rload out 0 %s" % rload)
+        if r_top is not None:
+            lines.append("Rtop out adj %s" % r_top)
+            lines.append("Rbot adj 0 %s" % r_bot)
+        lines.append(".end")
+        run = worker.run(lines, ["op"])
+        try:
+            self.assertTrue(run.ok, run.messages())
+            plot = run.plots[0]
+            return float(plot.read("out")[0]), float(plot.read("v1#branch")[0])
+        finally:
+            run.close()
+
+    def test_tps7a_voltage_codes_and_bare_family(self):
+        self.assertEqual(ics.fixed_voltage("TPS7A0233", True), 3.3)
+        self.assertEqual(ics.fixed_voltage("TPS7A0233PDBVR", True), 3.3)
+        self.assertEqual(ics.fixed_voltage("TPS7A2033", True), 3.3)
+        self.assertEqual(ics.fixed_voltage("TPS7A2033DQNR", True), 3.3)
+        self.assertEqual(ics.fixed_voltage("TPS7A20185", True), 1.85)
+        self.assertEqual(ics.fixed_voltage("TPS7A021P8", True), 1.8)
+        self.assertIsNone(ics.fixed_voltage("TPS7A02", True))
+        self.assertIsNone(ics.fixed_voltage("TPS7A20", True))
+
+        for part, desc in (
+            ("AP2112K-5.0", "5V Fixed Output 600mA LDO"),
+            ("AP2112K-3.3", "3.3V Fixed Output 600mA LDO"),
+        ):
+            for val in ("TPS7A0233", "TPS7A2033", "TPS7A0233DBVR", "TPS7A2033PDBVR"):
+                m = self._fixed(val, part, desc)
+                self.assertEqual((m.kind, m.p("Vout")), ("regulator", 3.3), (val, part))
+            for bare in ("TPS7A02", "TPS7A20"):
+                m = self._fixed(bare, part, desc)
+                self.assertEqual(m.origin, "open", (bare, part))
+                self.assertEqual(m.issue, "Output voltage unknown; use a full part number or choose a model.")
+
+    def test_adj_per_part_imax_overrides_symbol_description(self):
+        for val, imax in (("LM317L", 0.1), ("LM317M", 0.5), ("TL317", 0.1), ("LM317", 1.5)):
+            m = self._adj(val)
+            self.assertAlmostEqual(m.p("Imax"), imax, msg=val)
+        # Changing Value back to plain LM317 on an LM317L symbol must not inherit LM317L's 100 mA cap.
+        plain = self._adj("LM317", part="LM317L_TO-92", description="100mA Adjustable Linear Regulator")
+        self.assertAlmostEqual(plain.p("Imax"), 1.5)
+
+    def test_fixed_regulators_apply_sourced_part_fields(self):
+        m02 = self._fixed("TPS7A0233", "AP2112K-5.0", "5V Fixed Output 800mA LDO")
+        self.assertAlmostEqual(m02.p("Vdrop"), 0.27)
+        self.assertAlmostEqual(m02.p("Imax"), 0.2)
+        self.assertAlmostEqual(m02.p("Iq"), 25e-9)
+        self.assertLessEqual(m02.params["Iq"].low, 25e-9)
+
+        m20 = self._fixed("TPS7A2033", "AP2112K-5.0", "5V Fixed Output 800mA LDO")
+        self.assertAlmostEqual(m20.p("Iq"), 6.5e-6)
+        self.assertAlmostEqual(m20.p("Vdrop"), 0.3)
+        self.assertAlmostEqual(m20.p("Imax"), 0.8)
+
+        m1117 = self._fixed("LD1117S33", "AMS1117-3.3", "1A Low Dropout regulator, 3.3V fixed output")
+        self.assertAlmostEqual(m1117.p("Vdrop"), 1.1)
+        self.assertAlmostEqual(m1117.p("Imax"), 0.8)
+
+    @unittest.skipUnless(KICAD, "KiCad is not installed")
+    def test_regulator_op_matches_part_limits(self):
+        worker = Worker(KICAD)
+        self.addCleanup(worker.stop)
+        # P1: LM317L / LM317M / TL317 / LM317 at 9 V into 2 ohm load.
+        for val, target in (("LM317L", 0.2), ("LM317M", 1.0), ("TL317", 0.2), ("LM317", 3.0)):
+            m = self._adj(val)
+            vout, _ = self._op_run(worker, m, 9.0, 2.0, r_top=240.0, r_bot=720.0)
+            self.assertAlmostEqual(vout, target, delta=0.08, msg=val)
+        # N1 + P2: TPS7A0233 and TPS7A2033 on 5 V placeholder give 3.3 V into 1 kohm.
+        for val, iq_target in (("TPS7A0233", 25e-9), ("TPS7A2033", 6.5e-6)):
+            m = self._fixed(val, "AP2112K-5.0", "5V Fixed Output 800mA LDO")
+            vout, _ = self._op_run(worker, m, 5.5, 1000.0)
+            self.assertAlmostEqual(vout, 3.3, delta=0.02, msg=val)
+            _, ivin = self._op_run(worker, m, 5.5, None)
+            self.assertAlmostEqual(-ivin, iq_target, delta=max(iq_target * 0.2, 1e-8), msg=val)
+        # P2: TPS7A0233 into 5 ohm clamps near 200 mA * 5 = 1 V.
+        m02 = self._fixed("TPS7A0233", "AP2112K-5.0", "5V Fixed Output 800mA LDO")
+        vout02, _ = self._op_run(worker, m02, 5.5, 5.0)
+        self.assertAlmostEqual(vout02, 1.0, delta=0.08)
+        # P2: LD1117S33 dropout at 3.7 V in, 4.125 ohm load (~800 mA -> Vdrop 1.1 V).
+        m1117 = self._fixed("LD1117S33", "AMS1117-3.3", "1A Low Dropout regulator, 3.3V fixed output")
+        vout1117, _ = self._op_run(worker, m1117, 3.7, 4.125)
+        self.assertAlmostEqual(vout1117, 2.59, delta=0.05)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -168,8 +168,16 @@ const scenario = (theme) => async ({ page, shot, until, api, click, fill, server
   await click('#tab-tune button[title="Remove K1"]');
   await until(() => import('/js/core.js').then((c) => !c.app.state.bench.vars.some((v) => v.name === 'K1')));
 
+  // Invalid Steps text shows count examples, not component SI examples (tuning P10).
+  await set('#tab-tune input[title="Number of steps"]', 'abc');
+  await until(() => {
+    const input = document.querySelector('#tab-tune input[title="Number of steps"], #tab-tune input[aria-label="Number of steps"]');
+    const err = input && document.getElementById(input.getAttribute('aria-describedby') || '');
+    return err?.textContent === 'This is not a number. Examples: 5, 10, 50.';
+  });
+
   // Sweep with 5 steps.
-  await set('#tab-tune input[title="Number of steps"]', '5');
+  await set('#tab-tune input[aria-label="Number of steps"]', '5');
   await page.evaluate(() => [...document.querySelectorAll('#tab-tune button')].find((b) => b.textContent === 'Run the sweep').click());
   await until(() => import('/js/core.js').then((c) => c.app.runs.some((r) => r.kind === 'sweep' || r.steps.length === 5)));
   await until(() => [...document.querySelectorAll('#tab-tune button')].find((b) => b.textContent === 'Run the sweep')?.disabled === false);

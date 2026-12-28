@@ -289,7 +289,7 @@ function sweepGroup() {
       h('label', null, 'From'), numberBox({ value: sweep.low, unit, title: 'Sweep from', onChange: (v) => { sweep.low = v; } }),
       h('label', null, 'To'), numberBox({ value: sweep.high, unit, title: 'Sweep to', onChange: (v) => { sweep.high = v; } }),
       h('label', null, 'Steps'), h('div', { class: 'inline' }, seriesBox, !sweep.series && [
-        numberBox({ value: sweep.count, title: 'Number of steps', min: 2, max: 400, onChange: (v) => { sweep.count = Math.round(v); } }),
+        numberBox({ value: sweep.count, title: 'Number of steps', min: 2, max: 400, examples: '5, 10, 50', onChange: (v) => { sweep.count = Math.round(v); } }),
         h('label', { class: 'tick' }, h('input', { type: 'checkbox', checked: sweep.log, onchange: (e) => { sweep.log = e.target.checked; } }), 'Log')])),
     h('div', { class: 'panel-run' }, studyButton(sweep, 'Run the sweep', runSweep, 'primary')),
     studyState(sweep),

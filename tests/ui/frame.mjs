@@ -113,3 +113,61 @@ const scenario = (theme) => async ({ page, shot, until, api, click }) => {
 
 await bench('frame light', scenario('light'));
 await bench('frame dark', scenario('dark'), { theme: 'dark', width: 1180, height: 720 });
+
+await bench('offline run state', async ({ page, until }) => {
+  const core = (fn, ...args) => page.evaluate(new Function('args', `return import('/js/core.js').then((core) => (${fn})(core, ...args))`), args);
+  await until(() => document.querySelector('#top .project').textContent === 'sensor-board');
+  const readBtn = () => page.$eval('#run', (b) => ({ text: b.textContent, disabled: b.disabled, title: b.title }));
+  const hiddenBar = () => page.$eval('#progress', (p) => p.hidden);
+  const posts = [];
+  page.on('request', (r) => r.method() === 'POST' && posts.push(r.url()));
+
+  // Mid-run disconnect: Stop disabled with offline message, bar hidden, job retained.
+  await core((c) => {
+    const job = { id: 'j1', kind: 'run', title: 'Transient', status: 'running', done: 1, total: 2 };
+    c.app.jobs.set('j1', job);
+    c.emit('job', job);
+  });
+  await until(() => !document.querySelector('#progress').hidden && document.querySelector('#run').textContent === 'Stop');
+  await core((c) => {
+    c.app.online = false;
+    c.emit('online', false);
+  });
+  await until(() => document.querySelector('#run').disabled && document.querySelector('#progress').hidden);
+  equal(JSON.stringify(await readBtn()), JSON.stringify({ text: 'Stop', disabled: true, title: 'The connection to KiSpice is lost.' }), 'offline Stop button');
+  equal(await hiddenBar(), true, 'progress hidden while offline');
+  equal(await core((c) => c.app.jobs.has('j1')), true, 'job kept for reconnection');
+
+  // Reconnect with active job: Stop enabled and bar visible again.
+  await core((c) => {
+    c.app.online = true;
+    c.emit('online', true);
+  });
+  await until(() => !document.querySelector('#run').disabled && !document.querySelector('#progress').hidden);
+  equal((await readBtn()).text, 'Stop', 'reconnected active Stop button');
+
+  // Disconnect with finished job: Run disabled, Space/Ctrl+Enter guarded.
+  await core((c) => {
+    c.app.jobs.clear();
+    c.emit('job', { id: 'j1', kind: 'run', status: 'done' });
+    c.app.online = false;
+    c.emit('online', false);
+  });
+  await until(() => document.querySelector('#run').disabled && document.querySelector('#run').textContent === 'Run');
+  equal((await readBtn()).title, 'The connection to KiSpice is lost.', 'offline Run title');
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.press('Space');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('Enter');
+  await page.keyboard.up('Control');
+  await new Promise((r) => setTimeout(r, 200));
+  equal(posts.join(), '', 'no run requests while offline');
+
+  // Reconnect with finished job: Run enabled and bar hidden.
+  await core((c) => {
+    c.app.online = true;
+    c.emit('online', true);
+  });
+  await until(() => !document.querySelector('#run').disabled && document.querySelector('#run').textContent === 'Run');
+  equal(await hiddenBar(), true, 'progress hidden after finished reconnect');
+});

@@ -354,7 +354,7 @@ def _status(data: bytes) -> str:
     head = data[:200]
     if b"<Binary File>" in head:
         return "binary"
-    if re.search(rb"(?i)encrypted", head):
+    if re.search(rb"(?i)encrypted", head) or re.search(rb"(?i)\$cdnencstart", data):
         return "encrypted"
     plain = head.replace(b"\0", b"")
     if plain and sum(b < 9 or 13 < b < 32 for b in plain) > len(plain) // 10:
@@ -788,31 +788,34 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
     lost: List[str] = []
     done: Dict[str, bool] = {}
 
-    def include(target: str, base: str) -> None:
+    def include(target: str, base: str) -> Optional[str]:
         try:
             path = find_file(target, base, search_dirs)
         except Refused as exc:
             if str(exc) not in result.missing:
                 result.missing.append(str(exc))
-            return
+            return None
         if path is None:
             lost.extend(expected(target, base, search_dirs))
             if target not in result.missing:
                 result.missing.append(target)
                 result.absent.append(target)
-        elif os.path.realpath(path) not in known:
+            return None
+        if os.path.realpath(path) not in known:
             known.add(os.path.realpath(path))
             try:
                 lib = load(path)
             except Refused as exc:
                 if str(exc) not in result.missing:
                     result.missing.append(str(exc))
-                return
+                return None
             if lib.status == "text":
                 pool.append(lib)
             else:
                 lost.append(path)
                 result.missing.append("%s (%s)" % (target, lib.status))
+                return None
+        return path
 
     def lookup(key: str) -> Optional[Definition]:
         index = 0
@@ -871,6 +874,22 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
 
     need(name.lower(), name, True)
     used = {d.path for d in result.defs}
+    # Follow top-level .include lines of used files so param-only includes load and missing ones are reported.
+    expanded: Set[str] = set()
+    queue = [lib for lib in pool if lib.path in used]
+    while queue:
+        lib = queue.pop(0)
+        if lib.path in expanded:
+            continue
+        expanded.add(lib.path)
+        for target in lib.includes:
+            path = include(target, lib.path)
+            if path and not foreign_host(path):
+                real = os.path.realpath(path)
+                inc = next((f for f in pool if f.path and not foreign_host(f.path) and os.path.realpath(f.path) == real), None)
+                if inc is not None and not inc.defs:
+                    used.add(inc.path)
+                    queue.append(inc)
     for lib in pool:
         if lib.path in used or not lib.path:
             result.globals.extend(g for g in lib.globals if g not in result.globals)

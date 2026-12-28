@@ -158,6 +158,46 @@ class NoiseTest(unittest.TestCase):
         m_u1.origin = "generic"  # the resistors of a generic IC are not the noise of the real part
         self.assertEqual(noise(self.sim, proj, "BUF", "I1", 10.0, 100e3, 10).silent, ["U1", "U2"])
 
+    def test_rlc_noise_totals_match_analytic(self) -> None:
+        # Series RLC with default points per decade (200): exact output RMS is sqrt(kT/C),
+        # exact input RMS over [f_start, f_stop] is sqrt(4kTR*(f_stop - f_start)).
+        temp_c = 27.0
+        temp_k = temp_c + 273.15
+        ind = 10e-3
+        f0 = 10.23e3
+        cap = 1.0 / ((2.0 * math.pi * f0) ** 2 * ind)
+        f_start, f_stop = 10.0, 1e6
+        expected_out = math.sqrt(K_B * temp_k / cap)
+        for q, tol_out in ((0.7, 0.01), (5.0, 0.01), (20.0, 0.01), (100.0, 0.05)):
+            ohms = (2.0 * math.pi * f0 * ind) / q
+            design = Design("rlc")
+            r1 = Component("R1", str(ohms), part="R")
+            r1.pins = {"1": Pin("R1", "1", "1", net="IN"), "2": Pin("R1", "2", "2", net="N1")}
+            l1 = Component("L1", str(ind), part="L")
+            l1.pins = {"1": Pin("L1", "1", "1", net="N1"), "2": Pin("L1", "2", "2", net="OUT")}
+            c1 = Component("C1", str(cap), part="C")
+            c1.pins = {"1": Pin("C1", "1", "1", net="OUT"), "2": Pin("C1", "2", "2", net="GND")}
+            design.components = {"R1": r1, "L1": l1, "C1": c1}
+            _wire_nets(design)
+            design.set_ground("GND")
+            m_l = Model("L1", "L", "ideal", two_pin=True, pins=("1", "2"))
+            m_l.write = lambda w, mm, val=ind: w.add("L", "", "%s %s %s" % (w.node("1"), w.node("2"), val))
+            b = benchmod.normalize({
+                "temperature": temp_c,
+                "sources": [{"id": "V1", "type": "generator", "plus": "IN", "shape": "dc", "offset": 0, "rout": 1e-3}],
+            })
+            proj = _fake_project(design, {"R1": _res_model("R1", ohms), "L1": m_l, "C1": _cap_model("C1", cap)}, b)
+            res = noise(self.sim, proj, "OUT", "V1", f_start, f_stop)
+            expected_in = math.sqrt(4.0 * K_B * temp_k * ohms * (f_stop - f_start))
+            self.assertLess(abs(res.onoise_total - expected_out) / expected_out, tol_out, "Q=%s output" % q)
+            self.assertLess(abs(res.inoise_total - expected_in) / expected_in, 0.01, "Q=%s input" % q)
+            rss = math.sqrt(sum(p["rms"] ** 2 for p in res.parts))
+            self.assertLess(abs(rss - res.onoise_total) / res.onoise_total, 0.01, "Q=%s parts rss" % q)
+
+        # CLI parser default points must also be 200.
+        args = parser().parse_args(["noise", "proj", "/OUT", "--source", "SIG1", "--band", "10", "100k"])
+        self.assertEqual(args.points, 200)
+
     def test_too_many_frequencies_are_refused(self) -> None:
         design = Design("many")
         r1 = Component("R1", "10k", part="R")

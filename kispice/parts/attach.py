@@ -208,6 +208,14 @@ def _keep(key: Tuple[str, ...], read: Callable[[], Found]) -> Found:
     return found
 
 
+def _is_legacy_non_ascii(lib: library.LibFile, name: str) -> bool:
+    return lib.encoding in ("cp1252", "latin-1") and not name.isascii()
+
+
+def _legacy_encoding_error(path: Path) -> LookupError:
+    return LookupError("Cannot determine the encoding of model names in %s. Convert to UTF-8 and retry." % path.name)
+
+
 def list_models(path: Path, comp: Optional[Component] = None) -> List[Dict[str, Any]]:
     """Return the names, kinds and pins of the models in a file. best marks the chips of an IBIS file whose pins fit a part, and they are first."""
     if touchstone.is_touchstone(path):
@@ -224,7 +232,10 @@ def list_models(path: Path, comp: Optional[Component] = None) -> List[Dict[str, 
         raise LookupError("This model file is missing.")
     if not lib.defs:
         raise LookupError("This file holds no SPICE model (.model or .subckt).")
-    return [{"name": d.name, "kind": d.kind, "mtype": d.mtype, "pins": d.pins} for d in lib.defs.values()]
+    usable = [d for d in lib.defs.values() if not _is_legacy_non_ascii(lib, d.name)]
+    if not usable:
+        raise _legacy_encoding_error(path)
+    return [{"name": d.name, "kind": d.kind, "mtype": d.mtype, "pins": d.pins} for d in usable]
 
 
 def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Optional[Part] = None, comp: Optional[Component] = None, ref: str = "") -> Found:
@@ -249,6 +260,8 @@ def read_model(path: Path, name: str, folders: Sequence[Path] = (), part: Option
             raise LookupError("The file %s holds no model." % path.name)
         if len(names) != 1:
             raise LookupError("The file %s holds %d models. Choose one of them." % (path.name, len(names)))
+        if _is_legacy_non_ascii(lib, names[0]):
+            raise _legacy_encoding_error(path)
         if names[0].lower() not in lib.defs:
             raise LookupError("The file %s has no model %r." % (path.name, name))
         return _take(lib, names[0], path, folders, part, "|".join(key), lambda: library.read_text(path)[0])

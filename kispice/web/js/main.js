@@ -91,8 +91,8 @@ const top = panel($('top'), () => {
       ...analysisFields(),
       h('button', { class: 'btn quiet icon-only', title: 'More settings of the run', onclick: moreSettings }, icon('more'))),
     running
-      ? h('button', { class: 'btn primary', id: 'run', data: { key: 'run' }, title: running.title, onclick: () => stopJob(running.id) }, icon('stop'), 'Stop')
-      : h('button', { class: 'btn primary', id: 'run', data: { key: 'run' }, title: 'Run the analysis (Space)', onclick: run }, icon('run'), 'Run'),
+      ? h('button', { class: 'btn primary', id: 'run', data: { key: 'run' }, disabled: !app.online, title: app.online ? running.title : 'The connection to KiSpice is lost.', onclick: () => stopJob(running.id) }, icon('stop'), 'Stop')
+      : h('button', { class: 'btn primary', id: 'run', data: { key: 'run' }, disabled: !app.online, title: app.online ? 'Run the analysis (Space)' : 'The connection to KiSpice is lost.', onclick: run }, icon('run'), 'Run'),
     h('button', { class: 'btn', data: { key: 'live' }, 'aria-pressed': String(app.live), disabled: type === 'op', title: type === 'op' ? 'The operating point is always live.' : 'Run again after each change, also while a slider moves', onclick: () => setLive(!app.live) }, icon('live'), 'Live'),
     h('span', { class: 'space' }),
     h('button', { class: 'btn quiet icon-only', title: 'Undo (Ctrl+Z)', disabled: !s.undo, onclick: () => step('undo') }, icon('undo')),
@@ -107,7 +107,7 @@ const step = (name) => core.api('POST', `/api/${name}`, {}).catch(report);
 
 /** Run the analysis. A failure shows the parts and the messages of the simulator. */
 export async function run() {
-  if ([...app.jobs.values()].some((j) => j.kind === 'run')) return;
+  if (!app.online || [...app.jobs.values()].some((j) => j.kind === 'run')) return;
   const said = document.querySelector('#said'); // for a screen reader: the curves tell it nothing
   said.textContent = '';
   try {
@@ -134,7 +134,7 @@ function showLog({ message, parts = [], log = [], code = '' }) {
 const refButton = (ref) => h('button', { class: 'ref', type: 'button', onclick: (e) => { e.target.closest('dialog')?.close(''); core.select({ kind: 'part', ref }, 'link'); openTab('parts', { ref }); } }, ref);
 
 function drawProgress() {
-  const job = [...app.jobs.values()].find((j) => j.kind !== 'op');
+  const job = app.online ? [...app.jobs.values()].find((j) => j.kind !== 'op') : null;
   $('progress').hidden = !job;
   if (job) $('progress').style.setProperty('--done', job.total ? Math.min(1, job.done / job.total) : 0.05);
 }
@@ -448,8 +448,9 @@ async function boot() {
   showPlot(app.runs.length > 0);
   $('tabs').addEventListener('keydown', tabKeys);
   addEventListener('keydown', keys);
-  for (const name of ['state', 'sheet', 'view', 'live', 'link']) on(name, top.later);
+  for (const name of ['state', 'sheet', 'view', 'live', 'link', 'online']) on(name, top.later);
   for (const name of ['state', 'op', 'online']) on(name, banner.later);
+  on('online', drawProgress);
   for (const name of ['state', 'op', 'checks', 'tab']) on(name, drawTabs);
   on('view', drawViews);
   on('job', (job) => {
