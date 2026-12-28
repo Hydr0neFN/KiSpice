@@ -402,6 +402,7 @@ def finish(got: library.Extract, found: Found, params: Sequence[str] = (), own: 
     lines = [full_paths(ln, Path(found.path).parent) for ln in done.lines]
     known = safe_name(main.name)
     found.block = Block(found.block.key, known, _nest(lines, known))
+    found.notes.extend(got.notes)
     if found.letter == "X" and done.digital:
         head = found.block.lines[0]
         if not any(re.search(r"\b%s=" % LOGIC_SUPPLY, ln) for ln in found.block.lines if ln.startswith((head, ".param"))):

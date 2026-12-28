@@ -112,6 +112,20 @@ class NoiseTest(unittest.TestCase):
         rss = math.sqrt(sum(p["rms"] ** 2 for p in res.parts))
         self.assertLess(abs(rss - res.onoise_total) / res.onoise_total, 0.01)
 
+    def test_noise_band_error_names_start_or_stop(self) -> None:
+        from kispice.ngspice.deck import DeckError
+        design = Design("badband")
+        b = benchmod.normalize({})
+        proj = _fake_project(design, {}, b)
+        with self.assertRaises(DeckError) as cm:
+            noise(self.sim, proj, "OUT", "V1", "abc", "100k")
+        self.assertIn("start", str(cm.exception))
+        self.assertIn("abc", str(cm.exception))
+        with self.assertRaises(DeckError) as cm:
+            noise(self.sim, proj, "OUT", "V1", "10", "xyz")
+        self.assertIn("stop", str(cm.exception))
+        self.assertIn("xyz", str(cm.exception))
+
     def test_a_part_with_the_name_of_a_noise_kind_keeps_its_share(self) -> None:
         design = Design("names")
         for ref in ("R1", "R1_TH"):

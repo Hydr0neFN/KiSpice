@@ -585,6 +585,52 @@ class CliIntegrationTests(unittest.TestCase):
                 write_text_out("-", "a,b\n1,2\n")
             self.assertEqual(buf.getvalue(), "a,b\n1,2\n")
 
+    def test_run_reports_deck_attempt_and_ngspice_warnings(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from types import SimpleNamespace
+        from unittest import mock
+        from kispice import __main__ as cli_main
+
+        fake_result = SimpleNamespace(
+            deck=SimpleNamespace(warnings=["PWL reduced"]),
+            attempt="gminstep",
+            run=SimpleNamespace(messages=lambda: ["Warning: singular matrix"]),
+        )
+        fake_job = SimpleNamespace(status="done", text="", log=[], result={"run": 1, "error": ""}, finished=SimpleNamespace(wait=lambda: None))
+        fake_session = SimpleNamespace(
+            project=SimpleNamespace(bench={"probes": ["V(/OUT)"]}),
+            analysis_of=lambda g: {"type": "tran", "stop": "1m"},
+            start_run=lambda a: fake_job,
+            values=lambda n, e: [],
+            _run=lambda n: SimpleNamespace(steps=[SimpleNamespace(result=fake_result)]),
+            close=lambda: None,
+        )
+        args = cli_main.parser().parse_args(["run", "proj", "--tran", "1m"])
+        err = io.StringIO()
+        with mock.patch.object(cli_main, "open_project", return_value=fake_session.project), \
+             mock.patch.object(cli_main, "Session", return_value=fake_session), \
+             mock.patch.object(cli_main, "preflight", return_value=[]), \
+             redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = cli_main.run(args)
+        self.assertEqual(code, 0)
+        self.assertIn("warning: PWL reduced", err.getvalue())
+        self.assertIn("gminstep", err.getvalue())
+        self.assertIn("warning: ngspice: singular matrix", err.getvalue())
+
+        args_j = cli_main.parser().parse_args(["run", "proj", "--tran", "1m", "--json"])
+        out_j = io.StringIO()
+        with mock.patch.object(cli_main, "open_project", return_value=fake_session.project), \
+             mock.patch.object(cli_main, "Session", return_value=fake_session), \
+             mock.patch.object(cli_main, "preflight", return_value=[]), \
+             redirect_stdout(out_j), redirect_stderr(io.StringIO()):
+            code_j = cli_main.run(args_j)
+        self.assertEqual(code_j, 0)
+        data = json.loads(out_j.getvalue())
+        self.assertTrue(any("PWL reduced" in w["text"] for w in data["warnings"]))
+        self.assertEqual(data["attempt"], "gminstep")
+        self.assertEqual(data["log"], ["singular matrix"])
+
 
 if __name__ == "__main__":
     unittest.main()

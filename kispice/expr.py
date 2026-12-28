@@ -562,6 +562,8 @@ def _bandwidth(a: Value, drop: Value = 3.0103) -> float:
     high = [x for x in crossings(w, level, -1) if x >= w.x[at]]
     low = [x for x in crossings(w, level, 1) if x <= w.x[at]]
     if not high:
+        if low:
+            raise ExprError("the trace does not fall by %g dB above its peak in this frequency range (for a high-pass filter, widen the range or use cross())" % drop)
         raise ExprError("the trace does not fall by %g dB in this frequency range" % drop)
     f_low, f_high = low[-1] if low else 0.0, high[0]
     in_band = sum(1 for x in w.x if f_low <= x <= f_high)

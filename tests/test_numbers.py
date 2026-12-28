@@ -223,6 +223,11 @@ class ExprEdgesAndCyclesTest(unittest.TestCase):
         with self.assertRaises(ExprError) as cm:
             _eval("unity(db(a))", {"a": gain})
         self.assertIn("needs a ratio, not dB", str(cm.exception))
+        # High-pass trace rises through -3 dB and never falls above its peak
+        hp = Wave(freqs, [1j * f / 1000.0 / (1.0 + 1j * f / 1000.0) for f in freqs], "frequency")
+        with self.assertRaises(ExprError) as cm:
+            _eval("bw(a)", {"a": hp})
+        self.assertIn("high-pass", str(cm.exception))
 
     def test_rise_fall_first_complete_pair(self) -> None:
         # Sine starting at 0 (middle of -1..+1): crosses +0.8 (90 %) before it ever crosses -0.8 (10 %).
@@ -702,6 +707,45 @@ class ValuesParsingTest(unittest.TestCase):
             for good in ("R1=10k/2", "R1=１０ｋ", "R1=１０ｋΩ", "R1=４．７ｋ"):
                 with self.subTest(good=good):
                     terminal.open_project(SimpleNamespace(project="p", set=[good]))
+
+    def test_resistor_uppercase_e_is_ambiguous_with_note(self) -> None:
+        for text, dec_text, exp_text in (("1E3", "1.3", "1 k"), ("4E7", "4.7", "40 M")):
+            got = values.parse_part_value("R", text)
+            self.assertEqual(got.status, "ambiguous", text)
+            self.assertIsNone(got.value, text)
+            self.assertIn(dec_text, got.note, text)
+            self.assertIn(exp_text, got.note, text)
+            self.assertIn("KiCad", got.note, text)
+        # Clear scientific notation and explicit ohm unit are unchanged without a note
+        for text, expected in (("1e3", 1000.0), ("1E+3", 1000.0), ("1E-3", 0.001), ("100E", 100.0), ("4R7", 4.7), ("4E0", 4.0)):
+            got = values.parse_part_value("R", text)
+            self.assertEqual(got.status, "exact", text)
+            self.assertAlmostEqual(got.value, expected, msg=text)
+            self.assertEqual(got.note, "", text)
+
+    def test_capacitor_code_with_k_is_ambiguous_with_note(self) -> None:
+        for text in ("104K", "103K", "472k"):
+            got = values.parse_part_value("C", text)
+            self.assertEqual(got.status, "ambiguous", text)
+            self.assertIsNone(got.value, text)
+            self.assertIn("kilofarads", got.note, text)
+        # Explicit unit F stays valid
+        cap = values.parse_part_value("C", "10kF")
+        self.assertEqual(cap.status, "exact")
+        self.assertAlmostEqual(cap.value, 10000.0)
+        # Resistors still accept k/K
+        self.assertAlmostEqual(values.parse_part_value("R", "10K").value, 10000.0)
+
+    def test_scientific_negative_exponent_accepted_for_c_and_l(self) -> None:
+        for kind, text, expected in (("C", "1e-7", 1e-7), ("L", "4.7e-6", 4.7e-6), ("C", "2.2E-12", 2.2e-12)):
+            got = values.parse_part_value(kind, text)
+            self.assertEqual(got.status, "exact", text)
+            self.assertAlmostEqual(got.value, expected, msg=text)
+            self.assertEqual(got.note, "", text)
+        # Bare numbers without exponent or prefix stay ambiguous
+        bare = values.parse_part_value("C", "104")
+        self.assertEqual(bare.status, "ambiguous")
+        self.assertIsNone(bare.value)
 
 
 class StressAndChecksTest(unittest.TestCase):

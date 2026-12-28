@@ -10,7 +10,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from ..expr import number
+from ..expr import ExprError, number
 from ..ngspice.deck import Deck, DeckError
 from ..project import Project
 from ..safety import join_lines
@@ -239,8 +239,16 @@ def _rms_total(freq: List[float], density: List[float]) -> float:
 def noise(sim: Simulator, project: Project, output: str, source: str, start: Any, stop: Any,
           points: int = 200, cancel: Optional[threading.Event] = None) -> NoiseResult:
     """Run ngspice noise analysis and return densities, totals, per-part shares and silent parts."""
-    f_start = number(start) if not isinstance(start, (int, float)) else float(start)
-    f_stop = number(stop) if not isinstance(stop, (int, float)) else float(stop)
+    def _freq(value: Any, name: str) -> float:
+        if isinstance(value, (int, float)):
+            return float(value)
+        try:
+            return number(value)
+        except ExprError as exc:
+            raise DeckError("noise %s frequency %r: %s" % (name, value, exc)) from None
+
+    f_start = _freq(start, "start")
+    f_stop = _freq(stop, "stop")
     pts = int(points)
     if not 0 < f_start < f_stop or pts < 1:
         raise DeckError("Noise analysis needs 0 < start < stop and 1 point or more per decade.")

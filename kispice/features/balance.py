@@ -42,6 +42,8 @@ ROUTES: List[Route] = [
 # ---- command ---------------------------------------------------------------------------------------------------------------------
 
 def power_cmd(args: argparse.Namespace) -> int:
+    if not args.tran and (args.low is not None or args.high is not None):
+        raise ValueError("--from and --to need --tran STOP; they have no effect on the DC operating point.")
     project = open_project(args)
     known = bench_values(project.bench)
     low = number(args.low, known) if args.low is not None else None
@@ -60,6 +62,8 @@ def power_cmd(args: argparse.Namespace) -> int:
         else:
             point = operating_point(sim, project)
             answer = power_balance(point.result, args.load or [], low, high).answer()
+            if project.bench["analysis"]["type"] == "tran":
+                answer["notes"].append("The bench is a transient analysis; this is the power at the DC operating point. Use --tran STOP for the switching result.")
     finally:
         sim.close()
     if args.json:

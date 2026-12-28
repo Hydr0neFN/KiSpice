@@ -304,6 +304,21 @@ class LibraryTest(unittest.TestCase):
             found = read_model(path, "top")
             self.assertEqual((found.problem, [ln for ln in found.block.lines if ln[0] == "R"]), ("", ["R1 a b %s" % ohms]))
 
+    def test_duplicate_subckt_warns_only_when_used_and_different(self):
+        text = (
+            ".subckt dup a b\nR1 a b 1k\n.ends dup\n"
+            ".subckt dup a b\nR1 a b 2k\n.ends\n"
+            ".subckt same a b\nR1 a b 3k\n.ends same\n"
+            ".subckt same a b\nR1 a b 3k\n.ends\n"
+        )
+        lib = library.parse_text(text, "dup.lib")
+        got = library.extract("dup", [lib], [])
+        self.assertTrue(any("1k" in ln for ln in got.defs[-1].lines))
+        self.assertTrue(any("dup" in n and "more than once" in n for n in got.notes), got.notes)
+
+        got_same = library.extract("same", [lib], [])
+        self.assertEqual(got_same.notes, [])
+
 
 class EmptyFile(unittest.TestCase):
     def test_a_file_without_a_model(self):

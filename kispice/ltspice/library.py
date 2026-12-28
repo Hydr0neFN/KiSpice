@@ -50,7 +50,7 @@ class Definition:
 class LibFile:
     """A model file and what it defines."""
 
-    __slots__ = ("path", "status", "encoding", "defs", "includes", "globals")
+    __slots__ = ("path", "status", "encoding", "defs", "includes", "globals", "duplicates")
 
     def __init__(self, path: str, status: str = "text", encoding: str = "") -> None:
         self.path = path
@@ -59,6 +59,7 @@ class LibFile:
         self.defs: Dict[str, Definition] = {}
         self.includes: List[str] = []
         self.globals: List[str] = []
+        self.duplicates: Set[str] = set()
 
 
 class Entry(NamedTuple):
@@ -106,7 +107,7 @@ class Extract:
     missing has the names of all that was not found, and absent only the files of them.
     """
 
-    __slots__ = ("defs", "missing", "absent", "globals", "files")
+    __slots__ = ("defs", "missing", "absent", "globals", "files", "notes")
 
     def __init__(self) -> None:
         self.defs: List[Definition] = []
@@ -114,6 +115,7 @@ class Extract:
         self.absent: List[str] = []
         self.globals: List[str] = []
         self.files: List[str] = []
+        self.notes: List[str] = []
 
 
 def decode(data: bytes) -> Tuple[str, str]:
@@ -331,13 +333,23 @@ def parse_text(text: str, path: str = "") -> LibFile:
     return lib
 
 
+def _norm_body(definition: Definition) -> List[str]:
+    return [" ".join(ln.lower().split()) for ln in definition.lines[:-1]]
+
+
 def _close(lib: LibFile, stack: List[Definition], line: str) -> None:
     done = stack.pop()
     done.lines.append(".ends " + done.name)
     if stack:
         stack[-1].lines.extend(done.lines)
     else:
-        lib.defs.setdefault(done.name.lower(), done)
+        key = done.name.lower()
+        old = lib.defs.get(key)
+        if old is not None:
+            if _norm_body(old) != _norm_body(done):
+                lib.duplicates.add(key)
+            return
+        lib.defs[key] = done
 
 
 def include_target(line: str) -> str:
@@ -817,26 +829,30 @@ def extract(name: str, files: Sequence[LibFile], search_dirs: Sequence = ()) -> 
                 return None
         return path
 
-    def lookup(key: str) -> Optional[Definition]:
+    def lookup(key: str) -> Tuple[Optional[Definition], Optional[LibFile]]:
         index = 0
         while index < len(pool):
             lib = pool[index]
             if key in lib.defs:
-                return lib.defs[key]
+                return lib.defs[key], lib
             pending, lib_includes = lib.includes, []
             for target in pending:
                 include(target, lib.path)
             index += 1
-        return None
+        return None, None
 
     def need(key: str, shown: str, strict: bool) -> bool:
         if key in done:
             return done[key]
-        definition = lookup(key)
+        definition, owner = lookup(key)
         if definition is None:
             if strict and shown not in result.missing:
                 result.missing.append(shown)
             return False
+        if owner is not None and definition.kind == "subckt" and key in owner.duplicates:
+            note = "The file defines .subckt %s more than once with different content. KiSpice uses the first definition." % definition.name
+            if note not in result.notes:
+                result.notes.append(note)
         done[key] = True
         scan(definition)
         result.defs.append(definition)

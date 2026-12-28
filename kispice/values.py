@@ -260,13 +260,26 @@ def parse_part_value(kind: str, text: str) -> PartValue:
     else:
         number = g["num"].replace(" ", "")
     out.span = m.span()
-    if rank[0] and kind in "CL" and float(number) != 0:
+    if rank[0] and kind in "CL" and float(number) != 0 and not re.search(r"[eE]-", number):
         out.status = "ambiguous"
         out.note = "The value %r has no unit prefix." % text.strip()
         return out
+    if kind == "R" and pre == "E":
+        exp_val = _scaled("%sE%s" % (g["int"], g["frac"]), "")
+        dec_val = float(number)
+        if exp_val != dec_val:
+            out.status = "ambiguous"
+            out.note = "%s is not clear: %s (E as decimal point) or %s (scientific notation, as KiCad reads it)?" % (
+                m.group(0), with_unit(dec_val, "ohm"), with_unit(exp_val, "ohm"),
+            )
+            return out
     if kind == "C" and pre == "M":
         out.status = "ambiguous"
         out.note = "The unit MF is not clear: mF or uF?"
+        return out
+    if kind == "C" and pre in ("k", "K") and not g.get("unit"):
+        out.status = "ambiguous"
+        out.note = "The value %r is not clear: %s can mean a capacitor code tolerance or kilofarads." % (m.group(0), pre)
         return out
     if kind in "CL":
         pre = pre.lower()  # 100NF, 10UH, 10MH

@@ -152,11 +152,17 @@ def run(args: argparse.Namespace) -> int:
             return ERROR
         number = job.result["run"]
         rows = session.values(number, args.measure or [])
+        result = session._run(number).steps[0].result
         warnings = [w for w in preflight(session.project, analysis=analysis) if w["level"] != "info"]
+        deck_warnings = list(result.deck.warnings) if result else []
+        attempt = result.attempt if result else ""
+        messages = list(dict.fromkeys(m.removeprefix("Warning: ") for m in (result.run.messages() if result else [])))
         if args.csv:
             write_text_out(args.csv, session.csv(number, names))
         if args.json:
-            show({"analysis": analysis, "error": job.result["error"], "values": [{**{"expr": r["expr"], "value": r["values"][0], "unit": r["unit"], "error": r["error"]}, **({"notes": r["notes"]} if r.get("notes") else {})} for r in rows], "warnings": warnings})
+            show({"analysis": analysis, "error": job.result["error"],
+                  "values": [{**{"expr": r["expr"], "value": r["values"][0], "unit": r["unit"], "error": r["error"]}, **({"notes": r["notes"]} if r.get("notes") else {})} for r in rows],
+                  "warnings": warnings + [{"level": "warning", "text": w} for w in deck_warnings], "attempt": attempt, "log": messages})
             for r in rows:
                 if r["error"]:
                     print("error: %s: %s" % (r["expr"], r["error"]), file=sys.stderr)
@@ -171,6 +177,12 @@ def run(args: argparse.Namespace) -> int:
                         print("note: %s: %s" % (r["expr"], note), file=sys.stderr)
             for w in warnings:
                 print("%s: %s" % (w["level"], w["text"]), file=sys.stderr)
+            for w in deck_warnings:
+                print("warning: %s" % w, file=sys.stderr)
+            if attempt:
+                print("warning: ngspice stopped with the normal settings. It ran with %s." % attempt, file=sys.stderr)
+            for message in messages:
+                print("warning: ngspice: %s" % message, file=sys.stderr)
         if job.result["error"]:
             print("error: %s" % job.result["error"], file=sys.stderr)
         return ERROR if job.result["error"] or any(r["error"] for r in rows) or any(w["level"] == "error" for w in warnings) else 0

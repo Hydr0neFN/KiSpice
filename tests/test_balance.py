@@ -541,6 +541,40 @@ class BalanceTest(unittest.TestCase):
                 balance_feature.power_cmd(args)
             self.assertEqual(seen, [expected])
 
+    def test_power_cmd_tran_bench_note_and_window_refusal(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+        from kispice.features import balance as bal_feat
+
+        proj_tran = SimpleNamespace(bench=benchmod.normalize({"analysis": {"type": "tran", "stop": "1m"}}))
+        proj_op = SimpleNamespace(bench=benchmod.normalize({"analysis": {"type": "op"}}))
+        fake_answer = {"input": 1.0, "loads": 0.9, "losses": 0.1, "efficiency": 0.9, "error": 0.0, "parts": [], "unknown": [], "notes": []}
+        fake_bal = SimpleNamespace(answer=lambda: dict(fake_answer, notes=[]))
+        fake_point = SimpleNamespace(result=SimpleNamespace())
+        fake_sim = SimpleNamespace(close=lambda: None)
+
+        for flag in (["--from", "0.2m"], ["--to", "1m"]):
+            args = parser().parse_args(["power", "proj"] + flag)
+            with mock.patch.object(bal_feat, "open_project", return_value=proj_tran):
+                with self.assertRaises(ValueError) as cm:
+                    bal_feat.power_cmd(args)
+            self.assertIn("--tran", str(cm.exception))
+
+        args = parser().parse_args(["power", "proj"])
+        err_tran, err_op = io.StringIO(), io.StringIO()
+        with mock.patch.object(bal_feat, "Simulator", return_value=fake_sim), \
+             mock.patch.object(bal_feat, "operating_point", return_value=fake_point), \
+             mock.patch.object(bal_feat, "power_balance", return_value=fake_bal), \
+             redirect_stdout(io.StringIO()):
+            with mock.patch.object(bal_feat, "open_project", return_value=proj_tran), redirect_stderr(err_tran):
+                bal_feat.power_cmd(args)
+            with mock.patch.object(bal_feat, "open_project", return_value=proj_op), redirect_stderr(err_op):
+                bal_feat.power_cmd(args)
+        self.assertIn("DC operating point", err_tran.getvalue())
+        self.assertIn("--tran", err_tran.getvalue())
+        self.assertEqual(err_op.getvalue(), "")
+
 
 if __name__ == "__main__":
     unittest.main()
