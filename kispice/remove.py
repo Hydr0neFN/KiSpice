@@ -833,6 +833,7 @@ def plan(
 
     return {
         "remove": remove,
+        "goes": _short(remove),
         "change": change,
         "stays": stays,
         "projects": project_items,
@@ -1278,13 +1279,30 @@ def _serve_helper(job_file: Path) -> None:
 
 # ---- text formatting & CLI entrypoint --------------------------------------------------------------------------------------------
 
+def _short(items: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """The list that a person reads: a folder without the KiSpice files in it, and one line for many temporary folders. The files of a project keep their lines."""
+    folders = {item["path"] for item in items if not item["is_link"]}
+    temp = [item for item in items if item["kind"] == "temp"]
+    many = len(temp) > 3
+    out: List[Dict[str, str]] = []
+    for item in items:
+        if many and any(item is other for other in temp[1:]):
+            continue
+        if not item.get("group") and any(str(parent) in folders for parent in Path(item["path"]).parents):
+            continue
+        notes = ["symbolic link"] if item["is_link"] else []
+        if many and item is temp[0]:
+            notes.append("and %d other temporary folders of KiSpice beside it" % (len(temp) - 1))
+        out.append({"path": item["path"], "note": ", ".join(notes)})
+    return out
+
+
 def format_plan(p: Dict[str, Any]) -> str:
     lines: List[str] = []
     lines.append("Will remove:")
-    if p["remove"]:
-        for item in p["remove"]:
-            tag = " (link)" if item.get("is_link") else ""
-            lines.append("  - %s%s" % (item["path"], tag))
+    if p["goes"]:
+        for item in p["goes"]:
+            lines.append("  - %s%s" % (item["path"], " (%s)" % item["note"] if item["note"] else ""))
     else:
         lines.append("  (nothing)")
     if p["change"]:

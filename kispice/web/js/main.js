@@ -342,7 +342,7 @@ async function openRemove() {
 
   const listItems = (items, render) => (items.length ? h('ul', { class: 'remove-list' }, items.map(render)) : h('p', { class: 'hint' }, 'Nothing.'));
   const goes = [
-    ...(plan.remove || []).map((it) => ({ path: it.path, note: it.is_link ? 'symbolic link' : '' })),
+    ...(plan.goes || []),
     ...(plan.change || []).map((ch) => ({ path: ch.path, note: ch.skip_reason || ch.detail || '' })),
   ];
   const stays = plan.stays || [];

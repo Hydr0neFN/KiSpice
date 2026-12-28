@@ -707,7 +707,7 @@ Query options: `files` (`1`, `true`, `yes` or `on` includes schematic, board and
 
 ## Remove
 
-- `GET /api/remove` changes nothing and returns what the removal of KiSpice would do: `remove` and `change` (`[{"path", ...}]`), `stays` (`[{"path", "kind", "project", "reason"}]`), `projects` with the files that the user can choose to delete, `notes`, `kicad_running` and `has_plugin`.
+- `GET /api/remove` changes nothing and returns what the removal of KiSpice would do: `remove` and `change` (`[{"path", ...}]`), `goes` (`[{"path", "note"}]`, a short form of `remove` for a person), `stays` (`[{"path", "kind", "project", "reason"}]`), `projects` with the files that the user can choose to delete, `notes`, `kicad_running` and `has_plugin`.
 - `POST /api/remove {"delete": []}` starts the removal and returns `{"url": "http://127.0.0.1:PORT/TOKEN/"}`, the page that shows its state. Then the server stops. `delete` can hold `"bench"`, `"backups"` and `"models"`: these files of the user go too. While KiCad is open and KiSpice is installed as its plugin, the removal waits, up to 30 minutes, and deletes nothing.
 
 ## Events

@@ -725,6 +725,22 @@ class RepairTests(unittest.TestCase):
         self.assertIn("kispice-a1b2c3d4", named)
         self.assertIn("kispice-results2", named)
 
+    def test_the_list_for_a_person_is_short(self) -> None:
+        temp = self.tmp / "tmp"
+        for i in range(30):
+            _write(temp / ("kispice-tmp-abcdef%02d" % i) / "data.bin", b"x")
+        _write(self.tmp / "cache" / "runs" / "session-abcdefgh" / "data.bin", b"x")
+        with mock.patch.object(remove, "is_kicad_running", return_value=False):
+            p = remove.plan(env=_dirs(self.tmp), home=self.tmp / "home", temp_dir=temp, platform="linux")
+        self.assertEqual(sum(item["kind"] == "temp" for item in p["remove"]), 30)  # the full list has every folder
+        goes = {item["path"]: item["note"] for item in p["goes"]}
+        self.assertEqual([note for path, note in goes.items() if Path(path).parent == temp], ["and 29 other temporary folders of KiSpice beside it"])
+        self.assertIn(str(self.tmp / "cache"), goes)
+        self.assertFalse([path for path in goes if (self.tmp / "cache") in Path(path).parents])
+        text = remove.format_plan(p)
+        self.assertEqual(text.count("kispice-tmp-"), 1)
+        self.assertIn("29 other temporary folders", text)
+
     def test_folder_of_a_live_helper_is_left_to_it(self) -> None:
         temp = self.tmp / "tmp"
         with socket.socket() as listener:
