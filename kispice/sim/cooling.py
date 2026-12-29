@@ -25,6 +25,10 @@ BOX_FAILS = 3  # the most runs of the circuit that may fail in too hot air
 
 def forced_h(speed: float, length: float) -> float:
     """Return h in W/m2K of air at speed m/s along a flat plate of this length in m. Laminar up to Re 5e5, else turbulent after a laminar start."""
+    if length <= 0:
+        raise ValueError("plate length must be positive")
+    if speed < 0:
+        raise ValueError("air speed must be non-negative")
     re_length = speed * length / AIR_NU
     nu = 0.664 * re_length ** 0.5 if re_length <= 5e5 else 0.037 * re_length ** 0.8 - 871
     return nu * AIR_PR ** (1 / 3) * AIR_K / length
@@ -82,6 +86,9 @@ class Cooling:
             self._say("The air speed has no effect without a board.")
         else:
             length = max(board.bbox[2] - board.bbox[0], board.bbox[3] - board.bbox[1]) / 1000
+            if length <= 0:
+                self._say("The air speed has no effect without a board.")
+                return 0.0
             h = forced_h(self.air, length)
             self._say("Air at %g m/s: h = %.1f W/m2K along a flat plate of %.0f mm (estimate). A board with parts differs by a factor, tall parts shade others."
                       " RthJA and heatsink K/W stay as for still air." % (self.air, h, 1000 * length))

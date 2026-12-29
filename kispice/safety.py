@@ -111,6 +111,8 @@ def split_options(line: str) -> Tuple[List[str], List[str]]:
 
 def fault(line: str) -> str:
     """Return why ngspice must not get this line, or "" for a good line."""
+    if not line:
+        return ""
     if line[-1] == "\\":
         return "a backslash at its end hides the start of the next line"
     if line[0] != ".":

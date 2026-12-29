@@ -63,6 +63,16 @@ class Formulas(unittest.TestCase):
         self.assertEqual(benchmod._check_heat({"air": 2, "plate": 20, "plate_side": "top", "box": 0.06, "parts": {"U1": {"sink": 10, "rcs": 1, "jct": 3}}}), [])
         self.assertIn("plate_side", benchmod._check_heat({"plate_side": "left"})[0])
 
+    def test_forced_rejects_degenerate_board_and_non_positive_length(self):
+        with self.assertRaises(ValueError):
+            forced_h(2.0, 0.0)
+        with self.assertRaises(ValueError):
+            forced_h(2.0, -0.1)
+        study = SimpleNamespace(setting={"air": 2.0}, ambient=25.0, notes=[], _number=lambda v, d: float(v))
+        c = Cooling(study)
+        self.assertEqual(c.forced(SimpleNamespace(bbox=(0, 0, 0, 0))), 0.0)
+        self.assertIn("no effect without a board", study.notes[-1])
+
 
 @unittest.skipUnless(KICAD, "no ngspice of KiCad")
 class Study(unittest.TestCase):
