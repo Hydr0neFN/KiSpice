@@ -1671,6 +1671,8 @@ class KiCadsOwn(Files):
                     self.assertIn("KiCad could not export the SPICE netlist.", notes)
                     self.assertIn(str(root.resolve()), notes)
                     self.assertIn("kicad-cli sch export netlist --format spice", notes)
+                else:
+                    self.assertIn("An IBIS file of the schematic has no value for", notes)
                 self.assertIn("R_pkg", notes)
                 self.assertNotIn("lock file", notes)
 

@@ -61,6 +61,8 @@ The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releas
 - **Measurements:** `at()` on an AC trace interpolates magnitude and phase. Rise time, fall time, overshoot and settling time refuse a trace that does not change. `bw()` notes a sweep that is too coarse and explains a high-pass trace.
 - **Power balance:** each meter and probe has its own row, so its input resistance no longer looks like an error.
 - **Noise:** the share of each part is right when the circuit has a sharp resonance. With KiCad 9, the table of the parts was empty there.
+- **Noise:** a circuit with a diode no longer shows a false part of many volts or a share far above 100 %, and the noise of its sidewall no longer counts twice.
+- **Noise:** the table also lists MOSFETs with a BSIM3 or BSIM4 model. Before, only the total contained their noise.
 - **Loop gain:** crossings of -180 degrees below -120 dB no longer give a gain margin. Notes explain more than one crossing of 0 dB, a negative gain margin of a stable loop, and why a pin without a model cannot take the probe.
 - **Debug:** old rows of the first power-on go away when the operating point fails, and the result of a fault search is marked after a change of the bench.
 - **EMI:** a harmonic without a measurable current says so. `--csv` and `--png` print the reason when every line is refused, also with `--json`. A wrong number names its option. A frequency no longer shows as `1e+03 kHz`.

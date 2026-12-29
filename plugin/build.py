@@ -40,6 +40,7 @@ def main():
             entry = zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0))
             entry.compress_type = zipfile.ZIP_DEFLATED
             entry.external_attr = 0o644 << 16
+            entry.create_system = 3  # Linux, also when Windows makes the package
             out.writestr(entry, content[name])
     print("%s: %d files, %d bytes" % (target, len(content), target.stat().st_size))
 
