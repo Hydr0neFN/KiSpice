@@ -14,7 +14,7 @@ from unittest import mock
 
 from tests import ngrun
 from kispice.__main__ import main
-from kispice.features.heat_reach import HeatReach, summary_line
+from kispice.features.heat_reach import summary_line
 from kispice.ngspice.engine import Cancelled
 from kispice.parts.model import Param
 from kispice.project import Project

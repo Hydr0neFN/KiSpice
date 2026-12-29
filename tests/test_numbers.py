@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import csv
 import io
 import json
@@ -22,7 +21,6 @@ from kispice.ngspice.deck import Builder, Deck
 from kispice.ngspice.engine import Run
 from kispice.parts import discrete, ics
 from kispice.parts.model import Model, Param, Writer, smooth_positive
-from kispice.project import Project
 from kispice.sim import checks, studies
 from kispice.sim.analysis import Point, Result
 from kispice.terminal import ERROR

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ..safety import Refused, guarded, refuse_network, trust
-from . import network, sexpr
+from . import network
 from .cli import file_stat
 from .design import Component, Design
 from .sexpr import child, children, flag, numbers, unescape, value

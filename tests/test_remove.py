@@ -852,6 +852,19 @@ class RepairTests(unittest.TestCase):
             server.server_close()
         self.assertIn(url, [item["path"] for item in res["failed"]])
 
+    def test_appledouble_beside_project_is_ignored(self) -> None:
+        folder = self.tmp / "appledouble-proj"
+        folder.mkdir()
+        _write(folder / "._a.kicad_pro", "\x00\x05\x16\x07AppleDouble")
+        _write(folder / "._a.kicad_sch", "\x00\x05\x16\x07AppleDouble")
+        _write(folder / "board.kicad_pro", "{}")
+        _write(folder / "board.kispice.json", "{}")
+        found = remove._inspect_project(folder, folder, set(remove.GROUPS))
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found["name"], "board")
+        self.assertIn("bench", found["groups"])
+
 
 if __name__ == "__main__":
     unittest.main()

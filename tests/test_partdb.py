@@ -346,7 +346,7 @@ class TestPartDB(unittest.TestCase):
                 self.assertEqual(partdb._reverse_volts(name), expected)
 
     def test_stock_sim_placeholders_use_value_model(self):
-        from kispice.kicad.design import Component, Pin, load_xml
+        from kispice.kicad.design import Component, Pin
         from kispice.kicad.spicefile import KicadNetlist, KicadPart
         from kispice.parts import attach, choose as choosemod
         import tempfile

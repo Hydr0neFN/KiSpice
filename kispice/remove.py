@@ -641,7 +641,9 @@ def _inspect_project(entry: Path, folder: Path, selected_groups: Set[str]) -> Op
     if folder != entry:
         name = entry.stem
     else:
-        known = sorted(folder.glob("*.kicad_pro")) or sorted(folder.glob("*.kicad_sch"))
+        known = sorted(p for p in folder.glob("*.kicad_pro") if not p.name.startswith("._")) or sorted(
+            p for p in folder.glob("*.kicad_sch") if not p.name.startswith("._")
+        )
         name = known[0].stem if known else folder.name
     table = folder / "sym-lib-table"
     table_why = _edit_file(table, _edit_sym_lib_table)

@@ -17,7 +17,7 @@ from ..kicad.schematic import Page, Schematic
 from ..kicad.spicefile import spice_net_name
 from ..ltspice import library
 from ..ltspice.schematic import Placed, Sheet, read_asc
-from ..ltspice.translate import (WAVES, Node, Scope, Unsupported, first_level, fmt, in_order, node_name, num as constant, parse_expr, pulse_times, read_params,
+from ..ltspice.translate import (WAVES, Node, Scope, Unsupported, first_level, fmt, in_order, num as constant, parse_expr, pulse_times, read_params,
                                  read_source, rebuild, source_fields)
 from ..safety import Refused, normalize, split_options
 from . import discrete

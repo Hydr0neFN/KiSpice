@@ -18,7 +18,6 @@ from unittest import mock
 
 from kispice import __main__ as cli
 from kispice import bench as benchmod
-from kispice.expr import Wave
 from kispice.ngspice.engine import Cancelled
 from kispice.parts.model import Model
 from kispice.project import Project
