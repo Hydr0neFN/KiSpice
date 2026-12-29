@@ -6,10 +6,10 @@ import bisect
 import math
 import time
 import unittest
-from typing import Dict, List, Mapping, Sequence, Tuple
+from typing import Dict, List, Sequence, Tuple
 from unittest import mock
 
-from kispice.emi import Edge, Loop, LoopReport, find_edges, find_loops
+from kispice.emi import Loop, find_edges, find_loops
 from kispice.emi import loops
 from kispice.emi.loops import _RINGING_NOTE
 

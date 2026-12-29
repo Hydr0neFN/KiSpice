@@ -8,7 +8,7 @@ from kispice.expr import Wave
 from kispice.kicad.design import Component, Design, Pin
 from kispice.ngspice.deck import OPTIONS, TRAN_OPTIONS, options_line
 from kispice.ngspice.engine import Worker
-from kispice.parts import choose, discrete, ics
+from kispice.parts import choose, ics
 from kispice.parts.model import Writer, sink
 from kispice.sim.checks import _reversed_supplies, preflight
 

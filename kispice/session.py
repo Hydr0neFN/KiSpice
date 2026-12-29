@@ -36,7 +36,7 @@ from .ngspice.engine import Cancelled, EngineError
 from .parts.attach import MODEL_ENDINGS, list_models
 from .project import LTSPICE, Project
 from .sim.analysis import Point, Result, Simulator, failure, operating_point, title
-from .sim.checks import assumptions, empty_row, influences_of, judge, preflight, run_checks, stress
+from .sim.checks import assumptions, empty_row, influences_of, judge, preflight, stress
 from .sim.heat_checks import run_all_checks
 from .sim.studies import Step
 from .values import format_eng

@@ -8,7 +8,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from ..kicad.design import Component
 from ..kicad.spicefile import KicadPart
-from ..values import is_unfitted, parse_number, parse_part_value
+from ..values import is_unfitted, parse_number
 from . import discrete, ics
 from .model import Model, Param, Writer, devices, first_pin, norm, num, open_model, part_names, rise, terminals
 
