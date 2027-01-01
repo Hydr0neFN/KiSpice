@@ -45,6 +45,13 @@ $t = Get-Date; while (-not (Test-Path "$venv\Lib\site-packages\kipy") -and ((Get
 for ($n = 0; $n -lt 7; $n++) { Start-Sleep 4; $shell.AppActivate($k.Id) | Out-Null; $shell.SendKeys('{ENTER}') }      # a message about OpenGL
 Start-Sleep 25; $shell.AppActivate($k.Id) | Out-Null; $shell.SendKeys('% x'); Start-Sleep 3; Photo '01-kicad'
 Check 'KiCad makes the Python environment of the button' (Test-Path "$venv\Lib\site-packages\kipy") "$([int]((Get-Date) - $t).TotalSeconds) s"
+Add-Type -Namespace Win -Name Mouse -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, int e);'
+[Win.Mouse]::SetCursorPos(1015, 50) | Out-Null; [Win.Mouse]::mouse_event(2, 0, 0, 0, 0); [Win.Mouse]::mouse_event(4, 0, 0, 0, 0); Start-Sleep 2; Photo '01b-toolbar'; $shell.SendKeys('{ESC}')
+$b = Start-Process "$venv\Scripts\python.exe" """$button\open_kispice.py""" -WorkingDirectory $button -PassThru -WindowStyle Hidden; $b.WaitForExit(150000) | Out-Null      # what a click on the button starts
+$log = Get-Content (Join-Path $env:LOCALAPPDATA 'kispice\cache\plugin.log') -Raw -ErrorAction SilentlyContinue
+$url = [regex]::Match("$log", 'http://127\.0\.0\.1:\d+\S*').Value
+Check 'the button opens KiSpice with the board of KiCad' ($url -and (Invoke-WebRequest $url -UseBasicParsing).StatusCode -eq 200) "$log".Trim()
+Start-Sleep 8; Photo '01c-kispice'
 $before = Hash "$button\plugin.json"
 Check 'Setup does nothing while KiCad is open' ((($c = Run $Setup) -eq 4) -and ((Hash "$button\plugin.json") -eq $before)) "exit $c"
 $k | Stop-Process -Force; Start-Sleep 3
