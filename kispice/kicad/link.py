@@ -14,12 +14,14 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from .. import __version__
+
 PERIOD = 0.4  # seconds between two looks at the selection
 RETRY = 3.0  # seconds between two attempts to connect
 MISSES = 3  # failed looks in a row before the connection counts as lost
 COPPER = ("Track", "ArcTrack", "Via", "Zone")
 
-NO_MODULE = "The PCB editor link needs the Python module kicad-python. Install it with: pipx inject kispice kicad-python (without pipx: pip install kicad-python)"
+NO_MODULE = "The PCB editor link needs the Python module kicad-python. Only the link needs it. Install it: uv tool install --with kicad-python --force https://github.com/Hydr0neFN/KiSpice/archive/refs/tags/v%s.zip (pipx: pipx inject kispice kicad-python, pip: pip install kicad-python)" % __version__
 NO_ANSWER = "KiCad does not answer. Start KiCad and turn on Preferences > Plugins > Enable KiCad API."
 
 

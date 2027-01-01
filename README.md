@@ -37,7 +37,7 @@ To let an AI draw the schematic and lay out the board, see the sister project [K
 
 ## Versions
 
-This page describes the latest version, 0.4.0.
+This page describes the latest version, 0.4.1.
 
 | Version | State | What it added |
 |---|---|---|
@@ -55,10 +55,16 @@ You need KiCad 9.0.1 or later. LTspice is optional. On Ubuntu 24.04 and Debian 1
 
 ### As a button in KiCad
 
-1. Download [KiSpice-kicad.zip](https://github.com/Hydr0neFN/KiSpice/releases/latest/download/KiSpice-kicad.zip). Do not unpack it.
-2. In the first window of KiCad, open **Plugin and Content Manager**, click **Install from File...** and choose the zip file.
-3. In **Preferences > Preferences... > Plugins** (macOS: **KiCad > Settings... > Plugins**), switch on **Enable KiCad API**.
-4. Start KiCad again and open your schematic or your PCB. The button is in the toolbar at the top. The first time, KiCad needs an internet connection and about a minute to prepare it.
+1. Close KiCad.
+2. **Windows:** download [KiSpice-Setup.exe](https://github.com/Hydr0neFN/KiSpice/releases/latest/download/KiSpice-Setup.exe) and open it. It needs no administrator rights.
+   **macOS and Linux:** run this command in a terminal:
+   ```
+   curl -LsSf https://github.com/Hydr0neFN/KiSpice/releases/latest/download/install.sh | sh
+   ```
+3. Start KiCad and open your schematic or your PCB. The button is in the toolbar at the top. The first time, KiCad needs an internet connection and about a minute to prepare it.
+
+   Setup finds your KiCad, and it updates or repairs a KiSpice that is there already. It switches on the KiCad API, because the button needs it. Your projects and the other plugins stay as they are.
+   Windows can show "Windows protected your PC", because the file has no paid signature: click **More info**, then **Run anyway**.
    In KiCad 10.0.9 on Linux, the button can be missing or do nothing after KiCad opens another editor. Close KiCad completely, start it again and open the editor at once, or run `kispice open` in a terminal.
 
 ![The button in the PCB editor of KiCad 10](docs/images/button.png)
@@ -70,7 +76,7 @@ A click opens KiSpice in your browser. With the PCB editor open, a part that you
 This way is for scripts and CI, or if you like a terminal more. You need [uv](https://docs.astral.sh/uv/getting-started/installation/), a small program that installs Python tools.
 
 ```
-uv tool install https://github.com/Hydr0neFN/KiSpice/archive/refs/tags/v0.4.0.zip
+uv tool install https://github.com/Hydr0neFN/KiSpice/archive/refs/tags/v0.4.1.zip
 kispice doctor                 # test the installation
 kispice open PROJECT           # PROJECT is a project folder or a .kicad_pro file
 ```
@@ -79,17 +85,23 @@ If the terminal does not find `kispice`, run `uv tool update-shell` and open a n
 
 ### Update
 
-- **Button in KiCad:** in the Plugin and Content Manager, uninstall KiSpice. Then install the new [KiSpice-kicad.zip](https://github.com/Hydr0neFN/KiSpice/releases/latest/download/KiSpice-kicad.zip). Your bench files stay.
+- **Button in KiCad:** do the installation again. It finds your version. Your bench files stay.
 - **Terminal:** `kispice update` shows the newest version and the command that installs it.
 
 ### Remove
 
-- **Button in KiCad:** in the page of KiSpice, open **Help (?)** and click **Remove KiSpice...**. Close KiCad when the page asks for it. Windows does not list KiSpice under Settings > Apps, because it is a part of KiCad.
-- **Terminal:** close KiCad and run `kispice uninstall`. On Windows, then run the command that it shows.
+Close KiCad first.
 
-Both remove the plugin with its Python environment, the cache, the temporary files and the entries in the settings of KiCad. Your bench files, models and backups stay unless you choose to delete them (models stay while a schematic uses them). Your schematics are never touched. The KiCad API switch stays as it is (**Preferences > Plugins**).
+- **Windows:** Settings > Apps > KiSpice > Uninstall.
+- **macOS and Linux:** `curl -LsSf https://github.com/Hydr0neFN/KiSpice/releases/latest/download/install.sh | sh -s -- uninstall`
+- **In the page of KiSpice**, on each system: open **Help (?)** and click **Remove KiSpice...**.
+- **Terminal program:** `kispice uninstall`. On Windows, then run the command that it shows.
 
-Uninstall in the Plugin and Content Manager alone leaves the Python environment that KiCad made (about 50 MB) and the cache of KiSpice (`~/.cache/kispice`, macOS `~/Library/Caches/kispice`, Windows `%LOCALAPPDATA%\kispice\cache`). For browser entries of older versions, clear the site data of `127.0.0.1`.
+This removes the button with its Python environment, the cache, the temporary files and the entries in the settings of KiCad. Your bench files, models and backups stay unless you choose to delete them (models stay while a schematic uses them). Your schematics and the other plugins of KiCad are never touched. The KiCad API switch stays on, because another plugin can need it (**Preferences > Plugins**).
+
+### With the Plugin and Content Manager
+
+You can also install [KiSpice-kicad.zip](https://github.com/Hydr0neFN/KiSpice/releases/latest/download/KiSpice-kicad.zip) with **Install from File...**, and switch on **Preferences > Plugins > Enable KiCad API** yourself. **Uninstall** there leaves the Python environment that KiCad made (about 50 MB) and the cache of KiSpice: remove KiSpice in its page instead.
 
 ## First steps
 

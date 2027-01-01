@@ -30,6 +30,7 @@ flowchart TD
 | | `safety.py` | the gate for each line, command and file that ngspice gets |
 | | `api.py`, `terminal.py` | what the features share: reading a request; arguments, tables and exit codes of the commands |
 | | `remove.py` | remove KiSpice from the computer; one file that also runs alone, without the package |
+| | `install.py` | put the button in KiCad, update and repair it: `kispice install`, KiSpice-Setup.exe and `installer/install.sh` |
 | | `session.py`, `report.py`, `server.py`, `web/` | an open project with its jobs and results; the problem report; the [HTTP API](API.md); the [page](PAGE.md) |
 | `kispice.features` | `studies.py`, `faults.py`, `heat.py`, `heat_reach.py`, `heat_compare.py`, `heat_report.py`, `report.py` | one module for each feature: its part of the HTTP API, its commands and what it keeps for a session |
 | | `spectrum.py`, `noise.py`, `loop.py`, `balance.py` | spectrum, noise, loop gain and power balance routes and commands |
@@ -85,7 +86,7 @@ A module imports only from its own layer and the layers above it in this table, 
 
 | Layer | Modules |
 |---|---|
-| numbers and text | `kispice`, `values`, `safety`, `expr`, `log`, `emi`, `emi.*`, `remove` |
+| numbers and text | `kispice`, `values`, `safety`, `expr`, `log`, `emi`, `emi.*`, `remove`, `install` |
 | files | `kicad`, `kicad.cli`, `kicad.sexpr`, `kicad.design`, `kicad.schematic`, `kicad.board`, `kicad.link`, `kicad.network`, `kicad.revision`, `ltspice`, `ltspice.database`, `ltspice.library`, `ltspice.schematic` |
 | models | `ltspice.translate`, `kicad.spicefile`, `parts`, `parts.*` |
 | engines | `bench`, `ngspice`, `ngspice.*`, `thermal`, `thermal.*`, `layout`, `layout.*`, `layout.planes` |

@@ -227,12 +227,15 @@ def _version_dirs(base: Path) -> List[Path]:
     return sorted(found, key=lambda p: p.name)
 
 
+def _is_plugin_path(path: Path) -> bool:
+    """True for V/plugins/CID (kispice install, KiSpice-Setup.exe) and V/3rdparty/plugins/CID (Plugin and Content Manager)."""
+    return path.parts[-2:] == ("plugins", CID)
+
+
 def _default_plugin_dir() -> Optional[Path]:
     here = Path(os.path.abspath(__file__)).parent
     above = here.parent
-    if above.parts[-3:] == ("3rdparty", "plugins", CID):
-        return above
-    return None
+    return above if _is_plugin_path(above) else None
 
 
 def _default_prefix() -> Path:
@@ -249,8 +252,8 @@ def _plugin_bases(
     bases: List[Path] = [documents_base(env, platform, home)]
     if plugin_dir is not None:
         parts = plugin_dir.parts
-        if len(parts) >= 5 and parts[-3:] == ("3rdparty", "plugins", CID):
-            bases.insert(0, plugin_dir.parents[3])
+        if len(parts) >= 5 and _is_plugin_path(plugin_dir):
+            bases.insert(0, plugin_dir.parents[3 if parts[-3] == "3rdparty" else 2])
     return _unique_paths(bases, is_win)
 
 
@@ -284,14 +287,19 @@ def is_plugin_prefix(prefix: Optional[Path] = None, plugin_dir: Optional[Path] =
     if p.parts[-2:] == ("python-environments", ID):
         return True
     pd = _default_plugin_dir() if plugin_dir is None else plugin_dir
-    if pd is not None and pd.parts[-3:] == ("3rdparty", "plugins", CID):
-        return True
-    return False
+    return pd is not None and _is_plugin_path(pd)
+
+
+def setup_folder(env: Optional[Mapping[str, str]] = None, platform: Optional[str] = None) -> Optional[Path]:
+    """Return the folder of KiSpice-Setup.exe (Windows), or None."""
+    local = _env_get(os.environ if env is None else env, "LOCALAPPDATA", platform) if _is_windows(platform) else ""
+    folder = Path(local) / "Programs" / "KiSpice"
+    return folder if local and (folder / "Uninstall.exe").is_file() else None
 
 
 def uninstall_command(prefix: Optional[Path] = None, plugin_dir: Optional[Path] = None) -> str:
-    """Return the command that removes the program itself, or '' when installed as a KiCad plugin."""
-    if is_plugin_prefix(prefix, plugin_dir):
+    """Return the command that removes the program itself, or '' when KiCad or KiSpice-Setup.exe holds it."""
+    if os.environ.get("KISPICE_SETUP") or is_plugin_prefix(prefix, plugin_dir):  # KISPICE_SETUP: installer/kispice_setup.py runs this
         return ""
     if is_pipx_prefix(prefix):
         return "pipx uninstall kispice"
@@ -337,6 +345,8 @@ def _is_allowed_delete(path: Path, kind: str, cache: Path, is_win: bool) -> bool
         if name == "python-environments":
             return True
         if name in ("plugins", "resources") and path.parent.name == "3rdparty":
+            return True
+        if name == "plugins" and VERSION_RE.match(path.parent.name):
             return True
         return False
     if kind == "bench":
@@ -775,15 +785,15 @@ def plan(
     resources_dirs: List[Path] = []
     for base in p_bases:
         for vdir in _version_dirs(base):
-            plug = vdir / "3rdparty" / "plugins" / CID
-            all_plugin_candidates.append(plug)
-            if os.path.lexists(str(plug)):
-                plugin_dirs.append(plug)
+            for plug in (vdir / "3rdparty" / "plugins" / CID, vdir / "plugins" / CID):
+                all_plugin_candidates.append(plug)
+                if os.path.lexists(str(plug)):
+                    plugin_dirs.append(plug)
             for rname in (CID, ID):
                 res = vdir / "3rdparty" / "resources" / rname
                 if os.path.lexists(str(res)):
                     resources_dirs.append(res)
-    if pd is not None and pd.parts[-3:] == ("3rdparty", "plugins", CID):
+    if pd is not None and _is_plugin_path(pd):
         all_plugin_candidates.append(pd)
     all_plugin_candidates = _unique_paths(all_plugin_candidates, is_win)
     plugin_dirs = _unique_paths(plugin_dirs, is_win)
@@ -1004,6 +1014,15 @@ def execute(
             change_failed.append({"path": ch["path"], "reason": why})
         elif why is not None:
             changed.append(ch["path"])
+
+    # Windows lists KiSpice in Settings > Apps: this entry goes too. Uninstall.exe itself runs this code with KISPICE_SETUP.
+    folder = None if os.environ.get("KISPICE_SETUP") else setup_folder(env, platform)
+    if folder is not None and os.name == "nt" and not failed and not change_failed:
+        try:
+            subprocess.Popen([str(folder / "Uninstall.exe"), "/S"], cwd=str(Path(os.environ.get("SystemRoot", r"C:\Windows"))), close_fds=True)
+            removed.append(str(folder))
+        except OSError as exc:
+            failed.append({"path": str(folder), "reason": str(exc)})
 
     left = [] if _is_link(cache) else [e.name for e in _listing(cache)]
     if left:
