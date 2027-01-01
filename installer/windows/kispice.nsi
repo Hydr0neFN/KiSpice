@@ -30,6 +30,9 @@ VIAddVersionKey "LegalCopyright" "Apache-2.0"
 Var Old
 Var WelcomeText
 
+!define MUI_ICON "kispice.ico"
+!define MUI_UNICON "kispice.ico"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "welcome.bmp"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "KiSpice ${VERSION}"
 !define MUI_WELCOMEPAGE_TEXT "$WelcomeText"
@@ -52,7 +55,7 @@ Function .onInit
   ${ElseIf} $Old != ""
     StrCpy $WelcomeText "KiSpice $Old is installed. Setup replaces it with ${VERSION}.$\r$\n$\r$\n"
   ${EndIf}
-  StrCpy $WelcomeText "$WelcomeTextYour projects, your bench files and the other plugins of KiCad stay as they are. Setup switches on the KiCad API, because KiSpice needs it.$\r$\n$\r$\nClose KiCad, then click Next."
+  StrCpy $WelcomeText "$WelcomeTextYour projects, your bench files and the other plugins of KiCad stay as they are. Setup switches on the KiCad API, because KiSpice needs it.$\r$\n$\r$\nClose KiCad, then click Install."
 FunctionEnd
 
 Section

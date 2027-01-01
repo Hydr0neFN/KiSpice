@@ -26,21 +26,24 @@ $other = @{ "$docs\plugins\hand\plugin.json" = '{"identifier": "com.example.hand
 foreach ($f in $other.Keys) { New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null; [IO.File]::WriteAllText($f, $other[$f]) }
 $common = '{"api": {"enable_server": false, "interpreter_path": ""}, "appearance": {"canvas_scale": 1.50}, "do_not_show_again": {"data_collection_prompt": true, "update_check_prompt": true}, "meta": {"filename": "kicad_common.json", "version": 4}}'
 [IO.File]::WriteAllText("$conf\kicad_common.json", $common)
+& $cli version | Out-Null; $common = Get-Content "$conf\kicad_common.json" -Raw      # KiCad itself can write this file again
 $hashes = @{}; foreach ($f in $other.Keys) { $hashes[$f] = Hash $f }
 function Others($when) { $lost = @($other.Keys | Where-Object { -not (Test-Path $_) -or (Hash $_) -ne $hashes[$_] }); Check "$when, the things of other people are as before" ($lost.Count -eq 0) ($lost -join ' ') }
 
 Write-Host '--- install'
 Check 'Setup ends with 0' (($c = Run $Setup) -eq 0) "exit $c"
 Check 'the button is in the folder of KiCad' (Test-Path "$button\plugin.json")
-Check 'the KiCad API is on, the other settings stay' ((Get-Content "$conf\kicad_common.json" -Raw) -eq $common.Replace('"enable_server": false', '"enable_server": true'))
+Check 'the KiCad API is on, the other settings stay' ((Get-Content "$conf\kicad_common.json" -Raw) -eq ($common -replace '("enable_server":\s*)false', '$1true')) (Get-Content "$conf\kicad_common.json" -Raw).Substring(0, 200)
 Check 'Settings > Apps lists it once' (@(Entry).Count -eq 1) "$((Entry).DisplayVersion), $([int]((Entry).EstimatedSize / 1024)) MB"
 Others 'After the installation'
 
 Write-Host '--- KiCad finds it'
 $board = (Get-ChildItem examples -Recurse -Filter sensor-board.kicad_pcb | Select-Object -First 1).FullName
 $k = Start-Process (Join-Path (Split-Path $cli) 'pcbnew.exe') """$board""" -PassThru
+$shell = New-Object -ComObject WScript.Shell
 $t = Get-Date; while (-not (Test-Path "$venv\Lib\site-packages\kipy") -and ((Get-Date) - $t).TotalSeconds -lt 180) { Start-Sleep 3 }
-Photo '01-kicad'
+for ($n = 0; $n -lt 3; $n++) { Start-Sleep 5; $shell.AppActivate($k.Id) | Out-Null; $shell.SendKeys('{ENTER}') }      # a message about OpenGL
+Start-Sleep 25; $shell.AppActivate($k.Id) | Out-Null; $shell.SendKeys('% x'); Start-Sleep 3; Photo '01-kicad'
 Check 'KiCad makes the Python environment of the button' (Test-Path "$venv\Lib\site-packages\kipy") "$([int]((Get-Date) - $t).TotalSeconds) s"
 $before = Hash "$button\plugin.json"
 Check 'Setup does nothing while KiCad is open' ((($c = Run $Setup) -eq 4) -and ((Hash "$button\plugin.json") -eq $before)) "exit $c"
@@ -80,9 +83,8 @@ Check 'all of it is gone' (-not ((Test-Path $dir) -or (Entry) -or (Test-Path $bu
 
 Write-Host '--- with windows'
 $p = Start-Process $Setup -PassThru; Start-Sleep 4; Photo '02-setup'
-Add-Type -AssemblyName Microsoft.VisualBasic; $shell = New-Object -ComObject WScript.Shell
 $shell.AppActivate($p.Id) | Out-Null; $shell.SendKeys('{ENTER}'); $t = Get-Date; while (-not (Entry) -and ((Get-Date) - $t).TotalSeconds -lt 60) { Start-Sleep 1 }
-Start-Sleep 3; $shell.AppActivate($p.Id) | Out-Null; $shell.SendKeys('{ENTER}'); Start-Sleep 3; Photo '03-finish'
+Start-Sleep 3; Photo '03-finish'
 Check 'two clicks install it' ([bool](Entry) -and (Test-Path $button))
-$shell.SendKeys('{ENTER}'); Start-Sleep 2; cmd /c "$((Entry).QuietUninstallString)"
+$shell.AppActivate($p.Id) | Out-Null; $shell.SendKeys('{ENTER}'); Start-Sleep 2; Check 'the last click closes Setup' $p.HasExited; cmd /c "$((Entry).QuietUninstallString)"
 Write-Host "$bad problem(s)"; exit [Math]::Min($bad, 1)

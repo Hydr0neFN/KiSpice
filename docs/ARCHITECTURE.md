@@ -86,8 +86,8 @@ A module imports only from its own layer and the layers above it in this table, 
 
 | Layer | Modules |
 |---|---|
-| numbers and text | `kispice`, `values`, `safety`, `expr`, `log`, `emi`, `emi.*`, `remove`, `install` |
-| files | `kicad`, `kicad.cli`, `kicad.sexpr`, `kicad.design`, `kicad.schematic`, `kicad.board`, `kicad.link`, `kicad.network`, `kicad.revision`, `ltspice`, `ltspice.database`, `ltspice.library`, `ltspice.schematic` |
+| numbers and text | `kispice`, `values`, `safety`, `expr`, `log`, `emi`, `emi.*`, `remove` |
+| files | `install`, `kicad`, `kicad.cli`, `kicad.sexpr`, `kicad.design`, `kicad.schematic`, `kicad.board`, `kicad.link`, `kicad.network`, `kicad.revision`, `ltspice`, `ltspice.database`, `ltspice.library`, `ltspice.schematic` |
 | models | `ltspice.translate`, `kicad.spicefile`, `parts`, `parts.*` |
 | engines | `bench`, `ngspice`, `ngspice.*`, `thermal`, `thermal.*`, `layout`, `layout.*`, `layout.planes` |
 | project | `project` |
