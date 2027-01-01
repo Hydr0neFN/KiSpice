@@ -5,7 +5,7 @@
 [English](README.md) | 繁體中文
 
 KiCad 專案用的虛擬工作台。現成的電路圖不用改就能上電模擬，點一下 net 就能看電壓和波形，電路圖和 PCB 上都可以量測。
-需要 KiCad 9.0.1 以上，[裝好](#安裝)之後就是 KiCad 工具列上的一顆按鈕。
+需要 KiCad 9.0.1 以上的版本。KiSpice [裝好](#安裝)後，KiCad 工具列上會多一顆按鈕。
 
 ![KiSpice 裡的範例電路板：電路圖上標出電壓，電表顯示 V(/OUT) 的讀值，下方是波形](docs/images/probe.png)
 
@@ -67,7 +67,7 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 
 ### 在終端機使用
 
-要寫腳本、跑 CI，或是習慣用終端機的話，可以這樣裝。要先裝好 [uv](https://docs.astral.sh/uv/getting-started/installation/)，這是用來安裝 Python 工具的小程式。
+要寫腳本、跑 CI，或是習慣用終端機的話，可以這樣裝。要先裝 [uv](https://docs.astral.sh/uv/getting-started/installation/)（用來安裝 Python 工具的小程式）。
 
 ```
 uv tool install https://github.com/Hydr0neFN/KiSpice/archive/refs/tags/v0.4.0.zip
@@ -75,19 +75,19 @@ kispice doctor                 # 檢查有沒有裝好
 kispice open PROJECT           # PROJECT 可以是專案資料夾或 .kicad_pro 檔
 ```
 
-終端機找不到 `kispice` 的話，執行 `uv tool update-shell`，再開一個新的終端機。習慣用 pipx 的話，`pipx install` 加上同一個網址也能裝。KiSpice 不需要其他 Python 套件。
+終端機找不到 `kispice` 的話，執行 `uv tool update-shell`，再開一個新的終端機。習慣用 pipx 的話，用 `pipx install` 接同一個網址也可以。KiSpice 不用另外裝其他 Python 套件。
 
 ### 更新
 
 - **KiCad 工具列：**先在擴展內容管理員卸載 KiSpice，再安裝新的 [KiSpice-kicad.zip](https://github.com/Hydr0neFN/KiSpice/releases/latest/download/KiSpice-kicad.zip)。工作台檔會留著。
-- **終端機：**執行 `kispice update`，會告訴你最新版是哪一版、要用哪個指令更新。
+- **終端機：**執行 `kispice update`，它會顯示最新的版號和更新指令。
 
 ### 移除
 
-- **KiCad 工具列：**在 KiSpice 頁面按右上角的 **?**，再按 **Remove KiSpice...**，頁面提醒你關掉 KiCad 時再關。KiSpice 是 KiCad 的外掛，所以 Windows 的「設定 > 應用程式」裡找不到它。
-- **終端機：**先關掉 KiCad，再執行 `kispice uninstall`。在 Windows 上，最後還要執行它顯示的那行指令。
+- **KiCad 工具列：**在 KiSpice 頁面按右上角的 **?**，再按 **Remove KiSpice...**。等頁面提示你關閉 KiCad 時，再把 KiCad 關掉。KiSpice 是 KiCad 的外掛，所以 Windows 的「設定 > 應用程式」裡找不到它。
+- **終端機：**先關掉 KiCad，再執行 `kispice uninstall`。Windows 使用者最後還要把畫面上顯示的那行指令跑一次。
 
-兩種方式都會一次清乾淨：外掛、KiCad 幫外掛建的 Python 環境、快取、暫存檔，還有 KiCad 設定裡跟 KiSpice 有關的項目。
+不管用哪種方式移除，外掛、KiCad 幫外掛建的 Python 環境、快取、暫存檔，以及 KiCad 設定裡跟 KiSpice 有關的項目，都會一次清乾淨。
 工作台檔（`*.kispice.json`）、模型和備份預設都會保留，想一起刪的話，在頁面上打勾，或在指令後面加 `--delete`（可以填 `bench`、`models`、`backups`）。電路圖還在用的模型不會刪，電路圖本身也不會動到。KiCad API 的開關會維持原樣（**設定 > 偏好設定... > 外掛程式**）。
 
 如果只在擴展內容管理員按**卸載**（Uninstall），Python 環境（約 50 MB）和 KiSpice 的快取還會留在電腦裡。快取的位置：Linux 是 `~/.cache/kispice`，macOS 是 `~/Library/Caches/kispice`，Windows 是 `%LOCALAPPDATA%\kispice\cache`。舊版也會在瀏覽器裡留下資料，把 `127.0.0.1` 的網站資料清掉就可以了。

@@ -234,6 +234,15 @@ def _part_of(powers: List[float], whole: List[float], density: List[float]) -> f
     return sum(p * 0.5 * (shares[i] + shares[i + 1]) for i, p in enumerate(powers))
 
 
+def _input_noise_is_out_of_band(freq: List[float], onoise: List[float], inoise: List[float]) -> bool:
+    """Tell if more than half of the input noise is at frequencies with less than a tenth of the largest gain."""
+    gain = [o / i if i > 0.0 and math.isfinite(i) else 0.0 for o, i in zip(onoise, inoise)]
+    powers = _powers(freq, inoise)
+    weak = max(gain, default=0.0) / 10.0
+    outside = sum(p for p, g0, g1 in zip(powers, gain, gain[1:]) if max(g0, g1) < weak)
+    return outside > 0.5 * sum(powers) > 0.0
+
+
 def noise(sim: Simulator, project: Project, output: str, source: str, start: Any, stop: Any,
           points: int = 200, cancel: Optional[threading.Event] = None) -> NoiseResult:
     """Run ngspice noise analysis and return densities, totals, per-part shares and silent parts."""
@@ -280,6 +289,8 @@ def noise(sim: Simulator, project: Project, output: str, source: str, start: Any
         input_unit = "A/sqrt(Hz)" if src_token.startswith("i") else "V/sqrt(Hz)"
         silent = _silent_parts(project, deck)
         notes: List[str] = list(deck.warnings)
+        if _input_noise_is_out_of_band(freq, onoise, inoise):
+            notes.append("Most of the input noise comes from frequencies where the circuit passes little of the signal: there, a small output noise is divided by a gain near zero. For a useful input noise, use a band that the circuit passes.")
         if silent:
             notes.append("The model of %s does not have the noise of the real part, so the real noise is higher." % ", ".join(silent))
         return NoiseResult(

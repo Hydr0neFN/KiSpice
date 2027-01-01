@@ -219,8 +219,12 @@ def power_balance(result: Result, load_refs: Iterable[str] = (),
         parts.append({"ref": name, "watts": watts, "load": False})
 
     marked = bool(bench_loads) or any(p["load"] for p in parts) or charged
+    counted = {item["id"] for item in bench_loads}
     for ref in sorted(load_set - {p["ref"] for p in parts}):
-        notes.append("%s is no part with a known power, so it does not count as a load." % ref)
+        if ref in counted:
+            notes.append("%s is a load of the bench. It counts always, also without --load." % ref)
+        else:
+            notes.append("%s is no part with a known power, so it does not count as a load." % ref)
     if not marked:
         notes.append("No load is known, so there is no efficiency. Tick the parts that count as loads. On the command line, use --load REF.")
     parts.sort(key=lambda r: -r["watts"])
@@ -236,6 +240,9 @@ def power_balance(result: Result, load_refs: Iterable[str] = (),
         notes.append(
             "Stored energy changed; use a settled window covering whole cycles before treating these powers as losses. "
             "Largest change: %s (%+.3g W)." % (most, stored[most]))
+        if efficiency is not None and efficiency > 1.0:  # the parts gave back energy from before the window
+            efficiency = None
+            notes.append("The loads got more power than the supplies gave, so there is no efficiency for this window. Start it later, when the circuit has settled: on the command line, use --from and --to.")
 
     return BalanceResult(
         input=input_power,

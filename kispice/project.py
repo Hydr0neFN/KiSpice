@@ -350,8 +350,8 @@ class Project:
             try:
                 self.design.set_ground(self.bench["ground"])
             except KeyError as exc:
-                self.notes.append("The ground net of the bench does not exist: %s" % exc.args[0])
                 self.design.set_ground()
+                self.notes.append("The ground net of the bench does not exist: %s. KiSpice uses %s as the ground." % (str(exc.args[0]).rstrip("."), self.design.ground))
             self.models = self.choose_models(self.bench)
             self._seen = {path: self._seen[path] if path in self._seen else kicad.file_stat(path) for path in self.other_files()}
 

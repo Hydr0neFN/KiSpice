@@ -103,7 +103,7 @@ def op(args: argparse.Namespace) -> int:
         return code
     found = point.answer()
     word = lambda v, unit: "unknown" if v is None else "0 V" if unit == "V" and abs(v) < 1e-12 else unit_text(v, unit)  # noqa: E731
-    table(["Net", "Voltage"], [[net, "floating" if net in point.floating else word(v, "V")] for net, v in sorted(found["voltages"].items())])
+    table(["Net", "Voltage"], [[net, "floating" if net in point.floating else word(v, "V") + (" (pin not connected)" if net.startswith("unconnected-(") else "")] for net, v in sorted(found["voltages"].items())])
     if found["supplies"]:
         print()
         table(["Supply", "Voltage", "Current", "Power"], [[n, word(s["volts"], "V"), word(s["amps"], "A"), word(s["watts"], "W")] for n, s in found["supplies"].items()])

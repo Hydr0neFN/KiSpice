@@ -330,5 +330,20 @@ class NoiseCsvTest(unittest.TestCase):
         self.assertTrue(text.startswith("frequency,onoise_V/sqrt(Hz),inoise_V/sqrt(Hz)\n"))
 
 
+
+class InputNoiseBandTest(unittest.TestCase):
+    def test_a_note_when_the_stop_band_makes_the_input_noise(self) -> None:
+        from kispice.sim.noise import _input_noise_is_out_of_band as outside
+
+        freq = [10.0 ** (1 + i / 20.0) for i in range(81)]  # 10 Hz to 100 kHz
+        flat = [1e-8] * len(freq)
+        gain = [1.0 / (1.0 + (f / 160.0) ** 2) for f in freq]  # a low pass of the second order at 160 Hz
+        self.assertTrue(outside(freq, flat, [o / g for o, g in zip(flat, gain)]))
+        low = [i for i, f in enumerate(freq) if f <= 160.0]
+        self.assertFalse(outside([freq[i] for i in low], [flat[i] for i in low], [flat[i] / gain[i] for i in low]))
+        self.assertFalse(outside(freq, flat, flat))
+        self.assertFalse(outside([], [], []))
+
+
 if __name__ == "__main__":
     unittest.main()
