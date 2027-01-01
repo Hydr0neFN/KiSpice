@@ -61,7 +61,7 @@ class Install(unittest.TestCase):
     def put(self, name: str, text: str) -> Path:
         path = self.tmp / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        path.write_bytes(text.encode("utf-8"))  # Windows: no other line ends
         return path
 
     def button(self, version="10.0") -> Path:

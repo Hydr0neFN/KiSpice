@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -136,6 +137,18 @@ def source(package: Optional[Path], folder: Path) -> Path:
         return _unpack(answer.read(), folder)
 
 
+def _move(old: Path, new: Path, wait: float = 10.0) -> None:
+    """Rename a folder. Windows refuses it for a moment while a program that just ended, or a virus scanner, holds it."""
+    end = time.monotonic() + (wait if os.name == "nt" else 0.0)
+    while True:
+        try:
+            return os.rename(str(old), str(new))
+        except OSError:
+            if time.monotonic() > end:
+                raise
+            time.sleep(0.3)
+
+
 def _swap(source_dir: Path, target: Path) -> None:
     """Put a copy of source_dir at target. When something fails, the old folder is there again."""
     new, old = target.with_name(target.name + ".new"), target.with_name(target.name + ".old")
@@ -146,12 +159,12 @@ def _swap(source_dir: Path, target: Path) -> None:
     try:
         shutil.copytree(str(source_dir), str(new), ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
         if target.is_dir():
-            os.rename(str(target), str(old))
+            _move(target, old)
         try:
-            os.rename(str(new), str(target))
+            _move(new, target)
         except OSError:
             if old.is_dir():
-                os.rename(str(old), str(target))
+                _move(old, target)
             raise
     finally:
         shutil.rmtree(str(new), ignore_errors=True)
@@ -187,6 +200,11 @@ def install(source_dir: Path, force: bool = False, env: Optional[Mapping[str, st
         why = remove._edit_file(row["packages"], remove._edit_installed_packages)
         if why:
             return FAILED, ["%s: %s %s" % (row["packages"], why, remove.PCM_HINT)]
+
+    # A page of KiSpice that is still open runs from the folder of the button.
+    open_pages = remove.quit_running(remove.cache_folder(env, platform, home))
+    if open_pages:
+        return FAILED, ["KiSpice is still open and does not end. Close its page, then try again. Nothing changed."]
 
     lines, code = [], 0
     for row in rows:
