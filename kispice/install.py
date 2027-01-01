@@ -60,7 +60,8 @@ def works(folder: Path) -> bool:
 def _kicad_version() -> str:
     from .kicad import cli
 
-    return cli.find().version
+    path = re.search(r"KiCad[\\/](\d+\.\d+)[\\/]bin[\\/]", " ".join(cli._find_cli() or []), re.I)  # Windows. To start kicad-cli can write the settings of KiCad again
+    return path.group(1) if path else cli.find().version
 
 
 def targets(env: Optional[Mapping[str, str]] = None, platform: Optional[str] = None, home: Optional[Path] = None,

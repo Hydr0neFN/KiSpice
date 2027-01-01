@@ -33,7 +33,7 @@ function Others($when) { $lost = @($other.Keys | Where-Object { -not (Test-Path 
 Write-Host '--- install'
 Check 'Setup ends with 0' (($c = Run $Setup) -eq 0) "exit $c"
 Check 'the button is in the folder of KiCad' (Test-Path "$button\plugin.json")
-Check 'the KiCad API is on, the other settings stay' ((Get-Content "$conf\kicad_common.json" -Raw) -eq ($common -replace '("enable_server":\s*)false', '$1true')) (Get-Content "$conf\kicad_common.json" -Raw).Substring(0, 200)
+Check 'the KiCad API is on, the other settings stay' ((Get-Content "$conf\kicad_common.json" -Raw) -eq ($common -replace '("enable_server":\s*)false', '$1true')) ((Compare-Object ($common -split "\r?\n") (Get-Content "$conf\kicad_common.json") | ForEach-Object { $_.SideIndicator + $_.InputObject.Trim() }) -join ' | ')
 Check 'Settings > Apps lists it once' (@(Entry).Count -eq 1) "$((Entry).DisplayVersion), $([int]((Entry).EstimatedSize / 1024)) MB"
 Others 'After the installation'
 
@@ -42,7 +42,7 @@ $board = (Get-ChildItem examples -Recurse -Filter sensor-board.kicad_pcb | Selec
 $k = Start-Process (Join-Path (Split-Path $cli) 'pcbnew.exe') """$board""" -PassThru
 $shell = New-Object -ComObject WScript.Shell
 $t = Get-Date; while (-not (Test-Path "$venv\Lib\site-packages\kipy") -and ((Get-Date) - $t).TotalSeconds -lt 180) { Start-Sleep 3 }
-for ($n = 0; $n -lt 3; $n++) { Start-Sleep 5; $shell.AppActivate($k.Id) | Out-Null; $shell.SendKeys('{ENTER}') }      # a message about OpenGL
+for ($n = 0; $n -lt 7; $n++) { Start-Sleep 4; $shell.AppActivate($k.Id) | Out-Null; $shell.SendKeys('{ENTER}') }      # a message about OpenGL
 Start-Sleep 25; $shell.AppActivate($k.Id) | Out-Null; $shell.SendKeys('% x'); Start-Sleep 3; Photo '01-kicad'
 Check 'KiCad makes the Python environment of the button' (Test-Path "$venv\Lib\site-packages\kipy") "$([int]((Get-Date) - $t).TotalSeconds) s"
 $before = Hash "$button\plugin.json"
