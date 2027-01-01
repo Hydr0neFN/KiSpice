@@ -174,7 +174,9 @@ class ReadmeCommandsTest(unittest.TestCase):
                 self.assertTrue(args.command)
         first = text.split("## First steps", 1)[1].split("\n## ", 1)[0]
         self.assertNotIn("python3 -m kispice", first)
-        self.assertIn("git clone", first)
+        self.assertIn("KiSpice-examples.zip", first)  # no Git is needed for the first steps
+        for name in re.findall(r"`kispice open ([\w-]+)`", first):
+            self.assertTrue((ROOT / "examples" / name).is_dir(), name)
 
 
 class SearchStateTextTest(unittest.TestCase):
