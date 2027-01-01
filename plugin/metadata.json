@@ -10,6 +10,6 @@
   "resources": { "homepage": "https://github.com/Hydr0neFN/KiSpice", "issues": "https://github.com/Hydr0neFN/KiSpice/issues" },
   "tags": ["simulation", "spice", "ngspice", "ltspice", "debug", "test"],
   "versions": [
-    { "version": "VERSION", "status": "testing", "kicad_version": "9.0.1", "runtime": "ipc" }
+    { "version": "VERSION", "status": "stable", "kicad_version": "9.0.1", "runtime": "ipc" }
   ]
 }

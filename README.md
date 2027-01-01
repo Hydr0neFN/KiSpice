@@ -5,6 +5,7 @@
 English | [繁體中文](README.zh-TW.md)
 
 A virtual test bench for KiCad projects. Give power to the schematic that you have, click a net, and read what it does, on the schematic and on the PCB.
+You need KiCad 9.0.1 or later. [Install it](#install) as a button in KiCad.
 
 ![The example board in KiSpice: voltages on the schematic, a meter that reads V(/OUT), and a plot](docs/images/probe.png)
 
@@ -36,14 +37,14 @@ To let an AI draw the schematic and lay out the board, see the sister project [K
 
 ## Versions
 
-This page describes the newest test version, 0.4.0 beta 3. The latest final version is 0.2.0.
+This page describes the latest version, 0.4.0.
 
 | Version | State | What it added |
 |---|---|---|
-| 0.4 | [test version](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.4.0-beta.3), contains all of 0.3 | [magnetic field](docs/EMI.md): the tab **EMI** and `kispice emi` |
-| 0.3 | [test version](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.3.0-beta.3) | [heat](docs/HEAT.md), noise, loop gain, spectrum, power and efficiency, the library of LTspice 26.2, problem reports (`kispice report`) |
-| 0.2 | [final](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.2.0) | [S-parameter files](docs/TOUCHSTONE.md) and [IBIS files](docs/IBIS.md) |
-| 0.1 | [final](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.1.0) | measure, give power, tune, LTspice models, debug, check |
+| 0.4 | [latest version](https://github.com/Hydr0neFN/KiSpice/releases/latest) | [magnetic field](docs/EMI.md): the tab **EMI** and `kispice emi` |
+| 0.3 | part of 0.4 | [heat](docs/HEAT.md), noise, loop gain, spectrum, power and efficiency, the library of LTspice 26.2, problem reports (`kispice report`) |
+| 0.2 | [old](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.2.0) | [S-parameter files](docs/TOUCHSTONE.md) and [IBIS files](docs/IBIS.md) |
+| 0.1 | [old](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.1.0) | measure, give power, tune, LTspice models, debug, check |
 
 On Windows, open the project of another person only with 0.3 or later: 0.1 and 0.2 can send your user name and a hash of your password to another computer ([why](#safety)).
 The [changelog](CHANGELOG.md) lists the changes of each version.
@@ -54,7 +55,7 @@ You need KiCad 9.0.1 or later. LTspice is optional. On Ubuntu 24.04 and Debian 1
 
 ### As a button in KiCad
 
-1. Get `KiSpice-VERSION-kicad.zip` from the [latest release](https://github.com/Hydr0neFN/KiSpice/releases/latest), or a test version from [all releases](https://github.com/Hydr0neFN/KiSpice/releases). Remove an older version of KiSpice first.
+1. Download [KiSpice-kicad.zip](https://github.com/Hydr0neFN/KiSpice/releases/latest/download/KiSpice-kicad.zip). Do not unpack it.
 2. In the first window of KiCad, open **Plugin and Content Manager**, click **Install from File...** and choose the zip file.
 3. In **Preferences > Preferences... > Plugins** (macOS: **KiCad > Settings... > Plugins**), switch on **Enable KiCad API**.
 4. Start KiCad again and open your schematic or your PCB. The button is in the toolbar at the top. The first time, KiCad needs an internet connection and about a minute to prepare it.
@@ -66,36 +67,33 @@ A click opens KiSpice in your browser. With the PCB editor open, a part that you
 
 ### In a terminal
 
-You need Python 3.9 or later. KiSpice uses no other package.
+This way is for scripts and CI, or if you like a terminal more. You need [uv](https://docs.astral.sh/uv/getting-started/installation/), a small program that installs Python tools.
 
 ```
-pipx install git+https://github.com/Hydr0neFN/KiSpice
+uv tool install https://github.com/Hydr0neFN/KiSpice/archive/refs/tags/v0.4.0.zip
 kispice doctor                 # test the installation
 kispice open PROJECT           # PROJECT is a project folder or a .kicad_pro file
 ```
 
-`pipx` is used because `pip` gives an error on current Debian and Ubuntu. This installs the newest state of `main`. For one version, add its tag: `KiSpice@v0.4.0-beta.3`.
+If the terminal does not find `kispice`, run `uv tool update-shell` and open a new terminal. `pipx install` with the same address works too. KiSpice uses no other Python package.
+
+### Update
+
+- **Button in KiCad:** in the Plugin and Content Manager, uninstall KiSpice. Then install the new [KiSpice-kicad.zip](https://github.com/Hydr0neFN/KiSpice/releases/latest/download/KiSpice-kicad.zip). Your bench files stay.
+- **Terminal:** `kispice update` shows the newest version and the command that installs it.
 
 ### Remove
 
-In the page, open **Help (?)** and click **Remove KiSpice...**. Or run in a terminal:
+- **Button in KiCad:** in the page of KiSpice, open **Help (?)** and click **Remove KiSpice...**. Close KiCad when the page asks for it. Windows does not list KiSpice under Settings > Apps, because it is a part of KiCad.
+- **Terminal:** close KiCad and run `kispice uninstall`. On Windows, then run the command that it shows.
 
-```
-kispice uninstall
-pipx uninstall kispice
-```
-
-This removes the plugin with its Python environment, the cache, the temporary files and the entries in the settings of KiCad. Close KiCad first: the page waits until it is closed, the command stops. Your bench files, models and backups stay unless you choose to delete them (models stay while a schematic uses them). Your schematics are never touched. The KiCad API switch stays as it is (**Preferences > Plugins**).
+Both remove the plugin with its Python environment, the cache, the temporary files and the entries in the settings of KiCad. Your bench files, models and backups stay unless you choose to delete them (models stay while a schematic uses them). Your schematics are never touched. The KiCad API switch stays as it is (**Preferences > Plugins**).
 
 Uninstall in the Plugin and Content Manager alone leaves the Python environment that KiCad made (about 50 MB) and the cache of KiSpice (`~/.cache/kispice`, macOS `~/Library/Caches/kispice`, Windows `%LOCALAPPDATA%\kispice\cache`). For browser entries of older versions, clear the site data of `127.0.0.1`.
 
 ## First steps
 
-The example board is in the source: run `git clone https://github.com/Hydr0neFN/KiSpice` to get it.
-
-```
-kispice open KiSpice/examples/sensor-board
-```
+Download [KiSpice-examples.zip](https://github.com/Hydr0neFN/KiSpice/releases/latest/download/KiSpice-examples.zip) and unpack it. Open `sensor-board/sensor-board.kicad_pro` in KiCad, open the schematic and click the button of KiSpice. Or in a terminal: `kispice open sensor-board`.
 
 The example is a small sensor board. Its bench has 12 V at the input and a 100 Hz signal at the sensor connector.
 
@@ -104,7 +102,7 @@ The example is a small sensor board. Its bench has 12 V at the input and a 100 H
 3. Open **Tune**, switch on **Live** and move R4. The gain of the amplifier changes while you move.
 4. Open **Debug** and the PCB. Type 0.2 V for `AMP_OUT` and for `OUT`, and click **Find the fault**.
 
-A second example, `KiSpice/examples/buck-converter`, is a buck converter with two layouts of one circuit. [Compare their magnetic fields](docs/EMI.md#an-example).
+A second example, `buck-converter`, is a buck converter with two layouts of one circuit. [Compare their magnetic fields](docs/EMI.md#an-example).
 
 In your own project, right-click a net to attach a supply. The key **?** shows all keys.
 Leave KiSpice open while you work in KiCad. When you save the schematic, the PCB or a model file, KiSpice reads it again in a few seconds and marks the older results as out of date.

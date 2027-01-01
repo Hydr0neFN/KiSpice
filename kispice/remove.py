@@ -274,6 +274,11 @@ def is_pipx_prefix(prefix: Optional[Path] = None) -> bool:
     return any(part.lower() == "pipx" for part in p.parts)
 
 
+def is_uv_prefix(prefix: Optional[Path] = None) -> bool:
+    p = _default_prefix() if prefix is None else Path(prefix)
+    return (p / "uv-receipt.toml").is_file()
+
+
 def is_plugin_prefix(prefix: Optional[Path] = None, plugin_dir: Optional[Path] = None) -> bool:
     p = _default_prefix() if prefix is None else Path(prefix)
     if p.parts[-2:] == ("python-environments", ID):
@@ -290,6 +295,8 @@ def uninstall_command(prefix: Optional[Path] = None, plugin_dir: Optional[Path] 
         return ""
     if is_pipx_prefix(prefix):
         return "pipx uninstall kispice"
+    if is_uv_prefix(prefix):
+        return "uv tool uninstall kispice"
     return "python -m pip uninstall kispice"
 
 

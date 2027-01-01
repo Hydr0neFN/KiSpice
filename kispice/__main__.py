@@ -103,7 +103,7 @@ def op(args: argparse.Namespace) -> int:
         return code
     found = point.answer()
     word = lambda v, unit: "unknown" if v is None else "0 V" if unit == "V" and abs(v) < 1e-12 else unit_text(v, unit)  # noqa: E731
-    table(["Net", "Voltage"], [[net, "floating" if net in point.floating else word(v, "V")] for net, v in sorted(found["voltages"].items())])
+    table(["Net", "Voltage"], [[net, "floating" if net in point.floating else word(v, "V") + (" (pin not connected)" if net.startswith("unconnected-(") else "")] for net, v in sorted(found["voltages"].items())])
     if found["supplies"]:
         print()
         table(["Supply", "Voltage", "Current", "Power"], [[n, word(s["volts"], "V"), word(s["amps"], "A"), word(s["watts"], "W")] for n, s in found["supplies"].items()])
@@ -347,6 +347,59 @@ def doctor(args: argparse.Namespace) -> int:
     return 0 if good else ERROR
 
 
+RELEASES = "https://github.com/Hydr0neFN/KiSpice/releases"
+
+
+def update(args: argparse.Namespace) -> int:
+    """Name the newest version and the step that installs it. Changes nothing."""
+    import json
+    import urllib.request
+
+    from . import remove
+
+    newest = ""
+    try:
+        with urllib.request.urlopen("https://api.github.com/repos/Hydr0neFN/KiSpice/releases/latest", timeout=10) as answer:
+            tag = str(json.loads(answer.read().decode("utf-8"))["tag_name"])
+        newest = tag[1:] if re.fullmatch(r"v\d+(\.\d+)+", tag) else ""
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    print("Installed: KiSpice %s" % __version__)
+    if not newest:
+        print("The newest version is unknown, because GitHub did not answer. See %s/latest" % RELEASES)
+        return ERROR
+    if [int(n) for n in newest.split(".")] <= [int(n) for n in __version__.split(".")]:
+        print("This is the newest version.")
+        return 0
+    print("Newest:    KiSpice %s" % newest)
+    source = "https://github.com/Hydr0neFN/KiSpice/archive/refs/tags/v%s.zip" % newest
+    if remove.is_plugin_prefix():
+        print("In the Plugin and Content Manager of KiCad, uninstall KiSpice. Then install this file: %s/latest/download/KiSpice-kicad.zip" % RELEASES)
+    elif remove.is_pipx_prefix():
+        print("Update: pipx install --force %s" % source)
+    elif remove.is_uv_prefix():
+        print("Update: uv tool install --force %s" % source)
+    else:
+        print("Update: python -m pip install --upgrade %s" % source)
+    return 0
+
+
+def _remove_program(command: str) -> str:
+    """Run the command that removes the program. Returns what the user must do by hand, or ''."""
+    import shutil
+    import subprocess
+
+    parts = command.split()
+    tool = shutil.which(parts[0]) if parts and parts[0] in ("uv", "pipx") and os.name != "nt" else None  # Windows cannot delete a program that runs
+    if not tool:
+        return command
+    try:
+        done = subprocess.run([tool] + parts[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return command
+    return "" if done.returncode == 0 else command
+
+
 def uninstall(args: argparse.Namespace) -> int:
     """Remove KiSpice from this computer."""
     from . import remove
@@ -374,9 +427,14 @@ def uninstall(args: argparse.Namespace) -> int:
     if "refused" in result:
         print(result["refused"], file=sys.stderr)
         return ERROR
+    good = not result["failed"] and not result["change_failed"]
+    command = str(result.get("uninstall_command") or "")
+    left = _remove_program(command) if good and command else command
+    if command and not left:
+        result = dict(result, removed=list(result["removed"]) + ["the program (%s)" % command])
     print()
-    print(remove.format_result(dict(result, notes=[n for n in result["notes"] if n not in p["notes"]])))  # the plan above has the other notes
-    return 0 if not result["failed"] and not result["change_failed"] else 1
+    print(remove.format_result(dict(result, uninstall_command=left, notes=[n for n in result["notes"] if n not in p["notes"]])))  # the plan above has the other notes
+    return 0 if good else 1
 
 
 # ---- arguments -------------------------------------------------------------------------------------------------------------------
@@ -434,7 +492,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--symbol", default="", metavar="FILE.asy", help="LTspice symbol that gives the pin names")
     p.add_argument("--ref", default="", metavar="LETTERS", help="letters of the reference, for example FB. A Touchstone file of an FB, L or R gets a model that conducts DC")
     command("doctor", doctor, "Test the installation.", project=False)
-    p = command("uninstall", uninstall, "Remove KiSpice from this computer.", project=False)
+    command("update", update, "Show the newest version and how to get it. Changes nothing.", project=False)
+    p = commands.add_parser("uninstall", aliases=["remove"], help="Remove KiSpice from this computer.", description="Remove KiSpice from this computer.")
+    p.set_defaults(work=uninstall)
     p.add_argument("--dry-run", action="store_true", help="print what would change and change nothing")
     p.add_argument("--yes", action="store_true", help="remove without asking and keep user files")
     p.add_argument("--delete", action="append", choices=("bench", "backups", "models"), default=[], metavar="GROUP", help="also delete bench, backups or models (repeatable)")

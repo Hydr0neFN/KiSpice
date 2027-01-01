@@ -89,6 +89,15 @@ class StorageNoteTest(unittest.TestCase):
         self.assertEqual((answer.input, answer.loads, answer.losses, answer.error), (9.0, 8.75, 0.25, 0.0))
         self.assertAlmostEqual(answer.efficiency, 8.75 / 9.0)
 
+        watts["LOAD1"] = 9.9  # the coil and the capacitor gave energy back: more came out than went in
+        with mock.patch.object(balance, "_stored", side_effect=lambda run, ref, *args: stored[ref]):
+            answer = power_balance(result, ["LOAD1", "X9"])
+        self.assertIsNone(answer.efficiency)
+        self.assertTrue(any("--from" in n for n in answer.notes), answer.notes)
+        self.assertTrue(any(n.startswith("LOAD1 is a load of the bench.") for n in answer.notes), answer.notes)
+        self.assertTrue(any(n.startswith("X9 is no part") for n in answer.notes), answer.notes)
+        self.assertFalse(any(n.startswith("LOAD1 is no part") for n in answer.notes), answer.notes)
+
 
 @unittest.skipUnless(ngrun.available(), "ngspice is not installed")
 class BalanceTest(unittest.TestCase):

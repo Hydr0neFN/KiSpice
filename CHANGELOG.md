@@ -3,6 +3,30 @@
 The changes of each version of KiSpice, the newest first. A beta is a test version: KiSpice shows it with the number of the final version, for example 0.4.0.
 The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releases).
 
+## 0.4.0 (2027-01-01)
+
+The first final version since 0.2.0. It contains all of 0.3 and of the test versions of 0.4 below, and:
+
+### Added
+
+- `kispice update` shows the newest version and the command that installs it. It changes nothing.
+- `kispice remove` does the same as `kispice uninstall`.
+- The release has the example boards as a zip file, so you do not need Git.
+
+### Changed
+
+- The README starts with the button in KiCad, and says how to update and how to remove each kind of installation. In a terminal, `uv` installs KiSpice.
+- On macOS and Linux, `kispice uninstall` also removes the program itself when `uv` or `pipx` installed it. Before, this was a second command.
+
+### Repaired
+
+- The noise analysis counts each device one time and lists BSIM MOSFETs.
+- `kispice power`: `--load LOAD1` no longer says that a load of the bench does not count. It always counts.
+- **Power:** no efficiency above 100 %. When the loads got more power than the supplies gave in the window, a note says to start the window later.
+- **Noise:** a note says when most of the input noise comes from frequencies that the circuit does not pass.
+- `kispice op` marks the net of a pin that is not connected. When the ground net of the bench does not exist, the warning names the ground that KiSpice uses.
+- A board without an area and an empty line of a model no longer stop the heat analysis and the safety test.
+
 ## 0.4.0 beta 3 (2026-12-28, test version)
 
 ### Added
