@@ -169,9 +169,12 @@ class Install(unittest.TestCase):
     def test_shell_script_installs_and_removes(self):
         subprocess.run([sys.executable, str(ROOT / "plugin" / "build.py"), str(self.tmp / "dist")], check=True, stdout=subprocess.DEVNULL)
         made = next((self.tmp / "dist").glob("*.zip"))
-        env = dict(os.environ, HOME=str(self.tmp / "home"), KISPICE_ZIP=str(made), **self.env)
+        env = dict(os.environ, HOME=str(self.tmp / "home"), KISPICE_ZIP=str(made), TMPDIR=str(self.tmp / "temp"), **self.env)  # TMPDIR: the removal empties it, and other tests run now
         env.pop("KISPICE_SETUP", None)
         (self.tmp / "home").mkdir()
+        (self.tmp / "temp").mkdir()
+        mine = Path(tempfile.mkdtemp(prefix="kispice-tmp-"))  # as of a test that runs at the same time
+        self.addCleanup(shutil.rmtree, str(mine), True)
         before = snapshot(self.tmp / "docs")
         if sys.platform == "darwin" and not Path("/Applications/KiCad/KiCad.app").exists():
             self.skipTest("no KiCad")
@@ -183,6 +186,7 @@ class Install(unittest.TestCase):
         done = subprocess.run(["sh", str(ROOT / "installer" / "install.sh"), "uninstall"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertNotIn("pip uninstall", done.stdout)
+        self.assertTrue(mine.is_dir())
         after = {name: body for name, body in snapshot(self.tmp / "docs").items() if body is not None}  # kicad-cli makes empty folders
         self.assertEqual(after, {name: body for name, body in before.items() if body is not None})
 
