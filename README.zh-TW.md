@@ -5,6 +5,7 @@
 [English](README.md) | 繁體中文
 
 KiCad 專案用的虛擬工作台。現成的電路圖不用改就能上電模擬，點一下 net 就能看電壓和波形，電路圖和 PCB 上都可以量測。
+需要 KiCad 9.0.1 以上，[裝好](#安裝)之後就是 KiCad 工具列上的一顆按鈕。
 
 ![KiSpice 裡的範例電路板：電路圖上標出電壓，電表顯示 V(/OUT) 的讀值，下方是波形](docs/images/probe.png)
 
@@ -36,14 +37,14 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 
 ## 版本
 
-本頁介紹的是最新測試版 0.4.0 beta 3，目前的正式版是 0.2.0。
+本頁介紹的是最新版 0.4.0。
 
 | 版本 | 狀態 | 新增的功能 |
 |---|---|---|
-| 0.4 | [測試版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.4.0-beta.3)（包含 0.3 的所有功能） | [看磁場](docs/EMI.md)：**EMI** 分頁和 `kispice emi` |
-| 0.3 | [測試版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.3.0-beta.3) | [看溫度](docs/HEAT.md)、雜訊、迴路增益、頻譜、功耗和效率、LTspice 26.2 的元件庫、問題回報（`kispice report`） |
-| 0.2 | [正式版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.2.0) | [S 參數檔](docs/TOUCHSTONE.md)和 [IBIS 檔](docs/IBIS.md) |
-| 0.1 | [正式版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.1.0) | 量測、供電、調整參數、LTspice 模型、實體電路板除錯、檢查規格 |
+| 0.4 | [最新版](https://github.com/Hydr0neFN/KiSpice/releases/latest) | [看磁場](docs/EMI.md)：**EMI** 分頁和 `kispice emi` |
+| 0.3 | 已併入 0.4 | [看溫度](docs/HEAT.md)、雜訊、迴路增益、頻譜、功耗和效率、LTspice 26.2 的元件庫、問題回報（`kispice report`） |
+| 0.2 | [舊版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.2.0) | [S 參數檔](docs/TOUCHSTONE.md)和 [IBIS 檔](docs/IBIS.md) |
+| 0.1 | [舊版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.1.0) | 量測、供電、調整參數、LTspice 模型、實體電路板除錯、檢查規格 |
 
 在 Windows 上要打開別人的專案，請用 0.3 以上的版本。用 0.1 或 0.2 打開的話，Windows 可能會把你的帳號和密碼雜湊送到別台電腦（原因見[安全性](#安全性)）。
 每一版改了什麼，都列在 [CHANGELOG](CHANGELOG.md)（英文）。
@@ -54,7 +55,7 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 
 ### 安裝到 KiCad 工具列
 
-1. 到[最新正式版](https://github.com/Hydr0neFN/KiSpice/releases/latest)頁面下載 `KiSpice-VERSION-kicad.zip`。想試用測試版的話，改到[所有版本](https://github.com/Hydr0neFN/KiSpice/releases)的頁面下載。裝過舊版的話，要先移除。
+1. 下載 [KiSpice-kicad.zip](https://github.com/Hydr0neFN/KiSpice/releases/latest/download/KiSpice-kicad.zip)，不用解壓縮。
 2. 在 KiCad 主視窗打開**擴展內容管理員**（Plugin and Content Manager），按**從檔案安裝...**（Install from File...），選剛才下載的 zip 檔。
 3. 到**設定 > 偏好設定... > 外掛程式**（Preferences > Preferences... > Plugins；macOS 在 **KiCad > 設定...** 裡），勾選**啟用 KiCad API**（Enable KiCad API）。
 4. 重新開啟 KiCad，再打開電路圖或 PCB，按鈕就在上方的工具列。第一次使用時，KiCad 需要連網建立執行環境，大約要一分鐘。
@@ -66,37 +67,34 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 
 ### 在終端機使用
 
-需要 Python 3.9 以上，不用另外裝套件。
+要寫腳本、跑 CI，或是習慣用終端機的話，可以這樣裝。要先裝好 [uv](https://docs.astral.sh/uv/getting-started/installation/)，這是用來安裝 Python 工具的小程式。
 
 ```
-pipx install git+https://github.com/Hydr0neFN/KiSpice
+uv tool install https://github.com/Hydr0neFN/KiSpice/archive/refs/tags/v0.4.0.zip
 kispice doctor                 # 檢查有沒有裝好
 kispice open PROJECT           # PROJECT 可以是專案資料夾或 .kicad_pro 檔
 ```
 
-新版的 Debian 和 Ubuntu 不讓你直接用 `pip` 安裝，所以這裡用 `pipx`。這樣會裝到 `main` 分支的最新版。要裝特定版本，就在網址後面加上 tag，例如 `KiSpice@v0.4.0-beta.3`。
+終端機找不到 `kispice` 的話，執行 `uv tool update-shell`，再開一個新的終端機。習慣用 pipx 的話，`pipx install` 加上同一個網址也能裝。KiSpice 不需要其他 Python 套件。
+
+### 更新
+
+- **KiCad 工具列：**先在擴展內容管理員卸載 KiSpice，再安裝新的 [KiSpice-kicad.zip](https://github.com/Hydr0neFN/KiSpice/releases/latest/download/KiSpice-kicad.zip)。工作台檔會留著。
+- **終端機：**執行 `kispice update`，會告訴你最新版是哪一版、要用哪個指令更新。
 
 ### 移除
 
-在 KiSpice 頁面按右上角的 **?**，再按 **Remove KiSpice...**。也可以在終端機執行：
+- **KiCad 工具列：**在 KiSpice 頁面按右上角的 **?**，再按 **Remove KiSpice...**，頁面提醒你關掉 KiCad 時再關。KiSpice 是 KiCad 的外掛，所以 Windows 的「設定 > 應用程式」裡找不到它。
+- **終端機：**先關掉 KiCad，再執行 `kispice uninstall`。在 Windows 上，最後還要執行它顯示的那行指令。
 
-```
-kispice uninstall
-pipx uninstall kispice
-```
-
-這樣會一次清乾淨：外掛、KiCad 幫外掛建的 Python 環境、快取、暫存檔，還有 KiCad 設定裡跟 KiSpice 有關的項目。移除前要先關掉 KiCad。從頁面移除的話，KiSpice 會等你關掉才動手；用指令移除的話，它什麼都不會刪，只會提醒你先關 KiCad。
+兩種方式都會一次清乾淨：外掛、KiCad 幫外掛建的 Python 環境、快取、暫存檔，還有 KiCad 設定裡跟 KiSpice 有關的項目。
 工作台檔（`*.kispice.json`）、模型和備份預設都會保留，想一起刪的話，在頁面上打勾，或在指令後面加 `--delete`（可以填 `bench`、`models`、`backups`）。電路圖還在用的模型不會刪，電路圖本身也不會動到。KiCad API 的開關會維持原樣（**設定 > 偏好設定... > 外掛程式**）。
 
 如果只在擴展內容管理員按**卸載**（Uninstall），Python 環境（約 50 MB）和 KiSpice 的快取還會留在電腦裡。快取的位置：Linux 是 `~/.cache/kispice`，macOS 是 `~/Library/Caches/kispice`，Windows 是 `%LOCALAPPDATA%\kispice\cache`。舊版也會在瀏覽器裡留下資料，把 `127.0.0.1` 的網站資料清掉就可以了。
 
 ## 快速上手
 
-```
-git clone https://github.com/Hydr0neFN/KiSpice
-cd KiSpice
-kispice open examples/sensor-board
-```
+下載 [KiSpice-examples.zip](https://github.com/Hydr0neFN/KiSpice/releases/latest/download/KiSpice-examples.zip) 並解壓縮。用 KiCad 打開 `sensor-board/sensor-board.kicad_pro`，再打開電路圖，按工具列上的 KiSpice 按鈕。用終端機的話，執行 `kispice open sensor-board`。
 
 這個範例是一塊小的感測器板。工作台上已經接好 12 V 輸入，感測器接頭也餵了 100 Hz 的訊號。介面目前只有英文。
 
@@ -105,7 +103,7 @@ kispice open examples/sensor-board
 3. 打開 **Tune**，開啟 **Live**，然後拉動 R4。放大器的增益會即時跟著變。
 4. 打開 **Debug** 和 PCB，在 `AMP_OUT` 和 `OUT` 都填 0.2 V，再按 **Find the fault**。
 
-另一個範例 `examples/buck-converter` 是降壓轉換器，同一個電路做了兩種 layout，可以[比比看哪一種磁場比較小](docs/EMI.md#an-example)。
+另一個範例 `buck-converter` 是降壓轉換器，同一個電路做了兩種 layout，可以[比比看哪一種磁場比較小](docs/EMI.md#an-example)。
 
 換成自己的專案，在 net 上按右鍵就能接電源。按 **?** 鍵會列出所有快速鍵。
 用 KiCad 的時候，KiSpice 可以一直開著。電路圖、PCB 或模型檔只要有更新，KiSpice 幾秒內就會重新讀取，並把之前的結果標成過時。

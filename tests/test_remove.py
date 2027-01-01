@@ -577,6 +577,40 @@ class RepairTests(unittest.TestCase):
         for name in ("runs/results.csv", "exports/report.pdf", "open/letter.txt", "notes.txt"):
             self.assertIn(cache / name, named)
 
+    def test_the_program_goes_with_the_tool_that_installed_it(self) -> None:
+        from unittest import mock
+
+        from kispice import __main__ as cli
+
+        uv = self.tmp / "tools" / "kispice"
+        _write(uv / "uv-receipt.toml", "")
+        self.assertEqual(remove.uninstall_command(uv), "uv tool uninstall kispice")
+        self.assertEqual(remove.uninstall_command(self.tmp / "pipx" / "venvs" / "kispice"), "pipx uninstall kispice")
+        for code, tool, left in ((0, "/x/uv", ""), (1, "/x/uv", "uv tool uninstall kispice"), (0, None, "uv tool uninstall kispice")):
+            with self.subTest(code=code, tool=tool), mock.patch("shutil.which", return_value=tool), \
+                    mock.patch("subprocess.run", return_value=mock.Mock(returncode=code)) as ran:
+                want = left if os.name != "nt" else "uv tool uninstall kispice"
+                self.assertEqual(cli._remove_program("uv tool uninstall kispice"), want)
+                self.assertEqual(ran.called, bool(tool) and os.name != "nt")
+        with mock.patch("subprocess.run") as ran:
+            self.assertEqual(cli._remove_program("python -m pip uninstall kispice"), "python -m pip uninstall kispice")
+            self.assertFalse(ran.called)
+
+    def test_update_names_the_step_and_changes_nothing(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        from kispice import __main__ as cli
+
+        for tag, code, text in (("v99.0.1", 0, "archive/refs/tags/v99.0.1.zip"), ("v0.0.1", 0, "the newest version."), ("odd; rm", 2, "unknown")):
+            answer = mock.MagicMock()
+            answer.__enter__.return_value.read.return_value = json.dumps({"tag_name": tag}).encode("utf-8")
+            out = io.StringIO()
+            with self.subTest(tag), mock.patch("urllib.request.urlopen", return_value=answer), contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["update"]), code)
+            self.assertIn(text, out.getvalue())
+
     @unittest.skipUnless(os.name == "nt", "on Windows the running python.exe of an environment is locked")
     def test_uninstall_from_the_plugin_environment(self) -> None:
         if remove.is_kicad_running():
