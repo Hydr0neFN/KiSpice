@@ -172,6 +172,26 @@ def _swap(source_dir: Path, target: Path) -> None:
             shutil.rmtree(str(old), ignore_errors=True)
 
 
+def _clear_old(env: Mapping[str, str], platform: str, home: Path, temp_dir: Optional[Path]) -> int:
+    """Delete what an older version left: its cache, and temporary folders that nobody used for a day. Returns how many things went.
+
+    KiSpice makes the cache again when it needs it. The list of the projects stays, because "Remove KiSpice" uses it.
+    """
+    p = remove.plan(env=env, platform=platform, home=home, temp_dir=temp_dir)
+    cache, count = Path(p["cache"]), 0
+    for item in p["remove"]:
+        path = Path(item["path"])
+        if item["kind"] not in ("cache_item", "temp") or path.name == "projects.json":
+            continue
+        try:
+            fresh = item["kind"] == "temp" and time.time() - os.lstat(str(path)).st_mtime < 86400
+        except OSError:
+            continue
+        if not fresh and remove._is_allowed_delete(path, item["kind"], cache, remove._is_windows(platform)):
+            count += not remove._delete_with_retry(path, 0.0)
+    return count
+
+
 def _say(version: str, good: bool) -> str:
     if not version:
         return "repaired"
@@ -181,7 +201,8 @@ def _say(version: str, good: bool) -> str:
 
 
 def install(source_dir: Path, force: bool = False, env: Optional[Mapping[str, str]] = None, platform: Optional[str] = None, home: Optional[Path] = None,
-            kicad_version: Callable[[], str] = _kicad_version, running: Callable[[Optional[str]], Optional[bool]] = remove.is_kicad_running) -> Tuple[int, List[str]]:
+            kicad_version: Callable[[], str] = _kicad_version, running: Callable[[Optional[str]], Optional[bool]] = remove.is_kicad_running,
+            temp_dir: Optional[Path] = None) -> Tuple[int, List[str]]:
     """Install, update or repair the button for each KiCad version. Returns the exit code and the lines to show."""
     rows = targets(env, platform, home, kicad_version)
     if not rows:
@@ -207,6 +228,7 @@ def install(source_dir: Path, force: bool = False, env: Optional[Mapping[str, st
         return FAILED, ["KiSpice is still open and does not end. Close its page, then try again. Nothing changed."]
 
     lines, code = [], 0
+    other = any(i["version"] != __version__ for r in rows for i in r["installed"])
     for row in rows:
         before = row["installed"][0] if row["installed"] else None
         what = _say(before["version"], works(before["path"])) if before else "installed"
@@ -229,4 +251,8 @@ def install(source_dir: Path, force: bool = False, env: Optional[Mapping[str, st
             lines.append("KiCad %s: the KiCad API is on now. KiSpice needs it." % row["kicad"])
         elif not row["common"].is_file():
             lines.append("KiCad %s was never started. Start it, and switch on Preferences > Plugins > Enable KiCad API." % row["kicad"])
+    if other and not code:
+        env, platform, home = remove._defaults(env, platform, home)
+        if _clear_old(env, platform, home, temp_dir):
+            lines.append("The cache and the temporary files of the older version are gone. Your projects and bench files stay.")
     return code, lines

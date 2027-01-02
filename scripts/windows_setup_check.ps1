@@ -59,7 +59,13 @@ $k | Stop-Process -Force; Start-Sleep 3
 Write-Host '--- update, repair, newer'
 $init = "$button\kispice\__init__.py"; $good = [IO.File]::ReadAllText($init)
 [IO.File]::WriteAllText($init, ($good -replace '__version__ = "[^"]+"', '__version__ = "0.3.0"'))
+$cache = Join-Path $env:LOCALAPPDATA 'kispice\cache'; $temp = Join-Path ([IO.Path]::GetTempPath()) 'kispice-tmp-aaaaaaaa'
+$old = "$button\kispice\gone_module.py", "$dir\app\kispice\gone_module.py", "$cache\ltspice-index.json", "$temp\data.bin"
+foreach ($f in $old + "$cache\projects.json") { New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null; [IO.File]::WriteAllText($f, '[]') }
+(Get-Item $temp).LastWriteTime = (Get-Date).AddDays(-3)
 Check 'an older version is updated' (((Run $Setup) -eq 0) -and ([IO.File]::ReadAllText($init) -eq $good))
+$left = @(@($old) + $temp | Where-Object { Test-Path $_ }); Check 'nothing of the older version is left' ($left.Count -eq 0) ($left -join ' ')
+Check 'the list of the projects stays' (Test-Path "$cache\projects.json")
 Remove-Item -Recurse "$button\kispice\kicad"
 Check 'a broken version is repaired' (((Run $Setup) -eq 0) -and (Test-Path "$button\kispice\kicad"))
 [IO.File]::WriteAllText($init, ($good -replace '__version__ = "[^"]+"', '__version__ = "99.0.0"'))

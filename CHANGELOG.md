@@ -3,6 +3,13 @@
 The changes of each version of KiSpice, the newest first. A beta is a test version: KiSpice shows it with the number of the final version, for example 0.4.0.
 The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releases).
 
+## 0.4.2 (2027-01-02)
+
+### Added
+
+- An update with `KiSpice-Setup.exe`, `install.sh` or `kispice install` also removes what the older version left: its program files, its cache and its temporary folders. Your projects, bench files,
+  models and settings stay. KiSpice makes the cache again when it needs it.
+
 ## 0.4.1 (2027-01-02)
 
 ### Added
