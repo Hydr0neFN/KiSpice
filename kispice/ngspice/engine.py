@@ -148,7 +148,7 @@ class Worker:
         if self._closed:
             raise EngineError("KiSpice is closing")
         if not self.info.ngspice:
-            raise EngineError("libngspice was not found. Install KiCad 9 or later, or set KISPICE_NGSPICE.")
+            raise EngineError("libngspice was not found. Install KiCad 9.0.1 or later from kicad.org. Is it in another folder? Then set the environment variable KISPICE_NGSPICE to its path.")
         problems = []
         for python in _interpreters(self.info):
             try:

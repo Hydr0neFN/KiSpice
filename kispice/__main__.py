@@ -374,7 +374,10 @@ def update(args: argparse.Namespace) -> int:
     print("Newest:    KiSpice %s" % newest)
     source = "https://github.com/Hydr0neFN/KiSpice/archive/refs/tags/v%s.zip" % newest
     if remove.is_plugin_prefix():
-        print("In the Plugin and Content Manager of KiCad, uninstall KiSpice. Then install this file: %s/latest/download/KiSpice-kicad.zip" % RELEASES)
+        if os.name == "nt":
+            print("Update: close KiCad, then download this file and open it: %s/latest/download/KiSpice-Setup.exe" % RELEASES)
+        else:
+            print("Update: close KiCad, then run: curl -LsSf %s/latest/download/install.sh | sh" % RELEASES)
     elif remove.is_pipx_prefix():
         print("Update: pipx install --force %s" % source)
     elif remove.is_uv_prefix():
@@ -382,6 +385,26 @@ def update(args: argparse.Namespace) -> int:
     else:
         print("Update: python -m pip install --upgrade %s" % source)
     return 0
+
+
+def install_button(args: argparse.Namespace) -> int:
+    """Put the button of KiSpice in KiCad, or update or repair it."""
+    import tempfile
+    import zipfile
+
+    from . import install
+
+    with tempfile.TemporaryDirectory(prefix="kispice-tmp-") as folder:
+        try:
+            source = install.source(args.package, Path(folder))
+        except (OSError, ValueError, zipfile.BadZipFile) as exc:
+            print("error: no files to install: %s" % exc, file=sys.stderr)
+            return ERROR
+        code, lines = install.install(source, force=args.force)
+    print("\n".join(lines), file=sys.stderr if code else sys.stdout)
+    if not code:
+        print("Start KiCad, open a schematic and click the button of KiSpice. The first start needs the internet and about a minute.")
+    return code
 
 
 def _remove_program(command: str) -> str:
@@ -493,6 +516,11 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--ref", default="", metavar="LETTERS", help="letters of the reference, for example FB. A Touchstone file of an FB, L or R gets a model that conducts DC")
     command("doctor", doctor, "Test the installation.", project=False)
     command("update", update, "Show the newest version and how to get it. Changes nothing.", project=False)
+    p = commands.add_parser("install", help="Put the button of KiSpice in KiCad, or update or repair it.", description="Put the button of KiSpice in KiCad, or update or repair it. "
+                            "Exit code: 0 done, 2 error, 3 a newer version is installed, 4 KiCad is open, 5 no KiCad.")
+    p.set_defaults(work=install_button)
+    p.add_argument("--from", dest="package", type=Path, metavar="FILE", help="KiSpice-kicad.zip on this computer (default: the release of this version)")
+    p.add_argument("--force", action="store_true", help="also replace a newer version")
     p = commands.add_parser("uninstall", aliases=["remove"], help="Remove KiSpice from this computer.", description="Remove KiSpice from this computer.")
     p.set_defaults(work=uninstall)
     p.add_argument("--dry-run", action="store_true", help="print what would change and change nothing")

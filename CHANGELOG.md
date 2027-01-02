@@ -3,6 +3,20 @@
 The changes of each version of KiSpice, the newest first. A beta is a test version: KiSpice shows it with the number of the final version, for example 0.4.0.
 The files are on the page [Releases](https://github.com/Hydr0neFN/KiSpice/releases).
 
+## 0.4.1 (2027-01-02)
+
+### Added
+
+- `KiSpice-Setup.exe` (Windows) and `install.sh` (macOS, Linux) put the button in KiCad. You do not need the Plugin and Content Manager, and you do not change a setting yourself. They find a KiSpice
+  that is there, test it, and update or repair it. They close a page of KiSpice that is still open, they ask before they replace a newer version, and they take over a KiSpice from the Plugin and Content Manager.
+- Windows lists KiSpice in Settings > Apps, where you remove it.
+- `kispice install` does the same in a terminal.
+
+### Changed
+
+- The other plugins of KiCad, their entries and your settings stay as they are, also those that come after KiSpice. Tests on Windows and Linux compare them.
+- `kispice doctor` names the command for `uv`, and says where to get KiCad.
+
 ## 0.4.0 (2027-01-01)
 
 The first final version since 0.2.0. It contains all of 0.3 and of the test versions of 0.4 below, and:

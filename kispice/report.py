@@ -59,8 +59,8 @@ def doctor_rows() -> List[Tuple[Optional[bool], str, str]]:
     info = kicad.find()
     new = [int(x) for x in info.version.split(".")[:1] if x.isdigit()]
     fine = bool(info.cli) and bool(new) and new[0] >= 9
-    rows.append((fine, "kicad-cli", "%s (%s)" % (info.version or "no version", " ".join(info.cli)) if info.cli else "not found. Install KiCad 9 or later, or set KISPICE_KICAD_CLI."))
-    rows.append((bool(info.ngspice), "ngspice library", info.ngspice or "not found. Install KiCad 9 or later, or set KISPICE_NGSPICE."))
+    rows.append((fine, "kicad-cli", "%s (%s)" % (info.version or "no version", " ".join(info.cli)) if info.cli else "not found. Install KiCad 9.0.1 or later from kicad.org. Is it in another folder? Then set the environment variable KISPICE_KICAD_CLI to its path."))
+    rows.append((bool(info.ngspice), "ngspice library", info.ngspice or "not found. Install KiCad 9.0.1 or later from kicad.org. Is it in another folder? Then set the environment variable KISPICE_NGSPICE to its path."))
     rows.append((True if info.codemodels else None, "ngspice code models", info.codemodels or "not found: logic gates and some other models do not work. %s" % GET_CODE_MODELS))
     try:
         volts = _trial(info)

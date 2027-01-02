@@ -1,0 +1,40 @@
+name: Windows setup
+# KiSpice-Setup.exe on a clean Windows with KiCad: install, update, repair, remove
+
+on:
+  push:
+    branches: [main, "feat/setup"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    name: KiSpice-Setup.exe
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: choco install kicad nsis --no-progress -y
+      - name: Build
+        run: |
+          python plugin/build.py
+          python installer/windows/build.py
+      - name: Install, use, update, remove
+        shell: pwsh
+        run: ./scripts/windows_setup_check.ps1 (Resolve-Path dist/KiSpice-Setup.exe).Path (Get-Item dist/KiSpice-*-kicad.zip).FullName
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: look
+          path: look
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: KiSpice-Setup
+          path: dist/KiSpice-Setup.exe

@@ -58,7 +58,7 @@ KICAD = ngrun.installed()
 
 
 def _copy_example(dest: Path) -> Path:
-    for f in EXAMPLE.glob("*.kicad_*"):
+    for f in EXAMPLE.glob("[!~]*.kicad_*"):
         shutil.copy(str(f), str(dest))
     return dest
 
@@ -984,7 +984,7 @@ class ServerAndSessionTests(unittest.TestCase):
     def test_download_of_a_project_with_a_chinese_name(self) -> None:
         folder = Path(tempfile.mkdtemp(prefix="kispice-name-"))
         self.addCleanup(shutil.rmtree, str(folder), True)
-        for f in EXAMPLE.glob("*.kicad_*"):
+        for f in EXAMPLE.glob("[!~]*.kicad_*"):
             shutil.copy(str(f), str(folder / f.name.replace("sensor-board", "測試板")))
         session = Session(Project(folder), watch=False)
         self.addCleanup(session.close)

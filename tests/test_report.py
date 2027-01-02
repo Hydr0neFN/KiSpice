@@ -40,7 +40,7 @@ EXAMPLE = ROOT / "examples" / "sensor-board"
 
 def _copy_example(dest: Path) -> Path:
     dest.mkdir(parents=True, exist_ok=True)
-    for f in EXAMPLE.glob("*.kicad_*"):
+    for f in EXAMPLE.glob("[!~]*.kicad_*"):
         shutil.copy(str(f), str(dest))
     return dest
 

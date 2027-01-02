@@ -157,7 +157,7 @@ class KiCad:
     def run(self, *args: str, timeout: float = 120.0, cache: Optional[Path] = None, cwd: Optional[Path] = None) -> None:
         """Run kicad-cli and raise KiCadError when it fails. cache is a folder that KiCad uses in place of its own cache."""
         if not self.cli:
-            raise KiCadError("kicad-cli was not found. Install KiCad 9 or later, or set KISPICE_KICAD_CLI.")
+            raise KiCadError("kicad-cli was not found. Install KiCad 9.0.1 or later from kicad.org. Is it in another folder? Then set the environment variable KISPICE_KICAD_CLI to its path.")
         env = dict(os.environ, KICAD_CACHE_HOME=str(cache)) if cache else dict(os.environ)
         env = _child_locale(env)
         done = self._start(args, timeout, env, cwd)
