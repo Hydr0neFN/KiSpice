@@ -177,7 +177,7 @@ class Files(unittest.TestCase):
 
     @unittest.skipUnless(KICAD, "KiCad is not installed")
     def test_a_project_that_names_them_opens(self):
-        for f in EXAMPLE.glob("*.kicad_*"):
+        for f in EXAMPLE.glob("[!~]*.kicad_*"):
             shutil.copy(str(f), str(self.folder))
         sheet, settings = self.folder / "sensor-board.kicad_sch", self.folder / "sensor-board.kicad_pro"
         add_text(sheet, "\n".join('.include "%s"' % name for name in self.names))

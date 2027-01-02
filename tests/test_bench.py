@@ -298,7 +298,7 @@ class InTheProject(unittest.TestCase):
         """Return the example in a new folder, without its bench file."""
         folder = Path(tempfile.mkdtemp(prefix="kispice-test-"))
         self.addCleanup(shutil.rmtree, str(folder), True)
-        for f in EXAMPLE.glob("*.kicad_*"):
+        for f in EXAMPLE.glob("[!~]*.kicad_*"):
             shutil.copy(str(f), str(folder))
         return Project(folder)
 

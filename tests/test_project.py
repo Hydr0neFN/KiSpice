@@ -200,7 +200,7 @@ class FirstBench(unittest.TestCase):
     def open(self, workbook):
         folder = Path(tempfile.mkdtemp(prefix="kispice-test-"))
         self.addCleanup(shutil.rmtree, str(folder), True)
-        for f in EXAMPLE.glob("*.kicad_*"):
+        for f in EXAMPLE.glob("[!~]*.kicad_*"):
             shutil.copy(str(f), str(folder))
         settings = json.loads((folder / "sensor-board.kicad_pro").read_text(encoding="utf-8"))
         settings.setdefault("schematic", {})["ngspice"] = {"workbook_filename": "sensor-board.wbk"}

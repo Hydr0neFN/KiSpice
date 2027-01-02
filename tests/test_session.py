@@ -33,7 +33,7 @@ class CursorValues(unittest.TestCase):
     def setUpClass(cls):
         folder = Path(tempfile.mkdtemp(prefix="kispice-test-"))
         cls.addClassCleanup(shutil.rmtree, str(folder), True)
-        for f in EXAMPLE.glob("*.kicad_*"):
+        for f in EXAMPLE.glob("[!~]*.kicad_*"):
             shutil.copy(str(f), str(folder))
         cls.session = Session(Project(folder), watch=False)
         cls.addClassCleanup(cls.session.close)
@@ -94,7 +94,7 @@ class StudyBench(unittest.TestCase):
     def setUp(self):
         folder = Path(tempfile.mkdtemp(prefix="kispice-test-"))
         self.addCleanup(shutil.rmtree, str(folder), True)
-        for f in EXAMPLE.glob("*.kicad_*"):
+        for f in EXAMPLE.glob("[!~]*.kicad_*"):
             shutil.copy(str(f), str(folder))
         self.session = Session(Project(folder), watch=False)
         self.addCleanup(self.session.close)
