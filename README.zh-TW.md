@@ -37,11 +37,11 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 
 ## 版本
 
-本頁介紹的是最新版 0.4.1。
+本頁介紹的是最新版 0.4.2。
 
 | 版本 | 狀態 | 新增的功能 |
 |---|---|---|
-| 0.4 | [最新版](https://github.com/Hydr0neFN/KiSpice/releases/latest) | [看磁場](docs/EMI.md)：**EMI** 分頁和 `kispice emi` |
+| 0.4 | [最新版](https://github.com/Hydr0neFN/KiSpice/releases/latest) | [看磁場](docs/EMI.md)：**EMI** 分頁和 `kispice emi`。0.4.1 起，安裝、更新和移除都[不用進 KiCad 視窗](#安裝) |
 | 0.3 | 已併入 0.4 | [看溫度](docs/HEAT.md)、雜訊、迴路增益、頻譜、功耗和效率、LTspice 26.2 的元件庫、問題回報（`kispice report`） |
 | 0.2 | [舊版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.2.0) | [S 參數檔](docs/TOUCHSTONE.md)和 [IBIS 檔](docs/IBIS.md) |
 | 0.1 | [舊版](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.1.0) | 量測、供電、調整參數、LTspice 模型、實體電路板除錯、檢查規格 |
@@ -56,16 +56,16 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 ### 安裝到 KiCad 工具列
 
 1. 先關掉 KiCad。
-2. **Windows：**下載 [KiSpice-Setup.exe](https://github.com/Hydr0neFN/KiSpice/releases/latest/download/KiSpice-Setup.exe)，打開它就會安裝，不用系統管理員權限。
+2. **Windows：**下載 [KiSpice-Setup.exe](https://github.com/Hydr0neFN/KiSpice/releases/latest/download/KiSpice-Setup.exe)，點兩下就能安裝，不需要系統管理員權限。
    **macOS、Linux：**在終端機執行這一行：
    ```
    curl -LsSf https://github.com/Hydr0neFN/KiSpice/releases/latest/download/install.sh | sh
    ```
 3. 打開 KiCad，再打開電路圖或 PCB，按鈕就在上方的工具列。第一次使用時，KiCad 需要連網建立執行環境，大約要一分鐘。
 
-   安裝程式會自己找到 KiCad。電腦裡已經有 KiSpice 的話，就直接更新或修復。按鈕要靠 KiCad API 才能用，所以安裝程式會順便打開這個開關。你的專案和其他外掛都不會動到。
-   安裝檔沒有付費簽章，Windows 可能會跳出「Windows 已保護您的電腦」，按**其他資訊**，再按**仍要執行**。
-   在 Linux 版的 KiCad 10.0.9 上，打開另一個編輯器之後，按鈕有時候會不見，或是按了沒反應。這時候把 KiCad 整個關掉重開，一開起來就直接打開要用的編輯器；也可以直接在終端機執行 `kispice open`。
+   安裝程式會自己找到 KiCad。電腦裡已經有 KiSpice 的話，就直接更新或修復，舊版留下的檔案也會一起清掉。按鈕要靠 KiCad API 才能用，所以安裝程式會順便幫你啟用它。你的專案和其他外掛都不會動到。
+   安裝檔沒有花錢買程式碼簽章，Windows 可能會跳出「Windows 已保護您的電腦」，按**其他資訊**，再按**仍要執行**。
+   在 Linux 版的 KiCad 10.0.9 上，打開另一個編輯器之後，按鈕有時候會不見，或是按了沒反應。遇到這種情況，把 KiCad 整個關掉重開，一開好就先開你要用的那個編輯器；也可以直接在終端機執行 `kispice open`。
 
 ![KiCad 10 的 PCB 編輯器裡的按鈕](docs/images/button.png)
 
@@ -76,16 +76,16 @@ KiCad 本來就有模擬器，但是每顆元件都要先指定模型，訊號�
 要寫腳本、跑 CI，或是習慣用終端機的話，可以這樣裝。要先裝 [uv](https://docs.astral.sh/uv/getting-started/installation/)（用來安裝 Python 工具的小程式）。
 
 ```
-uv tool install https://github.com/Hydr0neFN/KiSpice/archive/refs/tags/v0.4.1.zip
+uv tool install https://github.com/Hydr0neFN/KiSpice/archive/refs/tags/v0.4.2.zip
 kispice doctor                 # 檢查有沒有裝好
 kispice open PROJECT           # PROJECT 可以是專案資料夾或 .kicad_pro 檔
 ```
 
-終端機找不到 `kispice` 的話，執行 `uv tool update-shell`，再開一個新的終端機。習慣用 pipx 的話，用 `pipx install` 接同一個網址也可以。KiSpice 不用另外裝其他 Python 套件。
+終端機找不到 `kispice` 的話，執行 `uv tool update-shell`，再開一個新的終端機。習慣用 pipx 的話，用 `pipx install` 接同一個網址也可以。KiSpice 不用再裝別的 Python 套件。
 
 ### 更新
 
-- **KiCad 工具列：**照安裝步驟再做一次，安裝程式會認出你的版本。工作台檔會留著。
+- **KiCad 工具列：**照安裝步驟再做一次，安裝程式會自己判斷你目前裝的是哪一版。工作台檔會留著。
 - **終端機：**執行 `kispice update`，它會顯示最新的版號和更新指令。
 
 ### 移除
@@ -98,7 +98,7 @@ kispice open PROJECT           # PROJECT 可以是專案資料夾或 .kicad_pro 
 - **終端機版：**執行 `kispice uninstall`。Windows 使用者最後還要把畫面上顯示的那行指令跑一次。
 
 按鈕、KiCad 幫它建的 Python 環境、快取、暫存檔，以及 KiCad 設定裡跟 KiSpice 有關的項目，都會一次清乾淨。
-工作台檔（`*.kispice.json`）、模型和備份預設都會保留，想一起刪的話，在頁面上打勾，或在 `kispice uninstall` 後面加 `--delete`（可以填 `bench`、`models`、`backups`）。電路圖還在用的模型不會刪，電路圖和其他外掛也不會動到。KiCad API 的開關會保持開啟，因為其他外掛可能也要用（**設定 > 偏好設定... > 外掛程式**）。
+工作台檔（`*.kispice.json`）、模型和備份，預設都會保留。想一起刪的話，在頁面上打勾，或在 `kispice uninstall` 後面加 `--delete`（可以填 `bench`、`models`、`backups`）。電路圖還在用的模型不會刪，電路圖和其他外掛也不會動到。KiCad API 的開關會保持開啟，因為其他外掛可能也要用（**設定 > 偏好設定... > 外掛程式**）。
 
 ### 用擴展內容管理員安裝
 

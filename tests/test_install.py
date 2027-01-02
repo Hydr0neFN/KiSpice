@@ -68,7 +68,7 @@ class Install(unittest.TestCase):
         return self.tmp / "docs" / "kicad" / version / "plugins" / remove.CID
 
     def go(self, force=False, running=False, version="10.0.1"):
-        return install.install(self.source, force, self.env, "linux", self.tmp, lambda: version, lambda platform: running)
+        return install.install(self.source, force, self.env, "linux", self.tmp, lambda: version, lambda platform: running, self.tmp / "temp")
 
     def take_out(self):
         with mock.patch.object(remove, "is_kicad_running", return_value=False):
@@ -109,6 +109,24 @@ class Install(unittest.TestCase):
         self.assertEqual(install.version_in(self.button()), "99.0.0")
         self.assertEqual(self.go(force=True)[0], 0)
         self.assertEqual(install.version_in(self.button()), __version__)
+
+    def test_an_update_clears_what_the_old_version_left(self):
+        self.go()
+        cache = self.tmp / "kispice-cache"
+        ours = [self.put("kispice-cache/" + name, "x") for name in ("ltspice-index.json", "ltspice-lib-26.1-0123456789ab/a.lib", "exports/board-0123456789ab/n.xml", "plugin.log")]
+        kept = [self.put("kispice-cache/projects.json", "[]"), self.put("kispice-cache/mine.txt", "x")]
+        old, fresh, other = (self.put("temp/%s/data.bin" % n, "x").parent for n in ("kispice-tmp-aaaaaaaa", "kispice-tmp-bbbbbbbb", "other-tmp-cccccccc"))
+        for folder in (old, other):
+            os.utime(str(folder), (1, 1))
+        self.go()  # the same version: the cache is good
+        self.assertTrue(all(p.exists() for p in ours))
+        init = self.button() / "kispice" / "__init__.py"
+        init.write_text(init.read_text(encoding="utf-8").replace(__version__, "0.3.0"), encoding="utf-8")
+        self.assertIn("of the older version are gone", " ".join(self.go()[1]))
+        self.assertEqual([p.name for p in ours if p.exists()], [])
+        self.assertTrue(all(p.exists() for p in kept + [fresh, other]))
+        self.assertFalse(old.exists())
+        self.assertTrue(cache.is_dir())
 
     def test_takes_over_from_the_plugin_and_content_manager(self):
         old = self.tmp / "docs" / "kicad" / "10.0" / "3rdparty" / "plugins" / remove.CID

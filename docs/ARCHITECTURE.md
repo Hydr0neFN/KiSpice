@@ -80,6 +80,10 @@ flowchart TD
 The folder `plugin/` holds the button for KiCad: `open_kispice.py` asks KiCad for the open project and starts KiSpice. `python3 plugin/build.py` makes the package for
 the Plugin and Content Manager.
 
+The folder `installer/` holds what puts the button in KiCad without that window: `windows/kispice.nsi` with `windows/build.py` (KiSpice-Setup.exe) and `install.sh` (macOS, Linux).
+Both only start `kispice/install.py` and `kispice/remove.py`. `.github/workflows/windows-setup.yml` builds KiSpice-Setup.exe and tests it with `scripts/windows_setup_check.ps1` on a clean
+Windows with KiCad. A release carries the file that this workflow made and tested.
+
 ## Layers
 
 A module imports only from its own layer and the layers above it in this table, and never in a circle. `tests/test_layers.py` reads this table and fails when a module breaks the rule or is not in it.

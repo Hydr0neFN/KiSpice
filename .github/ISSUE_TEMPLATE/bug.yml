@@ -43,6 +43,6 @@ body:
     attributes:
       label: Version
       description: KiSpice, KiCad and operating system versions (from `report.txt` or `kispice doctor`).
-      placeholder: KiSpice 0.4.1, KiCad 10.0, macOS 15
+      placeholder: KiSpice 0.4.2, KiCad 10.0, macOS 15
     validations:
       required: true

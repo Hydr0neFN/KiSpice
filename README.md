@@ -37,11 +37,11 @@ To let an AI draw the schematic and lay out the board, see the sister project [K
 
 ## Versions
 
-This page describes the latest version, 0.4.1.
+This page describes the latest version, 0.4.2.
 
 | Version | State | What it added |
 |---|---|---|
-| 0.4 | [latest version](https://github.com/Hydr0neFN/KiSpice/releases/latest) | [magnetic field](docs/EMI.md): the tab **EMI** and `kispice emi` |
+| 0.4 | [latest version](https://github.com/Hydr0neFN/KiSpice/releases/latest) | [magnetic field](docs/EMI.md): the tab **EMI** and `kispice emi`. Since 0.4.1: install, update and remove [without the windows of KiCad](#install) |
 | 0.3 | part of 0.4 | [heat](docs/HEAT.md), noise, loop gain, spectrum, power and efficiency, the library of LTspice 26.2, problem reports (`kispice report`) |
 | 0.2 | [old](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.2.0) | [S-parameter files](docs/TOUCHSTONE.md) and [IBIS files](docs/IBIS.md) |
 | 0.1 | [old](https://github.com/Hydr0neFN/KiSpice/releases/tag/v0.1.0) | measure, give power, tune, LTspice models, debug, check |
@@ -63,7 +63,7 @@ You need KiCad 9.0.1 or later. LTspice is optional. On Ubuntu 24.04 and Debian 1
    ```
 3. Start KiCad and open your schematic or your PCB. The button is in the toolbar at the top. The first time, KiCad needs an internet connection and about a minute to prepare it.
 
-   Setup finds your KiCad, and it updates or repairs a KiSpice that is there already. It switches on the KiCad API, because the button needs it. Your projects and the other plugins stay as they are.
+   Setup finds your KiCad, and it updates or repairs a KiSpice that is there already. It also removes what the older version left. It switches on the KiCad API, because the button needs it. Your projects and the other plugins stay as they are.
    Windows can show "Windows protected your PC", because the file has no paid signature: click **More info**, then **Run anyway**.
    In KiCad 10.0.9 on Linux, the button can be missing or do nothing after KiCad opens another editor. Close KiCad completely, start it again and open the editor at once, or run `kispice open` in a terminal.
 
@@ -76,7 +76,7 @@ A click opens KiSpice in your browser. With the PCB editor open, a part that you
 This way is for scripts and CI, or if you like a terminal more. You need [uv](https://docs.astral.sh/uv/getting-started/installation/), a small program that installs Python tools.
 
 ```
-uv tool install https://github.com/Hydr0neFN/KiSpice/archive/refs/tags/v0.4.1.zip
+uv tool install https://github.com/Hydr0neFN/KiSpice/archive/refs/tags/v0.4.2.zip
 kispice doctor                 # test the installation
 kispice open PROJECT           # PROJECT is a project folder or a .kicad_pro file
 ```

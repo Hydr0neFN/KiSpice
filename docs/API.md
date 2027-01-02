@@ -45,7 +45,7 @@ What a bench can hold, with the default values.
 
 ```json
 {
-  "version": "0.4.1", "root": "/home/me/sensor-board/sensor-board.kicad_sch",
+  "version": "0.4.2", "root": "/home/me/sensor-board/sensor-board.kicad_sch",
   "sources": {"psu": {"volts": 5.0, "limit": 1.0, "rout": 0.01, "ramp": 0.0}, "...": "2 more"},
   "loads": {"r": {"ohms": 100.0}, "...": "2 more"}, "instruments": {"dmm": "Multimeter, 10 Mohm", "...": "2 more"},
   "shapes": ["dc", "sine", "square", "triangle", "pwl", "csv"],
